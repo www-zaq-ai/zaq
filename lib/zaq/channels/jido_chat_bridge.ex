@@ -45,7 +45,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   alias Zaq.Channels.JidoChatBridge.ReactionMapper
   alias Zaq.Channels.JidoChatBridge.State
   alias Zaq.Channels.LinkedDevice
-  alias Zaq.Channels.LinkedDevice.{Config, Owner}
   alias Zaq.Channels.Materializers.CommunicationMedia
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Messages.{ConversationIdentity, Incoming, Outgoing}
@@ -225,7 +224,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     case ingress_mode do
       :linked_device ->
-        with {:ok, profile} <- Config.profile(config), do: Owner.status(profile)
+        LinkedDevice.status(config)
 
       mode when mode in [:websocket, :gateway, :polling] ->
         listener_runtime_status(config, mode)
@@ -1183,7 +1182,13 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <- ingress_starts_listener?(ingress_mode_for(config.provider)),
          {:ok, specs} <-
            build_listener_specs(adapter, config, bridge_id, runtime_opts) do
-      {:ok, Enum.map(specs, &Map.put(&1, :restart, :temporary))}
+      {:ok,
+       Enum.map(specs, fn spec ->
+         Elixir.Supervisor.child_spec({Zaq.Channels.ListenerRuntime, spec},
+           id: spec.id,
+           restart: :temporary
+         )
+       end)}
     else
       false -> {:ok, []}
       {:error, reason} -> {:error, reason}
@@ -1193,9 +1198,9 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp build_listener_specs(adapter, config, bridge_id, runtime_opts) do
     opts = listener_opts(config, bridge_id, runtime_opts)
 
-    if ingress_mode_for(config.provider) == :linked_device,
-      do: LinkedDevice.listener_specs(config, bridge_id, adapter, opts),
-      else: adapter.listener_child_specs(bridge_id, opts)
+    with {:ok, opts} <- LinkedDevice.listener_opts(config, opts) do
+      adapter.listener_child_specs(bridge_id, opts)
+    end
   end
 
   defp listener_opts(config, bridge_id, runtime_opts) do

@@ -11,6 +11,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Channels.Events, as: ChannelsEvents
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
+
+  alias Zaq.Engine.Actions.CredentialDocument
   alias Zaq.Engine.Actions.ManageWidgetConnector
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ChannelConfig
@@ -18,7 +20,6 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.ChannelHistoryMembership
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.DeviceAttempts
-  alias Zaq.Engine.Connect.LinkedDeviceStorage
   alias Zaq.Engine.Connect.OAuth
   alias Zaq.Engine.Connect.OAuth.Registry, as: OAuthBehaviourRegistry
   alias Zaq.Engine.Connect.OAuthAttempts
@@ -92,13 +93,18 @@ defmodule Zaq.Engine.Api do
     %{event | response: response}
   end
 
-  def handle_event(%Event{} = event, :linked_device_storage, _context) do
+  def handle_event(%Event{} = event, :credential_document, _context) do
     hop = event.next_hop || List.last(event.hops)
 
     response =
-      if event.opts[:confidential] == true and event.opts[:linked_device_runtime] == true and
+      if event.opts[:confidential] == true and event.opts[:credential_document_runtime] == true and
            match?(%{destination: :engine, type: :sync}, hop) do
-        LinkedDeviceStorage.dispatch(event.request)
+        case Jido.Exec.run(CredentialDocument, %{request: event.request}, %{
+               credential_document_runtime: true
+             }) do
+          {:ok, %{result: result}} -> result
+          {:error, _} -> {:error, :invalid_request}
+        end
       else
         {:error, :unauthorized}
       end
