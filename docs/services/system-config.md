@@ -724,7 +724,10 @@ device tokens. Retain the database and its encryption key across application/con
 restarts. The credential reference in connector settings contains no session secrets.
 Runtime access follows the [Engine document contract](engine.md#connector-credential-documents).
 
-Messaging sessions and group sender keys use RAM-only Mnesia on the Channels node.
+Messaging sessions and group sender keys use package-owned RAM-only Mnesia on the
+Channels node, initialized by the explicitly configured WhatsApp storage runtime.
+ZAQ supplies authorized encrypted-database callbacks; the package owns namespace
+routing, temporary pairing sessions and volatile state handoff.
 They reset on Mnesia/node restart, which can interrupt message decryption while
 pairing remains saved. No Mnesia disk volume is required or used. Namespace routing,
 legacy-record cleanup and recovery behavior are owned by the
