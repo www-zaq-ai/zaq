@@ -318,6 +318,13 @@ defmodule Zaq.Agent.ExecutorTest do
     end
   end
 
+  defmodule TypingNodeRouter do
+    def dispatch(%Zaq.Event{} = event) do
+      if event.opts[:action] == :send_typing, do: send(self(), {:typing_event, event})
+      %{event | response: :ok}
+    end
+  end
+
   defmodule NativeFailureFactory do
     def ask_with_config(_server, _content, _agent, _opts) do
       {:ok,
@@ -521,6 +528,34 @@ defmodule Zaq.Agent.ExecutorTest do
         assert outgoing.metadata.error
         refute outgoing.metadata[:suppressed]
       end
+    end
+  end
+
+  test "typing events carry the originating connector for the same provider and room" do
+    for config_id <- [41, 42] do
+      incoming =
+        %{@incoming | provider: :whatsapp, channel_id: "room@g.us"}
+        |> put_in([Access.key(:routing_context), Access.key(:channel_config_id)], config_id)
+
+      outgoing =
+        Executor.run(
+          incoming,
+          Keyword.merge(@base_opts,
+            node_router: TypingNodeRouter,
+            status_module: NativeStartStatus
+          )
+        )
+
+      refute outgoing.metadata[:error]
+
+      assert_receive {:typing_event,
+                      %Zaq.Event{
+                        request: %{
+                          provider: :whatsapp,
+                          channel_id: "room@g.us",
+                          channel_config_id: ^config_id
+                        }
+                      }}
     end
   end
 
