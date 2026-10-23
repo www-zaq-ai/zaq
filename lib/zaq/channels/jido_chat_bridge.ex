@@ -839,6 +839,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
+  @impl true
   def upsert_message(
         %{provider: provider, provider_atom: provider_atom},
         request,
@@ -861,7 +862,6 @@ defmodule Zaq.Channels.JidoChatBridge do
 
       if is_present_message_id(message_id) do
         edit_message(
-          provider,
           adapter,
           channel_id,
           message_id,
@@ -1185,7 +1185,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   defp legacy_open_dm_channel(
          author_id,
-         %{url: url, token: token, bot_user_id: bot_user_id} = details
+         %{url: _url, token: _token, bot_user_id: bot_user_id} = details
        )
        when is_binary(author_id) and is_binary(bot_user_id) do
     provider = Map.get(details, :provider, "mattermost")
@@ -2380,7 +2380,6 @@ defmodule Zaq.Channels.JidoChatBridge do
     with {:use_update, message_id} <- send_mode(outgoing, adapter_module),
          {:ok, receipt} <-
            edit_message(
-             outgoing.provider,
              adapter_module,
              outgoing.channel_id,
              message_id,

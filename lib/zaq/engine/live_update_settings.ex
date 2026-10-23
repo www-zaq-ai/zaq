@@ -32,17 +32,20 @@ defmodule Zaq.Engine.LiveUpdateSettings do
     end
   end
 
-  def execute(%{
-        op: :save_configuration,
-        id: id,
-        revision: revision,
-        params: params,
-        policy: policy
-      })
+  def execute(
+        %{
+          op: :save_configuration,
+          id: id,
+          revision: revision,
+          params: params,
+          policy: policy
+        } = request
+      )
       when is_map(params) and is_binary(revision) do
     with {:ok, policy} <- normalize_form(policy),
          {:ok, id} <- connector_id(id) do
-      Repo.transact(fn -> save_configuration_locked(id, revision, params, policy) end)
+      opts = [adapter_authentication: Map.get(request, :adapter_authentication) == true]
+      Repo.transact(fn -> save_configuration_locked(id, revision, params, policy, opts) end)
     end
   end
 
@@ -64,12 +67,12 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   defp validate_revision(revision, revision), do: :ok
   defp validate_revision(_expected, _current), do: {:error, :stale_connector}
 
-  defp save_configuration_locked(id, revision, params, policy) do
+  defp save_configuration_locked(id, revision, params, policy, opts) do
     with {:ok, config} <- selected(id, lock: true),
          :ok <- generic_connector(config),
          {:ok, descriptor} <- ConnectorLifecycle.context(id, config.provider, config.kind),
          :ok <- validate_revision(revision, descriptor.revision),
-         {:ok, saved} <- update_configuration(config, params) do
+         {:ok, saved} <- update_configuration(config, params, opts) do
       if LiveUpdates.from_settings(config.settings) == {:ok, policy},
         do: snapshot(saved),
         else: save_locked(id, policy, nil)
@@ -79,10 +82,10 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   defp generic_connector(%{provider: "web_widget"}), do: {:error, :invalid_request}
   defp generic_connector(_config), do: :ok
 
-  defp update_configuration(config, params) do
+  defp update_configuration(config, params, opts) do
     attrs = Map.take(params, ~w(name url token enabled settings))
 
-    case config |> ChannelConfig.changeset(attrs) |> Repo.update() do
+    case config |> ChannelConfig.changeset(attrs, opts) |> Repo.update() do
       {:ok, saved} ->
         {:ok, saved}
 

@@ -70,7 +70,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:provider, provider)
      |> assign(:provider_label, label)
      |> assign(:authentication_flow, :default)
-     |> assign(:linked_device, linked_device_capability?(capabilities))
+     |> assign(:linked_device, false)
      |> assign(:linked_device_modal, nil)
      |> assign(:configs, configs)
      |> assign(:ingress_statuses, %{})
@@ -1670,8 +1670,12 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
     if socket.assigns.modal == :edit and socket.assigns.kind == :retrieval do
       changeset =
-        socket.assigns.changeset.data
-        |> ChannelConfig.changeset(params, config_changeset_options(socket.assigns.changeset.data, params))
+        ChannelConfigPersistence.changeset(
+          socket.assigns.modal,
+          socket.assigns.changeset.data,
+          params,
+          config_changeset_options(socket.assigns.changeset.data, params)
+        )
         |> validate.(socket.assigns.provider)
 
       if changeset.valid?,
@@ -1695,7 +1699,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       id: socket.assigns.changeset.data.id,
       revision: socket.assigns.live_update_revision,
       params: params,
-      policy: socket.assigns.live_update_policy
+      policy: socket.assigns.live_update_policy,
+      adapter_authentication:
+        config_changeset_options(socket.assigns.changeset.data, params)[:adapter_authentication] ==
+          true
     }
 
     with {:ok, %{id: id}} <- dispatch_live_update_settings(socket, request),
@@ -1911,7 +1918,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
     case NodeRouter.dispatch(event).response do
       {:ok, snapshot} when is_map(snapshot) ->
-        assign(socket, capabilities_snapshot: snapshot, capabilities_error: false)
+        assign(socket,
+          capabilities_snapshot: snapshot,
+          capabilities_error: false,
+          linked_device: linked_device_capability?(snapshot)
+        )
 
       _ ->
         assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
