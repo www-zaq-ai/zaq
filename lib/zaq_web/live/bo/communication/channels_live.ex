@@ -71,10 +71,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:provider, provider)
      |> assign(:provider_label, label)
      |> assign(:authentication_flow, :default)
-     |> assign(
-       :linked_device,
-       authentication_capability(provider, socket.assigns.current_user) == :native
-     )
+     |> assign(:linked_device, linked_device_capability?(capabilities))
      |> assign(:linked_device_modal, nil)
      |> assign(:configs, configs)
      |> assign(:ingress_statuses, %{})
@@ -1904,7 +1901,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp load_capabilities(socket) do
     event =
-      Event.new(%{provider: socket.assigns.provider}, :channels,
+      Event.new(%{provider: socket.assigns.provider, scope: :provider}, :channels,
         opts: [action: :channel_capability_snapshot]
       )
 
@@ -1921,6 +1918,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     _kind, _reason -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
   end
 
+  defp linked_device_capability?(capabilities) do
+    get_in(capabilities, [:resolved, :authentication_flow]) == :linked_device or
+      get_in(capabilities, [:resolved, :connection_ui_on_enable]) == true
+  end
+
   defp request_capability_snapshot(provider, params) do
     event =
       Event.new(Map.put(params, :provider, provider), :channels,
@@ -1928,15 +1930,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       )
 
     NodeRouter.dispatch(event).response
-  end
-
-  defp authentication_capability(provider, user) do
-    Event.new(%{provider: provider}, :channels,
-      actor: BOActor.build(user),
-      opts: [action: :channel_authentication_capability, confidential: true]
-    )
-    |> NodeRouter.dispatch()
-    |> Map.fetch!(:response)
   end
 
   defp ingress_statuses(configs, actor) when is_list(configs) do
