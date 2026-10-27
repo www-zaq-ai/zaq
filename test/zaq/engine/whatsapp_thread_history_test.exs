@@ -142,6 +142,7 @@ defmodule Zaq.Engine.WhatsAppThreadHistoryTest do
     assert {:ok, first} = HistoryIngress.capture(input)
     assert {:ok, second} = HistoryIngress.capture(input)
     assert first.message_id == second.message_id
+    assert first.transcript_id == second.transcript_id
     assert first.transcript_id != root.transcript_id
     transcript = Repo.get!(Transcript, first.transcript_id)
     assert transcript.strategy == "direct"
@@ -149,6 +150,7 @@ defmodule Zaq.Engine.WhatsAppThreadHistoryTest do
     assert transcript.external_thread_id == "root"
     assert {:ok, binding} = Conversations.admit_incoming(input)
     assert {:ok, projection} = Conversations.execution_history(binding, actor(ctx))
+    assert projection.transcript_id == first.transcript_id
     assert Enum.map(projection.messages, & &1.content) == ["DM_ROOT"]
   end
 
