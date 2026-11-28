@@ -172,6 +172,12 @@ Rust gateway, including byte-preserved JSON numbers above 2^53. The opt-in
 `--include commercial_gateway`. The probe deliberately executes benign
 `arithmetic.add` twice, once in each mode.
 
+The `handover_fixture` test is separately opt-in. It uses Gateway's
+`zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and
+`gatewayctl` (`GATEWAY_CTL_BINARY`) to hold a real Action across leaf renewal
+and CA rollover. It verifies that the original result completes on the old
+stream and that new CLI calls route to the successor.
+
 Action exchange does not change the HTTP Action's decoded/truncated response
 defaults or merge the separate raw-response work. Signed portal byte fidelity,
 raw Base64 HTTP responses and distributed channel-only transport proof remain

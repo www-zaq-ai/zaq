@@ -80,39 +80,38 @@ for request/actor preservation and the distinction from legacy generic invoke ca
 
 ### Optional Extension gateway Health
 
-`Zaq.Engine.Extension` owns one persistent, bidirectional `Gateway.Connect` stream
-to the local gateway from the Engine node. Health probes use that same stream.
+`Zaq.Engine.Extension` owns the active bidirectional `Gateway.Connect` stream
+to the local gateway. During credential renewal it opens one replacement
+connection and drains the old stream after cutover. Health probes use the
+existing streams.
 Health is connectivity only: it does not enable features, validate a license, or
 change `Zaq.Addons.FeatureStore`. Gateway failures do not block ZAQ startup or
 ordinary open-source operation.
 
-Configure all five environment variables on each Engine node that serves these
-requests:
+Set `ZAQ_EXTENSION_SHARED_ROOT` to the absolute path to the Gateway publication
+directory on each participating Engine node. ZAQ reads `current/manifest`
+before each connection attempt. The manifest supplies the relative socket and
+certificate paths, credential generation and expected server DNS name. Gateway
+creates and renews the credentials; no certificate files need to be provisioned
+by the operator. Mount the shared directory read-only in ZAQ. Mount points may
+differ between containers.
 
-- `ZAQ_EXTENSION_SOCKET_PATH` — absolute Unix socket path.
-- `ZAQ_EXTENSION_CA_CERT` — absolute PEM path for the gateway trust root.
-- `ZAQ_EXTENSION_CLIENT_CERT` — absolute client certificate/chain PEM path.
-- `ZAQ_EXTENSION_CLIENT_KEY` — absolute client private-key PEM path.
-- `ZAQ_EXTENSION_SERVER_NAME` — expected DNS name in the server certificate,
-  such as `gateway.local`; this is not the socket path.
-
-No configuration means **unconfigured**, with no gateway probes. Partial or
-invalid configuration reports **error** without aborting startup. Restart the
-Engine after changing configuration or certificates. Mount certificates and keys
-read-only; restrict the client key to its process owner. Do not commit PEM keys
-or import them through BO.
+No setting means **unconfigured**, with no probes. An invalid setting reports
+**error** without aborting startup. A configured root without a live publication
+is **unreachable** and retried automatically. Gateway restart publishes a new
+CA; ZAQ rereads the manifest on reconnect.
 
 The client requires TLS 1.3, mutual TLS, server-name verification and negotiated
 `h2` ALPN over the Unix socket, with no TCP/plaintext fallback. Keep the socket
-parent private (`0700`) and socket owner-only (`0600`). The gateway container uses
-UID/GID `10001`, while ZAQ's image uses UID `1000`: the connecting Engine must use
-the socket owner's effective UID, with matching volume ownership and writable
-ZAQ runtime directories. A shared GID alone cannot grant access. Mount the socket
-directory rather than a single socket inode so gateway restarts remain visible.
+parent private (`0700`) and socket and credential files owner-only (`0600`).
+Both Gateway and ZAQ images use UID `1000`; configure the volume so that UID is
+the effective owner in each container. A shared GID alone cannot grant access.
+Mount the shared directory rather than a single socket inode so restarts remain
+visible.
 For multiple routable Engine nodes, each needs equivalent local gateway access;
 this status is not an aggregate cluster-health report.
 
-One probe runs at a time, with a five-second deadline and a 30-second delay after
+One probe per stream runs at a time, with a five-second deadline and a 30-second delay after
 each response. The first deadline covers connection, TLS, version negotiation and
 the first Health response. Subsequent probes measure the in-stream round trip.
 An open socket alone is not healthy: the gateway must echo the probe's unique

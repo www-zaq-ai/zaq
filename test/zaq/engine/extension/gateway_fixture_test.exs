@@ -21,11 +21,12 @@ defmodule Zaq.Engine.Extension.GatewayFixtureTest do
   } do
     gateway = ExtensionGateway.start!(directory, response: {:ok, "ok"})
     assert Bitwise.band(File.stat!(directory).mode, 0o777) == 0o700
-    assert Bitwise.band(File.stat!(settings[:socket_path]).mode, 0o777) == 0o600
+    socket = Path.join(directory, "gateway.sock")
+    assert Bitwise.band(File.stat!(socket).mode, 0o777) == 0o600
     assert {:ok, :healthy} = Client.health(settings: settings)
 
     ExtensionGateway.stop(gateway)
-    refute File.exists?(settings[:socket_path])
+    refute File.exists?(socket)
     assert {:error, :unreachable} = Client.health(settings: settings)
     ExtensionGateway.start!(directory)
     assert {:ok, :healthy} = Client.health(settings: settings)
@@ -50,13 +51,10 @@ defmodule Zaq.Engine.Extension.GatewayFixtureTest do
     assert {:error, :unexpected_status} = Client.health(settings: other_settings)
   end
 
-  test "listener setup failure leaves no socket or listener behind", %{
-    directory: directory,
-    settings: settings
-  } do
+  test "listener setup failure leaves no socket or listener behind", %{directory: directory} do
     File.rm!(Path.join(directory, "server.key"))
     assert {:error, _} = start_supervised({ExtensionGateway, {directory, []}})
-    refute File.exists?(settings[:socket_path])
+    refute File.exists?(Path.join(directory, "gateway.sock"))
   end
 
   test "failed duplicate setup does not remove another listener's socket", %{
@@ -72,7 +70,10 @@ defmodule Zaq.Engine.Extension.GatewayFixtureTest do
     ExtensionGateway.start!(directory)
 
     {:ok, socket} =
-      tls_connect(settings, certfile: settings[:client_cert], keyfile: settings[:client_key])
+      tls_connect(settings,
+        certfile: Path.join(directory, "client.pem"),
+        keyfile: Path.join(directory, "client.key")
+      )
 
     assert {:ok, [protocol: :"tlsv1.3"]} = :ssl.connection_information(socket, [:protocol])
     assert {:ok, "h2"} = :ssl.negotiated_protocol(socket)
@@ -106,16 +107,24 @@ defmodule Zaq.Engine.Extension.GatewayFixtureTest do
     assert {:error, {:tls_alert, {:protocol_version, _}}} =
              tls_connect(
                settings,
-               [certfile: settings[:client_cert], keyfile: settings[:client_key]],
+               [
+                 certfile: Path.join(directory, "client.pem"),
+                 keyfile: Path.join(directory, "client.key")
+               ],
                [
                  :"tlsv1.2"
                ]
              )
   end
 
-  defp tls_connect(settings, identity, versions \\ [:"tlsv1.3"]) do
+  defp tls_connect([shared_root: root], identity, versions \\ [:"tlsv1.3"]) do
     {:ok, socket} =
-      :gen_tcp.connect({:local, settings[:socket_path]}, 0, [:binary, active: false], 2_000)
+      :gen_tcp.connect(
+        {:local, Path.join(root, "gateway.sock")},
+        0,
+        [:binary, active: false],
+        2_000
+      )
 
     result =
       :ssl.connect(
@@ -124,7 +133,7 @@ defmodule Zaq.Engine.Extension.GatewayFixtureTest do
           [
             active: false,
             verify: :verify_peer,
-            cacertfile: settings[:ca_cert],
+            cacertfile: Path.join(root, "ca.pem"),
             versions: versions,
             server_name_indication: ~c"gateway.local",
             alpn_advertised_protocols: ["h2"]

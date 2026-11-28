@@ -5,6 +5,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
   alias Zaq.ExtensionGateway
+  alias Zaq.ExtensionGateway.Certificates
 
   @moduletag capture_log: true
 
@@ -32,33 +33,48 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
 
   test "rejects wrong server identity and a client certificate with server-only usage", %{
     settings: settings,
-    directory: directory,
     gateway: gateway
   } do
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :server_name, "wrong.local"))
+    Certificates.update_manifest!(settings, %{"server_name" => "wrong.local"})
+    assert {:error, :tls_error} = Client.health(settings: settings)
 
-    invalid_client =
-      Keyword.merge(settings,
-        client_cert: Path.join(directory, "server.pem"),
-        client_key: Path.join(directory, "server.key")
-      )
+    Certificates.update_manifest!(settings, %{
+      "server_name" => "gateway.local",
+      "client_cert_path" => "server.pem",
+      "client_private_key_path" => "server.key"
+    })
 
-    assert {:error, reason} = Client.health(settings: invalid_client)
+    assert {:error, reason} = Client.health(settings: settings)
     assert reason in [:tls_error, :rpc_error]
     refute_received {:gateway_unary_health, ^gateway}
   end
 
   test "rejects an unrelated trust root", %{settings: settings, directory: directory} do
-    rogue = ExtensionGateway.certificates!(Path.join(directory, "rogue"))
+    ExtensionGateway.certificates!(Path.join(directory, "rogue"))
+    Certificates.update_manifest!(settings, %{"ca_cert_paths" => ["rogue/ca.pem"]})
 
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :ca_cert, rogue[:ca_cert]))
+    assert {:error, :tls_error} = Client.health(settings: settings)
   end
 
   test "missing socket is unreachable, not healthy", %{settings: settings} do
-    assert {:error, :unreachable} =
-             Client.health(settings: Keyword.update!(settings, :socket_path, &(&1 <> ".absent")))
+    Certificates.update_manifest!(settings, %{"socket_path" => "gateway.sock.absent"})
+    assert {:error, :unreachable} = Client.health(settings: settings)
+  end
+
+  test "rejects manifest escapes, credential symlinks and insecure modes", %{
+    settings: settings,
+    directory: directory
+  } do
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "../client.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
+
+    File.ln_s!("client.key", Path.join(directory, "alias.key"))
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "alias.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
+
+    File.chmod!(Path.join(directory, "client.key"), 0o644)
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "client.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
   end
 
   @tag :raw_peer
@@ -76,11 +92,13 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
         versions: [:"tlsv1.3"],
         certfile: Path.join(directory, "server.pem"),
         keyfile: Path.join(directory, "server.key"),
-        cacertfile: settings[:ca_cert],
+        cacertfile: Path.join(directory, "ca.pem"),
         verify: :verify_peer,
         fail_if_no_peer_cert: true
       ])
 
+    File.chmod!(path, 0o600)
+    Certificates.update_manifest!(settings, %{"socket_path" => "no-alpn.sock"})
     on_exit(fn -> :ssl.close(listener) end)
 
     peer =
@@ -90,8 +108,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
         :ssl.recv(socket, 0, 2_000)
       end)
 
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :socket_path, path))
+    assert {:error, :tls_error} = Client.health(settings: settings)
 
     assert {:error, :closed} = Task.await(peer)
   end
@@ -103,13 +120,15 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   } do
     path = Path.join(directory, "stall.sock")
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
+    File.chmod!(path, 0o600)
+    Certificates.update_manifest!(settings, %{"socket_path" => "stall.sock"})
     on_exit(fn -> :gen_tcp.close(listener) end)
     name = make_ref()
     started = System.monotonic_time(:millisecond)
 
     assert {:error, :unreachable} =
              Client.health(
-               settings: Keyword.put(settings, :socket_path, path),
+               settings: settings,
                connection_name: name
              )
 

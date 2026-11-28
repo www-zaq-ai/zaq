@@ -33,8 +33,9 @@ defmodule Zaq.Engine.ExtensionTest do
   test "a stalled external peer cannot block snapshot reads or outlive the probe deadline" do
     directory = Path.join(System.tmp_dir!(), "ze-#{System.unique_integer([:positive])}")
     settings = Zaq.ExtensionGateway.certificates!(directory)
-    path = settings[:socket_path]
+    path = Path.join(directory, "gateway.sock")
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
+    File.chmod!(path, 0o600)
 
     on_exit(fn ->
       :gen_tcp.close(listener)

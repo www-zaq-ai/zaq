@@ -10,12 +10,13 @@ defmodule Zaq.Engine.Extension.Protocol do
     ZaqHello
   }
 
-  alias Zaq.Engine.Extension.ActionProtocol
+  alias Zaq.Engine.Extension.{ActionProtocol, Credentials}
   alias Zaq.System.GrpcConfig
 
   @version 1
   @max_request_id_bytes 128
-  @capabilities ["health.v1", "actions.v1"]
+  @handover "tls-handover.v1"
+  @capabilities ["health.v1", "actions.v1", @handover]
 
   @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
   @spec max_envelope_bytes() :: pos_integer()
@@ -23,8 +24,8 @@ defmodule Zaq.Engine.Extension.Protocol do
     do: Application.get_env(:grpc, :max_message_length, GrpcConfig.default_max_message_bytes())
 
   @doc "Offers supported versions and capabilities; no operation is enabled before negotiation."
-  @spec hello(String.t()) :: ZaqEnvelope.t()
-  def hello(id) do
+  @spec hello(String.t(), struct() | nil) :: ZaqEnvelope.t()
+  def hello(id, replacement \\ nil) do
     envelope(
       id,
       {:hello,
@@ -32,7 +33,8 @@ defmodule Zaq.Engine.Extension.Protocol do
          supported_versions: [@version],
          capabilities: @capabilities,
          max_envelope_bytes: max_envelope_bytes(),
-         action_limits: ActionProtocol.offer(max_envelope_bytes())
+         action_limits: ActionProtocol.offer(max_envelope_bytes()),
+         replacement: replacement
        }}
     )
   end
@@ -55,6 +57,24 @@ defmodule Zaq.Engine.Extension.Protocol do
   end
 
   def negotiate(_frame, _id), do: {:error, :incompatible_protocol}
+
+  @doc "Validates the managed identity from the negotiated authenticated stream."
+  def managed(%GatewayHello{managed_tls: managed, capabilities: capabilities}, replacement) do
+    with true <- @handover in capabilities,
+         %{stream_id: id, credential_generation: generation} <- managed,
+         true <- Credentials.valid_id?(id) and Credentials.valid_id?(generation),
+         true <-
+           is_nil(replacement) or
+             (replacement.credential_generation == generation and
+                replacement.predecessor_stream_id != id) do
+      {:ok, managed}
+    else
+      _ -> {:error, :incompatible_protocol}
+    end
+  end
+
+  @doc "Builds a handover control envelope."
+  def handover(kind, pair), do: envelope(Ecto.UUID.generate(), {kind, pair})
 
   @doc "Builds an in-stream liveness probe. Its identifier must be echoed by the gateway."
   @spec health_request(String.t()) :: ZaqEnvelope.t()

@@ -30,4 +30,28 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
     json_name: "actionReceipt",
     oneof: 0
   )
+
+  field(:tls_rotation, 30,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.TlsRotation,
+    json_name: "tlsRotation",
+    oneof: 0
+  )
+
+  field(:handover_commit, 31,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverCommit",
+    oneof: 0
+  )
+
+  field(:handover_drained, 32,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverDrained",
+    oneof: 0
+  )
+
+  field(:handover_close, 33,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverClose",
+    oneof: 0
+  )
 end

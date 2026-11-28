@@ -14,4 +14,6 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ZaqHello do
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionLimits,
     json_name: "actionLimits"
   )
+
+  field(:replacement, 5, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ReplacementHello)
 end

@@ -24,4 +24,28 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ZaqEnvelope do
     json_name: "actionReply",
     oneof: 0
   )
+
+  field(:handover_ready, 30,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverReady",
+    oneof: 0
+  )
+
+  field(:handover_cutover_ack, 31,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverCutoverAck",
+    oneof: 0
+  )
+
+  field(:handover_drained, 32,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverDrained",
+    oneof: 0
+  )
+
+  field(:handover_close_ack, 33,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
+    json_name: "handoverCloseAck",
+    oneof: 0
+  )
 end

@@ -7,10 +7,8 @@ defmodule Zaq.Engine.Extension.Client do
 
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension.ConnectCodec
+  alias Zaq.Engine.Extension.Credentials
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{Gateway, HealthRequest, HealthResponse}
-
-  @required [:socket_path, :ca_cert, :client_cert, :client_key, :server_name]
-  @path_keys [:socket_path, :ca_cert, :client_cert, :client_key]
 
   @doc "Returns validated node-local connection settings, or an optional/configuration error."
   @spec settings(keyword()) :: {:ok, keyword()} | {:error, atom()}
@@ -18,18 +16,27 @@ defmodule Zaq.Engine.Extension.Client do
     settings =
       Keyword.get_lazy(opts, :settings, fn -> Zaq.Config.get(:zaq, __MODULE__, [], opts) end)
 
-    cond do
-      settings == [] -> {:error, :unconfigured}
-      valid_settings?(settings) -> {:ok, settings}
-      true -> {:error, :invalid_configuration}
+    case settings do
+      [] ->
+        {:error, :unconfigured}
+
+      [shared_root: root] when is_binary(root) ->
+        if Path.type(root) == :absolute and not String.contains?(root, <<0>>) do
+          {:ok, settings}
+        else
+          {:error, :invalid_configuration}
+        end
+
+      _ ->
+        {:error, :invalid_configuration}
     end
   end
 
   @doc "Performs one bounded Health call and releases its connection."
   @spec health(keyword()) :: {:ok, :healthy} | {:error, atom()}
   def health(opts \\ []) do
-    with {:ok, settings} <- settings(opts) do
-      probe(settings, Keyword.get(opts, :connection_name, make_ref()))
+    with {:ok, credentials} <- credentials(opts) do
+      probe(credentials, Keyword.get(opts, :connection_name, make_ref()))
     end
   rescue
     _ -> {:error, :invalid_configuration}
@@ -43,9 +50,10 @@ defmodule Zaq.Engine.Extension.Client do
   """
   @spec connect(keyword()) :: {:ok, struct()} | {:error, atom()}
   def connect(opts \\ []) do
-    with {:ok, settings} <- settings(opts),
+    with {:ok, credentials} <- credentials(opts),
+         :ok <- expected_generation(credentials, Keyword.get(opts, :replacement)),
          {:ok, channel, _alert_seen} <-
-           open_connection(settings, Keyword.fetch!(opts, :connection_name)) do
+           open_connection(credentials, Keyword.fetch!(opts, :connection_name)) do
       {:ok, Gateway.Stub.connect(channel, timeout: :infinity, codec: ConnectCodec)}
     end
   rescue
@@ -63,12 +71,16 @@ defmodule Zaq.Engine.Extension.Client do
     :exit, _ -> :ok
   end
 
-  defp valid_settings?(settings) do
-    Keyword.keyword?(settings) and
-      Enum.all?(@required, &(is_binary(settings[&1]) and String.trim(settings[&1]) != "")) and
-      Enum.all?(@path_keys, &(Path.type(settings[&1]) == :absolute)) and
-      Regex.match?(~r/\A[a-zA-Z0-9][a-zA-Z0-9.-]*\z/, settings[:server_name])
+  defp credentials(opts) do
+    with {:ok, [shared_root: root]} <- settings(opts), do: Credentials.load(root)
   end
+
+  defp expected_generation(_credentials, nil), do: :ok
+
+  defp expected_generation(%{generation: generation}, %{credential_generation: generation}),
+    do: :ok
+
+  defp expected_generation(_credentials, _replacement), do: {:error, :unreachable}
 
   defp probe(settings, name) do
     case open_connection(settings, name) do
@@ -123,11 +135,12 @@ defmodule Zaq.Engine.Extension.Client do
   defp credential(settings) do
     GRPC.Credential.new(
       ssl: [
-        cacertfile: settings[:ca_cert],
-        certfile: settings[:client_cert],
-        keyfile: settings[:client_key],
+        cacerts: settings.cacerts,
+        cert: settings.cert,
+        key: settings.key,
         verify: :verify_peer,
         versions: [:"tlsv1.3"],
+        session_tickets: :disabled,
         server_name_indication: String.to_charlist(settings[:server_name]),
         customize_hostname_check: [match_fun: :public_key.pkix_verify_hostname_match_fun(:https)],
         alpn_advertised_protocols: ["h2"]

@@ -9,17 +9,14 @@ defmodule Zaq.ExtensionGateway.Rust do
         raise "Set GATEWAY_BINARY to a built commercial gateway to run --include commercial_gateway"
 
     config_path = Path.join(directory, "gateway.toml")
+    File.mkdir_p!(directory)
+    File.chmod!(directory, 0o700)
 
     File.write!(config_path, """
-    socket_path = "#{directory}/gateway.sock"
+    shared_root = "#{directory}"
+    socket_path = "service.sock"
     log_filter = "off"
-    [tls]
-    ca_cert = "#{directory}/ca.pem"
-    server_cert = "#{directory}/server.pem"
-    server_key = "#{directory}/server.key"
-    client_cert = "#{directory}/client.pem"
-    client_key = "#{directory}/client.key"
-    server_name = "gateway.local"
+    server_name = "extension.example.test"
     """)
 
     owner =
@@ -27,11 +24,14 @@ defmodule Zaq.ExtensionGateway.Rust do
         id: make_ref()
       )
 
-    await_socket!(Path.join(directory, "gateway.sock"), 100)
+    await_socket!(Path.join(directory, "service.sock"), 100)
+    await_socket!(Path.join(directory, "current/manifest"), 100)
     owner
   end
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+  def rotate(owner), do: GenServer.call(owner, :rotate)
 
   def stop(owner) do
     GenServer.stop(owner)
@@ -60,6 +60,10 @@ defmodule Zaq.ExtensionGateway.Rust do
 
     {:ok, %{port: port, notify: opts[:notify]}}
   end
+
+  @impl true
+  def handle_call(:rotate, _from, state),
+    do: {:reply, Port.command(state.port, "rotate\n"), state}
 
   @impl true
   def handle_info({_port, {:exit_status, status}}, state) do

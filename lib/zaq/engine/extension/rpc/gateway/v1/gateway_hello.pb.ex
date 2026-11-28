@@ -14,4 +14,9 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayHello do
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionLimits,
     json_name: "actionLimits"
   )
+
+  field(:managed_tls, 5,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ManagedTlsHello,
+    json_name: "managedTls"
+  )
 end

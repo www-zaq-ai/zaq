@@ -22,6 +22,10 @@ message ZaqEnvelope {
     HealthRequest health_request = 11;
     ProtocolError error = 12;
     ActionReply action_reply = 20;
+    HandoverPair handover_ready = 30;
+    HandoverPair handover_cutover_ack = 31;
+    HandoverPair handover_drained = 32;
+    HandoverPair handover_close_ack = 33;
   }
 }
 
@@ -34,6 +38,10 @@ message GatewayEnvelope {
     ProtocolError error = 12;
     ActionRequest action_request = 20;
     ActionReceipt action_receipt = 21;
+    TlsRotation tls_rotation = 30;
+    HandoverPair handover_commit = 31;
+    HandoverPair handover_drained = 32;
+    HandoverPair handover_close = 33;
   }
 }
 
@@ -42,6 +50,7 @@ message ZaqHello {
   repeated string capabilities = 2;
   uint32 max_envelope_bytes = 3;
   ActionLimits action_limits = 4;
+  ReplacementHello replacement = 5;
 }
 
 message GatewayHello {
@@ -49,6 +58,29 @@ message GatewayHello {
   repeated string capabilities = 2;
   uint32 max_envelope_bytes = 3;
   ActionLimits action_limits = 4;
+  ManagedTlsHello managed_tls = 5;
+}
+
+// A replacement claim is authorized by Ready on the predecessor, not by Hello.
+message ReplacementHello {
+  string predecessor_stream_id = 1;
+  string credential_generation = 2;
+}
+
+// Present when tls-handover.v1 is selected, even without actions.v1.
+message ManagedTlsHello {
+  string stream_id = 1;
+  string credential_generation = 2;
+}
+
+message TlsRotation {
+  string credential_generation = 1;
+}
+
+message HandoverPair {
+  string predecessor_stream_id = 1;
+  string successor_stream_id = 2;
+  string credential_generation = 3;
 }
 
 message ProtocolError {
