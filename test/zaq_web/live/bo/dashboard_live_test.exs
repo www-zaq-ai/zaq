@@ -201,19 +201,19 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   defp assert_healthy_extension_health(view) do
     render_async(view, 3_000)
     assert has_element?(view, "#dashboard-extension-health[data-status='healthy']")
-    assert has_element?(view, "#dashboard-extension-health time")
+    refute has_element?(view, "#dashboard-extension-health time")
     assert has_element?(view, "#dashboard-extension-health", "17 ms")
   end
 
   defp assert_unreachable_extension_health(view) do
     assert has_element?(
              view,
-             "#dashboard-extension-health[data-status='unreachable']",
-             "Gateway or Engine unavailable; retrying."
+             "#dashboard-extension-health[data-status='unreachable'] .zaq-pill",
+             "Unreachable"
            )
 
     refute has_element?(view, "#dashboard-extension-health time")
-    refute has_element?(view, "#dashboard-extension-health", "·")
+    refute has_element?(view, "#dashboard-extension-health", " ms")
   end
 
   defp await_gated_extension_health_read(gate_token) do

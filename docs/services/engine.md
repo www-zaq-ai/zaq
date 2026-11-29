@@ -123,7 +123,8 @@ Engine Event returns `%Zaq.Engine.Extension.Health{}` only, without configuratio
 or raw transport errors. Dashboard reads run asynchronously, have a two-second
 UI deadline, and refresh after completion. The existing add-on card distinguishes
 unconfigured, checking, healthy, unreachable and error independently of entitlement.
-The last-check line includes the successful probe's elapsed monotonic milliseconds.
+The dashboard shows the gateway status and response time when available.
+The Add-ons page also shows the RPC status and last check time.
 The first value includes connection and negotiation; later values are round trips
 over the existing stream, without connection teardown.
 Checks without a successful response have no response time.

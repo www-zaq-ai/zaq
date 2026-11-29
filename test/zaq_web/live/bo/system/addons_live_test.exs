@@ -34,10 +34,19 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
   describe "no add-ons" do
     test "shows marketing page when no add-on package loaded", %{conn: conn} do
-      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+      {:ok, view, html} = live(conn, ~p"/bo/addons")
       assert html =~ "Unlock the full power of ZAQ"
       assert html =~ "Request Add-ons"
       assert html =~ "Available with Add-ons"
+
+      render_async(view, 3_000)
+      assert has_element?(view, "#addons-extension-health:not([data-status='checking'])")
+
+      assert has_element?(
+               view,
+               "#addons-extension-health + div h2",
+               "Unlock the full power of ZAQ"
+             )
     end
 
     test "validate event keeps socket/render state unchanged", %{conn: conn} do
