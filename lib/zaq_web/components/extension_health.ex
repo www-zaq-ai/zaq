@@ -8,6 +8,8 @@ defmodule ZaqWeb.Components.ExtensionHealth do
   attr :variant, :atom, values: [:compact, :detailed], default: :compact
 
   def extension_health(%{variant: :detailed} = assigns) do
+    assigns = assign(assigns, :software_version, Map.get(assigns.health, :software_version))
+
     ~H"""
     <div
       id={@id}
@@ -31,6 +33,7 @@ defmodule ZaqWeb.Components.ExtensionHealth do
           do: "—",
           else: "#{@health.response_time_ms} ms"}
       </span>
+      <span :if={@software_version not in [nil, ""]}>Gateway version: {@software_version}</span>
     </div>
     """
   end

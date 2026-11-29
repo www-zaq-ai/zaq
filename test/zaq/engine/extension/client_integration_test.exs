@@ -4,6 +4,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.HealthResponse
   alias Zaq.ExtensionGateway
   alias Zaq.ExtensionGateway.Certificates
 
@@ -164,6 +165,25 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     assert_health(runtime, :healthy)
   end
 
+  test "Engine caches the version from a streamed health reply until the result becomes stale", %{
+    settings: settings,
+    gateway: gateway
+  } do
+    ExtensionGateway.respond(gateway, %HealthResponse{status: "ok", software_version: "1.2.3"})
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: settings, clock: fn -> Agent.get(clock, & &1) end}
+      )
+
+    assert_health(runtime, :healthy)
+    assert %{software_version: "1.2.3"} = Extension.snapshot(server: runtime)
+
+    Agent.update(clock, fn _ -> 50_000 end)
+    assert %{status: :unreachable, software_version: nil} = Extension.snapshot(server: runtime)
+  end
+
   test "Engine caches full-probe milliseconds and clears them after a failed check", %{
     settings: settings,
     gateway: gateway
@@ -173,6 +193,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
 
     health = Extension.snapshot(server: runtime)
     assert %DateTime{} = health.checked_at
+    assert is_nil(health.software_version)
     assert is_integer(health.response_time_ms)
     assert health.response_time_ms >= 0
 

@@ -107,7 +107,13 @@ defmodule Zaq.Engine.Extension do
     health =
       if state.checked_monotonic &&
            state.clock.() - state.checked_monotonic > state.stale_after_ms do
-        %{state.health | status: :unreachable, reason: :stale, response_time_ms: nil}
+        %{
+          state.health
+          | status: :unreachable,
+            reason: :stale,
+            response_time_ms: nil,
+            software_version: nil
+        }
       else
         state.health
       end
@@ -680,7 +686,11 @@ defmodule Zaq.Engine.Extension do
          _received_at,
          %{pending: %{id: id} = pending} = state
        ) do
-    result = if response.status == "ok", do: {:ok, :healthy}, else: {:error, :unexpected_status}
+    result =
+      if response.status == "ok",
+        do: {:ok, response.software_version},
+        else: {:error, :unexpected_status}
+
     elapsed = max(state.clock.() - pending.started_at, 0)
 
     state =
@@ -836,11 +846,11 @@ defmodule Zaq.Engine.Extension do
   defp stop_writer(task), do: send(task.pid, :stop)
 
   defp put_health(state, result, response_time_ms \\ nil) do
-    {status, reason} =
+    {status, reason, software_version} =
       case result do
-        {:ok, :healthy} -> {:healthy, nil}
-        {:error, reason} when reason in [:unreachable, :timeout] -> {:unreachable, reason}
-        {:error, reason} -> {:error, reason}
+        {:ok, version} -> {:healthy, nil, version}
+        {:error, reason} when reason in [:unreachable, :timeout] -> {:unreachable, reason, nil}
+        {:error, reason} -> {:error, reason, nil}
       end
 
     %{
@@ -849,7 +859,8 @@ defmodule Zaq.Engine.Extension do
           status: status,
           reason: reason,
           checked_at: DateTime.utc_now(),
-          response_time_ms: if(status == :healthy, do: response_time_ms)
+          response_time_ms: if(status == :healthy, do: response_time_ms),
+          software_version: software_version
         },
         checked_monotonic: state.clock.()
     }

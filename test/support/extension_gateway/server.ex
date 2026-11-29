@@ -80,6 +80,7 @@ defmodule Zaq.ExtensionGateway.Server do
   defp envelope(id, payload),
     do: %GatewayEnvelope{request_id: id, protocol_version: 1, payload: payload}
 
+  defp reply(%HealthResponse{} = response, _gateway), do: response
   defp reply({:ok, status}, _gateway), do: %HealthResponse{status: status}
   defp reply({:error, status}, _gateway), do: raise(GRPC.RPCError, status: status)
 

@@ -38,6 +38,25 @@ defmodule ZaqWeb.Components.ExtensionHealthTest do
     end
   end
 
+  test "shows the gateway version after response time only in the detailed view" do
+    health = %Health{status: :healthy, response_time_ms: 8, software_version: "1.2.3"}
+    compact = render_component(&ExtensionHealth.extension_health/1, health: health)
+
+    detailed =
+      render_component(&ExtensionHealth.extension_health/1, health: health, variant: :detailed)
+
+    refute compact =~ "1.2.3"
+    assert detailed =~ ~r/Response time: 8 ms.*Gateway version: 1\.2\.3/s
+
+    without_version =
+      render_component(&ExtensionHealth.extension_health/1,
+        health: Map.delete(health, :software_version),
+        variant: :detailed
+      )
+
+    refute without_version =~ "Gateway version:"
+  end
+
   test "does not show a response duration when a check has no response or has not run" do
     for status <- [:unconfigured, :checking, :unreachable, :error] do
       checked_at = if status in [:unreachable, :error], do: ~U[2026-11-14 08:00:00Z]

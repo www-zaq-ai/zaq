@@ -10,6 +10,7 @@ service Gateway {
 message HealthRequest {}
 message HealthResponse {
   string status = 1;
+  optional string software_version = 2;
 }
 
 // Correlation identifiers are globally unique, including across connections.

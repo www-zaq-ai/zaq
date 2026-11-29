@@ -7,4 +7,5 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.HealthResponse do
     syntax: :proto3
 
   field(:status, 1, type: :string)
+  field(:software_version, 2, proto3_optional: true, type: :string, json_name: "softwareVersion")
 end
