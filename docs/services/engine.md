@@ -125,6 +125,7 @@ UI deadline, and refresh after completion. The existing add-on card distinguishe
 unconfigured, checking, healthy, unreachable and error independently of entitlement.
 The dashboard shows the gateway status and response time when available.
 The Add-ons page also shows the RPC status and last check time.
+Both displays show microseconds below 1 ms and milliseconds otherwise.
 The first value includes connection and negotiation; later values are round trips
 over the existing stream, without connection teardown.
 Checks without a successful response have no response time.

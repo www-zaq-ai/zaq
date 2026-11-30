@@ -132,7 +132,7 @@ defmodule Zaq.Engine.Extension.ActionSessionTest do
       deadline: nil,
       probe_timeout_ms: 5_000,
       first_probe: false,
-      clock: fn -> 123 end,
+      response_clock: fn -> 123_000 end,
       actions: session
     }
 
@@ -140,7 +140,10 @@ defmodule Zaq.Engine.Extension.ActionSessionTest do
     assert state.probe_due
     deadline = state.deadline
     {:noreply, state} = Extension.handle_info({:extension_sent, generation}, state)
-    assert %{writing: true, probe_due: false, pending: %{id: probe_id, started_at: 123}} = state
+
+    assert %{writing: true, probe_due: false, pending: %{id: probe_id, started_at_us: 123_000}} =
+             state
+
     assert state.deadline == deadline
 
     assert_received {:write,

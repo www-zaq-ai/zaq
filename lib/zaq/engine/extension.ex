@@ -79,7 +79,7 @@ defmodule Zaq.Engine.Extension do
       hello_id: nil,
       pending: nil,
       first_probe: true,
-      started_at: nil,
+      started_at_us: nil,
       deadline: nil,
       scheduled: nil,
       phase: :disconnected,
@@ -95,7 +95,9 @@ defmodule Zaq.Engine.Extension do
       stale_after_ms: Keyword.get(opts, :stale_after_ms, 45_000),
       retry_interval_ms: retry_interval,
       retry_delay_ms: retry_interval,
-      clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
+      clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end),
+      response_clock:
+        Keyword.get(opts, :response_clock, fn -> System.monotonic_time(:microsecond) end)
     }
 
     if configured?, do: send(self(), :connect)
@@ -111,7 +113,7 @@ defmodule Zaq.Engine.Extension do
           state.health
           | status: :unreachable,
             reason: :stale,
-            response_time_ms: nil,
+            response_time_us: nil,
             software_version: nil
         }
       else
@@ -225,7 +227,7 @@ defmodule Zaq.Engine.Extension do
     name = make_ref()
     hello_id = Ecto.UUID.generate()
     opts = Keyword.put(state.opts, :connection_name, name)
-    started_at = state.clock.()
+    started_at_us = state.response_clock.()
 
     writer =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
@@ -238,7 +240,7 @@ defmodule Zaq.Engine.Extension do
         generation: generation,
         connection_name: name,
         hello_id: hello_id,
-        started_at: started_at,
+        started_at_us: started_at_us,
         first_probe: true,
         scheduled: nil,
         max_envelope_bytes: Protocol.max_envelope_bytes(),
@@ -691,12 +693,12 @@ defmodule Zaq.Engine.Extension do
         do: {:ok, response.software_version},
         else: {:error, :unexpected_status}
 
-    elapsed = max(state.clock.() - pending.started_at, 0)
+    elapsed_us = max(state.response_clock.() - pending.started_at_us, 0)
 
     state =
       state
       |> cancel_deadline()
-      |> put_health(result, elapsed)
+      |> put_health(result, elapsed_us)
       |> Map.merge(%{pending: nil, first_probe: false, retry_delay_ms: state.retry_interval_ms})
 
     timer = Process.send_after(self(), {:probe, state.generation}, state.poll_interval_ms)
@@ -767,7 +769,7 @@ defmodule Zaq.Engine.Extension do
   defp start_probe(state) do
     pending = %{
       id: Ecto.UUID.generate(),
-      started_at: if(state.first_probe, do: state.started_at, else: state.clock.())
+      started_at_us: if(state.first_probe, do: state.started_at_us, else: state.response_clock.())
     }
 
     send(state.writer.pid, {:write, Protocol.health_request(pending.id)})
@@ -845,7 +847,7 @@ defmodule Zaq.Engine.Extension do
   defp stop_writer(nil), do: :ok
   defp stop_writer(task), do: send(task.pid, :stop)
 
-  defp put_health(state, result, response_time_ms \\ nil) do
+  defp put_health(state, result, response_time_us \\ nil) do
     {status, reason, software_version} =
       case result do
         {:ok, version} -> {:healthy, nil, version}
@@ -859,7 +861,7 @@ defmodule Zaq.Engine.Extension do
           status: status,
           reason: reason,
           checked_at: DateTime.utc_now(),
-          response_time_ms: if(status == :healthy, do: response_time_ms),
+          response_time_us: if(status == :healthy, do: response_time_us),
           software_version: software_version
         },
         checked_monotonic: state.clock.()

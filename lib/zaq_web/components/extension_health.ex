@@ -8,7 +8,10 @@ defmodule ZaqWeb.Components.ExtensionHealth do
   attr :variant, :atom, values: [:compact, :detailed], default: :compact
 
   def extension_health(%{variant: :detailed} = assigns) do
-    assigns = assign(assigns, :software_version, Map.get(assigns.health, :software_version))
+    assigns =
+      assigns
+      |> assign(:software_version, Map.get(assigns.health, :software_version))
+      |> assign(:response_time, format_response_time(assigns.health))
 
     ~H"""
     <div
@@ -28,17 +31,15 @@ defmodule ZaqWeb.Components.ExtensionHealth do
       <span class="zaq-layout-inline-compact">
         Health: <.status_badge status={@health.status} />
       </span>
-      <span>
-        Response time: {if is_nil(@health.response_time_ms),
-          do: "—",
-          else: "#{@health.response_time_ms} ms"}
-      </span>
+      <span>Response time: {@response_time || "—"}</span>
       <span :if={@software_version not in [nil, ""]}>Gateway version: {@software_version}</span>
     </div>
     """
   end
 
   def extension_health(assigns) do
+    assigns = assign(assigns, :response_time, format_response_time(assigns.health))
+
     ~H"""
     <div
       id={@id}
@@ -49,13 +50,36 @@ defmodule ZaqWeb.Components.ExtensionHealth do
       <span>Extension gateway</span>
       <span class="zaq-layout-inline-compact">
         <.status_badge status={@health.status} />
-        <span :if={not is_nil(@health.response_time_ms)}>
-          {@health.response_time_ms} ms
-        </span>
+        <span :if={@response_time}>{@response_time}</span>
       </span>
     </div>
     """
   end
+
+  defp format_response_time(%{response_time_us: nil}), do: nil
+  defp format_response_time(%{response_time_us: 0}), do: "<1 µs"
+  defp format_response_time(%{response_time_us: us}) when us < 1_000, do: "#{us} µs"
+
+  defp format_response_time(%{response_time_us: us}) do
+    ms = div(us, 1_000)
+
+    case rem(us, 1_000) do
+      0 ->
+        "#{ms} ms"
+
+      fraction ->
+        decimals =
+          fraction
+          |> Integer.to_string()
+          |> String.pad_leading(3, "0")
+          |> String.trim_trailing("0")
+
+        "#{ms}.#{decimals} ms"
+    end
+  end
+
+  defp format_response_time(%{response_time_ms: ms}) when is_integer(ms), do: "#{ms} ms"
+  defp format_response_time(_health), do: nil
 
   attr :status, :atom, required: true
 

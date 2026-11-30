@@ -8,18 +8,19 @@ defmodule Storybook.Dashboard.ExtensionHealth do
   def function, do: &ExtensionHealth.extension_health/1
 
   def variations do
-    for {status, detailed_id} <- [
-          unconfigured: :unconfigured_detailed,
-          checking: :checking_detailed,
-          healthy: :healthy_detailed,
-          unreachable: :unreachable_detailed,
-          error: :error_detailed
+    for {status, compact_id, detailed_id, response_time_us} <- [
+          {:unconfigured, :unconfigured, :unconfigured_detailed, nil},
+          {:checking, :checking, :checking_detailed, nil},
+          {:healthy, :healthy, :healthy_detailed, 42_000},
+          {:healthy, :sub_millisecond, :sub_millisecond_detailed, 350},
+          {:unreachable, :unreachable, :unreachable_detailed, nil},
+          {:error, :error, :error_detailed, nil}
         ],
-        {variant, id} <- [compact: status, detailed: detailed_id] do
+        {variant, id} <- [compact: compact_id, detailed: detailed_id] do
       health = %Health{
         status: status,
         checked_at: if(status in [:healthy, :unreachable, :error], do: ~U[2026-11-14 08:00:00Z]),
-        response_time_ms: if(status == :healthy, do: 42)
+        response_time_us: response_time_us
       }
 
       %Variation{

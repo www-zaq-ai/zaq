@@ -248,7 +248,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
                         {_async_ref, nil, :extension_health,
                          {:ok,
                           %Event{
-                            response: {:ok, %Health{status: :healthy, response_time_ms: 17}}
+                            response: {:ok, %Health{status: :healthy, response_time_us: 17_000}}
                           }}}}}},
                      3_000
 
@@ -270,30 +270,37 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     owner = self()
     calls = :atomics.new(1, [])
 
-    clock = fn ->
+    response_clock = fn ->
       case :atomics.add_get(calls, 1, 1) do
         1 ->
           0
 
         2 ->
-          17
+          17_000
 
         3 ->
           send(owner, {:extension_health_snapshot_committed, self()})
-          17
+          17_000
 
         _ ->
-          17
+          17_000
       end
     end
 
+    clock = fn -> div(response_clock.(), 1_000) end
+
     runtime =
       start_supervised!(
-        {Extension, name: nil, settings: settings, clock: clock, poll_interval_ms: 30_000}
+        {Extension,
+         name: nil,
+         settings: settings,
+         clock: clock,
+         response_clock: response_clock,
+         poll_interval_ms: 30_000}
       )
 
     assert_receive {:extension_health_snapshot_committed, ^runtime}, 3_000
-    assert %{status: :healthy, response_time_ms: 17} = Extension.snapshot(server: runtime)
+    assert %{status: :healthy, response_time_us: 17_000} = Extension.snapshot(server: runtime)
 
     original_runtime = Application.fetch_env(:zaq, :extension_runtime)
 

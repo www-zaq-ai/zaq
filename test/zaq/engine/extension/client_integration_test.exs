@@ -209,7 +209,10 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
 
     assert_health(runtime, :healthy)
     Agent.update(clock, fn _ -> 50_000 end)
-    assert %{status: :unreachable, reason: :stale} = Extension.snapshot(server: runtime)
+
+    assert %{status: :unreachable, reason: :stale, response_time_us: nil} =
+             Extension.snapshot(server: runtime)
+
     Agent.update(clock, fn _ -> 0 end)
 
     ExtensionGateway.stop(gateway)
@@ -238,7 +241,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     assert %{status: :unreachable, software_version: nil} = Extension.snapshot(server: runtime)
   end
 
-  test "Engine caches full-probe milliseconds and clears them after a failed check", %{
+  test "Engine caches full-probe microseconds and clears them after a failed check", %{
     settings: settings,
     gateway: gateway
   } do
@@ -248,12 +251,12 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     health = Extension.snapshot(server: runtime)
     assert %DateTime{} = health.checked_at
     assert is_nil(health.software_version)
-    assert is_integer(health.response_time_ms)
-    assert health.response_time_ms >= 0
+    assert is_integer(health.response_time_us)
+    assert health.response_time_us >= 0
 
     ExtensionGateway.stop(gateway)
     assert_health(runtime, :unreachable)
-    assert %{response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: nil} = Extension.snapshot(server: runtime)
   end
 
   test "Engine duration uses elapsed monotonic time, including zero at a negative clock origin",
@@ -261,10 +264,12 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
          settings: settings
        } do
     runtime =
-      start_supervised!({Extension, name: nil, settings: settings, clock: fn -> -1_000 end})
+      start_supervised!(
+        {Extension, name: nil, settings: settings, response_clock: fn -> -1_000 end}
+      )
 
     assert_health(runtime, :healthy)
-    assert %{response_time_ms: 0} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: 0} = Extension.snapshot(server: runtime)
   end
 
   test "controlled protobuf responses and gRPC errors use the production client's safe reasons",
@@ -282,7 +287,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     settings: settings,
     gateway: gateway
   } do
-    {:ok, clock} = Agent.start_link(fn -> -100 end)
+    {:ok, clock} = Agent.start_link(fn -> -100_000 end)
     ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
 
     runtime =
@@ -291,19 +296,49 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
          name: nil,
          settings: settings,
          poll_interval_ms: 50,
-         clock: fn -> Agent.get(clock, & &1) end}
+         response_clock: fn -> Agent.get(clock, & &1) end}
       )
 
     assert_receive {:gateway_request, ^gateway, handler, _request}, 2_000
     assert %{status: :checking} = Extension.snapshot(server: runtime)
-    Agent.update(clock, fn _ -> -58 end)
+    Agent.update(clock, fn _ -> -58_000 end)
     send(handler, {:release, gateway})
     assert_health(runtime, :healthy)
-    assert %{response_time_ms: 42} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: 42_000} = Extension.snapshot(server: runtime)
 
     ExtensionGateway.respond(gateway, {:error, :unavailable})
     assert_health(runtime, :error)
-    assert %{reason: :rpc_error, response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{reason: :rpc_error, response_time_us: nil} = Extension.snapshot(server: runtime)
+  end
+
+  test "preserves sub-millisecond timing for first and subsequent probes", %{
+    settings: settings,
+    gateway: gateway
+  } do
+    {:ok, clock} = Agent.start_link(fn -> -1_000 end)
+    ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
+
+    runtime =
+      start_supervised!(
+        {Extension,
+         name: nil,
+         settings: settings,
+         poll_interval_ms: 50,
+         response_clock: fn -> Agent.get(clock, & &1) end}
+      )
+
+    assert_receive {:gateway_request, ^gateway, handler, _first_probe}, 2_000
+    Agent.update(clock, fn _ -> -650 end)
+    send(handler, {:release, gateway})
+    assert_health(runtime, :healthy)
+    assert %{response_time_us: 350} = Extension.snapshot(server: runtime)
+
+    assert_receive {:gateway_request, ^gateway, ^handler, _second_probe}, 2_000
+    Agent.update(clock, fn _ -> 349 end)
+    send(handler, {:release, gateway})
+
+    assert_receive {:gateway_request, ^gateway, ^handler, _third_probe}, 2_000
+    assert %{status: :healthy, response_time_us: 999} = Extension.snapshot(server: runtime)
   end
 
   test "an unanswered RPC clears a prior response time when the Engine deadline expires", %{
@@ -321,7 +356,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
     assert_receive {:gateway_request, ^gateway, _blocked_handler, _request}, 2_000
     assert_health(runtime, :unreachable)
-    assert %{reason: :timeout, response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{reason: :timeout, response_time_us: nil} = Extension.snapshot(server: runtime)
   end
 
   test "the client bounds a protobuf RPC whose handler never replies", %{

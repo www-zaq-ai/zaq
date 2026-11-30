@@ -7,12 +7,12 @@ defmodule ZaqWeb.Components.ExtensionHealthTest do
   alias Zaq.Engine.Extension.Health
   alias ZaqWeb.Components.ExtensionHealth
 
-  property "shows the response time in milliseconds on both surfaces, including zero" do
-    check all(response_time_ms <- integer(0..60_000)) do
+  property "shows whole milliseconds without decimals on both surfaces" do
+    check all(response_time_ms <- integer(1..60_000)) do
       health = %Health{
         status: :healthy,
         checked_at: ~U[2026-11-14 08:00:00Z],
-        response_time_ms: response_time_ms
+        response_time_us: response_time_ms * 1_000
       }
 
       compact = render_component(&ExtensionHealth.extension_health/1, health: health)
@@ -38,8 +38,48 @@ defmodule ZaqWeb.Components.ExtensionHealthTest do
     end
   end
 
+  test "formats sub-millisecond and fractional millisecond response times in both variants" do
+    for {response_time_us, label} <- [
+          {0, "<1 µs"},
+          {1, "1 µs"},
+          {350, "350 µs"},
+          {999, "999 µs"},
+          {1_000, "1 ms"},
+          {1_001, "1.001 ms"},
+          {1_250, "1.25 ms"},
+          {12_345, "12.345 ms"}
+        ],
+        variant <- [:compact, :detailed] do
+      html =
+        render_component(&ExtensionHealth.extension_health/1,
+          health: %Health{status: :healthy, response_time_us: response_time_us},
+          variant: variant
+        )
+
+      span_texts =
+        html
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("span")
+        |> Enum.map(&String.trim(LazyHTML.text(&1)))
+
+      expected = if variant == :compact, do: label, else: "Response time: #{label}"
+      assert expected in span_texts
+    end
+  end
+
+  test "retains millisecond display for a snapshot from an older Engine" do
+    health = %{status: :healthy, checked_at: nil, response_time_ms: 0}
+    compact = render_component(&ExtensionHealth.extension_health/1, health: health)
+
+    detailed =
+      render_component(&ExtensionHealth.extension_health/1, health: health, variant: :detailed)
+
+    assert compact =~ "0 ms"
+    assert detailed =~ "Response time: 0 ms"
+  end
+
   test "shows the gateway version after response time only in the detailed view" do
-    health = %Health{status: :healthy, response_time_ms: 8, software_version: "1.2.3"}
+    health = %Health{status: :healthy, response_time_us: 8_000, software_version: "1.2.3"}
     compact = render_component(&ExtensionHealth.extension_health/1, health: health)
 
     detailed =
@@ -68,6 +108,7 @@ defmodule ZaqWeb.Components.ExtensionHealthTest do
         render_component(&ExtensionHealth.extension_health/1, health: health, variant: :detailed)
 
       refute compact =~ " ms"
+      refute compact =~ " µs"
       refute compact =~ "Last checked:"
       assert detailed =~ "Response time: —"
       assert detailed =~ "Last checked:"
