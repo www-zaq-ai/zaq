@@ -85,6 +85,48 @@ defmodule Zaq.ExtensionGateway.Certificates do
     File.rename!(temporary, path)
   end
 
+  def publish!([shared_root: target], [shared_root: source], opts \\ []) do
+    unless Path.type(target) == :absolute and Path.type(source) == :absolute,
+      do: raise(ArgumentError, "shared roots must be absolute paths")
+
+    target_current = Path.join(target, "current")
+    source_current = Path.join(source, "current")
+    File.mkdir_p!(target_current)
+    File.chmod!(target_current, 0o700)
+
+    source_manifest =
+      source_current
+      |> Path.join("manifest")
+      |> File.read!()
+      |> Jason.decode!()
+
+    relative = Path.relative_to(source, target)
+
+    unless Path.type(relative) == :relative and relative not in ["", ".", ".."] and
+             not String.starts_with?(relative, "../"),
+           do: raise(ArgumentError, "source must be a descendant of target")
+
+    manifest =
+      source_manifest
+      |> Map.update!("socket_path", &Path.join(relative, &1))
+      |> Map.update!("ca_cert_paths", &Enum.map(&1, fn path -> Path.join(relative, path) end))
+      |> Map.update!("client_cert_path", &Path.join(relative, &1))
+      |> Map.update!("client_private_key_path", &Path.join(relative, &1))
+      |> maybe_generation(Keyword.get(opts, :credential_generation))
+
+    path = Path.join(target_current, "manifest")
+    temporary = path <> ".#{System.unique_integer([:positive])}.tmp"
+    File.write!(temporary, Jason.encode!(manifest), [:binary, :exclusive])
+    File.chmod!(temporary, 0o600)
+    File.rename!(temporary, path)
+    :ok
+  end
+
+  defp maybe_generation(manifest, nil), do: manifest
+
+  defp maybe_generation(manifest, generation),
+    do: Map.put(manifest, "credential_generation", generation)
+
   defp openssl!(directory, args) do
     case System.cmd("openssl", args, cd: directory, stderr_to_stdout: true) do
       {_, 0} -> :ok

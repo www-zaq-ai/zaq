@@ -331,6 +331,24 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseTest do
     def dispatch(event), do: raise("unexpected ingestion action: #{inspect(event.opts)}")
   end
 
+  defmodule MalformedLanguageDiscoveryRouter do
+    def dispatch(%Event{opts: [{:action, :list_chunk_languages} | _]} = event),
+      do: %{event | response: {:ok, ["simple", 42]}}
+
+    def dispatch(event), do: raise("unexpected ingestion action: #{inspect(event.opts)}")
+  end
+
+  defmodule FrenchOnlyDiscoveryRouter do
+    def dispatch(%Event{opts: [{:action, :list_chunk_languages} | _]} = event),
+      do: %{event | response: {:ok, ["french"]}}
+
+    def dispatch(event), do: raise("unexpected ingestion action: #{inspect(event.opts)}")
+  end
+
+  defmodule TimeoutTranslationGeneration do
+    def generate_text(_spec, _messages, _opts), do: {:error, :timeout}
+  end
+
   defmodule FrenchGeneration do
     def generate_text(_spec, _messages, _opts),
       do:
@@ -424,6 +442,40 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseTest do
   end
 
   describe "multilingual search" do
+    test "returns the exact all-language error when translation rejects malformed discovery data" do
+      context =
+        translation_context(MalformedLanguageDiscoveryRouter, MissingTranslationGeneration)
+        |> Map.merge(%{
+          actor: %{person: %{id: 42, team_ids: [1, 2]}},
+          skip_permissions: false
+        })
+
+      errors = [
+        %{language: "simple", stage: :translation, error: :translation_failed},
+        %{language: 42, stage: :translation, error: :translation_failed}
+      ]
+
+      expected_message = "Knowledge base search failed for all languages: #{inspect(errors)}"
+
+      assert {:error, ^expected_message} =
+               SearchKnowledgeBase.run(%{query: "red car", search_mode: "semantic"}, context)
+    end
+
+    test "provider timeout remains a translation failure for only the discovered language" do
+      errors = [%{language: "french", stage: :translation, error: :translation_failed}]
+      expected_message = "Knowledge base search failed for all languages: #{inspect(errors)}"
+
+      assert {:error, ^expected_message} =
+               SearchKnowledgeBase.run(
+                 %{query: "red car", lexical_terms: ["red", "car"]},
+                 Map.put(
+                   translation_context(FrenchOnlyDiscoveryRouter, TimeoutTranslationGeneration),
+                   :skip_permissions,
+                   false
+                 )
+               )
+    end
+
     test "translates once, searches each language and sorts by existing fused score" do
       assert {:ok, %{chunks: [french, simple], count: 2, partial: false, errors: []}} =
                SearchKnowledgeBase.run(

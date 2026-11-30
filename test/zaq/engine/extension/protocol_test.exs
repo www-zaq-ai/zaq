@@ -7,10 +7,151 @@ defmodule Zaq.Engine.Extension.ProtocolTest do
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     GatewayEnvelope,
     GatewayHello,
+    HandoverPair,
     HealthResponse,
+    ManagedTlsHello,
     ProtocolError,
+    ReplacementHello,
     ZaqEnvelope
   }
+
+  test "managed identity requires a valid handover-capable gateway hello and matching replacement" do
+    predecessor_id = "00000000-0000-4000-8000-000000000001"
+    successor_id = "00000000-0000-4000-8000-000000000002"
+    generation = "00000000-0000-4000-8000-000000000003"
+    other_generation = "00000000-0000-4000-8000-000000000004"
+
+    managed = %ManagedTlsHello{
+      stream_id: successor_id,
+      credential_generation: generation
+    }
+
+    hello = %GatewayHello{
+      capabilities: ["health.v1", "tls-handover.v1"],
+      managed_tls: managed
+    }
+
+    matching = %ReplacementHello{
+      predecessor_stream_id: predecessor_id,
+      credential_generation: generation
+    }
+
+    assert {:ok, ^managed} = Protocol.managed(hello, nil)
+    assert {:ok, ^managed} = Protocol.managed(hello, matching)
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(hello, %{
+               matching
+               | credential_generation: other_generation
+             })
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(hello, %{matching | predecessor_stream_id: successor_id})
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(
+               hello,
+               %{
+                 matching
+                 | credential_generation: other_generation,
+                   predecessor_stream_id: successor_id
+               }
+             )
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(
+               %{hello | capabilities: ["health.v1"]},
+               matching
+             )
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(%{hello | managed_tls: nil}, matching)
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(
+               %{hello | managed_tls: %{managed | stream_id: "invalid"}},
+               matching
+             )
+
+    assert {:error, :incompatible_protocol} =
+             Protocol.managed(
+               %{hello | managed_tls: %{managed | credential_generation: "invalid"}},
+               matching
+             )
+  end
+
+  property "managed replacement identity checks compare independently" do
+    check all(
+            [predecessor_suffix, successor_suffix, generation_suffix, other_suffix] <-
+              uniq_list_of(integer(0..281_474_976_710_655), length: 4),
+            max_runs: 40
+          ) do
+      uuid = fn suffix ->
+        suffix
+        |> Integer.to_string(16)
+        |> String.downcase()
+        |> then(&"00000000-0000-4000-8000-#{String.pad_leading(&1, 12, "0")}")
+      end
+
+      predecessor_id = uuid.(predecessor_suffix)
+      successor_id = uuid.(successor_suffix)
+      generation = uuid.(generation_suffix)
+      other_generation = uuid.(other_suffix)
+
+      managed = %ManagedTlsHello{
+        stream_id: successor_id,
+        credential_generation: generation
+      }
+
+      hello = %GatewayHello{capabilities: ["tls-handover.v1"], managed_tls: managed}
+
+      replacement = %ReplacementHello{
+        predecessor_stream_id: predecessor_id,
+        credential_generation: generation
+      }
+
+      assert {:ok, ^managed} = Protocol.managed(hello, replacement)
+
+      assert {:error, :incompatible_protocol} =
+               Protocol.managed(
+                 hello,
+                 %{replacement | credential_generation: other_generation}
+               )
+
+      assert {:error, :incompatible_protocol} =
+               Protocol.managed(
+                 hello,
+                 %{replacement | predecessor_stream_id: successor_id}
+               )
+    end
+  end
+
+  test "handover control envelopes carry the pair and unique round-trippable request IDs" do
+    pair = %HandoverPair{
+      predecessor_stream_id: "00000000-0000-4000-8000-000000000001",
+      successor_stream_id: "00000000-0000-4000-8000-000000000002",
+      credential_generation: "00000000-0000-4000-8000-000000000003"
+    }
+
+    kinds = [:handover_ready, :handover_cutover_ack, :handover_drained, :handover_close_ack]
+
+    envelopes =
+      for kind <- kinds, _call <- 1..2 do
+        envelope = Protocol.handover(kind, pair)
+        assert %ZaqEnvelope{protocol_version: 1, payload: {^kind, ^pair}} = envelope
+        assert Ecto.UUID.cast(envelope.request_id) == {:ok, envelope.request_id}
+
+        assert Regex.match?(
+                 ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/,
+                 envelope.request_id
+               )
+
+        assert ZaqEnvelope.decode(ZaqEnvelope.encode(envelope)) == envelope
+        envelope
+      end
+
+    assert length(Enum.uniq(Enum.map(envelopes, & &1.request_id))) == 8
+  end
 
   property "negotiation never raises the local ceiling or accepts an unimplemented version" do
     check all(

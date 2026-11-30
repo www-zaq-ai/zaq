@@ -363,6 +363,32 @@ defmodule Zaq.Engine.Extension.ActionsTest do
     end
   end
 
+  test "execute returns a safe INTERNAL failure when argument normalization raises" do
+    original_level = Logger.get_process_level(self())
+
+    try do
+      Logger.put_process_level(self(), :warning)
+
+      assert {:failure,
+              %ActionFailure{
+                code: :INTERNAL,
+                effects_may_have_occurred: true,
+                safe_message: ""
+              }} =
+               Actions.execute(%Invocation{
+                 operation: :execute,
+                 key: "arithmetic.add",
+                 arguments_json: Jason.encode!(%{"value" => Integer.pow(10, 309), "amount" => 1})
+               })
+
+      assert Logger.get_process_level(self()) == :warning
+    after
+      if original_level,
+        do: Logger.put_process_level(self(), original_level),
+        else: Logger.delete_process_level(self())
+    end
+  end
+
   defp check_confidential_event_entry(confidentiality) do
     invocation = %Invocation{
       operation: :execute,

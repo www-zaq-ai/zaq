@@ -4,7 +4,8 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.HealthResponse
+  alias Zaq.Engine.Extension.Protocol
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{HealthResponse, ReplacementHello, ZaqHello}
   alias Zaq.ExtensionGateway
   alias Zaq.ExtensionGateway.Certificates
 
@@ -30,6 +31,59 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     assert {:ok, :healthy} = Client.health(settings: settings, connection_name: name)
     assert {:error, :not_started} = Connection.get_channel(name)
     assert {:ok, :healthy} = Client.health(settings: settings)
+  end
+
+  test "replacement generations must match the published credentials", %{
+    settings: settings,
+    directory: directory,
+    gateway: gateway
+  } do
+    published_generation =
+      directory
+      |> Path.join("current/manifest")
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.fetch!("credential_generation")
+
+    unpublished_replacement = %ReplacementHello{
+      predecessor_stream_id: Ecto.UUID.generate(),
+      credential_generation: Ecto.UUID.generate()
+    }
+
+    rejected_name = make_ref()
+
+    assert {:error, :unreachable} =
+             Client.connect(
+               settings: settings,
+               connection_name: rejected_name,
+               replacement: unpublished_replacement
+             )
+
+    assert {:error, :not_started} = Connection.get_channel(rejected_name)
+
+    replacement = %ReplacementHello{
+      predecessor_stream_id: Ecto.UUID.generate(),
+      credential_generation: published_generation
+    }
+
+    connection_name = make_ref()
+    on_exit(fn -> Client.disconnect(connection_name) end)
+
+    assert {:ok, stream} =
+             Client.connect(
+               settings: settings,
+               connection_name: connection_name,
+               replacement: replacement
+             )
+
+    hello_id = Ecto.UUID.generate()
+    GRPC.Stub.send_request(stream, Protocol.hello(hello_id, replacement))
+
+    assert_receive {:gateway_hello, ^gateway, %ZaqHello{replacement: ^replacement}},
+                   2_000
+
+    Client.disconnect(connection_name)
+    assert {:error, :not_started} = Connection.get_channel(connection_name)
   end
 
   test "rejects wrong server identity and a client certificate with server-only usage", %{

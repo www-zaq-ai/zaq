@@ -11,6 +11,7 @@ defmodule Zaq.Engine.Extension.ActionSessionTest do
     ExecuteAction,
     HealthRequest,
     ListActions,
+    Relayed,
     ZaqEnvelope
   }
 
@@ -297,6 +298,164 @@ defmodule Zaq.Engine.Extension.ActionSessionTest do
     assert {:ok, session} = ActionSession.receipt(session, id, 1)
     assert session.used_bytes == fits.used_bytes
     assert session.used_slots == fits.used_slots
+  end
+
+  test "ASYNC reservations are shared until each reply is receipted, then settle on terminal receipt" do
+    supervisor = start_supervised!({Task.Supervisor, []})
+    limits = %{ActionProtocol.offer(262_144) | max_unreceipted_replies: 2}
+    generation = make_ref()
+    peer = ActionSession.configure(ActionSession.new(supervisor), limits, generation)
+    other = ActionSession.configure(ActionSession.new(supervisor), limits, make_ref())
+    assert ActionSession.settled?(peer)
+
+    id = Ecto.UUID.generate()
+
+    request = %ActionRequest{
+      timeout_ms: 5_000,
+      operation:
+        {:execute,
+         %ExecuteAction{
+           key: "arithmetic.add",
+           arguments_json: ~s({"value":2.0,"amount":3.0}),
+           mode: :ASYNC
+         }}
+    }
+
+    assert {:ok, peer} = ActionSession.request(peer, id, request)
+    refute ActionSession.settled?(peer)
+    assert {{1, relayed}, peer} = ActionSession.take_next(peer)
+    assert {:action_reply, %ActionReply{sequence: 1, outcome: {:relayed, _}}} = relayed.payload
+    refute ActionSession.settled?(peer)
+
+    other = ActionSession.share_usage(other, peer)
+    rejected_id = Ecto.UUID.generate()
+
+    invalid = %ActionRequest{
+      timeout_ms: limits.max_timeout_ms + 1,
+      operation: {:list, %ListActions{}}
+    }
+
+    assert {:error, :resource_exhausted, ^other} =
+             ActionSession.request(other, rejected_id, invalid)
+
+    assert {:ok, peer} = ActionSession.receipt(peer, id, 1)
+    other = ActionSession.share_usage(other, peer)
+    assert {:ok, other} = ActionSession.request(other, rejected_id, invalid)
+    assert {{1, rejection}, other} = ActionSession.take_next(other)
+
+    assert {:action_reply, %ActionReply{outcome: {:failure, %{code: :INVALID_ARGUMENT}}}} =
+             rejection.payload
+
+    assert {:ok, other} = ActionSession.receipt(other, rejected_id, 1)
+
+    other = ActionSession.share_usage(other, peer)
+    other = ActionSession.share_usage(other, nil)
+    cleared_id = Ecto.UUID.generate()
+    assert {:ok, other} = ActionSession.request(other, cleared_id, invalid)
+    assert {{2, rejection}, other} = ActionSession.take_next(other)
+
+    assert {:action_reply, %ActionReply{outcome: {:failure, %{code: :INVALID_ARGUMENT}}}} =
+             rejection.payload
+
+    assert {:ok, other} = ActionSession.receipt(other, cleared_id, 2)
+    assert ActionSession.settled?(other)
+
+    assert {nil, ^peer} = ActionSession.take_next(peer)
+    refute ActionSession.settled?(peer)
+    assert_receive {:extension_action_completed, ^generation, ^id, {:result_json, result}}, 5_000
+    peer = ActionSession.complete(peer, generation, id, {:result_json, result})
+    assert_receive {:DOWN, ref, :process, _pid, _reason}, 5_000
+    peer = ActionSession.worker_down(peer, ref)
+    assert {{2, terminal}, peer} = ActionSession.take_next(peer)
+    assert terminal.request_id == id
+
+    assert {:action_reply, %ActionReply{sequence: 2, outcome: {:result_json, result}}} =
+             terminal.payload
+
+    assert Jason.decode!(result) == %{"result" => 5.0}
+    refute ActionSession.settled?(peer)
+    assert {:ok, peer} = ActionSession.receipt(peer, id, 2)
+    assert ActionSession.settled?(peer)
+  end
+
+  property "shared protobuf reply credits admit a rejection only at its 512-byte threshold" do
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    check all(offset <- integer(-3..3), max_runs: 12) do
+      generation = make_ref()
+      id = Ecto.UUID.generate()
+
+      relayed = %ZaqEnvelope{
+        request_id: id,
+        protocol_version: 1,
+        payload: {:action_reply, %ActionReply{sequence: 1, outcome: {:relayed, %Relayed{}}}}
+      }
+
+      relayed_bytes = byte_size(ZaqEnvelope.encode(relayed))
+
+      limits = %{
+        ActionProtocol.offer(262_144)
+        | max_reply_envelope_bytes: 512,
+          max_unreceipted_replies: 3,
+          max_unreceipted_bytes: 512 + relayed_bytes + 512 + offset
+      }
+
+      peer = ActionSession.configure(ActionSession.new(supervisor), limits, generation)
+
+      async_request = %ActionRequest{
+        timeout_ms: 5_000,
+        operation:
+          {:execute,
+           %ExecuteAction{
+             key: "arithmetic.add",
+             arguments_json: ~s({"value":2.0,"amount":3.0}),
+             mode: :ASYNC
+           }}
+      }
+
+      assert {:ok, peer} = ActionSession.request(peer, id, async_request)
+      assert {{1, actual_relayed}, peer} = ActionSession.take_next(peer)
+      assert actual_relayed == relayed
+      other = ActionSession.configure(ActionSession.new(supervisor), limits, make_ref())
+      other = ActionSession.share_usage(other, peer)
+
+      request = %ActionRequest{
+        timeout_ms: limits.max_timeout_ms + 1,
+        operation: {:list, %ListActions{}}
+      }
+
+      rejected_id = Ecto.UUID.generate()
+
+      if offset < 0 do
+        assert {:error, :resource_exhausted, ^other} =
+                 ActionSession.request(other, rejected_id, request)
+      else
+        assert {:ok, other} = ActionSession.request(other, rejected_id, request)
+        assert {{1, frame}, other} = ActionSession.take_next(other)
+
+        assert {:action_reply, %ActionReply{outcome: {:failure, %{code: :INVALID_ARGUMENT}}}} =
+                 frame.payload
+
+        assert {:ok, other} = ActionSession.receipt(other, rejected_id, 1)
+        assert ActionSession.settled?(other)
+      end
+
+      assert_receive {:extension_action_completed, ^generation, ^id, {:result_json, result}},
+                     5_000
+
+      peer = ActionSession.complete(peer, generation, id, {:result_json, result})
+      assert_receive {:DOWN, ref, :process, _pid, _reason}, 5_000
+      peer = ActionSession.worker_down(peer, ref)
+      assert {:ok, peer} = ActionSession.receipt(peer, id, 1)
+      assert {{2, terminal}, peer} = ActionSession.take_next(peer)
+      assert terminal.request_id == id
+
+      assert {:action_reply, %ActionReply{sequence: 2, outcome: {:result_json, ^result}}} =
+               terminal.payload
+
+      assert {:ok, peer} = ActionSession.receipt(peer, id, 2)
+      assert ActionSession.settled?(peer)
+    end
   end
 
   test "a lost worker completion settles once with a safe failure instead of leaking its slot" do
