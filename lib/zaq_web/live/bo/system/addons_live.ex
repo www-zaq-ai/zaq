@@ -1,7 +1,10 @@
 defmodule ZaqWeb.Live.BO.System.AddonsLive do
   use ZaqWeb, :live_view
 
+  import ZaqWeb.Components.ExtensionHealth, only: [extension_health: 1]
+
   alias Zaq.Addons.{FeatureStore, PackageLoader}
+  alias ZaqWeb.Live.BO.ExtensionHealthPolling
 
   @zaq_features [
     %{
@@ -43,7 +46,8 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
      socket
      |> assign_addon_state()
      |> assign(current_path: "/bo/addons", upload_error: nil)
-     |> allow_upload(:addon_package, accept: ~w(.zaq-license), max_entries: 1)}
+     |> allow_upload(:addon_package, accept: ~w(.zaq-license), max_entries: 1)
+     |> ExtensionHealthPolling.attach()}
   end
 
   def handle_event("validate", _params, socket) do

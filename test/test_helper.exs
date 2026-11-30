@@ -4,7 +4,14 @@
 # :commercial_gateway is optional real-Rust interoperability, never a CI prerequisite.
 # :protobuf runs explicitly with the pinned protoc compiler.
 ExUnit.start(
-  exclude: [:integration, :paradedb, :real_browser, :commercial_gateway, :protobuf],
+  exclude: [
+    :integration,
+    :paradedb,
+    :real_browser,
+    :commercial_gateway,
+    :handover_fixture,
+    :protobuf
+  ],
   capture_log: true
 )
 

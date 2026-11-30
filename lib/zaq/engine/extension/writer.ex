@@ -20,7 +20,7 @@ defmodule Zaq.Engine.Extension.Writer do
         if stopped?(monitor) do
           :ok
         else
-          stream = GRPC.Stub.send_request(stream, Protocol.hello(hello_id))
+          stream = GRPC.Stub.send_request(stream, Protocol.hello(hello_id, opts[:replacement]))
           send(owner, {:extension_stream, generation, stream})
           write_loop(owner, monitor, generation, stream)
         end

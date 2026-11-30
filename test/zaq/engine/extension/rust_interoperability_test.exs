@@ -1,21 +1,22 @@
 defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
-  use ExUnit.Case, async: true
+  use Zaq.DataCase, async: false
 
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
-  alias Zaq.ExtensionGateway
+  alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
+  alias Zaq.System, as: SystemConfig
 
-  @moduletag :commercial_gateway
-
+  @tag :commercial_gateway
   test "real Rust Connect lists and describes Actions and executes concurrent SYNC and ASYNC over mTLS UDS" do
     binary =
       System.get_env("GATEWAY_ACTION_PROBE_BINARY") ||
         raise "Set GATEWAY_ACTION_PROBE_BINARY to the built action_probe diagnostic"
 
     directory = Path.join(System.tmp_dir!(), "zap-#{System.unique_integer([:positive])}")
-    settings = ExtensionGateway.certificates!(directory)
+    File.mkdir_p!(directory)
+    settings = [shared_root: directory]
     on_exit(fn -> File.rm_rf!(directory) end)
     arguments = Path.join(directory, "arguments.json")
     File.write!(arguments, ~s({"value":2.0,"amount":3.0}))
@@ -47,9 +48,10 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
     end
   end
 
+  @tag :commercial_gateway
   test "real Rust Health interoperates with the checked-in protobuf bindings over secure UDS" do
     directory = Path.join(System.tmp_dir!(), "zr-#{System.unique_integer([:positive])}")
-    settings = ExtensionGateway.certificates!(directory)
+    settings = [shared_root: directory]
     on_exit(fn -> File.rm_rf!(directory) end)
     gateway = Rust.start!(directory)
     on_exit(fn -> Rust.stop(gateway) end)
@@ -58,5 +60,141 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
     assert {:ok, :healthy} = Client.health(settings: settings, connection_name: name)
     assert {:error, :not_started} = Connection.get_channel(name)
     assert {:ok, :healthy} = Client.health(settings: settings)
+  end
+
+  @tag :commercial_gateway
+  test "the running Engine discovers fresh TLS credentials after a Gateway restart" do
+    root = Path.join(System.tmp_dir!(), "zr-#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(root) end)
+    first = Rust.start!(root)
+    on_exit(fn -> Rust.stop(first) end)
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: [shared_root: root], poll_interval_ms: 50}
+      )
+
+    old = await_state(runtime, &(&1.health.status == :healthy))
+    Rust.stop(first)
+    restarted = Rust.start!(root)
+    on_exit(fn -> Rust.stop(restarted) end)
+
+    current =
+      await_state(runtime, fn state ->
+        state.health.status == :healthy and
+          state.managed.credential_generation != old.managed.credential_generation
+      end)
+
+    assert current.alternate == nil
+    assert current.managed.stream_id != old.managed.stream_id
+  end
+
+  @tag :handover_fixture
+  test "real Rust and ZAQ hot-renew leaf and CA credentials while the Engine stays up" do
+    fixture = System.fetch_env!("GATEWAY_HANDOVER_FIXTURE")
+    cli = System.fetch_env!("GATEWAY_CTL_BINARY")
+    {:ok, _} = SystemConfig.set_config("outbound_http.enabled", true)
+    {:ok, _} = SystemConfig.set_config("outbound_http.block_loopback", false)
+    listener = start_supervised!({Bandit, plug: {ControlledHttp, self()}, port: 0})
+    {:ok, {_address, port}} = ThousandIsland.listener_info(listener)
+
+    for {mode, roots} <- [{"leaf", 1}, {"ca", 2}] do
+      root = Path.join(System.tmp_dir!(), "zh-#{System.unique_integer([:positive])}")
+
+      gateway =
+        Rust.start!(root,
+          binary: fixture,
+          args: ["--ignored", "--exact", "zaq_#{mode}_handover_fixture", "--nocapture"],
+          notify: self()
+        )
+
+      on_exit(fn ->
+        Rust.stop(gateway)
+        File.rm_rf!(root)
+      end)
+
+      worker_pool = start_supervised!({Task.Supervisor, []}, id: make_ref())
+
+      runtime =
+        start_supervised!(
+          {Extension, name: nil, settings: [shared_root: root], action_supervisor: worker_pool},
+          id: make_ref()
+        )
+
+      old = await_state(runtime, fn state -> state.health.status == :healthy end)
+      socket = Path.join(root, "service.control.sock")
+      arguments = Path.join(root, "arguments.json")
+
+      File.write!(
+        arguments,
+        Jason.encode!(%{method: "GET", url: "http://127.0.0.1:#{port}/private"})
+      )
+
+      mode_arg = if mode == "leaf", do: "sync", else: "async"
+
+      operation =
+        Task.async(fn ->
+          System.cmd(cli, [
+            "actions",
+            "execute",
+            "general.http_request",
+            "--args",
+            arguments,
+            "--mode",
+            mode_arg,
+            "--socket",
+            socket
+          ])
+        end)
+
+      assert_receive {:http_waiting, worker}, 2_000
+      assert true == Rust.rotate(gateway)
+
+      current =
+        await_state(runtime, fn state ->
+          state.health.status == :healthy and
+            state.managed.stream_id != old.managed.stream_id and
+            state.alternate != nil
+        end)
+
+      assert current.managed.credential_generation != old.managed.credential_generation
+      assert current.alternate.managed == old.managed
+
+      assert {_error, 3} =
+               System.cmd(
+                 cli,
+                 ["actions", "list", "--session", old.managed.stream_id, "--socket", socket],
+                 stderr_to_stdout: true
+               )
+
+      assert {_actions, 0} = System.cmd(cli, ["actions", "list", "--socket", socket])
+      send(worker, :release)
+      assert {result, 0} = Task.await(operation)
+      assert result =~ "response-marker"
+      refute_receive {:http_waiting, _}, 100
+      await_state(runtime, &is_nil(&1.alternate))
+
+      manifest = root |> Path.join("current/manifest") |> File.read!() |> Jason.decode!()
+      assert manifest["credential_generation"] == current.managed.credential_generation
+      assert length(manifest["ca_cert_paths"]) == roots
+      {sessions, 0} = System.cmd(cli, ["sessions", "--socket", socket])
+      assert [%{"id" => id, "state" => "active"}] = Jason.decode!(sessions)["sessions"]
+      assert id == current.managed.stream_id
+      assert {_actions, 0} = System.cmd(cli, ["actions", "list", "--socket", socket])
+    end
+  end
+
+  defp await_state(runtime, predicate, attempts \\ 250)
+  defp await_state(_runtime, _predicate, 0), do: flunk("managed handover did not settle")
+
+  defp await_state(runtime, predicate, attempts) do
+    state = :sys.get_state(runtime)
+
+    if predicate.(state) do
+      state
+    else
+      Process.sleep(20)
+      await_state(runtime, predicate, attempts - 1)
+    end
   end
 end

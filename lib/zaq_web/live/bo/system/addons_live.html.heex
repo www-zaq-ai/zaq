@@ -5,6 +5,8 @@
   current_path={@current_path}
   features_version={@features_version}
 >
+  <.extension_health id="addons-extension-health" health={@extension_health} variant={:detailed} />
+
   <%= if @addon_data do %>
     <!-- Add-ons enabled state -->
     <div class="space-y-6">

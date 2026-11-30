@@ -96,7 +96,14 @@ defmodule Zaq.ExtensionGateway do
                       max_envelope_bytes: 262_144
                     }}
                  ),
-               notify: opts[:notify]
+               notify: opts[:notify],
+               managed?: Keyword.get(opts, :managed, true),
+               credential_generation:
+                 directory
+                 |> Path.join("current/manifest")
+                 |> File.read!()
+                 |> Jason.decode!()
+                 |> Map.fetch!("credential_generation")
              }}
 
           {:error, reason} ->
@@ -127,7 +134,8 @@ defmodule Zaq.ExtensionGateway do
   @impl true
   def handle_call(:response, _from, state), do: {:reply, {state.response, state.notify}, state}
 
-  def handle_call(:hello, _from, state), do: {:reply, state.hello, state}
+  def handle_call(:hello, _from, state),
+    do: {:reply, managed_hello(state.hello, state), state}
 
   def handle_call(:stream, _from, state), do: {:reply, state.stream, state}
 
@@ -147,4 +155,20 @@ defmodule Zaq.ExtensionGateway do
     File.rm(state.socket)
     :ok
   end
+
+  defp managed_hello({:await, hello}, state), do: {:await, managed_hello(hello, state)}
+
+  defp managed_hello({:hello, %GatewayHello{} = hello}, %{managed?: true} = state) do
+    {:hello,
+     %{
+       hello
+       | capabilities: hello.capabilities ++ ["tls-handover.v1"],
+         managed_tls: %Zaq.Engine.Extension.Rpc.Gateway.V1.ManagedTlsHello{
+           stream_id: Ecto.UUID.generate(),
+           credential_generation: state.credential_generation
+         }
+     }}
+  end
+
+  defp managed_hello(hello, _state), do: hello
 end

@@ -4,7 +4,10 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
+  alias Zaq.Engine.Extension.Protocol
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{HealthResponse, ReplacementHello, ZaqHello}
   alias Zaq.ExtensionGateway
+  alias Zaq.ExtensionGateway.Certificates
 
   @moduletag capture_log: true
 
@@ -30,35 +33,103 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     assert {:ok, :healthy} = Client.health(settings: settings)
   end
 
-  test "rejects wrong server identity and a client certificate with server-only usage", %{
+  test "replacement generations must match the published credentials", %{
     settings: settings,
     directory: directory,
     gateway: gateway
   } do
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :server_name, "wrong.local"))
+    published_generation =
+      directory
+      |> Path.join("current/manifest")
+      |> File.read!()
+      |> Jason.decode!()
+      |> Map.fetch!("credential_generation")
 
-    invalid_client =
-      Keyword.merge(settings,
-        client_cert: Path.join(directory, "server.pem"),
-        client_key: Path.join(directory, "server.key")
-      )
+    unpublished_replacement = %ReplacementHello{
+      predecessor_stream_id: Ecto.UUID.generate(),
+      credential_generation: Ecto.UUID.generate()
+    }
 
-    assert {:error, reason} = Client.health(settings: invalid_client)
+    rejected_name = make_ref()
+
+    assert {:error, :unreachable} =
+             Client.connect(
+               settings: settings,
+               connection_name: rejected_name,
+               replacement: unpublished_replacement
+             )
+
+    assert {:error, :not_started} = Connection.get_channel(rejected_name)
+
+    replacement = %ReplacementHello{
+      predecessor_stream_id: Ecto.UUID.generate(),
+      credential_generation: published_generation
+    }
+
+    connection_name = make_ref()
+    on_exit(fn -> Client.disconnect(connection_name) end)
+
+    assert {:ok, stream} =
+             Client.connect(
+               settings: settings,
+               connection_name: connection_name,
+               replacement: replacement
+             )
+
+    hello_id = Ecto.UUID.generate()
+    GRPC.Stub.send_request(stream, Protocol.hello(hello_id, replacement))
+
+    assert_receive {:gateway_hello, ^gateway, %ZaqHello{replacement: ^replacement}},
+                   2_000
+
+    Client.disconnect(connection_name)
+    assert {:error, :not_started} = Connection.get_channel(connection_name)
+  end
+
+  test "rejects wrong server identity and a client certificate with server-only usage", %{
+    settings: settings,
+    gateway: gateway
+  } do
+    Certificates.update_manifest!(settings, %{"server_name" => "wrong.local"})
+    assert {:error, :tls_error} = Client.health(settings: settings)
+
+    Certificates.update_manifest!(settings, %{
+      "server_name" => "gateway.local",
+      "client_cert_path" => "server.pem",
+      "client_private_key_path" => "server.key"
+    })
+
+    assert {:error, reason} = Client.health(settings: settings)
     assert reason in [:tls_error, :rpc_error]
     refute_received {:gateway_unary_health, ^gateway}
   end
 
   test "rejects an unrelated trust root", %{settings: settings, directory: directory} do
-    rogue = ExtensionGateway.certificates!(Path.join(directory, "rogue"))
+    ExtensionGateway.certificates!(Path.join(directory, "rogue"))
+    Certificates.update_manifest!(settings, %{"ca_cert_paths" => ["rogue/ca.pem"]})
 
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :ca_cert, rogue[:ca_cert]))
+    assert {:error, :tls_error} = Client.health(settings: settings)
   end
 
   test "missing socket is unreachable, not healthy", %{settings: settings} do
-    assert {:error, :unreachable} =
-             Client.health(settings: Keyword.update!(settings, :socket_path, &(&1 <> ".absent")))
+    Certificates.update_manifest!(settings, %{"socket_path" => "gateway.sock.absent"})
+    assert {:error, :unreachable} = Client.health(settings: settings)
+  end
+
+  test "rejects manifest escapes, credential symlinks and insecure modes", %{
+    settings: settings,
+    directory: directory
+  } do
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "../client.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
+
+    File.ln_s!("client.key", Path.join(directory, "alias.key"))
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "alias.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
+
+    File.chmod!(Path.join(directory, "client.key"), 0o644)
+    Certificates.update_manifest!(settings, %{"client_private_key_path" => "client.key"})
+    assert {:error, :invalid_configuration} = Client.health(settings: settings)
   end
 
   @tag :raw_peer
@@ -76,11 +147,13 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
         versions: [:"tlsv1.3"],
         certfile: Path.join(directory, "server.pem"),
         keyfile: Path.join(directory, "server.key"),
-        cacertfile: settings[:ca_cert],
+        cacertfile: Path.join(directory, "ca.pem"),
         verify: :verify_peer,
         fail_if_no_peer_cert: true
       ])
 
+    File.chmod!(path, 0o600)
+    Certificates.update_manifest!(settings, %{"socket_path" => "no-alpn.sock"})
     on_exit(fn -> :ssl.close(listener) end)
 
     peer =
@@ -90,8 +163,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
         :ssl.recv(socket, 0, 2_000)
       end)
 
-    assert {:error, :tls_error} =
-             Client.health(settings: Keyword.put(settings, :socket_path, path))
+    assert {:error, :tls_error} = Client.health(settings: settings)
 
     assert {:error, :closed} = Task.await(peer)
   end
@@ -103,13 +175,15 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
   } do
     path = Path.join(directory, "stall.sock")
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ifaddr: {:local, path}])
+    File.chmod!(path, 0o600)
+    Certificates.update_manifest!(settings, %{"socket_path" => "stall.sock"})
     on_exit(fn -> :gen_tcp.close(listener) end)
     name = make_ref()
     started = System.monotonic_time(:millisecond)
 
     assert {:error, :unreachable} =
              Client.health(
-               settings: Keyword.put(settings, :socket_path, path),
+               settings: settings,
                connection_name: name
              )
 
@@ -135,7 +209,10 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
 
     assert_health(runtime, :healthy)
     Agent.update(clock, fn _ -> 50_000 end)
-    assert %{status: :unreachable, reason: :stale} = Extension.snapshot(server: runtime)
+
+    assert %{status: :unreachable, reason: :stale, response_time_us: nil} =
+             Extension.snapshot(server: runtime)
+
     Agent.update(clock, fn _ -> 0 end)
 
     ExtensionGateway.stop(gateway)
@@ -145,7 +222,26 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     assert_health(runtime, :healthy)
   end
 
-  test "Engine caches full-probe milliseconds and clears them after a failed check", %{
+  test "Engine caches the version from a streamed health reply until the result becomes stale", %{
+    settings: settings,
+    gateway: gateway
+  } do
+    ExtensionGateway.respond(gateway, %HealthResponse{status: "ok", software_version: "1.2.3"})
+    {:ok, clock} = Agent.start_link(fn -> 0 end)
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: settings, clock: fn -> Agent.get(clock, & &1) end}
+      )
+
+    assert_health(runtime, :healthy)
+    assert %{software_version: "1.2.3"} = Extension.snapshot(server: runtime)
+
+    Agent.update(clock, fn _ -> 50_000 end)
+    assert %{status: :unreachable, software_version: nil} = Extension.snapshot(server: runtime)
+  end
+
+  test "Engine caches full-probe microseconds and clears them after a failed check", %{
     settings: settings,
     gateway: gateway
   } do
@@ -154,12 +250,13 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
 
     health = Extension.snapshot(server: runtime)
     assert %DateTime{} = health.checked_at
-    assert is_integer(health.response_time_ms)
-    assert health.response_time_ms >= 0
+    assert is_nil(health.software_version)
+    assert is_integer(health.response_time_us)
+    assert health.response_time_us >= 0
 
     ExtensionGateway.stop(gateway)
     assert_health(runtime, :unreachable)
-    assert %{response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: nil} = Extension.snapshot(server: runtime)
   end
 
   test "Engine duration uses elapsed monotonic time, including zero at a negative clock origin",
@@ -167,10 +264,12 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
          settings: settings
        } do
     runtime =
-      start_supervised!({Extension, name: nil, settings: settings, clock: fn -> -1_000 end})
+      start_supervised!(
+        {Extension, name: nil, settings: settings, response_clock: fn -> -1_000 end}
+      )
 
     assert_health(runtime, :healthy)
-    assert %{response_time_ms: 0} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: 0} = Extension.snapshot(server: runtime)
   end
 
   test "controlled protobuf responses and gRPC errors use the production client's safe reasons",
@@ -188,7 +287,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     settings: settings,
     gateway: gateway
   } do
-    {:ok, clock} = Agent.start_link(fn -> -100 end)
+    {:ok, clock} = Agent.start_link(fn -> -100_000 end)
     ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
 
     runtime =
@@ -197,19 +296,49 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
          name: nil,
          settings: settings,
          poll_interval_ms: 50,
-         clock: fn -> Agent.get(clock, & &1) end}
+         response_clock: fn -> Agent.get(clock, & &1) end}
       )
 
     assert_receive {:gateway_request, ^gateway, handler, _request}, 2_000
     assert %{status: :checking} = Extension.snapshot(server: runtime)
-    Agent.update(clock, fn _ -> -58 end)
+    Agent.update(clock, fn _ -> -58_000 end)
     send(handler, {:release, gateway})
     assert_health(runtime, :healthy)
-    assert %{response_time_ms: 42} = Extension.snapshot(server: runtime)
+    assert %{response_time_us: 42_000} = Extension.snapshot(server: runtime)
 
     ExtensionGateway.respond(gateway, {:error, :unavailable})
     assert_health(runtime, :error)
-    assert %{reason: :rpc_error, response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{reason: :rpc_error, response_time_us: nil} = Extension.snapshot(server: runtime)
+  end
+
+  test "preserves sub-millisecond timing for first and subsequent probes", %{
+    settings: settings,
+    gateway: gateway
+  } do
+    {:ok, clock} = Agent.start_link(fn -> -1_000 end)
+    ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
+
+    runtime =
+      start_supervised!(
+        {Extension,
+         name: nil,
+         settings: settings,
+         poll_interval_ms: 50,
+         response_clock: fn -> Agent.get(clock, & &1) end}
+      )
+
+    assert_receive {:gateway_request, ^gateway, handler, _first_probe}, 2_000
+    Agent.update(clock, fn _ -> -650 end)
+    send(handler, {:release, gateway})
+    assert_health(runtime, :healthy)
+    assert %{response_time_us: 350} = Extension.snapshot(server: runtime)
+
+    assert_receive {:gateway_request, ^gateway, ^handler, _second_probe}, 2_000
+    Agent.update(clock, fn _ -> 349 end)
+    send(handler, {:release, gateway})
+
+    assert_receive {:gateway_request, ^gateway, ^handler, _third_probe}, 2_000
+    assert %{status: :healthy, response_time_us: 999} = Extension.snapshot(server: runtime)
   end
 
   test "an unanswered RPC clears a prior response time when the Engine deadline expires", %{
@@ -227,7 +356,7 @@ defmodule Zaq.Engine.Extension.ClientIntegrationTest do
     ExtensionGateway.respond(gateway, {:await, {:ok, "ok"}})
     assert_receive {:gateway_request, ^gateway, _blocked_handler, _request}, 2_000
     assert_health(runtime, :unreachable)
-    assert %{reason: :timeout, response_time_ms: nil} = Extension.snapshot(server: runtime)
+    assert %{reason: :timeout, response_time_us: nil} = Extension.snapshot(server: runtime)
   end
 
   test "the client bounds a protobuf RPC whose handler never replies", %{

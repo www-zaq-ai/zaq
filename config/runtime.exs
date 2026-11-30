@@ -21,16 +21,10 @@ if System.get_env("PHX_SERVER") do
 end
 
 extension_settings =
-  for {key, variable} <- [
-        socket_path: "ZAQ_EXTENSION_SOCKET_PATH",
-        ca_cert: "ZAQ_EXTENSION_CA_CERT",
-        client_cert: "ZAQ_EXTENSION_CLIENT_CERT",
-        client_key: "ZAQ_EXTENSION_CLIENT_KEY",
-        server_name: "ZAQ_EXTENSION_SERVER_NAME"
-      ],
-      value = System.get_env(variable),
-      not is_nil(value),
-      do: {key, value}
+  case System.get_env("ZAQ_EXTENSION_SHARED_ROOT") do
+    nil -> []
+    root -> [shared_root: root]
+  end
 
 config :zaq, Zaq.Engine.Extension.Client, extension_settings
 

@@ -106,7 +106,6 @@ defmodule Zaq.Engine.Extension.Actions do
       :unknown -> failure(:UNKNOWN_ACTION)
       {:error, :too_large} -> failure(:RESULT_TOO_LARGE)
       :error -> failure(:RESULT_NOT_SERIALIZABLE)
-      _ -> failure(:INTERNAL)
     end
   end
 

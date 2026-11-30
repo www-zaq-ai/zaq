@@ -14,13 +14,22 @@ defmodule Zaq.Engine.Extension do
     ActionProtocol,
     ActionSession,
     Client,
+    Credentials,
     Health,
     Protocol,
     Reader,
     Writer
   }
 
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{GatewayEnvelope, HealthResponse}
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    GatewayEnvelope,
+    HandoverPair,
+    HealthResponse,
+    ReplacementHello
+  }
+
+  @handover_setup_ms 10_000
+  @drain_ms 120_000
 
   @doc "Starts the node-local stream runtime without waiting for the gateway."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -70,10 +79,15 @@ defmodule Zaq.Engine.Extension do
       hello_id: nil,
       pending: nil,
       first_probe: true,
-      started_at: nil,
+      started_at_us: nil,
       deadline: nil,
       scheduled: nil,
       phase: :disconnected,
+      role: :active,
+      managed: nil,
+      control: nil,
+      alternate: nil,
+      rotation: nil,
       max_envelope_bytes: Protocol.max_envelope_bytes(),
       opts: opts,
       poll_interval_ms: poll_interval,
@@ -81,7 +95,9 @@ defmodule Zaq.Engine.Extension do
       stale_after_ms: Keyword.get(opts, :stale_after_ms, 45_000),
       retry_interval_ms: retry_interval,
       retry_delay_ms: retry_interval,
-      clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end)
+      clock: Keyword.get(opts, :clock, fn -> System.monotonic_time(:millisecond) end),
+      response_clock:
+        Keyword.get(opts, :response_clock, fn -> System.monotonic_time(:microsecond) end)
     }
 
     if configured?, do: send(self(), :connect)
@@ -93,7 +109,13 @@ defmodule Zaq.Engine.Extension do
     health =
       if state.checked_monotonic &&
            state.clock.() - state.checked_monotonic > state.stale_after_ms do
-        %{state.health | status: :unreachable, reason: :stale, response_time_ms: nil}
+        %{
+          state.health
+          | status: :unreachable,
+            reason: :stale,
+            response_time_us: nil,
+            software_version: nil
+        }
       else
         state.health
       end
@@ -101,66 +123,111 @@ defmodule Zaq.Engine.Extension do
     {:reply, health, state}
   end
 
-  def handle_call(
-        {:extension_frame, generation, _frame, _received_at},
-        _from,
-        %{generation: active} = state
-      )
-      when generation != active,
-      do: {:reply, {:reject, :invalid_envelope}, state}
+  def handle_call({:extension_frame, generation, frame, _received_at} = message, _from, state) do
+    case stream_location(state, generation) do
+      nil ->
+        {:reply, {:reject, :invalid_envelope}, state}
+
+      location ->
+        if control_frame?(frame) and stream(state, location).phase == :ready do
+          handle_handover(frame, location, state)
+        else
+          {:reply, reply, next} = stream_call(message, stream_with_usage(state, location))
+          {:reply, reply, state |> put_stream(location, next) |> advance_handover()}
+        end
+    end
+  end
 
   def handle_call(
-        {:extension_frame, _generation, frame, _received_at},
+        {:oversized_extension_frame, generation} = message,
         _from,
-        %{phase: :negotiating} = state
+        state
       ) do
+    case stream_location(state, generation) do
+      nil ->
+        {:reply, {:reject, :resource_exhausted}, state}
+
+      location ->
+        {:reply, reply, next} = stream_call(message, stream(state, location))
+        {:reply, reply, put_stream(state, location, next)}
+    end
+  end
+
+  defp stream_call(
+         {:extension_frame, _generation, frame, _received_at},
+         %{phase: :negotiating} = state
+       ) do
     with {:ok, limit} <- Protocol.negotiate(frame, state.hello_id),
          {:hello, hello} <- frame.payload,
+         {:ok, managed} <- Protocol.managed(hello, Keyword.get(state.opts, :replacement)),
          {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit) do
-      send(self(), :probe)
+      send(self(), {:probe, state.generation})
       actions = ActionSession.configure(state.actions, action_limits, state.generation)
 
       {:reply, {:continue, limit},
-       %{state | phase: :ready, max_envelope_bytes: limit, actions: actions}}
+       %{state | phase: :ready, max_envelope_bytes: limit, actions: actions, managed: managed}}
     else
       {:error, reason} ->
         reject_frame(state, reason)
     end
   end
 
-  def handle_call(
-        {:extension_frame, _generation, frame, received_at},
-        _from,
-        %{phase: :ready} = state
-      ) do
+  defp stream_call(
+         {:extension_frame, _generation, frame, received_at},
+         %{phase: :ready} = state
+       ) do
     case Protocol.validate(frame) do
       :ok -> receive_frame(frame, received_at, state)
       {:error, reason} -> reject_frame(state, reason)
     end
   end
 
-  def handle_call({:extension_frame, _generation, _frame, _received_at}, _from, state),
+  defp stream_call({:extension_frame, _generation, _frame, _received_at}, state),
     do: {:reply, {:reject, :invalid_envelope}, state}
 
-  def handle_call(
-        {:oversized_extension_frame, generation},
-        _from,
-        %{generation: generation} = state
-      )
-      when not is_nil(generation),
-      do: reject_frame(state, :resource_exhausted)
+  defp stream_call(
+         {:oversized_extension_frame, generation},
+         %{generation: generation} = state
+       )
+       when not is_nil(generation),
+       do: reject_frame(state, :resource_exhausted)
 
-  def handle_call({:oversized_extension_frame, _generation}, _from, state),
+  defp stream_call({:oversized_extension_frame, _generation}, state),
     do: {:reply, {:reject, :resource_exhausted}, state}
 
   @impl true
-  def handle_info(:connect, %{phase: :disconnected} = state) do
+  def handle_info({:handover_retry, token}, %{rotation: %{token: token, stage: :retry}} = state) do
+    {:noreply, start_candidate(state)}
+  end
+
+  def handle_info({:handover_deadline, token}, %{rotation: %{token: token}} = state) do
+    {:noreply, deadline_handover(state)}
+  end
+
+  def handle_info(message, state) do
+    case event_stream(state, message) do
+      nil ->
+        {:noreply, state}
+
+      location ->
+        event =
+          case message do
+            {:probe, _generation} -> :probe
+            other -> other
+          end
+
+        {:noreply, next} = stream_info(event, stream(state, location))
+        {:noreply, state |> put_stream(location, next) |> advance_handover()}
+    end
+  end
+
+  defp open_stream(state) do
     owner = self()
     generation = make_ref()
     name = make_ref()
     hello_id = Ecto.UUID.generate()
     opts = Keyword.put(state.opts, :connection_name, name)
-    started_at = state.clock.()
+    started_at_us = state.response_clock.()
 
     writer =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
@@ -173,17 +240,25 @@ defmodule Zaq.Engine.Extension do
         generation: generation,
         connection_name: name,
         hello_id: hello_id,
-        started_at: started_at,
+        started_at_us: started_at_us,
         first_probe: true,
         scheduled: nil,
         max_envelope_bytes: Protocol.max_envelope_bytes(),
         phase: :connecting
     }
 
-    {:noreply, start_deadline(state)}
+    start_deadline(state)
   end
 
-  def handle_info({:extension_stream, generation, stream}, %{generation: generation} = state) do
+  defp stream_info(:connect, %{phase: :disconnected} = state) do
+    if match?(%{stage: :failed}, Map.get(state, :rotation)) and Map.get(state, :alternate) do
+      {:noreply, schedule_reconnect(state)}
+    else
+      {:noreply, open_stream(state)}
+    end
+  end
+
+  defp stream_info({:extension_stream, generation, stream}, %{generation: generation} = state) do
     owner = self()
     limit = state.max_envelope_bytes
 
@@ -195,50 +270,50 @@ defmodule Zaq.Engine.Extension do
     {:noreply, %{state | reader: reader, phase: :negotiating}}
   end
 
-  def handle_info(:probe, %{phase: :ready, pending: nil, writing: false} = state) do
+  defp stream_info(:probe, %{phase: :ready, pending: nil, writing: false} = state) do
     {:noreply, start_probe(state)}
   end
 
-  def handle_info(:probe, %{phase: :ready, pending: nil, writing: true} = state) do
+  defp stream_info(:probe, %{phase: :ready, pending: nil, writing: true} = state) do
     state = %{state | probe_due: true, scheduled: nil}
     {:noreply, if(state.deadline, do: state, else: start_deadline(state))}
   end
 
-  def handle_info(:probe, %{phase: :ready} = state) do
+  defp stream_info(:probe, %{phase: :ready} = state) do
     {:noreply, disconnect(state, :timeout)}
   end
 
-  def handle_info({:deadline, token}, %{deadline: {_timer, token}} = state),
+  defp stream_info({:deadline, token}, %{deadline: {_timer, token}} = state),
     do: {:noreply, disconnect(state, :timeout)}
 
-  def handle_info({ref, {:error, reason}}, %{reader: %Task{ref: ref}} = state) do
+  defp stream_info({ref, {:error, reason}}, %{reader: %Task{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     {:noreply, disconnect(%{state | reader: nil}, reason)}
   end
 
-  def handle_info({:extension_sent, generation}, %{generation: generation} = state),
+  defp stream_info({:extension_sent, generation}, %{generation: generation} = state),
     do: {:noreply, pump_actions(%{state | writing: false})}
 
-  def handle_info({:extension_action_completed, generation, id, outcome}, state) do
+  defp stream_info({:extension_action_completed, generation, id, outcome}, state) do
     actions = ActionSession.complete(state.actions, generation, id, outcome)
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
-  def handle_info({:action_deadline, generation, id}, state) do
+  defp stream_info({:action_deadline, generation, id}, state) do
     actions = ActionSession.deadline(state.actions, generation, id)
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
-  def handle_info(
-        {:action_receipt_deadline, generation, sequence},
-        %{generation: generation} = state
-      ) do
+  defp stream_info(
+         {:action_receipt_deadline, generation, sequence},
+         %{generation: generation} = state
+       ) do
     if Map.has_key?(state.actions.replies, sequence),
       do: {:noreply, disconnect(state, :timeout)},
       else: {:noreply, state}
   end
 
-  def handle_info({ref, result}, %{writer: %Task{ref: ref}} = state) do
+  defp stream_info({ref, result}, %{writer: %Task{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
 
     reason =
@@ -250,35 +325,359 @@ defmodule Zaq.Engine.Extension do
     {:noreply, disconnect(%{state | writer: nil}, reason)}
   end
 
-  def handle_info({ref, _result}, %{cleanup: %Task{ref: ref}} = state) do
+  defp stream_info({ref, _result}, %{cleanup: %Task{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     {:noreply, schedule_reconnect(%{state | cleanup: nil})}
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{reader: %Task{ref: ref}} = state),
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{reader: %Task{ref: ref}} = state),
     do: {:noreply, disconnect(%{state | reader: nil}, :unreachable)}
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{writer: %Task{ref: ref}} = state),
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{writer: %Task{ref: ref}} = state),
     do: {:noreply, disconnect(%{state | writer: nil}, :unreachable)}
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{cleanup: %Task{ref: ref}} = state),
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{cleanup: %Task{ref: ref}} = state),
     do: {:noreply, schedule_reconnect(%{state | cleanup: nil})}
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{actions: %{workers: workers}} = state)
-      when is_map_key(workers, ref) do
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{actions: %{workers: workers}} = state)
+       when is_map_key(workers, ref) do
     actions = ActionSession.worker_down(state.actions, ref)
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
-  def handle_info(_message, state), do: {:noreply, state}
+  defp stream_info(_message, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
+    if state.alternate, do: stop_stream(state.alternate)
+    stop_stream(state)
+  end
+
+  defp stop_stream(state) do
     stop_task(state.reader)
     stop_writer(state.writer)
     stop_task(state.cleanup)
     if state.connection_name, do: Client.disconnect(state.connection_name)
     :ok
+  end
+
+  defp stream_location(_state, nil), do: nil
+  defp stream_location(%{generation: generation}, generation), do: :active
+  defp stream_location(%{alternate: %{generation: generation}}, generation), do: :alternate
+  defp stream_location(_state, _generation), do: nil
+
+  defp stream(state, :active), do: state
+  defp stream(state, :alternate), do: state.alternate
+
+  defp put_stream(_state, :active, updated), do: updated
+  defp put_stream(state, :alternate, updated), do: %{state | alternate: updated}
+
+  defp stream_with_usage(state, location) do
+    {current, other} =
+      case location do
+        :active -> {state, Map.get(state, :alternate)}
+        :alternate -> {state.alternate, state}
+      end
+
+    %{current | actions: ActionSession.share_usage(current.actions, other && other.actions)}
+  end
+
+  defp event_stream(state, {kind, generation, _})
+       when kind in [:extension_stream, :action_deadline, :action_receipt_deadline],
+       do: stream_location(state, generation)
+
+  defp event_stream(state, {kind, generation}) when kind in [:extension_sent, :probe],
+    do: stream_location(state, generation)
+
+  defp event_stream(state, {:extension_action_completed, generation, _id, _outcome}),
+    do: stream_location(state, generation)
+
+  defp event_stream(state, {:deadline, token}) do
+    case Map.get(state, :alternate) do
+      %{deadline: {_timer, ^token}} -> :alternate
+      _ -> :active
+    end
+  end
+
+  defp event_stream(state, {:DOWN, ref, :process, _pid, _reason}), do: ref_stream(state, ref)
+  defp event_stream(state, {ref, _reply}) when is_reference(ref), do: ref_stream(state, ref)
+  defp event_stream(_state, _message), do: :active
+
+  defp ref_stream(state, ref) do
+    alternate = Map.get(state, :alternate)
+
+    if alternate &&
+         (Enum.any?(
+            [alternate.reader, alternate.writer, alternate.cleanup],
+            &match?(%Task{ref: ^ref}, &1)
+          ) or
+            Map.has_key?(alternate.actions.workers, ref)) do
+      :alternate
+    else
+      :active
+    end
+  end
+
+  defp control_frame?(%GatewayEnvelope{payload: {kind, _}}),
+    do: kind in [:tls_rotation, :handover_commit, :handover_drained, :handover_close]
+
+  defp control_frame?(_), do: false
+
+  defp handle_handover(frame, location, state) do
+    with :ok <- Protocol.validate(frame),
+         true <- IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= 512,
+         {:ok, next} <- handover_control(frame.payload, location, state) do
+      {:reply, :continue, advance_handover(next)}
+    else
+      _ ->
+        {:reply, reply, next} = reject_frame(stream(state, location), :invalid_envelope)
+        {:reply, reply, put_stream(state, location, next)}
+    end
+  end
+
+  defp handover_control({:tls_rotation, %{credential_generation: generation}}, :active, state) do
+    cond do
+      not Credentials.valid_id?(generation) ->
+        :error
+
+      generation == state.managed.credential_generation ->
+        {:ok, state}
+
+      state.rotation != nil ->
+        {:ok, state}
+
+      true ->
+        rotation = %{
+          stage: :candidate,
+          generation: generation,
+          delay: state.retry_interval_ms,
+          pair: nil,
+          timer: nil,
+          token: nil
+        }
+
+        {:ok, start_candidate(%{state | rotation: rotation})}
+    end
+  end
+
+  defp handover_control(
+         {:handover_commit, pair},
+         :active,
+         %{rotation: %{stage: :await_commit, pair: pair}, alternate: %{phase: :ready} = candidate} =
+           state
+       ) do
+    old = state |> Map.drop([:alternate, :rotation]) |> Map.put(:role, :draining)
+
+    next =
+      candidate
+      |> Map.merge(%{alternate: old, rotation: state.rotation, role: :active, opts: state.opts})
+      |> queue_control(:handover_cutover_ack, pair)
+      |> handover_timer(:draining, @drain_ms)
+
+    {:ok, next}
+  end
+
+  defp handover_control(
+         {:handover_drained, pair},
+         :alternate,
+         %{rotation: %{stage: :draining, pair: pair}} = state
+       ),
+       do: {:ok, put_stage(state, :wait_local_drain)}
+
+  defp handover_control(
+         {:handover_close, pair},
+         :alternate,
+         %{rotation: %{stage: :await_close, pair: pair}} = state
+       ) do
+    {:ok,
+     state
+     |> put_stream(:alternate, queue_control(state.alternate, :handover_close_ack, pair))
+     |> put_stage(:closing)}
+  end
+
+  defp handover_control(
+         {kind, pair},
+         :alternate,
+         %{rotation: %{stage: stage, pair: pair}} = state
+       )
+       when (kind == :handover_commit and
+               stage in [:draining, :wait_local_drain, :await_close, :closing]) or
+              (kind == :handover_drained and stage in [:wait_local_drain, :await_close, :closing]) or
+              (kind == :handover_close and stage == :closing),
+       do: {:ok, state}
+
+  defp handover_control(_payload, _location, _state), do: :error
+
+  defp start_candidate(state) do
+    replacement = %ReplacementHello{
+      predecessor_stream_id: state.managed.stream_id,
+      credential_generation: state.rotation.generation
+    }
+
+    candidate =
+      state
+      |> Map.drop([:rotation, :alternate])
+      |> Map.merge(%{
+        opts: Keyword.put(state.opts, :replacement, replacement),
+        actions: ActionSession.new(state.actions.action_supervisor),
+        role: :candidate,
+        phase: :disconnected,
+        health: %Health{status: :checking},
+        reader: nil,
+        writer: nil,
+        cleanup: nil,
+        writing: false,
+        control: nil,
+        probe_due: false,
+        pending: nil,
+        deadline: nil,
+        scheduled: nil,
+        managed: nil
+      })
+      |> open_stream()
+
+    %{state | alternate: candidate}
+    |> handover_timer(:candidate, @handover_setup_ms)
+  end
+
+  defp queue_control(state, kind, pair) do
+    pump_actions(%{state | control: Protocol.handover(kind, pair)})
+  end
+
+  defp put_stage(state, stage), do: %{state | rotation: %{state.rotation | stage: stage}}
+
+  defp handover_timer(state, stage, timeout) do
+    if state.rotation.timer, do: Process.cancel_timer(state.rotation.timer)
+    token = make_ref()
+    message = if stage == :retry, do: :handover_retry, else: :handover_deadline
+    timer = Process.send_after(self(), {message, token}, timeout)
+    %{state | rotation: %{state.rotation | stage: stage, timer: timer, token: token}}
+  end
+
+  defp advance_handover(%{rotation: nil} = state), do: state
+
+  defp advance_handover(
+         %{
+           rotation: %{stage: :candidate},
+           alternate: %{health: %{status: :healthy}} = candidate,
+           phase: :ready
+         } = state
+       ) do
+    pair = %HandoverPair{
+      predecessor_stream_id: state.managed.stream_id,
+      successor_stream_id: candidate.managed.stream_id,
+      credential_generation: state.rotation.generation
+    }
+
+    %{state | rotation: %{state.rotation | pair: pair}}
+    |> queue_control(:handover_ready, pair)
+    |> handover_timer(:await_commit, @handover_setup_ms)
+  end
+
+  defp advance_handover(
+         %{rotation: %{stage: :candidate} = rotation, alternate: %{phase: :closed}, phase: :ready} =
+           state
+       ) do
+    %{state | alternate: nil, rotation: %{rotation | delay: min(rotation.delay * 2, 30_000)}}
+    |> handover_timer(:retry, rotation.delay)
+  end
+
+  defp advance_handover(%{rotation: %{stage: :candidate}, phase: phase} = state)
+       when phase in [:cleanup, :disconnected],
+       do: fail_closed(state)
+
+  defp advance_handover(%{rotation: %{stage: :retry}, phase: phase} = state)
+       when phase != :ready,
+       do: clear_handover(state)
+
+  defp advance_handover(%{rotation: %{stage: :await_commit}, alternate: %{phase: phase}} = state)
+       when phase in [:cleanup, :closed],
+       do: fail_closed(state)
+
+  defp advance_handover(%{rotation: %{stage: stage}, phase: phase} = state)
+       when stage in [:await_commit, :draining, :wait_local_drain, :await_close, :closing] and
+              phase in [:cleanup, :disconnected],
+       do: fail_closed(state)
+
+  defp advance_handover(
+         %{rotation: %{stage: :wait_local_drain, pair: pair}, alternate: old} = state
+       ) do
+    if settled?(old) do
+      state
+      |> put_stream(:alternate, queue_control(old, :handover_drained, pair))
+      |> put_stage(:await_close)
+    else
+      state
+    end
+  end
+
+  defp advance_handover(%{rotation: %{stage: stage}, alternate: %{phase: :closed}} = state)
+       when stage in [:draining, :wait_local_drain, :await_close, :closing],
+       do: clear_handover(state)
+
+  defp advance_handover(
+         %{rotation: %{stage: :failed}, alternate: alternate, phase: phase} = state
+       )
+       when phase in [:cleanup, :disconnected] and
+              (is_nil(alternate) or alternate.phase == :closed),
+       do: clear_handover(state)
+
+  defp advance_handover(%{rotation: %{stage: :failed}, alternate: alternate} = state) do
+    state = close_settled(state)
+    if alternate, do: %{state | alternate: close_settled(alternate)}, else: state
+  end
+
+  defp advance_handover(state), do: state
+
+  defp settled?(%{phase: :ready, writing: false, control: nil, actions: actions}),
+    do: ActionSession.settled?(actions)
+
+  defp settled?(_), do: false
+
+  defp close_settled(stream),
+    do: if(settled?(stream), do: disconnect(stream, :unreachable), else: stream)
+
+  defp fail_closed(state) do
+    state =
+      if state.alternate,
+        do: %{state | alternate: %{state.alternate | role: :draining, control: nil}},
+        else: state
+
+    %{state | role: :fenced, control: nil}
+    |> handover_timer(:failed, @drain_ms)
+    |> advance_handover()
+  end
+
+  defp deadline_handover(%{rotation: %{stage: :candidate}, alternate: %{phase: phase}} = state)
+       when phase in [:connecting, :negotiating, :ready, :rejecting],
+       do: %{state | alternate: disconnect(state.alternate, :timeout)}
+
+  defp deadline_handover(%{rotation: %{stage: :candidate}} = state), do: state
+  defp deadline_handover(%{rotation: %{stage: :await_commit}} = state), do: fail_closed(state)
+
+  defp deadline_handover(state) do
+    state =
+      if state.rotation.stage == :failed and state.phase == :ready,
+        do: disconnect(state, :timeout),
+        else: state
+
+    case state.alternate do
+      %{phase: phase} = alternate when phase in [:connecting, :negotiating, :ready, :rejecting] ->
+        %{state | alternate: disconnect(alternate, :timeout)}
+
+      _ ->
+        state
+    end
+  end
+
+  defp clear_handover(state) do
+    if state.rotation.timer, do: Process.cancel_timer(state.rotation.timer)
+
+    if state.alternate do
+      Enum.each(Map.keys(state.alternate.actions.workers), &Process.demonitor(&1, [:flush]))
+    end
+
+    %{state | rotation: nil, alternate: nil, role: :active}
   end
 
   defp receive_frame(
@@ -289,18 +688,30 @@ defmodule Zaq.Engine.Extension do
          _received_at,
          %{pending: %{id: id} = pending} = state
        ) do
-    result = if response.status == "ok", do: {:ok, :healthy}, else: {:error, :unexpected_status}
-    elapsed = max(state.clock.() - pending.started_at, 0)
+    result =
+      if response.status == "ok",
+        do: {:ok, response.software_version},
+        else: {:error, :unexpected_status}
+
+    elapsed_us = max(state.response_clock.() - pending.started_at_us, 0)
 
     state =
       state
       |> cancel_deadline()
-      |> put_health(result, elapsed)
+      |> put_health(result, elapsed_us)
       |> Map.merge(%{pending: nil, first_probe: false, retry_delay_ms: state.retry_interval_ms})
 
-    timer = Process.send_after(self(), :probe, state.poll_interval_ms)
+    timer = Process.send_after(self(), {:probe, state.generation}, state.poll_interval_ms)
     {:reply, :continue, %{state | scheduled: timer}}
   end
+
+  defp receive_frame(
+         %GatewayEnvelope{payload: {:action_request, _request}},
+         _received_at,
+         %{role: role} = state
+       )
+       when role != :active,
+       do: reject_frame(state, :invalid_envelope)
 
   defp receive_frame(
          %GatewayEnvelope{request_id: id, payload: {:action_request, request}},
@@ -336,6 +747,12 @@ defmodule Zaq.Engine.Extension do
     start_probe(state)
   end
 
+  defp pump_actions(%{phase: :ready, writing: false, control: frame} = state)
+       when not is_nil(frame) do
+    send(state.writer.pid, {:write, frame})
+    %{state | control: nil, writing: true}
+  end
+
   defp pump_actions(%{phase: :ready, writing: false} = state) do
     case ActionSession.take_next(state.actions) do
       {nil, _actions} ->
@@ -352,7 +769,7 @@ defmodule Zaq.Engine.Extension do
   defp start_probe(state) do
     pending = %{
       id: Ecto.UUID.generate(),
-      started_at: if(state.first_probe, do: state.started_at, else: state.clock.())
+      started_at_us: if(state.first_probe, do: state.started_at_us, else: state.response_clock.())
     }
 
     send(state.writer.pid, {:write, Protocol.health_request(pending.id)})
@@ -401,11 +818,16 @@ defmodule Zaq.Engine.Extension do
       actions: ActionSession.configure(state.actions, nil, nil),
       cleanup: cleanup,
       generation: nil,
+      managed: nil,
+      control: nil,
       pending: nil,
       phase: :cleanup,
       scheduled: nil
     })
   end
+
+  defp schedule_reconnect(%{role: role} = state) when role in [:candidate, :draining],
+    do: %{state | phase: :closed, connection_name: nil, scheduled: nil}
 
   defp schedule_reconnect(state) do
     timer = Process.send_after(self(), :connect, state.retry_delay_ms)
@@ -425,12 +847,12 @@ defmodule Zaq.Engine.Extension do
   defp stop_writer(nil), do: :ok
   defp stop_writer(task), do: send(task.pid, :stop)
 
-  defp put_health(state, result, response_time_ms \\ nil) do
-    {status, reason} =
+  defp put_health(state, result, response_time_us \\ nil) do
+    {status, reason, software_version} =
       case result do
-        {:ok, :healthy} -> {:healthy, nil}
-        {:error, reason} when reason in [:unreachable, :timeout] -> {:unreachable, reason}
-        {:error, reason} -> {:error, reason}
+        {:ok, version} -> {:healthy, nil, version}
+        {:error, reason} when reason in [:unreachable, :timeout] -> {:unreachable, reason, nil}
+        {:error, reason} -> {:error, reason, nil}
       end
 
     %{
@@ -439,7 +861,8 @@ defmodule Zaq.Engine.Extension do
           status: status,
           reason: reason,
           checked_at: DateTime.utc_now(),
-          response_time_ms: if(status == :healthy, do: response_time_ms)
+          response_time_us: if(status == :healthy, do: response_time_us),
+          software_version: software_version
         },
         checked_monotonic: state.clock.()
     }

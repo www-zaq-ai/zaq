@@ -44,7 +44,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     assert_receive {:gateway_connected, ^gateway, handler}, 2_000
     assert_receive {:gateway_request, ^gateway, ^handler, _first}, 2_000
     assert_receive {:gateway_request, ^gateway, ^handler, _second}, 2_000
-    assert %{status: :healthy, response_time_ms: elapsed} = Extension.snapshot(server: runtime)
+    assert %{status: :healthy, response_time_us: elapsed} = Extension.snapshot(server: runtime)
     assert is_integer(elapsed) and elapsed >= 0
     refute_receive {:gateway_connected, ^gateway, _other}, 100
     refute_receive {:gateway_unary_health, ^gateway}, 50
@@ -64,7 +64,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
 
     assert_receive {:gateway_rejection, ^gateway, %{code: :UNSUPPORTED_OPERATION}}, 2_000
 
-    assert %{reason: :unsupported_operation, response_time_ms: nil} =
+    assert %{reason: :unsupported_operation, response_time_us: nil} =
              await_health(runtime, :error)
   end
 
@@ -176,7 +176,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
 
     runtime = start_runtime(context, probe_timeout_ms: 500)
     assert_receive {:gateway_request, ^gateway, _, _}, 2_000
-    assert %{reason: :timeout, response_time_ms: nil} = await_health(runtime, :unreachable)
+    assert %{reason: :timeout, response_time_us: nil} = await_health(runtime, :unreachable)
   end
 
   test "a second probe while one is pending times out the stream", context do
@@ -435,7 +435,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
           assert_receive {:gateway_request, ^gateway, ^replacement, _replacement_probe}, 2_000
           before_stale_frame = Extension.snapshot(server: runtime)
 
-          assert %{status: :unreachable, reason: :unreachable, response_time_ms: nil} =
+          assert %{status: :unreachable, reason: :unreachable, response_time_us: nil} =
                    before_stale_frame
 
           assert {:reject, :resource_exhausted} =
@@ -445,7 +445,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
           send(replacement, {:release, gateway})
           assert_receive {:health_reply_applied, ^runtime}, 2_000
 
-          assert %{status: :healthy, reason: nil, response_time_ms: elapsed} =
+          assert %{status: :healthy, reason: nil, response_time_us: elapsed} =
                    Extension.snapshot(server: runtime)
 
           assert is_integer(elapsed) and elapsed >= 0
@@ -490,14 +490,14 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     await_health(runtime, :healthy)
     limit = Protocol.max_envelope_bytes()
     ExtensionGateway.push_wire(context.gateway, <<0, limit + 1::32>>)
-    assert %{reason: :resource_exhausted, response_time_ms: nil} = await_health(runtime, :error)
+    assert %{reason: :resource_exhausted, response_time_us: nil} = await_health(runtime, :error)
   end
 
   test "malformed protobuf terminates only its stream and never reports healthy", context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
     ExtensionGateway.push_wire(context.gateway, <<0, 1::32, 255>>)
-    assert %{reason: :rpc_error, response_time_ms: nil} = await_health(runtime, :error)
+    assert %{reason: :rpc_error, response_time_us: nil} = await_health(runtime, :error)
     assert Process.alive?(runtime)
   end
 
@@ -589,7 +589,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
       send(handler, {:release, gateway})
       assert_receive {:health_reply_applied, ^runtime}, 2_000
 
-      assert %{status: :healthy, reason: nil, response_time_ms: elapsed} =
+      assert %{status: :healthy, reason: nil, response_time_us: elapsed} =
                Extension.snapshot(server: runtime)
 
       assert is_integer(elapsed) and elapsed >= 0
@@ -603,7 +603,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
   defp assert_health_transition(runtime, status, reason) do
     assert_receive {:health_transition, ^runtime, ^status, ^reason}, 2_000
 
-    assert %{status: ^status, reason: ^reason, response_time_ms: nil} =
+    assert %{status: ^status, reason: ^reason, response_time_us: nil} =
              Extension.snapshot(server: runtime)
   end
 
@@ -636,13 +636,13 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
       refute replacement == old_handler
       assert_receive {:gateway_request, ^gateway, ^replacement, _probe}, 2_000
 
-      assert %{status: ^status, reason: ^reason, response_time_ms: nil} =
+      assert %{status: ^status, reason: ^reason, response_time_us: nil} =
                Extension.snapshot(server: runtime)
 
       send(replacement, {:release, gateway})
       assert_receive {:health_reply_applied, ^runtime}, 2_000
 
-      assert %{status: :healthy, reason: nil, response_time_ms: elapsed} =
+      assert %{status: :healthy, reason: nil, response_time_us: elapsed} =
                Extension.snapshot(server: runtime)
 
       assert is_integer(elapsed) and elapsed >= 0

@@ -21,13 +21,24 @@ defmodule Zaq.Engine.Extension.ActionSession do
             replies: %{},
             sequence: 0,
             used_slots: 0,
-            used_bytes: 0
+            used_bytes: 0,
+            other_slots: 0,
+            other_bytes: 0
 
   @type t :: %__MODULE__{}
 
   @doc "Uses a task supervisor whose lifetime is independent of the stream runtime."
   @spec new(Supervisor.supervisor()) :: t()
   def new(action_supervisor), do: %__MODULE__{action_supervisor: action_supervisor}
+
+  @doc "Counts the other stream's reserved and outstanding reply credits."
+  def share_usage(session, nil), do: %{session | other_slots: 0, other_bytes: 0}
+
+  def share_usage(session, other),
+    do: %{session | other_slots: other.used_slots, other_bytes: other.used_bytes}
+
+  @doc "Whether all operation replies and receipts have settled on this stream."
+  def settled?(session), do: map_size(session.requests) == 0 and map_size(session.replies) == 0
 
   @doc "Starts a fresh transport generation while retaining live worker monitors."
   @spec configure(t(), term(), reference() | nil) :: t()
@@ -124,8 +135,8 @@ defmodule Zaq.Engine.Extension.ActionSession do
     slots = if mode == :ASYNC, do: 2, else: 1
     bytes = terminal_bytes + if(mode == :ASYNC, do: @relayed_credit_bytes, else: 0)
 
-    if session.used_slots + slots <= session.limits.max_unreceipted_replies and
-         session.used_bytes + bytes <= session.limits.max_unreceipted_bytes do
+    if session.used_slots + session.other_slots + slots <= session.limits.max_unreceipted_replies and
+         session.used_bytes + session.other_bytes + bytes <= session.limits.max_unreceipted_bytes do
       entry = %{waiting: true, timer: nil, expires_at: nil}
 
       {:ok,

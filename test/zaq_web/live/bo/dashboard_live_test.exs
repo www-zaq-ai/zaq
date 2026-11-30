@@ -1,6 +1,5 @@
 defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   use ZaqWeb.ConnCase
-
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
 
@@ -14,6 +13,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   alias Zaq.Event
   alias Zaq.ExtensionGateway
   alias Zaq.Repo
+  alias Zaq.TestSupport.DashboardServicePeer
 
   setup %{conn: conn} do
     Zaq.PortalStubs.stub_portal_reachable()
@@ -28,6 +28,116 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     end)
 
     %{conn: conn, user: user}
+  end
+
+  @tag timeout: 120_000
+  test "discovers a running ingestion supervisor on a real peer and refreshes after node down",
+       %{conn: conn} do
+    original_distribution? = Node.alive?()
+    original_node = node()
+
+    on_exit(fn ->
+      if not original_distribution? and Node.alive?() do
+        assert :ok = :net_kernel.stop()
+      end
+    end)
+
+    original_discovery_overrides = %{
+      node_list_fun: Application.get_env(:zaq, :dashboard_live_node_list_fun),
+      supervisor_running_on_node_fun:
+        Application.get_env(:zaq, :dashboard_live_supervisor_running_on_node_fun)
+    }
+
+    Application.delete_env(:zaq, :dashboard_live_node_list_fun)
+    Application.delete_env(:zaq, :dashboard_live_supervisor_running_on_node_fun)
+
+    on_exit(fn ->
+      restore_dashboard_runtime_env(original_discovery_overrides)
+    end)
+
+    if not original_distribution? do
+      {_output, 0} = System.cmd("epmd", ["-daemon"])
+      name = String.to_atom("dashboard_origin_#{System.unique_integer([:positive])}")
+      {:ok, _} = :net_kernel.start([name, :shortnames])
+    end
+
+    assert Node.alive?()
+    assert Node.list() == []
+
+    peer_name = String.to_atom("dashboard_peer_#{System.unique_integer([:positive])}")
+    paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
+
+    {:ok, peer, peer_node} =
+      :peer.start_link(%{
+        name: peer_name,
+        connection: :standard_io,
+        args: [~c"+S", ~c"2", ~c"-setcookie", Atom.to_charlist(Node.get_cookie()) | paths]
+      })
+
+    Process.unlink(peer)
+
+    on_exit(fn ->
+      try do
+        if Process.alive?(peer), do: :peer.stop(peer)
+      after
+        Node.monitor(peer_node, false)
+        flush_peer_node_down(peer_node)
+
+        try do
+          unless Process.whereis(Zaq.Ingestion.Supervisor) do
+            assert {:ok, _pid} =
+                     Supervisor.restart_child(Zaq.Supervisor, Zaq.Ingestion.Supervisor)
+          end
+
+          assert is_pid(Process.whereis(Zaq.Ingestion.Supervisor))
+        after
+          if original_distribution? do
+            assert node() == original_node
+          end
+        end
+      end
+    end)
+
+    assert true = Node.connect(peer_node)
+    assert [^peer_node] = Node.list()
+
+    assert is_pid(:peer.call(peer, DashboardServicePeer, :start_ingestion, [], 30_000))
+    assert is_pid(:peer.call(peer, :erlang, :whereis, [Zaq.Ingestion.Supervisor], 30_000))
+
+    assert is_pid(Process.whereis(Zaq.Ingestion.Supervisor))
+
+    assert :ok = Supervisor.terminate_child(Zaq.Supervisor, Zaq.Ingestion.Supervisor)
+    refute Process.whereis(Zaq.Ingestion.Supervisor)
+
+    {:ok, view, _html} = live(conn, ~p"/bo/dashboard")
+    assert_dashboard_ingestion_row(view, peer_node, "Running")
+
+    assert true = Node.monitor(peer_node, true)
+    assert :ok = :peer.stop(peer)
+    assert_receive {:nodedown, ^peer_node}, 30_000
+    refute peer_node in Node.list()
+    Phoenix.PubSub.local_broadcast(Zaq.PubSub, "node:events", {:node_down, peer_node})
+    render(view)
+    assert_dashboard_ingestion_row(view, nil, "Disabled")
+  end
+
+  defp assert_dashboard_ingestion_row(view, peer_node, status) do
+    node_text = if peer_node, do: Atom.to_string(peer_node), else: "—"
+
+    row_pattern =
+      ~r/<td[^>]*>.*?Ingestion.*?<\/td>.*?<td[^>]*>.*?#{Regex.escape(node_text)}.*?<\/td>.*?<td[^>]*>.*?#{Regex.escape(status)}.*?<\/td>/s
+
+    assert Enum.any?(Regex.scan(~r/<tr\b[^>]*>.*?<\/tr>/s, render(view)), fn [row] ->
+             Regex.match?(row_pattern, row)
+           end)
+  end
+
+  defp flush_peer_node_down(peer_node) do
+    receive do
+      {:nodedown, ^peer_node} -> flush_peer_node_down(peer_node)
+    after
+      0 -> :ok
+    end
   end
 
   describe "extension health recovery" do
@@ -138,7 +248,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
                         {_async_ref, nil, :extension_health,
                          {:ok,
                           %Event{
-                            response: {:ok, %Health{status: :healthy, response_time_ms: 17}}
+                            response: {:ok, %Health{status: :healthy, response_time_us: 17_000}}
                           }}}}}},
                      3_000
 
@@ -160,30 +270,37 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     owner = self()
     calls = :atomics.new(1, [])
 
-    clock = fn ->
+    response_clock = fn ->
       case :atomics.add_get(calls, 1, 1) do
         1 ->
           0
 
         2 ->
-          17
+          17_000
 
         3 ->
           send(owner, {:extension_health_snapshot_committed, self()})
-          17
+          17_000
 
         _ ->
-          17
+          17_000
       end
     end
 
+    clock = fn -> div(response_clock.(), 1_000) end
+
     runtime =
       start_supervised!(
-        {Extension, name: nil, settings: settings, clock: clock, poll_interval_ms: 30_000}
+        {Extension,
+         name: nil,
+         settings: settings,
+         clock: clock,
+         response_clock: response_clock,
+         poll_interval_ms: 30_000}
       )
 
     assert_receive {:extension_health_snapshot_committed, ^runtime}, 3_000
-    assert %{status: :healthy, response_time_ms: 17} = Extension.snapshot(server: runtime)
+    assert %{status: :healthy, response_time_us: 17_000} = Extension.snapshot(server: runtime)
 
     original_runtime = Application.fetch_env(:zaq, :extension_runtime)
 
@@ -201,19 +318,19 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   defp assert_healthy_extension_health(view) do
     render_async(view, 3_000)
     assert has_element?(view, "#dashboard-extension-health[data-status='healthy']")
-    assert has_element?(view, "#dashboard-extension-health time")
+    refute has_element?(view, "#dashboard-extension-health time")
     assert has_element?(view, "#dashboard-extension-health", "17 ms")
   end
 
   defp assert_unreachable_extension_health(view) do
     assert has_element?(
              view,
-             "#dashboard-extension-health[data-status='unreachable']",
-             "Gateway or Engine unavailable; retrying."
+             "#dashboard-extension-health[data-status='unreachable'] .zaq-pill",
+             "Unreachable"
            )
 
     refute has_element?(view, "#dashboard-extension-health time")
-    refute has_element?(view, "#dashboard-extension-health", "·")
+    refute has_element?(view, "#dashboard-extension-health", " ms")
   end
 
   defp await_gated_extension_health_read(gate_token) do
