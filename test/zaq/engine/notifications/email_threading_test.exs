@@ -205,14 +205,15 @@ defmodule Zaq.Engine.Notifications.EmailThreadingTest do
     {:ok, document} =
       Document.upsert(%{source: "acl-notification/#{System.unique_integer([:positive])}.md"})
 
-    record = %Record{
-      id: "file",
-      kind: :file,
-      attributes: %{provider: "google_drive"},
-      permissions: [%{email: "acl@example.test", display_name: "ACL contact"}]
+    grant = %Record{
+      id: "grant",
+      kind: :permission,
+      attributes: %{"type" => "user", "email" => "acl@example.test", "access_rights" => ["read"]}
     }
 
-    assert :ok = ExternalPermissions.apply(record, [document])
+    assert {:ok, _} =
+             ExternalPermissions.replace_from_source(document, "google_drive", "file", [grant])
+
     assert {:ok, person} = People.match_person(%{email: "acl@example.test"})
     assert [%{platform: "email", channel_config_id: id}] = People.list_person_channels(person.id)
     assert id == sender.id

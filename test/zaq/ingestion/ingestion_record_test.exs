@@ -197,7 +197,8 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
         stored = Repo.get!(IngestJob, job.id).source_record
         assert {:ok, restored} = RecordSource.from_storage_map(stored)
         assert restored.provenance_ref == record.provenance_ref
-        assert restored.materialization_handle == record.materialization_handle
+        refute Map.has_key?(stored, "materialization_handle")
+        assert is_nil(restored.materialization_handle)
         assert restored.permissions == permissions
         assert restored.parent_id == record.parent_id
         assert restored.parent_ids == record.parent_ids

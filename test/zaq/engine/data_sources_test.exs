@@ -1040,6 +1040,25 @@ defmodule Zaq.Engine.DataSourcesTest do
     )
   end
 
+  test "a failed ingestion delivery leaves its checkpoint available for another attempt" do
+    config = insert_data_source_config()
+
+    with_engine_data_sources_env(StubIngestionErrorNodeRouter, System.get_global_base_url(), fn ->
+      {:ok, watch_channel} =
+        DataSources.upsert_watch_channel(watch_attrs(config, %{checkpoint: "original"}))
+
+      request = %{
+        watch_channel_id: watch_channel.id,
+        checkpoint: "original",
+        next_checkpoint: "next"
+      }
+
+      assert {:error, :ingestion_failed} = DataSources.process_watch_changes(request)
+      assert Repo.get!(WatchChannel, watch_channel.id).checkpoint == "original"
+      assert {:error, :ingestion_failed} = DataSources.process_watch_changes(request)
+    end)
+  end
+
   test "process_watch_changes keeps checkpoint unchanged when no next_checkpoint is given" do
     config = insert_data_source_config()
 

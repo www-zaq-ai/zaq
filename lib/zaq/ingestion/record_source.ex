@@ -64,7 +64,6 @@ defmodule Zaq.Ingestion.RecordSource do
       "owners" => safe_owners(record.owners),
       "permissions" => safe_permissions(record.permissions),
       "attributes" => safe_attributes(record.attributes || %{}),
-      "materialization_handle" => record.materialization_handle,
       "provenance_ref" => record.provenance_ref
     }
   end
@@ -87,6 +86,20 @@ defmodule Zaq.Ingestion.RecordSource do
   end
 
   def from_storage_map(_), do: {:error, :invalid_source_record}
+
+  @doc "Acquires a current Record for the identity stored on a queued job."
+  @spec fetch_job_record(Record.t(), map()) :: {:ok, Record.t()} | {:error, term()}
+  def fetch_job_record(%Record{} = record, context) do
+    fields = Map.take(context, [:required_record_fields])
+    context = data_source_context(context)
+
+    context =
+      context
+      |> Map.merge(fields)
+      |> Map.put(:event_opts, data_source_bridge_module: context.data_source_bridge_module)
+
+    ExternalSource.fetch_record(ExternalSource.source(record), context)
+  end
 
   defp materialize_external(%Record{} = record, context) do
     with {:ok, %{record: %Record{} = downloaded}} <- download_external(record, context),
@@ -225,25 +238,39 @@ defmodule Zaq.Ingestion.RecordSource do
   defp with_cleanup_root(error), do: error
 
   defp list_external_children(%Record{} = record, context) do
-    params = %{
-      "config_id" => ExternalSource.config_id(record),
-      "filters" => %{"parent" => ExternalSource.file_id(record), "include_shared" => false},
-      "include_permissions" => true
-    }
+    with {:ok, %Zaq.Contracts.RecordPage{records: records}} <-
+           external_children_page(record, context, %{"include_permissions" => true}) do
+      {:ok, Enum.map(records || [], &inherit_external_attrs(&1, record))}
+    end
+  end
+
+  @doc "Reads a page of child identities for a trusted provider watch delivery."
+  @spec watch_children_page(Record.t(), map(), String.t() | nil) ::
+          {:ok, Zaq.Contracts.RecordPage.t()} | {:error, term()}
+  def watch_children_page(%Record{} = folder, context, cursor) do
+    params = if cursor, do: %{"page_token" => cursor}, else: %{}
+    external_children_page(folder, Map.put(context, :skip_permissions, true), params)
+  end
+
+  defp external_children_page(record, context, params) do
+    params =
+      %{
+        "config_id" => ExternalSource.config_id(record),
+        "filters" => %{"parent" => ExternalSource.file_id(record), "include_shared" => false}
+      }
+      |> Map.merge(params)
+
+    opts = data_source_opts(:data_source_list_files)
+
+    opts =
+      if context[:skip_permissions], do: Keyword.put(opts, :skip_permissions, true), else: opts
 
     Event.new(%{provider: ExternalSource.provider(record), params: params}, :channels,
       actor: Map.get(context, :actor) || Map.get(context, "actor"),
-      opts: data_source_opts(:data_source_list_files)
+      opts: opts
     )
     |> node_router(context).dispatch()
     |> Map.get(:response)
-    |> case do
-      {:ok, %Zaq.Contracts.RecordPage{records: records}} ->
-        {:ok, Enum.map(records || [], &inherit_external_attrs(&1, record))}
-
-      error ->
-        error
-    end
   end
 
   defp inherit_external_attrs(%Record{} = child, %Record{} = parent) do
@@ -419,7 +446,8 @@ defmodule Zaq.Ingestion.RecordSource do
           :ingestion_data_source_bridge_module,
           Zaq.Channels.DataSourceBridge
         ),
-      node_router: Map.get(context, :node_router) || Map.get(context, "node_router")
+      node_router: Map.get(context, :node_router) || Map.get(context, "node_router"),
+      skip_permissions: Map.get(context, :skip_permissions) == true
     })
   end
 
