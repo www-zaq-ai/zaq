@@ -50,6 +50,36 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
     refute html =~ ~s(type="number")
   end
 
+  test "removed optional declarations retain only clear controls for persisted overrides" do
+    snapshot = %{resolved: %{file: :native}}
+
+    for {key, input} <- [
+          {"max_attachment_bytes_per_message", "max_attachment_total_mb"},
+          {"max_upload_request_bytes", "max_upload_request_mb"}
+        ],
+        draft <- [%{key => 1_000_001}, %{}] do
+      html =
+        render_settings(snapshot,
+          stored_settings: %{key => 1_000_001},
+          settings: draft,
+          params: if(draft == %{}, do: %{input => ""}, else: %{})
+        )
+
+      tree = LazyHTML.from_fragment(html)
+      assert Enum.count(LazyHTML.query(tree, "#file-settings-clear-#{input}")) == 1
+      refute html =~ ~s(type="number")
+
+      assert LazyHTML.query(tree, "input[type=hidden][name$='[#{input}]']")
+             |> LazyHTML.attribute("value") == ["1.000001"]
+
+      if draft == %{} do
+        assert Enum.count(LazyHTML.query(tree, "#file-settings-clear-#{input}[checked]")) == 1
+      end
+
+      refute render_settings(snapshot, []) =~ "file-settings-clear-#{input}"
+    end
+  end
+
   test "declared bounds and effective requirements drive all file controls" do
     definition = %{
       value: :unresolved,

@@ -57,6 +57,35 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
     assert Repo.get!(ChannelConfig, selected.id).settings["file_delivery"] == %{}
   end
 
+  test "invalid policy keeps create and update validation priority and rolls back edits" do
+    invalid = %{
+      "name" => "Rejected widget",
+      "enabled" => false,
+      "same_site" => "invalid",
+      "live_updates" => %{"min_interval_ms" => 0}
+    }
+
+    assert {:error, {:validation, create_errors}} = save(:new, nil, invalid)
+    assert Map.has_key?(create_errors, "min_interval_ms")
+    refute Map.has_key?(create_errors, "same_site")
+    refute Enum.any?(ChannelConfig.list_by_provider("web_widget"), &(&1.name == invalid["name"]))
+
+    assert {:ok, created} = save(:new, nil, %{"name" => "Retained widget", "enabled" => false})
+    selected = created.snapshot.selected
+    original = Repo.get!(ChannelConfig, selected.id)
+
+    assert {:error, {:validation, update_errors}} = save(selected.id, selected.revision, invalid)
+    assert Map.has_key?(update_errors, "same_site")
+    refute Map.has_key?(update_errors, "min_interval_ms")
+    assert Repo.get!(ChannelConfig, selected.id) == original
+
+    assert {:error, {:validation, policy_errors}} =
+             save(selected.id, selected.revision, Map.delete(invalid, "same_site"))
+
+    assert Map.has_key?(policy_errors, "min_interval_ms")
+    assert Repo.get!(ChannelConfig, selected.id) == original
+  end
+
   test "settings retain the capability result and derive availability from one lookup" do
     snapshot = %{
       kind: :communication,

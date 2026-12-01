@@ -310,17 +310,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   def handle_event("validate", %{"form" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
-    params = FileDeliverySettings.form_params(params, ["settings", "file_delivery"])
-    params = merge_partial_file_form(socket, params)
-    raw_token = Map.get(params, "token")
+    {params, raw_token} = configuration_params(socket, params)
 
-    params =
-      case socket.assigns.modal do
-        :edit -> if params["token"] == "", do: Map.delete(params, "token"), else: params
-        _ -> params
-      end
-
-    changeset = configuration_draft(socket, params, raw_token) |> Map.put(:action, :validate)
+    changeset =
+      socket
+      |> configuration_changeset(params)
+      |> configuration_draft(socket, raw_token)
+      |> Map.put(:action, :validate)
 
     {:noreply,
      socket
@@ -330,24 +326,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   def handle_event("save", %{"form" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
-    params = FileDeliverySettings.form_params(params, ["settings", "file_delivery"])
-    params = merge_partial_file_form(socket, params)
+    {params, raw_token} = configuration_params(socket, params)
 
     previous_config =
       if socket.assigns.modal == :edit, do: socket.assigns.changeset.data, else: nil
 
-    raw_token = Map.get(params, "token")
-
-    params =
-      case socket.assigns.modal do
-        :edit -> if params["token"] == "", do: Map.delete(params, "token"), else: params
-        _ -> params
-      end
-
-    draft = configuration_draft(socket, params, raw_token)
     socket = refresh_save_capabilities(socket)
+    changeset = configuration_changeset(socket, params)
+    draft = configuration_draft(changeset, socket, raw_token)
     socket = socket |> assign(:changeset, draft) |> assign(:form, to_form(draft, as: :form))
-    result = persist_modal_configuration(socket, params)
+    result = persist_modal_configuration(socket, params, changeset)
 
     case result do
       {:ok, config} ->
@@ -1374,12 +1362,29 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp merge_partial_file_form(_socket, params), do: params
 
-  defp configuration_draft(socket, params, raw_token) do
+  defp configuration_params(socket, params) do
+    params = FileDeliverySettings.form_params(params, ["settings", "file_delivery"])
+    params = merge_partial_file_form(socket, params)
+    raw_token = Map.get(params, "token")
+
+    params =
+      if socket.assigns.modal == :edit and raw_token == "",
+        do: Map.delete(params, "token"),
+        else: params
+
+    {params, raw_token}
+  end
+
+  defp configuration_changeset(socket, params) do
     socket.assigns.changeset.data
     |> ChannelConfig.changeset(params)
-    |> validate_file_settings(Map.get(socket.assigns, :capabilities_snapshot, %{}))
     |> maybe_validate_connect_credential_provider(socket.assigns.provider)
     |> maybe_validate_global_base_url_requirement(socket)
+  end
+
+  defp configuration_draft(changeset, socket, raw_token) do
+    changeset
+    |> validate_file_settings(Map.get(socket.assigns, :capabilities_snapshot, %{}))
     |> with_visible_token(raw_token)
   end
 
@@ -1475,30 +1480,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     end
   end
 
-  defp persist_modal_configuration(socket, params) do
-    validate = fn changeset, provider ->
-      changeset
-      |> maybe_validate_connect_credential_provider(provider)
-      |> maybe_validate_global_base_url_requirement(socket)
-    end
-
+  defp persist_modal_configuration(socket, params, changeset) do
     if socket.assigns.modal == :edit and socket.assigns.kind == :retrieval do
-      changeset =
-        socket.assigns.changeset.data
-        |> ChannelConfig.changeset(params)
-        |> validate.(socket.assigns.provider)
-
       if changeset.valid?,
         do: persist_grouped_configuration(socket, params),
         else: {:error, changeset}
     else
-      ChannelConfigPersistence.persist(
-        socket.assigns.modal,
-        socket.assigns.changeset.data,
-        params,
-        socket.assigns.provider,
-        validate
-      )
+      ChannelConfigPersistence.persist(socket.assigns.modal, changeset)
     end
   end
 

@@ -96,19 +96,10 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   end
 
   defp configuration_result({:error, %Ecto.Changeset{} = changeset}) do
-    errors = Ecto.Changeset.traverse_errors(changeset, fn {message, _} -> message end)
-    file_errors = FileSettings.errors(changeset)
-
     errors =
-      if map_size(file_errors) > 0,
-        do: Map.put(errors, :file_delivery, file_errors),
-        else: errors
-
-    errors =
-      case FileSettings.validation_capabilities(changeset) do
-        nil -> errors
-        result -> Map.put(errors, :capabilities, result)
-      end
+      changeset
+      |> Ecto.Changeset.traverse_errors(fn {message, _} -> message end)
+      |> FileSettings.enrich_errors(changeset)
 
     {:error, {:configuration, errors}}
   end

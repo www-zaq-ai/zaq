@@ -71,16 +71,14 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
 
   def section(assigns) do
     params = if is_map(assigns.params), do: assigns.params, else: %{}
+    stored_values = FileSettings.form_values(assigns.stored_settings || assigns.settings)
 
     assigns =
       assigns
       |> assign(:visible?, FileSettings.visible?(assigns.snapshot))
-      |> assign(:fields, fields(assigns.snapshot))
+      |> assign(:fields, fields(assigns.snapshot, stored_values))
       |> assign(:values, Map.merge(FileSettings.form_values(assigns.settings), params))
-      |> assign(
-        :stored_values,
-        FileSettings.form_values(assigns.stored_settings || assigns.settings)
-      )
+      |> assign(:stored_values, stored_values)
       |> assign(
         :required_errors,
         case FileSettings.validate(%{}, assigns.snapshot) do
@@ -189,9 +187,13 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
   @doc "Extracts file-local errors without duplicating changeset error conventions in forms."
   defdelegate errors(changeset), to: FileSettings
 
-  defp fields(snapshot) do
+  defp fields(snapshot, stored_values) do
     limits = (FileSettings.metadata(snapshot) || %{limits: %{}}).limits
-    @fields ++ Enum.filter(@additional_fields, &Map.has_key?(limits, &1.key))
+
+    @fields ++
+      Enum.filter(@additional_fields, fn field ->
+        Map.has_key?(limits, field.key) || Map.has_key?(stored_values, field.input)
+      end)
   end
 
   defp hint(field, required?) do
@@ -243,7 +245,6 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
   defp ceiling(_, _), do: nil
 
   defp limit_text(:not_applicable, _), do: "Not applicable"
-  defp limit_text(:unsupported, _), do: "Unsupported"
 
   defp limit_text(value, field) when is_integer(value) and value > 0 do
     ceiling(value, field) <> if(field.bytes?, do: " MB", else: "")

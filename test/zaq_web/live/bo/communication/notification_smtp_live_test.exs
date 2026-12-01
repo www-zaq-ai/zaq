@@ -803,6 +803,86 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     assert Repo.get!(ChannelConfig, connector.id).settings["relay"] == "selected.example.com"
   end
 
+  test "selecting a connector archived after loading retains the current form", %{conn: conn} do
+    first = insert_enabled_smtp_channel()
+
+    second =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Archived SMTP",
+        provider: "email:smtp",
+        kind: "retrieval",
+        url: "smtp://configured-in-settings",
+        token: "smtp-unused",
+        enabled: false,
+        settings: %{"relay" => "archived.example.com"}
+      })
+      |> Repo.insert!()
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+    render_click(view, "select_connector", %{"id" => to_string(first.id)})
+
+    second
+    |> Ecto.Changeset.change(archived_at: DateTime.utc_now() |> DateTime.truncate(:second))
+    |> Repo.update!()
+
+    render_click(view, "select_connector", %{"id" => to_string(second.id)})
+
+    assert render(view) =~ "Connector not found."
+    assert has_element?(view, "input[name='email_config[relay]'][value='smtp.example.com']")
+
+    render_change(view, "validate", %{"email_config" => %{"relay" => "retained.example.com"}})
+
+    assert has_element?(
+             view,
+             "input[name='email_config[from_email]'][value='sender@example.com']"
+           )
+  end
+
+  test "new and default selections refresh form defaults and ignore a previous selection's test",
+       %{
+         conn: conn
+       } do
+    first = insert_enabled_smtp_channel()
+
+    second =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Other SMTP",
+        provider: "email:smtp",
+        kind: "retrieval",
+        url: "smtp://configured-in-settings",
+        token: "smtp-unused",
+        enabled: true,
+        settings: %{
+          "relay" => "other.example.com",
+          "port" => "2525",
+          "password" => "other-password",
+          "from_email" => "other@example.com"
+        }
+      })
+      |> Repo.insert!()
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+    render_click(view, "select_connector", %{"id" => to_string(first.id)})
+    render_click(view, "new_connector")
+    assert has_element?(view, "input[name='email_config[port]'][value='587']")
+    assert has_element?(view, "input[name='email_config[from_email]'][value='noreply@zaq.local']")
+
+    render_click(view, "select_connector", %{"id" => to_string(first.id)})
+    render_click(view, "set_default_connector", %{"id" => to_string(second.id)})
+    assert has_element?(view, "input[name='email_config[relay]'][value='smtp.example.com']")
+
+    send(view.pid, {:send_test, "user@example.com", first.id})
+    assert current_test_status(view) == :idle
+    refute_received {:smtp_send, _, _, _}
+
+    render_change(view, "validate", %{"email_config" => %{"relay" => "draft.example.com"}})
+    assert has_element?(view, "input[name='email_config[port]'][value='2525']")
+    assert has_element?(view, "input[name='email_config[from_email]'][value='other@example.com']")
+    assert has_element?(view, "#smtp-password[value='other-password']")
+  end
+
   test "validate renders smtp security warnings", %{conn: conn} do
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
 
