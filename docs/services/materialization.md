@@ -73,12 +73,10 @@ requests the canonical fields required for indexing. Channels reuses fields
 available with the bytes and asks the configured bridge only for missing data.
 An absent optional URL does not require another request once the bridge has
 looked it up. The snapshot signs source identity, title, URL, MIME type, and
-parent IDs. Trusted consumers that also need the source permission projection
-can request `include_source_snapshot: true` instead. Indexing does not use that
-projection to update grants.
+parent IDs. This download does not request permissions. Indexed grants are
+reconciled separately from the source.
 The downloaded representation may have a different MIME type, for example when
-exporting a spreadsheet to CSV. Missing permissions remain `nil`; an explicitly
-empty projection is `[]`. See [Store embedded chunks](ingestion.md#store-embedded-chunks).
+exporting a spreadsheet to CSV. See [Store embedded chunks](ingestion.md#store-embedded-chunks).
 If a source cannot supply an indexable snapshot, the content is still available
 for download and conversion; storage rejects the incomplete Record.
 

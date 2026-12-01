@@ -1,33 +1,15 @@
 defmodule Zaq.Ingestion.ExternalPermissions do
   @moduledoc """
-  Imports canonical provider record permissions into ZAQ document permissions.
+  Reconciles indexed document grants from canonical source permission projections.
   """
 
   alias Zaq.Accounts.People
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
-  alias Zaq.Ingestion
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePermission
 
   require Logger
-
-  @spec apply(Record.t(), [map() | struct()]) :: :ok
-  def apply(%Record{} = record, documents) when is_list(documents) do
-    desired = desired_permissions(record)
-
-    Enum.each(documents, fn document ->
-      Enum.each(desired, fn {target_type, target_id, rights} ->
-        Ingestion.set_document_permission(document.id, target_type, target_id, rights)
-      end)
-
-      if complete_snapshot?(record) do
-        prune_stale_permissions(document.id, desired)
-      end
-    end)
-
-    :ok
-  end
 
   @doc """
   Replaces indexed grants using a complete projection read from the owning source.
@@ -76,22 +58,19 @@ defmodule Zaq.Ingestion.ExternalPermissions do
     Enum.filter(entry["rights"] || [], &(&1 in supported))
   end
 
-  defp desired_permissions(%Record{} = record),
-    do: desired_permissions(record, principals(record))
-
   defp desired_permissions(record, principals) do
     principals
-    |> Enum.flat_map(fn principal ->
+    |> Enum.flat_map(fn %{"access_rights" => rights} = principal ->
       with {:ok, target_type, target_id} <- ensure_target(record, principal),
-           rights when rights != [] <- rights_for(principal) do
+           [_ | _] <- rights do
         [{target_type, to_string(target_id), rights}]
       else
         {:error, reason} ->
-          log_skipped_principal(record, principal, reason)
+          log_skipped_principal(record, reason)
           []
 
         [] ->
-          log_skipped_principal(record, principal, :no_rights)
+          log_skipped_principal(record, :no_rights)
           []
       end
     end)
@@ -104,50 +83,12 @@ defmodule Zaq.Ingestion.ExternalPermissions do
     end)
   end
 
-  defp complete_snapshot?(%Record{permissions: permissions}) when is_list(permissions), do: true
-  defp complete_snapshot?(_record), do: false
-
-  defp prune_stale_permissions(document_id, desired) do
-    desired_keys = MapSet.new(desired, fn {type, target_id, _rights} -> {type, target_id} end)
-
-    document_id
-    |> Ingestion.list_document_permissions()
-    |> Enum.reject(fn permission -> permission_key(permission) in desired_keys end)
-    |> Enum.each(&Ingestion.delete_document_permission(&1.id))
-  end
-
-  defp permission_key(%{person_id: person_id}) when not is_nil(person_id),
-    do: {:person, to_string(person_id)}
-
-  defp permission_key(%{team_id: team_id}) when not is_nil(team_id),
-    do: {:team, to_string(team_id)}
-
-  defp log_skipped_principal(%Record{} = record, principal, reason) do
-    role = principal["role"] || principal[:role]
-
+  defp log_skipped_principal(%Record{} = record, reason) do
     Logger.warning(
       "Skipped external permission principal for record #{inspect(record.id)} " <>
-        "from #{provider(record)}: #{inspect(reason)} role=#{inspect(role)}"
+        "from #{provider(record)}: #{inspect(reason)}"
     )
   end
-
-  defp principals(%Record{} = record) do
-    owner_principals = Enum.map(record.owners || [], &Map.put(normalize_map(&1), "role", "owner"))
-    permission_principals = Enum.map(record.permissions || [], &permission_principal/1)
-    owner_principals ++ permission_principals
-  end
-
-  defp permission_principal(%Record{} = permission) do
-    raw =
-      Map.merge(normalize_map(permission.raw || %{}), normalize_map(permission.attributes || %{}))
-
-    raw
-    |> Map.put_new("id", permission.id)
-    |> Map.put_new("display_name", permission.name)
-    |> Map.put_new("email", raw["emailAddress"] || raw["email_address"] || permission.name)
-  end
-
-  defp permission_principal(permission), do: normalize_map(permission)
 
   defp ensure_target(%Record{} = _record, %{"type" => "public"}) do
     {:ok, :team, Permissions.everyone_team_id()}
@@ -186,9 +127,9 @@ defmodule Zaq.Ingestion.ExternalPermissions do
   end
 
   defp principal_identity(%Record{} = record, principal) do
-    email = principal["email"] || principal["emailAddress"] || principal["email_address"]
+    email = principal["email"]
     id = principal["id"]
-    display_name = principal["display_name"] || principal["displayName"] || email || id
+    display_name = email || id
 
     email_identity(email, display_name) || id_identity(provider(record), id, display_name) ||
       :error
@@ -212,28 +153,8 @@ defmodule Zaq.Ingestion.ExternalPermissions do
     People.find_or_create_from_channel(provider, attrs)
   end
 
-  defp rights_for(principal) do
-    case principal["access_rights"] || principal[:access_rights] do
-      rights when is_list(rights) -> Enum.map(rights, &to_string/1)
-      _ -> rights_for_role(principal)
-    end
-  end
-
-  defp rights_for_role(principal) do
-    case principal["role"] || principal[:role] do
-      role when role in ["owner", "writer", "organizer", "fileOrganizer"] -> ["read", "write"]
-      role when role in ["reader", "commenter"] -> ["read"]
-      _ -> ["read"]
-    end
-  end
-
   defp provider(%Record{attributes: attrs}) when is_map(attrs),
     do: attrs["provider"] || attrs[:provider]
 
   defp provider(_), do: "data_source"
-
-  defp normalize_map(map) when is_map(map),
-    do: Map.new(map, fn {key, value} -> {to_string(key), value} end)
-
-  defp normalize_map(_), do: %{}
 end

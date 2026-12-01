@@ -1,6 +1,8 @@
 defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
   use ExUnit.Case, async: false
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   import Ecto.Query
 
   alias Ecto.Adapters.SQL.Sandbox
@@ -72,7 +74,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
     assert id == doc.id
 
     independently(fn ->
-      assert Chunk.list_by_document(id) == []
+      assert list_chunks_by_document(id) == []
 
       assert {:error, :stale_refresh} =
                ChunkRefresh.insert(first, 1, ctx, fn _ ->

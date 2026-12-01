@@ -57,7 +57,8 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocument do
     authorization inputs.
 
     Returns the normalized Record with materialized content. Trusted callers can
-    request a signed source snapshot for indexing.
+    set include_indexing_metadata in Action context to request signed source
+    identity and metadata for indexing. Permissions are synchronized separately.
     """,
     schema: @schema
 
@@ -103,10 +104,6 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocument do
 
   def run(_params, _context),
     do: {:error, "Provide materialization_handle"}
-
-  defp request_indexing_fields(options, %{include_source_snapshot: true}) do
-    Map.put(options, "required_record_fields", ~w(name url source_mime_type parents permissions))
-  end
 
   defp request_indexing_fields(options, %{include_indexing_metadata: true}) do
     Map.put(options, "required_record_fields", ~w(name url source_mime_type parents))

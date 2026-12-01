@@ -7,6 +7,8 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
 
   use Zaq.DataCase, async: false
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   alias Ecto.Adapters.SQL.Sandbox
 
   alias Zaq.Ingestion.{
@@ -75,7 +77,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
       fixture = Path.join(@fixture_dir, unquote(name) <> ".md")
 
       assert {:ok, document, report} = DocumentProcessor.process_single_file_with_report(fixture)
-      chunks = Chunk.list_by_document(document.id)
+      chunks = list_chunks_by_document(document.id)
       stored = Repo.get!(Document, document.id)
       assert chunks != []
       assert report.failed_chunks == 0
@@ -138,7 +140,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     end
 
     stored = Repo.get!(Document, document.id)
-    chunks = Chunk.list_by_document(document.id)
+    chunks = list_chunks_by_document(document.id)
     summary = DocumentIngestionSummary.current(stored)
 
     assert Repo.get!(IngestJob, job.id).status == "completed"
@@ -176,7 +178,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     assert [failed_index] = report.failed_chunk_indices
     assert report.total_chunks == 2
     assert report.ingested_chunks == 1
-    assert [%{language: "english"}] = Chunk.list_by_document(document.id)
+    assert [%{language: "english"}] = list_chunks_by_document(document.id)
     refute Chunk.get_by_index(document.id, failed_index)
 
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->

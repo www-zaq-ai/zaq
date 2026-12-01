@@ -261,6 +261,27 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
     assert Permissions.public?(Document.get_by_source("data_source/google_drive/123/child"))
   end
 
+  test "missing and incomplete grants preserve access, while a complete empty projection revokes it" do
+    document = indexed_public_child("data_source/google_drive/12/file-1")
+    context = %{node_router: StubNodeRouter}
+
+    for {records, metadata} <- [{nil, %{}}, {[], %{incomplete_permission_projection?: true}}] do
+      Process.put(
+        :permission_response,
+        {:ok, %RecordPage{resource_type: :permission, records: records, metadata: metadata}}
+      )
+
+      assert {:error, :incomplete_permission_projection} =
+               Ingestion.sync_source_permissions(document.source, context)
+
+      assert Permissions.can?(nil, :read, document)
+    end
+
+    Process.put(:permission_response, {:ok, %RecordPage{resource_type: :permission, records: []}})
+    assert :ok = Ingestion.sync_source_permissions(document.source, context)
+    refute Permissions.can?(nil, :read, document)
+  end
+
   test "incremental source changes reuse indexed-document permission synchronization" do
     {:ok, document} =
       Document.insert_new(%{

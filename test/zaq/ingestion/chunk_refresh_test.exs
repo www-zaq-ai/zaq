@@ -1,6 +1,8 @@
 defmodule Zaq.Ingestion.ChunkRefreshTest do
   use Zaq.DataCase, async: false
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
@@ -47,18 +49,18 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:error, :stale_refresh} = ChunkRefresh.reserve(older, source, context)
     assert {:error, :stale_refresh} = ChunkRefresh.start(older, source, "Late", context, older)
     assert {:error, :stale_refresh} = ChunkRefresh.insert(indexed, 2, context, &never_insert/1)
-    assert [%{content: "old"}] = Chunk.list_by_document(doc.id)
+    assert [%{content: "old"}] = list_chunks_by_document(doc.id)
     assert Permissions.public?(doc)
 
     assert {:error, :reservation_required} = ChunkRefresh.start(newer, source, "New", context)
     assert {:ok, ^newer} = ChunkRefresh.reserve(newer, source, context)
     assert {:ok, %{id: id}} = ChunkRefresh.start(newer, source, "New", context, newer)
     assert doc.id == id
-    assert Chunk.list_by_document(id) == []
+    assert list_chunks_by_document(id) == []
     assert {:ok, :stored} = ChunkRefresh.insert(newer, 1, context, &insert(&1, 1, "new"))
     assert {:ok, %{id: ^id}} = ChunkRefresh.start(newer, source, "Replay", context, newer)
     assert {:ok, %{id: ^id}} = ChunkRefresh.resume(newer, context, newer)
-    assert [%{content: "new"}] = Chunk.list_by_document(id)
+    assert [%{content: "new"}] = list_chunks_by_document(id)
   end
 
   test "a supplied reservation must exist and match the source, actor and attempt" do
@@ -175,13 +177,13 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
              ChunkRefresh.start(first, source, "Retry", context)
 
     assert id == doc.id
-    assert Enum.map(Chunk.list_by_document(id), & &1.content) == ["first", "second"]
+    assert Enum.map(list_chunks_by_document(id), & &1.content) == ["first", "second"]
 
     assert {:ok, %{id: ^id}} = ChunkRefresh.start(second, source, "Replacement", context)
     assert {:ok, :stored} = ChunkRefresh.insert(second, 1, context, &insert(&1, 1, "new"))
     assert {:error, :stale_refresh} = ChunkRefresh.start(first, source, "Old", context)
     assert {:error, :stale_refresh} = ChunkRefresh.insert(first, 2, context, &never_insert/1)
-    assert [%{content: "new"}] = Chunk.list_by_document(id)
+    assert [%{content: "new"}] = list_chunks_by_document(id)
   end
 
   test "failed inserts do not discard previous chunks and can be retried" do
@@ -196,7 +198,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:error, :invalid_vector} =
              ChunkRefresh.insert(id, 2, context, fn _ -> {:error, :invalid_vector} end)
 
-    assert [%{content: "kept"}] = Chunk.list_by_document(doc.id)
+    assert [%{content: "kept"}] = list_chunks_by_document(doc.id)
     assert {:ok, :stored} = ChunkRefresh.insert(id, 2, context, &insert(&1, 2, "retried"))
   end
 
@@ -234,7 +236,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
 
     assert refreshed.id == doc.id
     assert Document.get(doc.id).content == "Replacement"
-    assert Chunk.list_by_document(doc.id) == []
+    assert list_chunks_by_document(doc.id) == []
     assert Permissions.public?(doc)
   end
 
@@ -403,7 +405,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
              )
 
     assert Repo.get!(Document, document.id) == document
-    assert [%{content: "original chunk"}] = Chunk.list_by_document(document.id)
+    assert [%{content: "original chunk"}] = list_chunks_by_document(document.id)
   end
 
   test "a pending reservation fences writes from an initialized pipeline generation" do
@@ -423,7 +425,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
                requested_at
              )
 
-    assert [%{content: "committed before reservation"}] = Chunk.list_by_document(document.id)
+    assert [%{content: "committed before reservation"}] = list_chunks_by_document(document.id)
   end
 
   test "chunk replay reads identity under lock without selecting document content or the vector" do

@@ -114,7 +114,8 @@ indexing access.
 
 For indexing, set `include_indexing_metadata: true` in the trusted
 `DownloadDocument` Action context and pass its Record to conversion and storage.
-The requested source fields travel with the downloaded content when available.
+The source name, URL, MIME type, and parent IDs travel with the content when
+available. Permission synchronization reads grants separately.
 Start storage with a new UUID as `attempt_id`, that `record`, converted
 `markdown`, and up to 16 `items`. Each item pairs a `chunk` from `ChunkContent`
 with its successful `embedding` result. Set `embedding.chunk_index` to the

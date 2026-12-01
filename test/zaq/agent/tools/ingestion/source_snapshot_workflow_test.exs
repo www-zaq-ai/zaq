@@ -1,6 +1,8 @@
 defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
   use Zaq.DataCase, async: false
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   alias Zaq.AccountsFixtures
   alias Zaq.Agent.{Factory, OpaqueAliases}
   alias Zaq.Agent.Tools.DataSource.DownloadDocument
@@ -19,7 +21,8 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
   alias Zaq.Embedding.Client
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Event
-  alias Zaq.Ingestion.{Api, Chunk, Document}
+  alias Zaq.Ingestion
+  alias Zaq.Ingestion.{Api, Document}
   alias Zaq.NodeRouterMock
   alias Zaq.Permissions
   alias Zaq.Storage
@@ -30,8 +33,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
 
   @dimension 1536
   @source_mime "application/vnd.google-apps.spreadsheet"
-  @indexing_fields ~w(name url source_mime_type parents permissions)
-  @metadata_fields @indexing_fields -- ["permissions"]
+  @indexing_fields ~w(name url source_mime_type parents)
 
   defmodule Provider do
     @moduledoc false
@@ -45,8 +47,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
         id: id,
         kind: :file,
         content: "a,b\n1,2\n",
-        mime_type: "text/csv",
-        permissions: []
+        mime_type: "text/csv"
       }
 
       source = %{source(id) | url: nil}
@@ -55,18 +56,13 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
 
     def download_document(
           _config,
-          %{"file_id" => "download-acl" = id, "required_record_fields" => _},
+          %{"file_id" => "mismatched" = id, "required_record_fields" => _},
           _context
         ) do
       {:ok,
        %{
-         record: %Record{
-           id: id,
-           kind: :file,
-           content: "a,b\n1,2\n",
-           mime_type: "text/csv",
-           permissions: []
-         }
+         record: %Record{id: id, kind: :file, content: "a,b\n1,2\n", mime_type: "text/csv"},
+         source_record: source("different-file")
        }}
     end
 
@@ -78,21 +74,15 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
         when fields != [] do
       send(self(), :downloaded)
 
-      if id == "complete" do
-        source = %{source(id) | permissions: []}
-        record = %{source | content: "Item,Amount\nOrchard,15\n", mime_type: "text/csv"}
-        {:ok, %{record: record, source_record: source}}
-      else
-        record = %Record{
-          id: id,
-          kind: :file,
-          content: Base.encode64("Item,Amount\nOrchard,15\n"),
-          mime_type: "text/csv",
-          attributes: %{"encoding" => "base64"}
-        }
+      record = %Record{
+        id: id,
+        kind: :file,
+        content: Base.encode64("Item,Amount\nOrchard,15\n"),
+        mime_type: "text/csv",
+        attributes: %{"encoding" => "base64"}
+      }
 
-        {:ok, %{record: record}}
-      end
+      {:ok, %{record: record}}
     end
 
     def download_document(_config, %{"file_id" => "ordinary" = id} = params, _context) do
@@ -100,34 +90,14 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
       {:ok, %{record: %Record{id: id, kind: :file, content: "a,b\n1,2\n", mime_type: "text/csv"}}}
     end
 
-    def get_file(_config, %{"file_id" => "download-acl" = id} = params, _context) do
-      send(self(), {:metadata_params, params})
+    def get_file(_config, %{"file_id" => id} = params, _context) do
+      send(self(), {:source_metadata_loaded, params})
       {:ok, %{record: source(id)}}
     end
 
-    def get_file(_config, %{"file_id" => id, "include_permissions" => include?}, _context)
-        when is_boolean(include?) do
-      send(self(), :source_metadata_loaded)
-      {:ok, %{record: source(id)}}
-    end
-
-    def list_permissions(_config, %{"file_id" => "incomplete"}, _context) do
-      {:ok,
-       %RecordPage{
-         resource_type: :permission,
-         records: [],
-         metadata: %{incomplete_permission_projection?: true}
-       }}
-    end
-
-    def list_permissions(_config, %{"file_id" => id}, _context) do
+    def list_permissions(_config, _params, _context) do
       send(self(), :source_permissions_loaded)
-
-      if id == "missing" do
-        {:error, :unsupported}
-      else
-        {:ok, %RecordPage{resource_type: :permission, records: []}}
-      end
+      {:ok, %RecordPage{resource_type: :permission, records: []}}
     end
 
     defp source(id) do
@@ -188,30 +158,67 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     refute Map.has_key?(claims, "source_metadata")
   end
 
-  test "reuses loaded fields, including empty ACLs and an acquired absent URL", %{
+  test "reuses downloaded metadata including an acquired absent URL", %{
     config: config,
     context: context
   } do
-    context = Map.put(context, :include_source_snapshot, true)
-    assert {:ok, complete} = download_with_fields(config, "preloaded", context, @indexing_fields)
+    assert {:ok, complete} = download(config, "preloaded", context)
     assert complete.record.mime_type == "text/csv"
     assert {:ok, claims} = Provenance.verify(complete.record)
     assert claims["source_metadata"]["mime_type"] == @source_mime
     assert is_nil(claims["source_metadata"]["url"])
-    assert claims["permissions"] == %{"state" => "loaded", "entries" => []}
-    refute_received :source_metadata_loaded
+    assert claims["permissions"] == %{"state" => "not_loaded", "entries" => nil}
+    refute_received {:source_metadata_loaded, _}
     refute_received :source_permissions_loaded
+  end
 
-    assert {:ok, partial} =
-             download_with_fields(config, "download-acl", context, @indexing_fields)
+  test "rejects a downloaded source Record for a different file", %{config: config} do
+    event =
+      Event.new(
+        %{
+          provider: "google_drive",
+          params: %{"config_id" => config.id, "file_id" => "mismatched"}
+        },
+        :channels,
+        opts: [required_record_fields: @indexing_fields]
+      )
 
-    assert_received {:metadata_params,
-                     %{"include_permissions" => false, "required_record_fields" => fields}}
+    assert %{response: {:error, :invalid_source_snapshot}} =
+             Channels.Api.handle_event(event, :data_source_download_document, %{})
 
-    refute "permissions" in fields
+    refute_received {:source_metadata_loaded, _}
     refute_received :source_permissions_loaded
-    assert {:ok, claims} = Provenance.verify(partial.record)
-    assert claims["permissions"] == %{"state" => "loaded", "entries" => []}
+  end
+
+  test "only trusted event options can request metadata and cannot request ACLs", %{
+    config: config
+  } do
+    event =
+      Event.new(
+        %{
+          provider: "google_drive",
+          params: %{
+            "config_id" => config.id,
+            "file_id" => "ordinary",
+            "required_record_fields" => @indexing_fields
+          }
+        },
+        :channels
+      )
+
+    assert %{response: {:ok, %{record: %Record{}}}} =
+             Channels.Api.handle_event(event, :data_source_download_document, %{})
+
+    assert_received {:ordinary_download, params}
+    refute Map.has_key?(params, "required_record_fields")
+
+    event = %{event | opts: [required_record_fields: ["permissions"]]}
+
+    assert %{response: {:error, :invalid_download_fields}} =
+             Channels.Api.handle_event(event, :data_source_download_document, %{})
+
+    refute_received :downloaded
+    refute_received :source_permissions_loaded
   end
 
   defp download_with_fields(config, id, context, fields) do
@@ -230,16 +237,16 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
          config: config,
          context: context
        } do
-    assert {:ok, %{record: downloaded}} =
-             download_with_fields(
-               config,
-               "report",
-               Map.put(context, :include_indexing_metadata, true),
-               @metadata_fields
-             )
+    assert {:ok, %{record: downloaded}} = download(config, "report", context)
 
     assert_received :downloaded
-    assert_received :source_metadata_loaded
+
+    assert_received {:source_metadata_loaded,
+                     %{
+                       "include_permissions" => false,
+                       "required_record_fields" => @indexing_fields
+                     }}
+
     refute_received :source_permissions_loaded
     assert {:ok, claims} = Provenance.verify(downloaded)
     assert claims["source_metadata"]["mime_type"] == @source_mime
@@ -312,44 +319,14 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     assert document.metadata["provider_parent_id"] == "folder"
     assert document.metadata["provider_parent_ids"] == ["folder", "root"]
     refute Permissions.public?(document)
-    assert [%{content: stored_content}] = Chunk.list_by_document(id)
+    assert [%{content: stored_content}] = list_chunks_by_document(id)
     assert stored_content == chunk.content
-    refute_received :source_metadata_loaded
+    refute_received {:source_metadata_loaded, _}
     refute_received :source_permissions_loaded
-  end
-
-  test "reuses a complete download and preserves a missing rather than empty projection", %{
-    config: config,
-    context: context
-  } do
-    assert {:ok, %{record: complete}} = download(config, "complete", context)
-
-    assert {:ok, %{"permissions" => %{"state" => "loaded", "entries" => []}}} =
-             Provenance.verify(complete)
-
-    refute_received :source_metadata_loaded
-    refute_received :source_permissions_loaded
-
-    assert {:ok, %{record: missing}} = download(config, "missing", context)
-    assert_received :source_metadata_loaded
-    assert_received :source_permissions_loaded
-
-    assert {:ok, %{"permissions" => %{"state" => "not_loaded", "entries" => nil}}} =
-             Provenance.verify(missing)
-  end
-
-  test "does not sign an incomplete permission page as an empty projection", %{
-    config: config,
-    context: context
-  } do
-    assert {:ok, %{record: incomplete}} = download(config, "incomplete", context)
-
-    assert {:ok, %{"permissions" => %{"state" => "not_loaded", "entries" => nil}}} =
-             Provenance.verify(incomplete)
   end
 
   @tag :tmp_dir
-  test "a scoped Disk handle downloads once with its effective UI grants", %{
+  test "a scoped Disk handle downloads once and sync reads its effective grants separately", %{
     context: context,
     tmp_dir: root
   } do
@@ -364,7 +341,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
       %ChannelConfig{}
       |> ChannelConfig.changeset(%{
         provider: "disk",
-        name: "Disk snapshot fixture",
+        name: "Disk indexing fixture",
         kind: "data_source",
         enabled: true,
         settings: %{"volumes" => [%{"name" => "docs", "path" => "docs"}]}
@@ -399,14 +376,27 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     assert {:ok, claims} = Provenance.verify(record)
     assert claims["provider"] == "disk"
     assert claims["source_metadata"]["name"] == "notes.md"
-    assert %{"state" => "loaded", "entries" => [%{"rights" => ["read"]}]} = claims["permissions"]
+    assert claims["permissions"] == %{"state" => "not_loaded", "entries" => nil}
+
+    source = "data_source/disk/#{config.id}/#{entry.id}"
+    assert {:ok, document} = Document.upsert(%{source: source})
+    refute Permissions.can?(nil, :read, document)
+
+    expect(NodeRouterMock, :dispatch, fn event ->
+      assert event.opts[:action] == :data_source_list_permissions
+      Channels.Api.handle_event(event, :data_source_list_permissions, %{})
+    end)
+
+    assert :ok = Ingestion.sync_source_permissions(source, context)
+    assert [%{access_rights: ["read"]}] = Permissions.list_direct(document)
+    assert Permissions.can?(nil, :read, document)
   end
 
   defp download(config, id, context) do
     download_with_fields(config, id, indexing_context(context), @indexing_fields)
   end
 
-  defp indexing_context(context), do: Map.put(context, :include_source_snapshot, true)
+  defp indexing_context(context), do: Map.put(context, :include_indexing_metadata, true)
 
   defp stub_embedding(input) do
     Req.Test.expect(Client, fn conn ->

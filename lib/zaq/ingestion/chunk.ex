@@ -87,17 +87,6 @@ defmodule Zaq.Ingestion.Chunk do
   end
 
   @doc """
-  Returns all chunks for a given document, ordered by chunk_index.
-  """
-  def list_by_document(document_id) do
-    from(c in __MODULE__,
-      where: c.document_id == ^document_id,
-      order_by: [asc: c.chunk_index]
-    )
-    |> Repo.all()
-  end
-
-  @doc """
   Returns the chunk at `chunk_index` within a document, or `nil` if there is none.
 
   `chunk_index` is the chunk's ordinal position in the source, assigned at

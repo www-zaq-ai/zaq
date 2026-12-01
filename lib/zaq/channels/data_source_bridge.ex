@@ -562,10 +562,9 @@ defmodule Zaq.Channels.DataSourceBridge do
   end
 
   @source_metadata_fields ~w(name url source_mime_type parents)
-  @canonical_download_fields @source_metadata_fields ++ ["permissions"]
 
   defp validate_download_fields(fields) when is_list(fields) do
-    if Enum.all?(fields, &(&1 in @canonical_download_fields)),
+    if Enum.all?(fields, &(&1 in @source_metadata_fields)),
       do: :ok,
       else: {:error, :invalid_download_fields}
   end
@@ -594,9 +593,6 @@ defmodule Zaq.Channels.DataSourceBridge do
          {:ok, source, acquired} <- download_fields(result, downloaded) do
       {source, acquired} =
         fill_download_metadata(source, acquired, fields, bridge, config, context)
-
-      source =
-        fill_download_permissions(source, acquired, fields, bridge, config, params, context)
 
       case seal_download(source, downloaded, config, acquired, fields) do
         {:ok, record} -> {:ok, put_download_record(result, record)}
@@ -630,9 +626,8 @@ defmodule Zaq.Channels.DataSourceBridge do
   end
 
   defp present_fields(record) do
-    Enum.filter(@canonical_download_fields, fn
+    Enum.filter(@source_metadata_fields, fn
       "parents" -> not is_nil(record.parent_id) or record.parent_ids not in [nil, []]
-      "permissions" -> is_list(record.permissions)
       "source_mime_type" -> is_binary(record.mime_type) and record.mime_type != ""
       "name" -> is_binary(record.name) and record.name != ""
       "url" -> is_binary(record.url) and record.url != ""
@@ -642,11 +637,10 @@ defmodule Zaq.Channels.DataSourceBridge do
   defp fill_download_metadata(source, acquired, fields, bridge, config, context) do
     missing = fields -- acquired
 
-    if Enum.any?(missing, &(&1 in @source_metadata_fields)) and
-         supports_callback?(bridge, :get_file, 3) do
+    if missing != [] and supports_callback?(bridge, :get_file, 3) do
       metadata_params = %{
         "file_id" => source.id,
-        "include_permissions" => "permissions" in missing,
+        "include_permissions" => false,
         "required_record_fields" => missing
       }
 
@@ -661,28 +655,6 @@ defmodule Zaq.Channels.DataSourceBridge do
       end
     else
       {source, acquired}
-    end
-  end
-
-  defp fill_download_permissions(source, acquired, fields, bridge, config, params, context) do
-    if "permissions" in (fields -- acquired) and is_nil(source.permissions) do
-      load_download_permissions(source, bridge, config, params, context)
-    else
-      source
-    end
-  end
-
-  defp load_download_permissions(source, bridge, config, params, context) do
-    with true <- supports_callback?(bridge, :list_permissions, 3),
-         {:ok, %RecordPage{records: records, pagination: pagination, metadata: metadata}} <-
-           bridge.list_permissions(config, Map.take(params, ["file_id"]), context),
-         true <-
-           is_list(records) && !Map.get(pagination || %{}, :has_more?, false) &&
-             !Map.get(pagination || %{}, :truncated?, false) &&
-             !Map.get(metadata || %{}, :incomplete_permission_projection?, false) do
-      %{source | permissions: records}
-    else
-      _other -> source
     end
   end
 

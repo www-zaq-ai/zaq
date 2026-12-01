@@ -1,6 +1,8 @@
 defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
   use Zaq.DataCase, async: false
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   alias Zaq.AccountsFixtures
   alias Zaq.Agent.Tools.Ingestion.{ChunkContent, StoreEmbeddedChunks}
   alias Zaq.Contracts.Record
@@ -101,7 +103,7 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
               ]
             }} = execute(Map.put(start, :items, [valid, underflow]), context)
 
-    assert [stored] = Chunk.list_by_document(document_id)
+    assert [stored] = list_chunks_by_document(document_id)
     assert stored.content == first.content
     refute stored.content == first.embedding_input
     assert stored.section_path == first.section_path
@@ -120,7 +122,7 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
                context
              )
 
-    assert [^stored, %{content: content}] = Chunk.list_by_document(document_id)
+    assert [^stored, %{content: content}] = list_chunks_by_document(document_id)
     assert content == second.content
   end
 
@@ -187,7 +189,7 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
              {4, "invalid_vector"}
            ]
 
-    assert Chunk.list_by_document(id) == []
+    assert list_chunks_by_document(id) == []
   end
 
   defp item(chunk, vector) do

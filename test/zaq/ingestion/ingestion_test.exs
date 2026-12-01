@@ -4,6 +4,7 @@ defmodule Zaq.IngestionTest do
   use ExUnitProperties
 
   import Mox
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
   alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
@@ -592,7 +593,7 @@ defmodule Zaq.IngestionTest do
     test "a later Action reservation preserves the index when a queued job starts" do
       source = "data_source/google_drive/42/file-123"
       document = create_document_with_chunks(source, 1)
-      original_chunks = Chunk.list_by_document(document.id)
+      original_chunks = list_chunks_by_document(document.id)
       assert {:ok, _} = Permissions.grant_public(document)
 
       user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
@@ -621,14 +622,14 @@ defmodule Zaq.IngestionTest do
       end)
 
       assert Repo.get!(Document, document.id) == document
-      assert Chunk.list_by_document(document.id) == original_chunks
+      assert list_chunks_by_document(document.id) == original_chunks
       assert Permissions.public?(document)
     end
 
     test "contextless private watch jobs preserve the index and a fresh authenticated job recovers" do
       source = "data_source/google_drive/42/file-123"
       document = create_document_with_chunks(source, 1)
-      original_chunks = Chunk.list_by_document(document.id)
+      original_chunks = list_chunks_by_document(document.id)
       Process.put(:private_source, "file-123")
 
       record =
@@ -655,7 +656,7 @@ defmodule Zaq.IngestionTest do
 
       refute_received {:download_document, "google_drive", _params}
       assert Repo.get!(Document, document.id) == document
-      assert Chunk.list_by_document(document.id) == original_chunks
+      assert list_chunks_by_document(document.id) == original_chunks
 
       user = AccountsFixtures.admin_fixture(%{must_change_password: false})
 

@@ -162,11 +162,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
         |> Enum.uniq()
         |> Enum.join(",")
 
-      params = Map.put(params, "fields", projection)
-
-      if "permissions" in fields,
-        do: maybe_set_provider_permission_fields("google_drive", params, :get_item_metadata),
-        else: params
+      Map.put(params, "fields", projection)
     else
       _ -> params
     end
