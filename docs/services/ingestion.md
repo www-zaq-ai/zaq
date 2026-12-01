@@ -206,22 +206,23 @@ watch-delivery intent. Router selection is a runtime dependency.
 - `count_watched_provider_documents/2` — counts watched provider documents for a data-source config.
 - `data_source_inherited_watch/3`, `data_source_record_watch_state/2`, `data_source_record_watch_active?/1` — shared BO/processing helpers for direct and inherited folder watch state.
 
-Folder-only permission notifications reconcile indexed descendants within the
-same provider configuration, including through folders that have no indexed
-document. Each file's effective permissions come from the provider. These
-notifications do not queue content ingestion.
+Watched-folder changes reconcile indexed descendants within the same provider
+configuration, including through folders that have no indexed document. Each
+file's effective permissions come from the provider. Explicit permission-only
+changes do not queue content ingestion; ordinary updates can carry both content
+and permission changes.
 
 Watch jobs fetch the current file Record and check its direct watch or current
 parent IDs before downloading. An inherited watch does not follow a file moved
 outside the watched folder.
 
-Previously failed jobs whose stored `source_record` lacks valid provenance are not repaired
-by retrying: retry reuses the same snapshot. After deploying the watch fix, manually ingest
-the affected files again through the data-source browser to obtain fresh trusted Records,
-or let a new provider change create a fresh job. Do not add signatures to old job payloads
-or disable verification. Provider checkpoints may already have advanced, so do not assume
-the failed changes will automatically replay. Metadata-read fallback records remain unsigned;
-if those continue failing, investigate provider access and metadata-fetch errors first.
+Pre-upgrade watch jobs without a stored actor or trusted watch-delivery marker
+can fail authorization before writing to the index. Retry reuses the same job
+and context. To recover, start a new authenticated ingestion in Back Office or
+process a new trusted watch delivery. Provider checkpoints may already have
+advanced, so the original delivery may not replay. Indexing can remain stale
+or missing until recovery. The same recovery applies to jobs with invalid
+source provenance.
 
 **Access control**
 - `sync_data_source_permission_projection/4` — refreshes indexed-document permission projections for source ids supplied by Channels after a provider bridge has completed a permission mutation. It never mutates source permissions. Disk ACL writes remain owned by Storage; the Ingestion UI and agent Action both enter through Channels. Projection failures return `{:document_sync_failed, file_id, reason}` rather than reporting full success.
@@ -248,7 +249,9 @@ if those continue failing, investigate provider access and metadata-fetch errors
 - Job lifecycle: `pending → processing → completed | completed_with_errors | failed`
 - Preparation that produces no searchable chunks fails immediately with image-to-text credential guidance instead of waiting for child jobs that were never scheduled. This includes scanned documents whose converted Markdown contains only page markers.
 - Broadcasts `{:job_updated, job}` on every state transition via PubSub
-- `DocumentProcessor` is injectable: `Application.get_env(:zaq, :document_processor)`
+- `DocumentProcessor` implements the preparation and generation-aware chunk storage
+  callbacks in `Zaq.DocumentProcessorBehaviour`. Both inline and asynchronous
+  ingestion finish through child jobs.
 
 ### Oban Worker (`Zaq.Ingestion.IngestChunkWorker`)
 - Queue: `:ingestion_chunks`, max 5 attempts, unique per `{job_id, chunk_job_id}` args window
@@ -461,10 +464,6 @@ or version-independent citation guarantee is implied.
 - Config: `endpoint`, `api_key`, `model`, `dimension`
 - Default model: `bge-multilingual-gemma2`, default dimension: `3584`
 - Mockable in tests via `req_options: [plug: {Req.Test, Zaq.Embedding.Client}]`
-
-### Document Processor Behaviour (`Zaq.DocumentProcessorBehaviour`)
-- Single callback: `process_single_file/1`
-- Allows swapping processor implementations without touching `IngestWorker`
 
 ---
 

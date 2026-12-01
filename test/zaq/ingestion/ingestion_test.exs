@@ -30,7 +30,16 @@ defmodule Zaq.IngestionTest do
   alias Zaq.SystemConfigFixtures
 
   defmodule ExternalDataSourceBridgeStub do
-    def get_file(provider, params, _context) do
+    def get_file(provider, params, context) do
+      if Process.get(:private_source) == params["file_id"] and is_nil(context.actor) and
+           not context.skip_permissions do
+        {:error, :unauthorized}
+      else
+        source_record(provider, params)
+      end
+    end
+
+    defp source_record(provider, params) do
       id = params["file_id"]
       attrs = %{"provider" => provider, "config_id" => params["config_id"]}
 
@@ -616,6 +625,52 @@ defmodule Zaq.IngestionTest do
       assert Permissions.public?(document)
     end
 
+    test "contextless private watch jobs preserve the index and a fresh authenticated job recovers" do
+      source = "data_source/google_drive/42/file-123"
+      document = create_document_with_chunks(source, 1)
+      original_chunks = Chunk.list_by_document(document.id)
+      Process.put(:private_source, "file-123")
+
+      record =
+        signed_record(%Record{
+          id: "file-123",
+          kind: :file,
+          name: "Private document",
+          attributes: %{"provider" => "google_drive", "config_id" => "42"}
+        })
+
+      job = create_job(%{file_path: source, source_record: RecordSource.to_storage_map(record)})
+      args = %{"job_id" => job.id}
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:cancel, :unauthorized} =
+                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+
+        assert {:ok, retry} = Ingestion.retry_job(job.id)
+        assert retry.id == job.id and retry.source_record == job.source_record
+
+        assert {:cancel, :unauthorized} =
+                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+      end)
+
+      refute_received {:download_document, "google_drive", _params}
+      assert Repo.get!(Document, document.id) == document
+      assert Chunk.list_by_document(document.id) == original_chunks
+
+      user = AccountsFixtures.admin_fixture(%{must_change_password: false})
+
+      Oban.Testing.with_testing_mode(:inline, fn ->
+        assert {:ok, [fresh]} =
+                 Ingestion.ingest_records([record], %{actor: %{user_id: user.id}, mode: :inline})
+
+        assert fresh.id != job.id and fresh.status == "completed"
+        assert fresh.document_id == document.id
+      end)
+
+      assert_received {:download_document, "google_drive", %{"file_id" => "file-123"}}
+      assert Repo.get!(Document, document.id).content =~ "Generated markdown"
+    end
+
     test "base64 external originals use job-scoped temporary artifacts" do
       record =
         %Record{
@@ -845,7 +900,8 @@ defmodule Zaq.IngestionTest do
     def store_chunk_with_metadata(
           %DocumentChunker.Chunk{} = chunk,
           document_id,
-          chunk_index
+          chunk_index,
+          _requested_at
         ) do
       Chunk.create(%{
         document_id: document_id,
@@ -1051,8 +1107,18 @@ defmodule Zaq.IngestionTest do
       job = create_job(%{status: "failed", error: "something broke"})
       Ingestion.subscribe()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, %{id: nil, chunks_count: 1, document_id: nil}}
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
+        {:ok, document} =
+          Document.upsert(%{source: path, content: "Retried text"}, opts[:refresh_requested_at])
+
+        {:ok, document, [{%{"content" => "Retried text"}, 1}]}
+      end)
+
+      expect(Zaq.DocumentProcessorMock, :store_chunk_with_metadata, fn chunk,
+                                                                       document_id,
+                                                                       index,
+                                                                       _ ->
+        Chunk.create(%{document_id: document_id, content: chunk.content, chunk_index: index})
       end)
 
       assert {:ok, retried} =

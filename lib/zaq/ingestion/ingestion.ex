@@ -104,11 +104,21 @@ defmodule Zaq.Ingestion do
 
     removed_count = delete_removed_data_source_documents(request, provider, config_id)
 
-    content_changes = Enum.reject(records, &permission_only_change?/1)
+    permission_changes = records ++ sparse_folder_changes(request, provider, config_id)
+    folders = changed_folder_ids(permission_changes, provider, config_id)
+    content_changes = Enum.reject(records, &permissions_only_or_sparse_folder?(&1, folders))
+    delivery_context = context |> Map.take([:node_router]) |> Map.put(:watch_delivery, true)
 
-    with :ok <- reconcile_watched_permissions(records, provider, config_id, context),
+    with :ok <-
+           reconcile_watched_permissions(
+             permission_changes,
+             folders,
+             provider,
+             config_id,
+             context
+           ),
          {:ok, jobs} <-
-           ingest_records_with_context(content_changes, :async, %{watch_delivery: true}) do
+           ingest_records_with_context(content_changes, :async, delivery_context) do
       {:ok, %{jobs: jobs, removed: removed_count}}
     end
   end
@@ -126,17 +136,17 @@ defmodule Zaq.Ingestion do
         "permissions_changed"
       ]
 
-  defp reconcile_watched_permissions([], _provider, _config_id, _context), do: :ok
+  defp changed_folder_ids(records, provider, config_id) do
+    records
+    |> Enum.filter(&watched_permission_folder?(&1, provider, config_id))
+    |> Enum.map(& &1.id)
+    |> Enum.uniq()
+  end
 
-  defp reconcile_watched_permissions(records, provider, config_id, context) do
-    folders =
-      records
-      |> Enum.filter(
-        &(permission_only_change?(&1) and watched_permission_folder?(&1, provider, config_id))
-      )
-      |> Enum.map(& &1.id)
-      |> Enum.uniq()
+  defp permissions_only_or_sparse_folder?(record, folders),
+    do: permission_only_change?(record) or (record.kind != :folder and record.id in folders)
 
+  defp reconcile_watched_permissions(records, folders, provider, config_id, context) do
     with {:ok, descendants} <- watched_descendant_sources(folders, provider, config_id, context) do
       files = for %Record{kind: :file, id: id} <- records, id not in folders, do: id
       sources = Enum.map(files, &data_source_record_source(provider, config_id, &1))
@@ -1305,7 +1315,30 @@ defmodule Zaq.Ingestion do
 
     (explicit_records ++ signal_records)
     |> Enum.map(&normalize_data_source_record/1)
-    |> Enum.reject(&is_nil/1)
+    |> Enum.filter(fn
+      %Record{} = record -> record.lifecycle_state != :deleted and record.change_type != :deleted
+      nil -> false
+    end)
+  end
+
+  defp sparse_folder_changes(request, provider, config_id) do
+    request
+    |> read_any([:signals, "signals"])
+    |> List.wrap()
+    |> Enum.filter(fn signal ->
+      is_map(signal) and not data_source_signal_removed?(signal) and
+        is_nil(read_any(signal, [:record, "record"])) and
+        not permission_change_type?(read_any(signal, [:change_type, "change_type"]))
+    end)
+    |> Enum.map(&data_source_signal_record/1)
+    |> Enum.filter(fn
+      %Record{} = record ->
+        watched_permission_folder?(record, provider, config_id) and
+          watched_data_source_record?(record, provider, config_id)
+
+      nil ->
+        false
+    end)
   end
 
   defp watched_data_source_record?(%Record{} = record, provider, config_id) do
@@ -1583,13 +1616,7 @@ defmodule Zaq.Ingestion do
 
   defp data_source_record_kind(record) do
     kind = read_any(record, [:kind, "kind"])
-    mime_type = read_stringish(record, [:mime_type, "mime_type", :mimeType, "mimeType"])
-
-    cond do
-      kind in [:folder, "folder", :collection, "collection"] -> :folder
-      mime_type == "application/vnd.google-apps.folder" -> :folder
-      true -> :file
-    end
+    if kind in [:folder, "folder", :collection, "collection"], do: :folder, else: :file
   end
 
   defp put_data_source_attrs(%Record{} = record, provider, config_id) do

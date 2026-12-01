@@ -15,6 +15,8 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     * `:hybrid_search_limit` - max rows per search leg (default `20`)
   """
 
+  @behaviour Zaq.DocumentProcessorBehaviour
+
   import Ecto.Query
 
   alias Zaq.Agent.TokenEstimator
@@ -159,6 +161,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   Converted Markdown is stored on the primary document; any files created while
   converting are temporary materialization artifacts owned by the caller.
   """
+  @impl true
   def prepare_file_chunks(file_path, opts \\ []) do
     Logger.info("Preparing file chunks: #{file_path}")
     requested_at = Keyword.get_lazy(opts, :refresh_requested_at, &DateTime.utc_now/0)
@@ -460,6 +463,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   Stores a single chunk: embeds the content, validates dimension, and inserts
   via Ecto.
   """
+  @impl true
   def store_chunk_with_metadata(
         %DocumentChunker.Chunk{} = chunk,
         document_id,

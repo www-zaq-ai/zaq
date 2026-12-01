@@ -139,12 +139,7 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
 
   defp store_chunk(processor, chunk, job, index) do
     with :ok <- ChunkRefresh.check_pipeline_write(job.document_id, job.inserted_at) do
-      if Code.ensure_loaded?(processor) and
-           function_exported?(processor, :store_chunk_with_metadata, 4) do
-        processor.store_chunk_with_metadata(chunk, job.document_id, index, job.inserted_at)
-      else
-        processor.store_chunk_with_metadata(chunk, job.document_id, index)
-      end
+      processor.store_chunk_with_metadata(chunk, job.document_id, index, job.inserted_at)
     end
   end
 

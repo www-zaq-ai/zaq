@@ -13,43 +13,43 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
   alias Zaq.Repo
 
   defmodule RateLimitProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, {:rate_limited, 42, %{status: 429}}}
     end
   end
 
   defmodule SuccessProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:ok, %{id: 1}}
     end
   end
 
   defmodule FailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, :boom}
     end
   end
 
   defmodule BinaryFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, "provider unavailable"}
     end
   end
 
   defmodule MapFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %{reason: :invalid_payload}}
     end
   end
 
   defmodule DBConnectionFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %DBConnection.ConnectionError{message: "connection down"}}
     end
   end
 
   defmodule PostgrexFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %Postgrex.Error{}}
     end
   end
@@ -154,8 +154,6 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     [{module, binary}] =
       Code.compile_string("""
       defmodule Zaq.Ingestion.ColdChunkProcessorFixture do
-        def store_chunk_with_metadata(_, _, _), do: {:error, :missing_generation}
-
         def store_chunk_with_metadata(_, _, _, requested_at) do
           send(self(), {:generation, requested_at})
           {:ok, %{}}
@@ -247,7 +245,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "rebuilds source locators from the chunk payload" do
     defmodule LocatorCapturingProcessor do
-      def store_chunk_with_metadata(chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(chunk, _document_id, _chunk_index, _requested_at) do
         send(self(), {:captured_chunk, chunk})
         {:ok, %{id: 1}}
       end
@@ -287,7 +285,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "leaves locators nil for payloads enqueued before locators existed" do
     defmodule LegacyPayloadCapturingProcessor do
-      def store_chunk_with_metadata(chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(chunk, _document_id, _chunk_index, _requested_at) do
         send(self(), {:captured_chunk, chunk})
         {:ok, %{id: 1}}
       end
@@ -348,7 +346,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "aborts parent job and cancels remaining chunks on fatal error" do
     defmodule DimensionMismatchProcessor do
-      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
         {:error, :dimension_mismatch}
       end
     end
@@ -585,7 +583,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "abort_job is idempotent when two chunks fail with fatal error simultaneously" do
     defmodule FatalProcessor do
-      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
         {:error, :dimension_mismatch}
       end
     end

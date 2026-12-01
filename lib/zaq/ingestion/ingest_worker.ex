@@ -16,7 +16,6 @@ defmodule Zaq.Ingestion.IngestWorker do
   alias Zaq.Ingestion
 
   alias Zaq.Ingestion.{
-    Chunk,
     ChunkRefresh,
     IngestChunkJob,
     IngestChunkWorker,
@@ -65,12 +64,6 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp finish_preparation(_job, _document, [], _dimensions),
     do: {:error, :no_searchable_content}
-
-  defp finish_preparation(job, document, :processed_inline, dimensions) do
-    with :ok <- ChunkRefresh.check_pipeline_write(document.id, job.inserted_at) do
-      finalize_inline_job(job, document, dimensions)
-    end
-  end
 
   defp finish_preparation(job, document, payloads, dimensions) do
     with :ok <- ChunkRefresh.check_pipeline_write(document.id, job.inserted_at) do
@@ -125,17 +118,7 @@ defmodule Zaq.Ingestion.IngestWorker do
         reset_chunks: true
       )
 
-    if Code.ensure_loaded?(proc) and function_exported?(proc, :prepare_file_chunks, 2) do
-      proc.prepare_file_chunks(file_path, opts)
-    else
-      case proc.process_single_file(file_path, opts) do
-        {:ok, document} ->
-          {:ok, document, :processed_inline}
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    end
+    proc.prepare_file_chunks(file_path, opts)
   rescue
     e ->
       Logger.error(
@@ -246,23 +229,6 @@ defmodule Zaq.Ingestion.IngestWorker do
       telemetry_dimensions
     )
 
-    :ok
-  end
-
-  defp finalize_inline_job(job, document, telemetry_dimensions) do
-    chunks_count = if is_nil(document.id), do: 0, else: Chunk.count_by_document(document.id)
-
-    JobLifecycle.mark_completed!(job, %{
-      document_id: document.id,
-      chunks_count: chunks_count,
-      total_chunks: chunks_count,
-      ingested_chunks: chunks_count,
-      failed_chunks: 0,
-      failed_chunk_indices: []
-    })
-
-    Telemetry.record("ingestion.completed.count", 1, telemetry_dimensions)
-    Telemetry.record("ingestion.chunks.created", chunks_count, telemetry_dimensions)
     :ok
   end
 

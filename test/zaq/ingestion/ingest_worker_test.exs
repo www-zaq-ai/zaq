@@ -12,7 +12,16 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{Chunk, Document, IngestChunkJob, IngestJob, IngestWorker}
+
+  alias Zaq.Ingestion.{
+    Chunk,
+    Document,
+    IngestChunkJob,
+    IngestChunkWorker,
+    IngestJob,
+    IngestWorker
+  }
+
   alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.Ingestion.RecordSource
   alias Zaq.Permissions
@@ -50,7 +59,8 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     def store_chunk_with_metadata(
           %DocumentChunker.Chunk{} = chunk,
           document_id,
-          chunk_index
+          chunk_index,
+          _requested_at
         ) do
       Chunk.create(%{
         document_id: document_id,
@@ -73,6 +83,11 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   setup do
     SystemConfigFixtures.seed_embedding_config(%{model: "test-model", dimension: "1536"})
     Mox.set_mox_global()
+
+    stub(Zaq.DocumentProcessorMock, :store_chunk_with_metadata, fn chunk, document_id, index, _ ->
+      Chunk.create(%{document_id: document_id, content: chunk.content, chunk_index: index})
+    end)
+
     :ok
   end
 
@@ -92,6 +107,32 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     %Document{}
     |> Document.changeset(Map.merge(default, attrs))
     |> Repo.insert!()
+  end
+
+  defp prepare_document(source, opts, contents \\ ["Prepared content"]) do
+    content = Enum.join(contents, "\n\n")
+
+    with {:ok, document} <-
+           Document.upsert(%{source: source, content: content}, opts[:refresh_requested_at],
+             reset_chunks?: opts[:reset_chunks]
+           ) do
+      {:ok, document, Enum.with_index(Enum.map(contents, &%{"content" => &1}), 1)}
+    end
+  end
+
+  defp complete_chunk_jobs(job) do
+    assert Repo.get!(IngestJob, job.id).status == "processing"
+    children = Repo.all(from child in IngestChunkJob, where: child.ingest_job_id == ^job.id)
+    assert children != []
+
+    for child <- children do
+      assert :ok =
+               IngestChunkWorker.perform(%Oban.Job{
+                 args: %{"job_id" => job.id, "chunk_job_id" => child.id},
+                 attempt: 1,
+                 max_attempts: 5
+               })
+    end
   end
 
   defp signed_record(%Record{} = record) do
@@ -264,7 +305,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       end)
 
       source = "data_source/google_drive/cfg-watch/watch-1"
-      document = create_document(%{source: source, watch_status: "watched"})
+      create_document(%{source: source, watch_status: "watched"})
 
       record =
         signed_record(%Record{
@@ -286,10 +327,10 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                    ]
                  })
 
-        expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, opts ->
+        expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
           assert File.read!(path) == "PDF bytes"
           assert opts[:source_override] == source
-          {:ok, document}
+          prepare_document(source, opts)
         end)
 
         assert :ok =
@@ -304,6 +345,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
         assert lookup_context.skip_permissions
         assert_received {:download_context, context}
         assert context.skip_permissions
+        complete_chunk_jobs(job)
         assert Repo.get!(IngestJob, job.id).status == "completed"
       end)
     end
@@ -349,10 +391,10 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  "actor" => %{"user_id" => user_id, "person_id" => nil}
                }
 
-        expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, opts ->
+        expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
           assert File.read!(path) == "PDF bytes"
           assert opts[:source_override] == "data_source/google_drive/cfg-reload/reload-1"
-          {:ok, create_document(%{source: opts[:source_override]})}
+          prepare_document(opts[:source_override], opts)
         end)
 
         assert :ok =
@@ -369,6 +411,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
         assert_received {:download_context, context}
         assert context.actor == %{user_id: user_id, person_id: nil}
         refute context.skip_permissions
+        complete_chunk_jobs(job)
         assert Repo.get!(IngestJob, job.id).status == "completed"
       end)
     end
@@ -379,16 +422,9 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       doc = create_document()
 
-      %Chunk{}
-      |> Chunk.changeset(%{document_id: doc.id, content: "first", chunk_index: 1})
-      |> Repo.insert!()
-
-      %Chunk{}
-      |> Chunk.changeset(%{document_id: doc.id, content: "second", chunk_index: 2})
-      |> Repo.insert!()
-
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, doc}
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, opts ->
+        assert opts[:refresh_requested_at] == job.inserted_at
+        prepare_document(doc.source, opts, ["first", "second"])
       end)
 
       assert :ok =
@@ -398,6 +434,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  max_attempts: 3
                })
 
+      complete_chunk_jobs(job)
       job_id = job.id
 
       updated = Repo.get!(IngestJob, job.id)
@@ -415,7 +452,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       job = create_job()
       Zaq.Ingestion.subscribe()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, :parse_error}
       end)
 
@@ -453,7 +490,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
           set: [file_path: nil, volume_name: "missing-volume"]
         )
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, _opts ->
         assert path == nil
         {:error, :missing_path}
       end)
@@ -501,12 +538,12 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       source_record = record |> signed_record() |> RecordSource.to_storage_map()
       job = create_job(%{source_record: source_record})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         assert File.exists?(path)
         File.rm!(path)
         refute File.exists?(path)
 
-        {:ok, create_document(%{source: "data_source/google_drive/cfg-cleanup/pdf-enoent"})}
+        prepare_document(opts[:source_override], opts)
       end)
 
       assert :ok =
@@ -516,6 +553,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  max_attempts: 3
                })
 
+      complete_chunk_jobs(job)
       updated = Repo.get!(IngestJob, job.id)
       assert updated.status == "completed"
       assert updated.completed_at != nil
@@ -554,7 +592,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       cleanup_dir_ref = make_ref()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         assert File.exists?(path)
 
         File.rm!(path)
@@ -562,8 +600,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
         send(self(), {cleanup_dir_ref, path})
 
-        {:ok,
-         create_document(%{source: "data_source/google_drive/cfg-cleanup/pdf-cleanup-warning"})}
+        prepare_document(opts[:source_override], opts)
       end)
 
       log =
@@ -584,13 +621,14 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       refute log =~ "Failed to remove materialized ingestion file"
       refute File.exists?(cleanup_dir)
+      complete_chunk_jobs(job)
 
       updated = Repo.get!(IngestJob, job.id)
       assert updated.status == "completed"
       assert updated.completed_at != nil
     end
 
-    test "passes canonical source override to legacy processor fallback for data-source records" do
+    test "passes canonical source options to preparation for data-source records" do
       original_bridge = Application.get_env(:zaq, :ingestion_data_source_bridge_module)
 
       Application.put_env(
@@ -623,13 +661,13 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       job =
         create_job(%{source_record: record |> signed_record() |> RecordSource.to_storage_map()})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         assert File.exists?(path)
         assert opts[:source_override] == source
         assert opts[:document_title] == "pdf-canonical-source.pdf"
         assert opts[:document_metadata]["provider"] == "disk"
 
-        {:ok, create_document(%{source: opts[:source_override]})}
+        prepare_document(opts[:source_override], opts)
       end)
 
       assert :ok =
@@ -685,20 +723,12 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       source_record = record |> signed_record() |> RecordSource.to_storage_map()
       job = create_job(%{source_record: source_record})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, opts ->
         assert opts[:source_override] == source
 
-        {:ok, doc} =
-          Document.upsert(
-            %{source: source, content: "Public content"},
-            opts[:refresh_requested_at]
-          )
-
-        {:ok, _chunk} =
-          Chunk.create(%{document_id: doc.id, content: "Public content", chunk_index: 1})
-
+        {:ok, doc, _payloads} = prepared = prepare_document(source, opts, ["Public content"])
         refute Permissions.can?(person, :read, doc)
-        {:ok, doc}
+        prepared
       end)
 
       assert :ok =
@@ -708,6 +738,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  max_attempts: 3
                })
 
+      complete_chunk_jobs(job)
       doc = Document.get_by_source(source)
       assert Repo.get!(IngestJob, job.id).status == "completed"
       refute Permissions.can?(person, :read, doc)
@@ -740,7 +771,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "cancels immediately for structural string errors" do
       job = create_job()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, "Structural error while storing chunks: :dimension_mismatch"}
       end)
 
@@ -760,7 +791,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "cancels immediately for dimension mismatch atom errors" do
       job = create_job()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, :dimension_mismatch}
       end)
 
@@ -780,7 +811,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       job = create_job()
       reason = %{errors: [source: {"can't be blank", [validation: :required]}]}
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, reason}
       end)
 
@@ -801,7 +832,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       job = create_job()
       reason = {:unexpected, %{stage: :prepare}}
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, reason}
       end)
 
@@ -818,7 +849,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       assert updated.error =~ "prepare"
     end
 
-    test "uses chunk child-job pipeline when processor supports prepare_file_chunks/2" do
+    test "prepares chunk child jobs and completes through their worker" do
       original_processor = Application.get_env(:zaq, :document_processor)
 
       on_exit(fn ->
@@ -892,7 +923,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       job = create_job()
       Zaq.Ingestion.subscribe()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         {:error, "temporary failure"}
       end)
 
@@ -916,7 +947,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "uses unresolved path when resolve_path fails" do
       job = create_job(%{file_path: "../../bad.md"})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, _opts ->
         assert path == "../../bad.md"
         {:error, :missing}
       end)
@@ -932,9 +963,9 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "passes the materialized job path through without resolving volume_name" do
       job = create_job(%{file_path: "report.md", volume_name: "myvol"})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         assert path == "report.md"
-        {:ok, create_document()}
+        prepare_document(path, opts)
       end)
 
       assert :ok =
@@ -960,9 +991,9 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       job = create_job(%{file_path: "orphan.md", volume_name: "missing-volume"})
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         assert path == "orphan.md"
-        {:ok, create_document()}
+        prepare_document(path, opts)
       end)
 
       assert :ok =
@@ -1038,7 +1069,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "converts crashes to retries" do
       job = create_job()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         raise "boom"
       end)
 
@@ -1057,7 +1088,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     test "converts thrown values to retries" do
       job = create_job()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn _path, _opts ->
         throw({:halted, :from_test})
       end)
 

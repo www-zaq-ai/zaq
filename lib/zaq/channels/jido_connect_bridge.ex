@@ -2968,6 +2968,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
     case Map.get(signal, :change_type) || Map.get(signal, "change_type") do
       value when value in ["created", :created] -> :created
       value when value in ["deleted", :deleted] -> :deleted
+      value when value in ["permission_changed", :permission_changed] -> :permission_changed
+      value when value in ["permissions_changed", :permissions_changed] -> :permissions_changed
       _ -> if(deleted_signal?(signal), do: :deleted, else: :updated)
     end
   end

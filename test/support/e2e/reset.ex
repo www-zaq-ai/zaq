@@ -328,7 +328,7 @@ defmodule Zaq.E2E.Reset do
 
     (Path.wildcard(Path.join(root, "**/*.md")) ++ Path.wildcard(Path.join(root, "**/*.txt")))
     |> Enum.each(fn source_path ->
-      {:ok, _document} = DocumentProcessorFake.process_single_file(source_path)
+      :ok = DocumentProcessorFake.seed_file!(source_path)
     end)
   end
 

@@ -4,8 +4,9 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Event
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{Document, ExternalPermissions}
+  alias Zaq.Ingestion.{Document, ExternalPermissions, SyncSourcePermissionsWorker}
   alias Zaq.Permissions
+  alias Zaq.Repo
 
   defmodule StubNodeRouter do
     def dispatch(%Event{opts: opts} = event) do
@@ -16,7 +17,7 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
           :data_source_list_files ->
             params = event.request.params
             page = {params["filters"]["parent"], params["page_token"]}
-            {:ok, Map.fetch!(Process.get(:children), page)}
+            list_children(page, opts[:skip_permissions])
 
           :data_source_list_permissions ->
             Process.get(
@@ -42,6 +43,134 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
       do: Map.fetch!(responses, file)
 
     defp permission_response(response, _file), do: response
+
+    defp list_children(page, true) do
+      case Map.fetch!(Process.get(:children), page) do
+        %RecordPage{} = children -> {:ok, children}
+        {:error, _reason} = error -> error
+      end
+    end
+
+    defp list_children(_page, _skip_permissions), do: {:error, :content_listing_failed}
+  end
+
+  for provider <- ["google_drive", "another_provider"] do
+    @provider provider
+    test "#{provider} watched-folder updates reconcile before a content-listing failure" do
+      prefix = "data_source/#{@provider}/12/"
+
+      assert {:ok, _} =
+               Ingestion.mark_watch_active(%{source: prefix <> "root", kind: :folder}, %{})
+
+      document = indexed_public_child(prefix <> "child")
+      Process.put(:children, %{{"root", nil} => child_page()})
+      Process.put(:permission_response, {:ok, %{records: []}})
+
+      folder = %Record{id: "root", kind: :folder, change_type: :updated}
+
+      assert {:error, {:partial_failure, [], [_]}} =
+               Ingestion.process_data_source_changes(
+                 %{provider: @provider, config_id: "12", records: [folder]},
+                 %{node_router: StubNodeRouter}
+               )
+
+      refute Permissions.can?(nil, :read, document)
+    end
+  end
+
+  test "a sparse folder update uses stored folder identity without provider-specific data" do
+    prefix = "data_source/another_provider/12/"
+
+    assert {:ok, _} =
+             Ingestion.mark_watch_active(%{source: prefix <> "root", kind: :folder}, %{})
+
+    document = indexed_public_child(prefix <> "child")
+    Process.put(:children, %{{"root", nil} => child_page()})
+    Process.put(:permission_response, {:ok, %{records: []}})
+
+    assert {:ok, %{jobs: []}} =
+             Ingestion.process_data_source_changes(
+               %{
+                 provider: "another_provider",
+                 config_id: "12",
+                 signals: [%{provider_record_id: "root", change_type: "updated"}]
+               },
+               %{node_router: StubNodeRouter}
+             )
+
+    refute Permissions.can?(nil, :read, document)
+  end
+
+  test "an incomplete folder listing returns an error without replacing grants" do
+    assert {:ok, _} =
+             Ingestion.mark_watch_active(
+               %{source: "data_source/google_drive/12/root", kind: :folder},
+               %{}
+             )
+
+    document = indexed_public_child("data_source/google_drive/12/child")
+    repeated = %{child_page() | pagination: %{has_more?: true, cursor: "repeated"}}
+    Process.put(:children, %{{"root", nil} => repeated, {"root", "repeated"} => repeated})
+    folder = %Record{id: "root", kind: :folder, change_type: :updated}
+
+    assert {:error, :incomplete_watch_children} =
+             Ingestion.process_data_source_changes(
+               %{provider: "google_drive", config_id: "12", records: [folder]},
+               %{node_router: StubNodeRouter}
+             )
+
+    assert Permissions.can?(nil, :read, document)
+    refute_received {:dispatch, :data_source_list_permissions, _, _, _}
+  end
+
+  test "a failed child permission read queues reconciliation without clearing current grants" do
+    assert {:ok, _} =
+             Ingestion.mark_watch_active(
+               %{source: "data_source/google_drive/12/root", kind: :folder},
+               %{}
+             )
+
+    document = indexed_public_child("data_source/google_drive/12/child")
+    Process.put(:children, %{{"root", nil} => child_page()})
+    Process.put(:permission_response, {:error, :unavailable})
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert {:ok, %{jobs: []}} =
+               Ingestion.process_data_source_changes(
+                 %{
+                   provider: "google_drive",
+                   config_id: "12",
+                   signals: [%{provider_record_id: "root", change_type: "updated"}]
+                 },
+                 %{node_router: StubNodeRouter}
+               )
+
+      assert [_] =
+               Oban.Testing.all_enqueued(
+                 repo: Repo,
+                 worker: SyncSourcePermissionsWorker,
+                 args: %{"source" => document.source}
+               )
+    end)
+
+    assert Permissions.can?(nil, :read, document)
+  end
+
+  defp indexed_public_child(source) do
+    {:ok, document} =
+      Document.create(%{
+        source: source,
+        content: "Indexed child",
+        metadata: %{"provider_parent_ids" => ["root"]}
+      })
+
+    assert {:ok, _} = Permissions.grant_public(document)
+    assert Permissions.can?(nil, :read, document)
+    document
+  end
+
+  defp child_page do
+    %RecordPage{resource_type: :file, records: [%Record{id: "child", kind: :file}]}
   end
 
   test "a folder-only permission change reconciles scoped indexed children and grandchildren" do
