@@ -33,16 +33,18 @@ defmodule Zaq.Ingestion do
     Chunk,
     ContentSource,
     Document,
+    ExternalPermissions,
     ExternalSource,
     IngestChunkJob,
     IngestJob,
     IngestWorker,
     JobLifecycle,
-    RecordSource
+    RecordSource,
+    SyncSourcePermissionsWorker
   }
 
   alias Zaq.Accounts.People
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
   alias Zaq.Permissions
@@ -57,13 +59,16 @@ defmodule Zaq.Ingestion do
 
   @pubsub Zaq.PubSub
   @topic "ingestion:jobs"
+  @max_permission_pages 100
 
   # --- Ingestion triggers ---
 
   def ingest_records(records, params \\ %{}) when is_list(records) and is_map(params) do
     mode = normalize_mode(Map.get(params, "mode") || Map.get(params, :mode) || :async)
-    context = materialization_context(params)
+    ingest_records_with_context(records, mode, materialization_context(params))
+  end
 
+  defp ingest_records_with_context(records, mode, context) do
     {jobs, errors} = Enum.reduce(records, {[], []}, &collect_ingest_result(&1, mode, context, &2))
 
     if errors == [] do
@@ -78,8 +83,8 @@ defmodule Zaq.Ingestion do
 
   Records and provider signals are filtered through the same direct/inherited
   watch-state rules used by BO. Watched changed records are scheduled for async
-  ingestion. Removed records delete matching source documents and chunks when
-  the watch state permits deletion.
+  ingestion, except permission-only changes. Grant reconciliation runs separately
+  for both kinds of change. Removed records delete the watched documents and chunks.
   """
   def process_data_source_changes(request) when is_map(request) do
     provider = read_stringish(request, [:provider, "provider"])
@@ -97,12 +102,48 @@ defmodule Zaq.Ingestion do
 
     removed_count = delete_removed_data_source_documents(request, provider, config_id)
 
-    with {:ok, jobs} <- ingest_records(records, %{mode: :async}) do
+    content_changes = Enum.reject(records, &permission_only_change?/1)
+
+    with :ok <- reconcile_watched_permissions(records, provider, config_id),
+         {:ok, jobs} <-
+           ingest_records_with_context(content_changes, :async, %{watch_delivery: true}) do
       {:ok, %{jobs: jobs, removed: removed_count}}
     end
   end
 
   def process_data_source_changes(_request), do: {:error, :invalid_request}
+
+  defp permission_only_change?(record), do: permission_change_type?(record.change_type)
+
+  defp permission_change_type?(type),
+    do:
+      type in [
+        :permission_changed,
+        :permissions_changed,
+        "permission_changed",
+        "permissions_changed"
+      ]
+
+  defp reconcile_watched_permissions(records, provider, config_id) do
+    records
+    |> Enum.filter(&(&1.kind == :file))
+    |> Enum.map(&data_source_record_source(provider, config_id, &1.id))
+    |> Enum.reject(&is_nil/1)
+    |> Enum.uniq()
+    |> Enum.reduce_while(:ok, fn source, :ok ->
+      case sync_source_permissions(source) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} -> permission_retry(source)
+      end
+    end)
+  end
+
+  defp permission_retry(source) do
+    case SyncSourcePermissionsWorker.enqueue(source) do
+      :ok -> {:cont, :ok}
+      {:error, _reason} -> {:halt, {:error, :permission_sync_retry_not_queued}}
+    end
+  end
 
   def ingest_record(record, mode \\ :async) do
     ingest_record_with_context(record, mode, %{})
@@ -115,7 +156,7 @@ defmodule Zaq.Ingestion do
 
       :folder ->
         with {:ok, children} <- RecordSource.list_children(record, context) do
-          ingest_records(children, Map.put(context, :mode, mode))
+          ingest_records_with_context(children, mode, context)
         end
 
       _ ->
@@ -634,63 +675,137 @@ defmodule Zaq.Ingestion do
     source =
       data_source_record_source(to_string(provider), to_string(config_id), to_string(file_id))
 
-    case Document.get_by_source(source) do
-      nil ->
-        {:cont, :ok}
-
-      %Document{} = document ->
-        replace_document_permissions(document, provider, params, file_id, context)
+    case sync_source_permissions(source, provider, params, file_id, context) do
+      :ok -> {:cont, :ok}
+      {:error, reason} -> {:halt, {:error, {:document_sync_failed, file_id, reason}}}
     end
   end
 
-  defp replace_document_permissions(document, provider, params, file_id, context) do
+  @doc "Reconciles indexed grants with the current source without touching content."
+  def sync_source_permissions(source) do
+    case ExternalSource.coordinates(source) do
+      {:ok, {provider, config_id, file_id}} ->
+        sync_source_permissions(source, provider, %{"config_id" => config_id}, file_id, %{})
+
+      :error ->
+        {:error, :invalid_source}
+    end
+  end
+
+  defp sync_source_permissions(source, provider, params, file_id, context) do
+    Repo.transaction(fn ->
+      # Serialize the source read and grant replacement, not content indexing.
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        "source_permissions:" <> source
+      ])
+
+      case Document.get_by_source(source) do
+        nil ->
+          :ok
+
+        document ->
+          replace_document_projection(document, provider, params, file_id, context)
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:ok, {:error, _reason} = error} -> error
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp replace_document_projection(document, provider, params, file_id, context) do
     with {:ok, grants} <- list_source_permission_records(provider, params, file_id, context),
-         {:ok, _} <- Permissions.replace(document, document_grants(grants)) do
-      {:cont, :ok}
-    else
-      {:error, reason} -> {:halt, {:error, {:document_sync_failed, file_id, reason}}}
-      other -> {:halt, {:error, {:document_sync_failed, file_id, other}}}
+         {:ok, _} <-
+           ExternalPermissions.replace_from_source(document, to_string(provider), file_id, grants) do
+      :ok
     end
   end
 
   defp list_source_permission_records(provider, params, file_id, context) do
-    request_params = Map.put(params, "file_id", file_id)
+    params = Map.put(params, "file_id", file_id)
+    read_permission_pages(provider, params, context, [], MapSet.new())
+  end
 
+  defp read_permission_pages(provider, params, context, pages, seen) do
     response =
       :channels
       |> Helper.build_and_dispatch_invoke_event(
-        %{provider: provider, params: request_params},
+        %{provider: provider, params: params},
         :data_source_list_permissions,
         TrustedContext.event_builder_opts(context)
       )
       |> Map.get(:response)
 
     case response do
-      {:ok, %{records: records}} when is_list(records) -> {:ok, records}
-      {:error, reason} -> {:error, reason}
-      other -> {:error, other}
+      {:ok, %RecordPage{} = page} ->
+        consume_permission_page(page, provider, params, context, pages, seen)
+
+      {:ok, %{records: records} = page} ->
+        consume_permission_page(
+          %RecordPage{
+            resource_type: :permission,
+            records: records,
+            pagination: Map.get(page, :pagination),
+            metadata: Map.get(page, :metadata)
+          },
+          provider,
+          params,
+          context,
+          pages,
+          seen
+        )
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _other ->
+        {:error, :incomplete_permission_projection}
     end
   end
 
-  defp document_grants(records) do
-    records
-    |> Enum.map(&document_grant/1)
-    |> Enum.reject(&is_nil/1)
+  defp consume_permission_page(
+         %RecordPage{records: records} = page,
+         provider,
+         params,
+         context,
+         pages,
+         seen
+       )
+       when is_list(records) do
+    pagination = page.pagination || %{}
+    metadata = page.metadata || %{}
+    cursor = pagination[:cursor]
+
+    cond do
+      pagination[:truncated?] || metadata[:incomplete_permission_projection?] ->
+        {:error, :incomplete_permission_projection}
+
+      !pagination[:has_more?] ->
+        {:ok, [records | pages] |> Enum.reverse() |> List.flatten()}
+
+      next_permission_cursor?(cursor, seen) ->
+        read_permission_pages(
+          provider,
+          Map.put(params, "page_token", cursor),
+          context,
+          [records | pages],
+          MapSet.put(seen, cursor)
+        )
+
+      true ->
+        {:error, :incomplete_permission_projection}
+    end
   end
 
-  defp document_grant(%Record{attributes: %{"type" => "public"}}),
-    do: %{team_id: Permissions.everyone_team_id(), access_rights: ["read"]}
+  defp consume_permission_page(_page, _provider, _params, _context, _pages, _seen),
+    do: {:error, :incomplete_permission_projection}
 
-  defp document_grant(%Record{attributes: %{"type" => "person", "target_id" => id} = attrs}),
-    do: %{person_id: parse_int(id), access_rights: Map.get(attrs, "access_rights", ["read"])}
+  defp next_permission_cursor?(cursor, seen) when is_binary(cursor) and cursor != "" do
+    not MapSet.member?(seen, cursor) and MapSet.size(seen) < @max_permission_pages - 1
+  end
 
-  defp document_grant(%Record{attributes: %{"type" => "team", "target_id" => id} = attrs}),
-    do: %{team_id: parse_int(id), access_rights: Map.get(attrs, "access_rights", ["read"])}
-
-  defp document_grant(_record), do: nil
-
-  defp parse_int(value) when is_integer(value), do: value
-  defp parse_int(value) when is_binary(value), do: String.to_integer(value)
+  defp next_permission_cursor?(_cursor, _seen), do: false
 
   def list_person_permissions(person_id) do
     perms =
@@ -1035,7 +1150,7 @@ defmodule Zaq.Ingestion do
   defp source_record_for_job(record, context) do
     record
     |> RecordSource.to_storage_map()
-    |> maybe_put_materialization_context(Map.take(context, [:actor]))
+    |> maybe_put_materialization_context(Map.take(context, [:actor, :watch_delivery]))
   end
 
   defp maybe_put_materialization_context(source_record, context) when map_size(context) > 0,
@@ -1071,12 +1186,10 @@ defmodule Zaq.Ingestion do
     source = data_source_record_source(provider, config_id, record.id)
 
     if is_binary(source) do
-      state =
-        source
-        |> Document.get_by_source()
-        |> data_source_record_watch_state(
-          inherited_watch_for_parent_ids(provider, config_id, record.parent_ids)
-        )
+      document = Document.get_by_source(source)
+      parents = watch_parent_ids(record, document)
+      inherited = inherited_watch_for_parent_ids(provider, config_id, parents)
+      state = data_source_record_watch_state(document, inherited)
 
       data_source_record_watch_active?(state)
     else
@@ -1085,6 +1198,24 @@ defmodule Zaq.Ingestion do
   end
 
   defp watched_data_source_record?(_record, _provider, _config_id), do: false
+
+  defp watch_parent_ids(%Record{parent_ids: parents} = record, %Document{} = document)
+       when parents in [nil, []] do
+    if permission_only_change?(record),
+      do: document.metadata["provider_parent_ids"],
+      else: parents
+  end
+
+  defp watch_parent_ids(record, _document), do: record.parent_ids
+
+  @doc "Checks whether an actorless pipeline job still belongs to a watched source."
+  def watched_source_record?(%Record{} = record) do
+    watched_data_source_record?(
+      record,
+      ExternalSource.provider(record),
+      ExternalSource.config_id(record)
+    )
+  end
 
   defp log_ignored_data_source_changes([], _provider, _config_id), do: :ok
 
@@ -1229,7 +1360,8 @@ defmodule Zaq.Ingestion do
         else: record
 
     provider_record_id =
-      if use_fallback_id? do
+      if use_fallback_id? or
+           permission_change_type?(read_any(signal, [:change_type, "change_type"])) do
         read_stringish(signal, [:provider_record_id, "provider_record_id", :id, "id"])
       end
 

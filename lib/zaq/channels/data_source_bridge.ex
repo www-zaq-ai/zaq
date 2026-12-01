@@ -729,7 +729,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   defp download_claims(source, config, acquired, fields) do
     claims = provenance_claims(config)
 
-    with [] <- @canonical_download_fields -- fields,
+    with [] <- @source_metadata_fields -- fields,
          [] <- @source_metadata_fields -- acquired,
          name when is_binary(name) and name != "" <- source.name,
          mime_type when is_binary(mime_type) and mime_type != "" <- source.mime_type do

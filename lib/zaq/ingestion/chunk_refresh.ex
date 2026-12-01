@@ -16,7 +16,6 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     ChunkLanguages,
     ChunkRefreshSource,
     Document,
-    ExternalPermissions,
     ExternalSource
   }
 
@@ -81,8 +80,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     do: check_reserved_document!(attempt, lock_source_document(attempt.source))
 
   @doc """
-  Sets up a refresh from an authenticated source Record with loaded permissions
-  and converted Markdown.
+  Sets up a refresh from an authenticated source Record and converted Markdown.
   Reusing the same ID resumes the current attempt rather than clearing chunks.
   """
   @spec start(String.t(), map(), String.t(), map(), String.t() | nil) ::
@@ -116,6 +114,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   @doc """
   Runs a single chunk insert under the current attempt. A previously committed
   index wins over replayed input, including after a lost response.
+  The callback receives the document's identity and refresh fields only.
   """
   @spec insert(String.t(), pos_integer(), map(), (Document.t() ->
                                                     {:ok, term()} | {:error, term()})) ::
@@ -126,7 +125,10 @@ defmodule Zaq.Ingestion.ChunkRefresh do
          {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]) do
       Repo.transaction(fn ->
         attempt = Repo.get(__MODULE__, id)
-        document = unwrap(current_document(attempt, user.id, nil, configuration(context)))
+
+        document =
+          unwrap(current_document(attempt, user.id, nil, configuration(context), &lock_version/1))
+
         insert_once(document, index, insert_chunk)
       end)
       |> tap(fn
@@ -139,7 +141,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   end
 
   defp insert_once(document, index, insert_chunk) do
-    if Chunk.get_by_index(document.id, index) do
+    if Chunk.index_exists?(document.id, index) do
       :already_stored
     else
       unwrap(insert_chunk.(document))
@@ -156,7 +158,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
           {:ok, term()} | {:error, :stale_refresh}
   def pipeline_write(document_id, write, requested_at) when is_function(write, 0) do
     Repo.transaction(fn ->
-      document = lock_document(document_id)
+      document = lock_version(document_id)
       if obsolete_pipeline_write?(document, requested_at), do: :stale, else: {:written, write.()}
     end)
     |> case do
@@ -263,15 +265,15 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   end
 
   defp initialize_refresh(identity, markdown, persist_attempt) do
-    if identity.permission_projection["state"] != "loaded",
-      do: Repo.rollback(:missing_permission_projection)
-
     unwrap(ensure_index())
-    existing = unwrap(Document.insert_new(%{source: identity.source}), :invalid_document)
+
+    existing =
+      unwrap(Document.insert_new(%{source: identity.source}, sync_permissions?: true))
+
     document = lock_document(existing.id) || Repo.rollback(:stale_refresh)
 
     attempt = persist_attempt.(document)
-    initialize(attempt.id, document, identity, markdown)
+    initialize(attempt, document, identity, markdown)
   end
 
   defp insert_attempt(id, source, user, config, attrs) do
@@ -303,7 +305,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     if replaced? or superseded?, do: Repo.rollback(:stale_refresh)
   end
 
-  defp initialize(id, document, identity, markdown) do
+  defp initialize(attempt, document, identity, markdown) do
     document =
       document
       |> Document.changeset(%{
@@ -312,33 +314,34 @@ defmodule Zaq.Ingestion.ChunkRefresh do
         content_type: "markdown",
         metadata: ExternalSource.metadata(identity.record)
       })
-      |> put_change(:chunk_refresh_id, id)
-      |> put_change(:chunk_refresh_started_at, DateTime.utc_now())
+      |> put_change(:chunk_refresh_id, attempt.id)
+      |> put_change(:chunk_refresh_started_at, attempt.reserved_at || DateTime.utc_now())
       |> Repo.update()
       |> unwrap(:invalid_document)
-
-    unwrap(ExternalPermissions.replace_projection(document, identity), :permission_sync_failed)
 
     {deleted_count, _} = Chunk.delete_by_document(document.id, invalidate?: false)
     {document, deleted_count}
   end
 
+  defp current_document(attempt, user_id, source, config, lock \\ &lock_document/1)
+
   defp current_document(
          %__MODULE__{initialized: true, user_id: user_id} = attempt,
          user_id,
          source,
-         config
+         config,
+         lock
        )
        when is_nil(source) or source == attempt.source do
     with {:ok, document} <-
-           check_current(lock_document(attempt.document_id), attempt.id, attempt.source),
+           check_current(lock.(attempt.document_id), attempt.id, attempt.source),
          :ok <- check_latest(attempt),
          :ok <- check_configuration(attempt, config) do
       {:ok, document}
     end
   end
 
-  defp current_document(_attempt, _user_id, _source, _config),
+  defp current_document(_attempt, _user_id, _source, _config, _lock),
     do: {:error, :refresh_not_found}
 
   defp check_configuration(
@@ -389,6 +392,17 @@ defmodule Zaq.Ingestion.ChunkRefresh do
 
   defp lock_document(id) do
     Repo.one(from document in Document, where: document.id == ^id, lock: "FOR UPDATE")
+  end
+
+  defp lock_version(nil), do: nil
+
+  defp lock_version(id) do
+    Repo.one(
+      from document in Document,
+        where: document.id == ^id,
+        lock: "FOR UPDATE",
+        select: struct(document, [:id, :source, :chunk_refresh_id, :chunk_refresh_started_at])
+    )
   end
 
   defp lock_source_document(source) do

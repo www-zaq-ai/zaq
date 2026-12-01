@@ -68,17 +68,24 @@ The handler always dispatches `:data_source_download_document` to the Channels r
 trusted context to data-source file callbacks as a separate argument rather than embedding
 identity or permission flags in provider parameters.
 
-With `include_source_snapshot: true` in trusted Action context, `DownloadDocument`
+With `include_indexing_metadata: true` in trusted Action context, `DownloadDocument`
 requests the canonical fields required for indexing. Channels reuses fields
 available with the bytes and asks the configured bridge only for missing data.
 An absent optional URL does not require another request once the bridge has
-looked it up. The snapshot signs the
-source identity, title, URL, MIME type, parent IDs, and normalized permissions.
+looked it up. The snapshot signs source identity, title, URL, MIME type, and
+parent IDs. Trusted consumers that also need the source permission projection
+can request `include_source_snapshot: true` instead. Indexing does not use that
+projection to update grants.
 The downloaded representation may have a different MIME type, for example when
 exporting a spreadsheet to CSV. Missing permissions remain `nil`; an explicitly
 empty projection is `[]`. See [Store embedded chunks](ingestion.md#store-embedded-chunks).
 If a source cannot supply an indexable snapshot, the content is still available
 for download and conversion; storage rejects the incomplete Record.
+
+Back Office previews and queued ingestion resolve source coordinates to a fresh
+Record before materializing it. They do not redeem handles persisted by earlier
+releases. Raw preview references are viewer-bound and carry the source identity;
+the raw request repeats the source access check.
 
 ## Communication Media
 

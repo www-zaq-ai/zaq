@@ -14,7 +14,7 @@ defmodule ZaqWeb.E2EController do
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Telemetry.Rollup
-  alias Zaq.Ingestion.Document
+  alias Zaq.Ingestion.{Chunk, Document, FTSBackend, IngestChunkJob, IngestJob}
   alias Zaq.Repo
   alias Zaq.System, as: SystemContext
   alias Zaq.TestSupport.OpenAIStub
@@ -99,37 +99,14 @@ defmodule ZaqWeb.E2EController do
       when is_binary(content) and phase in ["partial", "recovered"] do
     case Repo.get_by(Document, content: content) do
       %Document{} = document ->
-        indexed = if phase == "partial", do: 2, else: 3
+        put_multilingual_progress!(document, phase)
 
-        errors =
-          if phase == "partial" do
-            [%{"chunk_index" => 3, "language" => "arabic", "message" => "Embedding unavailable"}]
-          else
-            []
-          end
+        analyzer =
+          if FTSBackend.impl() == FTSBackend.ParadeDB,
+            do: "default analyzer",
+            else: "simple fallback"
 
-        summary = %{
-          "index_backend" => "parade_db",
-          "status" => if(phase == "partial", do: "completed_with_errors", else: "completed"),
-          "total_chunks_detected" => 3,
-          "total_chunks_indexed" => indexed,
-          "total_chunks_simple_indexed" => indexed,
-          "detected_languages" => ["arabic", "english", "french"],
-          "indexed_languages" =>
-            if(phase == "partial",
-              do: ["english", "french"],
-              else: ["arabic", "english", "french"]
-            ),
-          "errors" => errors
-        }
-
-        document
-        |> Document.changeset(%{
-          metadata: Map.put(document.metadata || %{}, "ingestion", summary)
-        })
-        |> Repo.update!()
-
-        json(conn, %{ok: true, phase: phase})
+        json(conn, %{ok: true, phase: phase, analyzer: analyzer})
 
       nil ->
         conn |> put_status(:not_found) |> json(%{error: "ingested document not found"})
@@ -138,6 +115,66 @@ defmodule ZaqWeb.E2EController do
 
   def multilingual_summary(conn, _params),
     do: conn |> put_status(:bad_request) |> json(%{error: "invalid summary fixture"})
+
+  defp put_multilingual_progress!(document, phase) do
+    job =
+      Repo.get_by!(IngestJob,
+        document_id: document.id,
+        inserted_at: document.chunk_refresh_started_at
+      )
+
+    indexed = if phase == "partial", do: 2, else: 3
+
+    {status, failed} =
+      if indexed == 2, do: {"completed_with_errors", [3]}, else: {"completed", []}
+
+    Repo.transaction(fn ->
+      Chunk.delete_by_document(document.id)
+      add_multilingual_children!(job, indexed)
+
+      job
+      |> IngestJob.changeset(%{
+        status: status,
+        total_chunks: 3,
+        ingested_chunks: indexed,
+        chunks_count: indexed,
+        failed_chunks: length(failed),
+        failed_chunk_indices: failed
+      })
+      |> Repo.update!()
+    end)
+  end
+
+  defp add_multilingual_children!(job, indexed) do
+    payloads =
+      ~w(english french arabic)
+      |> Enum.map(&%{"language" => &1})
+      |> Enum.with_index(1)
+
+    IngestChunkJob.upsert_many(job.id, job.document_id, payloads)
+
+    Enum.each(payloads, fn {payload, index} ->
+      child = Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: index)
+
+      attrs =
+        if index <= indexed do
+          {:ok, _} =
+            Chunk.create(%{
+              document_id: job.document_id,
+              chunk_index: index,
+              content: "Sample #{index}",
+              language: payload["language"],
+              metadata: %{"search_configuration" => "simple"}
+            })
+
+          %{status: "completed"}
+        else
+          %{status: "failed_final", error: "Embedding unavailable"}
+        end
+
+      Repo.update!(IngestChunkJob.changeset(child, attrs))
+    end)
+  end
 
   # POST /e2e/telemetry/llm-performance — seed deterministic dashboard rankings.
   # Pass {"mode": "clear"} to exercise empty-state behavior.

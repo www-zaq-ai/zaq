@@ -11,14 +11,15 @@ defmodule Zaq.Ingestion.IngestWorker do
   import Ecto.Query
   require Logger
 
+  alias Zaq.Accounts.BOActor
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Telemetry
+  alias Zaq.Ingestion
 
   alias Zaq.Ingestion.{
     Chunk,
     ChunkLanguages,
     ChunkRefresh,
-    DocumentIngestionSummary,
-    ExternalPermissions,
     IngestChunkJob,
     IngestChunkWorker,
     IngestJob,
@@ -34,12 +35,13 @@ defmodule Zaq.Ingestion.IngestWorker do
 
     updated_job = JobLifecycle.mark_processing!(job)
 
-    materialized = materialize_job(updated_job)
     telemetry_dimensions = %{mode: updated_job.mode, volume: updated_job.volume_name || "default"}
 
     if Map.get(args, "retry_failed_chunks", false) do
       requeue_failed_chunk_jobs(updated_job, telemetry_dimensions)
     else
+      materialized = materialize_job(updated_job)
+
       try do
         case materialized do
           {:ok, input} ->
@@ -56,31 +58,31 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp process_materialized_input(input, job, telemetry_dimensions, attempt, max) do
     with {:ok, document, prepared} <- prepare_chunks(input.path, job, input.processor_opts || []),
-         :ok <- finish_preparation(input, job, document, prepared, telemetry_dimensions) do
+         :ok <- finish_preparation(job, document, prepared, telemetry_dimensions) do
       :ok
     else
       {:error, reason} -> handle_error(job, reason, attempt, max, telemetry_dimensions)
     end
   end
 
-  defp finish_preparation(_input, _job, _document, [], _dimensions),
+  defp finish_preparation(_job, _document, [], _dimensions),
     do: {:error, :no_searchable_content}
 
-  defp finish_preparation(input, job, document, :processed_inline, dimensions) do
+  defp finish_preparation(job, document, :processed_inline, dimensions) do
     requested_at = Map.get(document, :chunk_refresh_started_at) || job.inserted_at
 
     with {:ok, _} <-
            ChunkRefresh.pipeline_write(
              document.id,
-             fn -> import_external_permissions(input, document) end,
+             fn -> :ok end,
              requested_at
            ) do
       finalize_inline_job(job, document, dimensions)
     end
   end
 
-  defp finish_preparation(input, job, document, payloads, dimensions) do
-    with {:ok, _} <- prepare_chunk_jobs(input, document, job.inserted_at) do
+  defp finish_preparation(job, document, payloads, dimensions) do
+    with {:ok, _} <- prepare_chunk_jobs(document, job.inserted_at) do
       schedule_chunk_jobs(job, document, payloads, dimensions)
     end
   end
@@ -156,14 +158,54 @@ defmodule Zaq.Ingestion.IngestWorker do
   end
 
   defp materialize_job(%IngestJob{source_record: source_record}) when is_map(source_record) do
-    with {:ok, record} <- RecordSource.from_storage_map(source_record) do
-      RecordSource.materialize(record, Map.get(source_record, "materialization_context", %{}))
+    stored_context = Map.get(source_record, "materialization_context") || %{}
+    actor = Map.get(stored_context, "actor") || Map.get(stored_context, :actor)
+
+    with {:ok, record} <- RecordSource.from_storage_map(source_record),
+         {:ok, context} <- job_source_context(record, actor, stored_context) do
+      RecordSource.materialize_job(record, context)
     end
   end
 
   defp materialize_job(%IngestJob{} = job) do
     path = resolve_file_path(job)
     {:ok, %{path: path, processor_opts: [], cleanup_paths: []}}
+  end
+
+  defp job_source_context(record, nil, stored_context) do
+    {:ok, %{skip_permissions: watched_delivery?(record, stored_context)}}
+  end
+
+  defp job_source_context(_record, actor, _stored_context) do
+    with {:ok, user} <- BOActor.current_user(actor) do
+      {:ok,
+       %{
+         actor: %{
+           user_id: user.id,
+           person_id: Map.get(actor, :person_id) || Map.get(actor, "person_id")
+         },
+         skip_permissions: user.role.name == "super_admin"
+       }}
+    end
+  end
+
+  defp watched_delivery?(record, %{"watch_delivery" => true}),
+    do: Ingestion.watched_source_record?(record)
+
+  defp watched_delivery?(record, _legacy_context) do
+    case Provenance.verify(record) do
+      {:ok, %{"provider" => provider, "config_id" => config_id} = claims} ->
+        legacy_watch_matches?(record, provider, config_id, claims["parent_id"])
+
+      _ ->
+        false
+    end
+  end
+
+  defp legacy_watch_matches?(record, provider, config_id, parent_id) do
+    record.attributes["provider"] == provider and
+      to_string(record.attributes["config_id"]) == to_string(config_id) and
+      Ingestion.watched_source_record?(%{record | parent_ids: List.wrap(parent_id)})
   end
 
   defp cleanup_materialized({:ok, %{cleanup_paths: paths}}) when is_list(paths) do
@@ -183,21 +225,10 @@ defmodule Zaq.Ingestion.IngestWorker do
     end
   end
 
-  defp import_external_permissions(%{record: record}, document) do
-    if document && record do
-      ExternalPermissions.apply(record, [document])
-    end
-  end
-
-  defp import_external_permissions(_input, _document), do: :ok
-
-  defp prepare_chunk_jobs(input, document, requested_at) do
+  defp prepare_chunk_jobs(document, requested_at) do
     ChunkRefresh.pipeline_write(
       document.id,
-      fn ->
-        import_external_permissions(input, document)
-        Chunk.delete_by_document(document.id, invalidate?: false)
-      end,
+      fn -> Chunk.delete_by_document(document.id, invalidate?: false) end,
       requested_at
     )
     |> tap(fn
@@ -219,9 +250,7 @@ defmodule Zaq.Ingestion.IngestWorker do
       error: nil
     }
 
-    updated_job = JobLifecycle.transition!(job, attrs)
-    DocumentIngestionSummary.refresh(updated_job, new_run: true)
-    JobLifecycle.notify(updated_job)
+    JobLifecycle.transition!(job, attrs)
 
     Enum.each(indexed_payloads, fn {_payload, index} ->
       %{"job_id" => job.id, "chunk_index" => index}

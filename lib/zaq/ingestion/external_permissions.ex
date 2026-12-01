@@ -5,6 +5,7 @@ defmodule Zaq.Ingestion.ExternalPermissions do
 
   alias Zaq.Accounts.People
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePermission
@@ -29,17 +30,16 @@ defmodule Zaq.Ingestion.ExternalPermissions do
   end
 
   @doc """
-  Replaces indexed grants using only entries from verified Record provenance.
+  Replaces indexed grants using a complete projection read from the owning source.
   Disk entries name ZAQ people and teams; external entries identify principals
   from the provider. Unsigned owners and raw provider fields are not grants.
   """
-  @spec replace_projection(struct(), Zaq.Ingestion.ChunkRefreshSource.identity()) ::
+  @spec replace_from_source(struct(), String.t(), String.t(), [Record.t()]) ::
           {:ok, list()} | {:error, term()}
-  def replace_projection(document, %{
-        record: record,
-        permission_projection: %{"entries" => entries}
-      }) do
-    principals = Enum.map(entries, &signed_principal(&1, provider(record)))
+  def replace_from_source(document, provider, file_id, permissions) do
+    record = %Record{id: file_id, kind: :file, attributes: %{"provider" => provider}}
+    %{"entries" => entries} = Provenance.permission_projection(permissions)
+    principals = Enum.map(entries, &signed_principal(&1, provider))
 
     grants =
       Enum.map(desired_permissions(record, principals), fn

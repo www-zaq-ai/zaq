@@ -5,7 +5,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
   alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
-  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document}
+  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, ExternalPermissions}
   alias Zaq.Permissions
 
   setup do
@@ -39,6 +39,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     newer = Ecto.UUID.generate()
 
     assert {:ok, doc} = ChunkRefresh.start(indexed, source, "Original", context)
+    assert {:ok, _} = Permissions.grant_public(doc)
     assert {:ok, :stored} = ChunkRefresh.insert(indexed, 1, context, &insert(&1, 1, "old"))
 
     assert {:ok, ^older} = ChunkRefresh.reserve(older, source, context)
@@ -153,6 +154,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
                context(super_admin())
              )
 
+    assert {:ok, _} = ExternalPermissions.replace_from_source(doc, "disk", "file", permissions)
     assert [%{person_id: id, access_rights: ["read", "write"]}] = Permissions.list(doc)
     assert id == person.id
   end
@@ -220,22 +222,23 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     refute Repo.exists?(Document)
   end
 
-  test "missing permissions leave the existing document, chunks and grants untouched" do
+  test "missing snapshot permissions do not prevent replacing content or change grants" do
     user = super_admin()
     source = source_record(nil)
     {:ok, doc} = Document.create(%{source: "data_source/google_drive/7/file", content: "Old"})
     assert {:ok, _} = Permissions.grant_public(doc)
-    assert {:ok, chunk} = insert(doc, 1, "Old")
+    assert {:ok, _chunk} = insert(doc, 1, "Old")
 
-    assert {:error, :missing_permission_projection} =
+    assert {:ok, refreshed} =
              ChunkRefresh.start(Ecto.UUID.generate(), source, "Replacement", context(user))
 
-    assert Document.get(doc.id).content == "Old"
-    assert Chunk.list_by_document(doc.id) == [chunk]
+    assert refreshed.id == doc.id
+    assert Document.get(doc.id).content == "Replacement"
+    assert Chunk.list_by_document(doc.id) == []
     assert Permissions.public?(doc)
   end
 
-  test "an explicitly empty provider projection removes obsolete indexed grants" do
+  test "only permission sync removes grants on an explicitly empty provider projection" do
     user = super_admin()
     fresh_projection = source_record([])
     {:ok, document} = Document.create(%{source: "data_source/google_drive/7/file"})
@@ -245,10 +248,15 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
              ChunkRefresh.start(Ecto.UUID.generate(), fresh_projection, "text", context(user))
 
     assert refreshed.id == document.id
+    assert Permissions.public?(refreshed)
+
+    assert {:ok, []} =
+             ExternalPermissions.replace_from_source(refreshed, "google_drive", "file", [])
+
     refute Permissions.public?(refreshed)
   end
 
-  test "imports the signed Disk grants without treating unsigned fields as ACLs" do
+  test "sync imports Disk grants without treating raw fields as ACLs" do
     user = super_admin()
 
     {:ok, person} =
@@ -275,12 +283,22 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, document} =
              ChunkRefresh.start(Ecto.UUID.generate(), modified, "text", context(user))
 
+    assert Permissions.list(document) == []
+
+    assert {:ok, _} =
+             ExternalPermissions.replace_from_source(
+               document,
+               "disk",
+               "file",
+               modified.permissions
+             )
+
     assert [%{person_id: person_id, access_rights: ["read"]}] = Permissions.list(document)
     assert person_id == person.id
     refute Permissions.public?(document)
   end
 
-  test "preserves a signed provider reader after the Record crosses a JSON boundary" do
+  test "sync preserves a provider reader after the permission Record crosses a JSON boundary" do
     user = super_admin()
     email = "provider-reader@example.org"
 
@@ -299,6 +317,16 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     source = source_record([permission])
     {:ok, restored} = source |> Jason.encode!() |> Jason.decode!() |> Record.from_map()
     assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), restored, "text", context(user))
+    assert Permissions.list(doc) == []
+
+    assert {:ok, _} =
+             ExternalPermissions.replace_from_source(
+               doc,
+               "google_drive",
+               "file",
+               restored.permissions
+             )
+
     assert [%{person_id: person_id, access_rights: ["read"]}] = Permissions.list(doc)
     assert People.get_person(person_id).email == email
   end
@@ -335,6 +363,59 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:error, :stale_refresh} = ChunkRefresh.resume(id, context(user))
   end
 
+  test "a pipeline request made after reservation can replace a later Action initialization" do
+    context = context(super_admin())
+    source = source_record()
+    id = Ecto.UUID.generate()
+
+    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
+    reserved_at = Repo.get!(ChunkRefresh, id).reserved_at
+    pipeline_requested_at = DateTime.utc_now()
+    assert DateTime.after?(pipeline_requested_at, reserved_at)
+
+    assert {:ok, document} = ChunkRefresh.start(id, source, "Action", context, id)
+    assert document.chunk_refresh_started_at == reserved_at
+
+    assert {:ok, _} =
+             Document.upsert(%{source: document.source, content: "BO"}, pipeline_requested_at)
+
+    assert {:error, :stale_refresh} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
+  end
+
+  test "chunk replay reads identity under lock without selecting document content or the vector" do
+    context = context(super_admin())
+    id = Ecto.UUID.generate()
+
+    assert {:ok, _} =
+             ChunkRefresh.start(id, source_record(), String.duplicate("a", 5_000_000), context)
+
+    assert {:ok, :stored} = ChunkRefresh.insert(id, 1, context, &insert(&1, 1, "text"))
+
+    handler = make_ref()
+    owner = self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:zaq, :repo, :query],
+        fn _, _, metadata, _ ->
+          if self() == owner and metadata.source in ["documents", "chunks"] do
+            send(owner, {:query, metadata.source, metadata.query})
+          end
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    assert {:ok, :already_stored} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
+    assert_received {:query, "documents", lock_query}
+    assert lock_query =~ "FOR UPDATE"
+    refute lock_query =~ ~s("content")
+    refute lock_query =~ ~s("metadata")
+    assert_received {:query, "chunks", replay_query}
+    refute replay_query =~ ~s("embedding")
+  end
+
   test "an attempt cannot be resumed with a different embedding configuration" do
     user = super_admin()
     source = source_record()
@@ -344,6 +425,27 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, _doc} = ChunkRefresh.start(id, source, "text", ctx)
     changed = %{ctx | embedding_configuration: %{model: "second", dimension: 16}}
     assert {:error, :embedding_configuration_changed} = ChunkRefresh.resume(id, changed)
+  end
+
+  test "an older signed projection cannot restore a revoked indexed grant" do
+    context = context(super_admin())
+    snapshot = source_record([public_grant()])
+    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "original", context)
+    refute Permissions.public?(doc)
+
+    assert {:ok, _} =
+             Permissions.replace(doc, [
+               %{team_id: Permissions.everyone_team_id(), access_rights: ["read"]}
+             ])
+
+    assert Permissions.public?(doc)
+    assert {:ok, []} = Permissions.replace(doc, [])
+
+    assert {:ok, %{id: id}} =
+             ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "replacement", context)
+
+    assert id == doc.id
+    refute Permissions.public?(doc)
   end
 
   defp context(user), do: %{actor: %{user_id: user.id}}

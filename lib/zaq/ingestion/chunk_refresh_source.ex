@@ -1,6 +1,6 @@
 defmodule Zaq.Ingestion.ChunkRefreshSource do
   @moduledoc """
-  Verifies the source and permission projection for an index refresh.
+  Verifies the source identity and metadata for an index refresh.
   Only the Ingestion role can use a revalidated Back Office super admin to
   refresh the index. A signed Record establishes identity, not write authority.
   """
@@ -12,7 +12,6 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
 
   @type identity :: %{
           source: String.t(),
-          permission_projection: map(),
           record: Record.t()
         }
 
@@ -25,11 +24,11 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
     end
   end
 
-  @doc "Derives the source and permission projection from authenticated Record claims."
+  @doc "Derives the source and metadata from authenticated Record claims."
   @spec identity(map()) :: {:ok, identity()} | {:error, :invalid_source_record}
   def identity(record) when is_map(record) do
     case verified_source(record) do
-      {:ok, source, %{"source_metadata" => metadata, "permissions" => projection}} ->
+      {:ok, source, %{"source_metadata" => metadata}} when is_map(metadata) ->
         source = %{
           source
           | name: metadata["name"],
@@ -41,7 +40,6 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
         {:ok,
          %{
            source: ExternalSource.source(source),
-           permission_projection: projection,
            record: source
          }}
 

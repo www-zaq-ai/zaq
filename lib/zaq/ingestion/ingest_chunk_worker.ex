@@ -26,7 +26,6 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
   alias Zaq.Ingestion.{
     ChunkRefresh,
     DocumentChunker,
-    DocumentIngestionSummary,
     IngestChunkJob,
     IngestJob,
     JobLifecycle
@@ -187,13 +186,9 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
             failed_chunk_indices: snapshot.failed_chunk_indices
           }
 
-          updated_job =
-            locked_job
-            |> finalization_decision(snapshot)
-            |> apply_finalization(locked_job, snapshot, attrs)
-
-          DocumentIngestionSummary.refresh(updated_job)
-          updated_job
+          locked_job
+          |> finalization_decision(snapshot)
+          |> apply_finalization(locked_job, snapshot, attrs)
         end
       end)
 

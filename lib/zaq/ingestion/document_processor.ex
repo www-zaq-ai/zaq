@@ -28,7 +28,6 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     DocumentAccess,
     DocumentChunker,
     DocumentConversion,
-    DocumentIngestionSummary,
     FTSBackend,
     KnowledgeChunks
   }
@@ -193,7 +192,8 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   @doc """
   Processes a single file and returns an ingestion report with chunk-level progress.
 
-  Converted Markdown is stored on the primary document.
+  Converted Markdown is stored on the primary document. Direct calls return
+  chunk results without creating an ingestion job or saving progress.
   """
   def process_single_file_with_report(file_path, opts \\ []) do
     Logger.info("Processing file: #{file_path}")
@@ -363,7 +363,6 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     case Enum.find(normalized_results, &structural_error?/1) do
       nil ->
         ingested_chunks = Chunk.count_by_document(document_id)
-        :ok = DocumentIngestionSummary.refresh_inline(document_id, chunks, results, reset_chunks)
 
         {:ok,
          %{

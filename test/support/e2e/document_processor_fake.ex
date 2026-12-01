@@ -27,11 +27,10 @@ defmodule Zaq.E2E.DocumentProcessorFake do
          :ok <- maybe_write_temporary_markdown(file_path, source),
          source_metadata = document_metadata(opts),
          {:ok, document} <-
-           Document.upsert(%{
-             source: source,
-             content: content,
-             metadata: source_metadata
-           }),
+           Document.upsert(
+             %{source: source, content: content, metadata: source_metadata},
+             Keyword.get_lazy(opts, :refresh_requested_at, &DateTime.utc_now/0)
+           ),
          :ok <- upsert_chunk(document.id, content) do
       {:ok, document}
     end

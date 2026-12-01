@@ -8,6 +8,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   import Ecto.Query
 
   alias Zaq.Accounts.People
+  alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion
@@ -108,6 +109,21 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   end
 
   defmodule ExternalDataSourceBridgeStub do
+    def get_file(provider, params, context) do
+      send(self(), {:get_file, provider, params, context})
+
+      {:ok,
+       %{
+         record: %Record{
+           id: params["file_id"],
+           kind: :file,
+           name: params["file_id"] <> ".pdf",
+           mime_type: "application/pdf",
+           attributes: %{"provider" => provider, "config_id" => params["config_id"]}
+         }
+       }}
+    end
+
     def download_document(provider, params, context) do
       send(self(), {:download_document, provider, params})
       send(self(), {:download_context, context})
@@ -228,8 +244,10 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  })
 
         assert_received {:download_document, "google_drive", %{"file_id" => "watch-1"}}
+        assert_received {:get_file, "google_drive", %{"file_id" => "watch-1"}, lookup_context}
+        assert lookup_context.skip_permissions
         assert_received {:download_context, context}
-        refute context.skip_permissions
+        assert context.skip_permissions
         assert Repo.get!(IngestJob, job.id).status == "completed"
       end)
     end
@@ -259,17 +277,20 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
         attributes: %{"provider" => "google_drive", "config_id" => "cfg-reload"}
       }
 
+      user = AccountsFixtures.admin_fixture(%{must_change_password: false})
+      user_id = user.id
+
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, [job]} =
                  Zaq.Ingestion.ingest_records([signed_record(record)], %{
-                   actor: %{person_id: nil},
+                   actor: %{user_id: user_id, person_id: nil},
                    node_router: Zaq.NodeRouterMock
                  })
 
         reloaded = Repo.get!(IngestJob, job.id)
 
         assert reloaded.source_record["materialization_context"] == %{
-                 "actor" => %{"person_id" => nil}
+                 "actor" => %{"user_id" => user_id, "person_id" => nil}
                }
 
         expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, opts ->
@@ -286,8 +307,11 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
                  })
 
         assert_received {:download_document, "google_drive", %{"file_id" => "reload-1"}}
+        assert_received {:get_file, "google_drive", %{"file_id" => "reload-1"}, lookup}
+        assert lookup.actor == %{user_id: user_id, person_id: nil}
+        refute lookup.skip_permissions
         assert_received {:download_context, context}
-        assert context.actor == %{"person_id" => nil}
+        assert context.actor == %{user_id: user_id, person_id: nil}
         refute context.skip_permissions
         assert Repo.get!(IngestJob, job.id).status == "completed"
       end)
@@ -546,7 +570,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       expect(Zaq.DocumentProcessorMock, :process_single_file, fn path, opts ->
         assert File.exists?(path)
         assert opts[:source_override] == source
-        assert opts[:document_title] == "Canonical Source.pdf"
+        assert opts[:document_title] == "pdf-canonical-source.pdf"
         assert opts[:document_metadata]["provider"] == "disk"
 
         {:ok, create_document(%{source: opts[:source_override]})}
@@ -562,7 +586,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       assert %Document{} = Document.get_by_source(source)
     end
 
-    test "imports pre-existing public sharing from a persisted source record" do
+    test "a first index stays private until independent permission sync imports public sharing" do
       original_bridge = Application.get_env(:zaq, :ingestion_data_source_bridge_module)
 
       Application.put_env(
@@ -607,7 +631,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, opts ->
         assert opts[:source_override] == source
-        doc = create_document(%{source: source})
+        {:ok, doc} = Document.upsert(%{source: source, content: "Public content"})
 
         {:ok, _chunk} =
           Chunk.create(%{document_id: doc.id, content: "Public content", chunk_index: 1})
@@ -625,6 +649,23 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       doc = Document.get_by_source(source)
       assert Repo.get!(IngestJob, job.id).status == "completed"
+      refute Permissions.can?(person, :read, doc)
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+        assert event.opts[:action] == :data_source_list_permissions
+        %{event | response: {:ok, %{records: record.permissions}}}
+      end)
+
+      assert :ok =
+               Ingestion.sync_data_source_permission_projection(
+                 "disk",
+                 "cfg-public",
+                 ["public-file"],
+                 %{
+                   node_router: Zaq.NodeRouterMock
+                 }
+               )
+
       [permission] = Ingestion.list_document_permissions(doc.id)
       assert permission.team_id == everyone_id
       assert permission.access_rights == ["read"]

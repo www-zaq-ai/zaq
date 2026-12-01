@@ -117,6 +117,15 @@ defmodule Zaq.Ingestion.Chunk do
     |> Repo.one()
   end
 
+  @doc "Checks whether an index is stored without loading the chunk or its vector."
+  @spec index_exists?(pos_integer(), pos_integer()) :: boolean()
+  def index_exists?(document_id, chunk_index) do
+    Repo.exists?(
+      from chunk in __MODULE__,
+        where: chunk.document_id == ^document_id and chunk.chunk_index == ^chunk_index
+    )
+  end
+
   @doc """
   Returns every chunk of a document that *covers* `page_number`, ordered by
   `chunk_index`.

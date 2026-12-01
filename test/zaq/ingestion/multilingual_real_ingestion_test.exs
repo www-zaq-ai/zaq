@@ -17,7 +17,8 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     FTSBackend,
     IngestChunkJob,
     IngestChunkWorker,
-    IngestJob
+    IngestJob,
+    IngestWorker
   }
 
   alias Zaq.Repo
@@ -70,24 +71,20 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
         {"arabic", ~w(arabic)},
         {"english_french_arabic", ~w(arabic english french)}
       ] do
-    test "#{name} Markdown fixture persists correct chunk languages and document metadata" do
+    test "#{name} Markdown fixture persists chunk languages and returns a direct-call report" do
       fixture = Path.join(@fixture_dir, unquote(name) <> ".md")
 
       assert {:ok, document, report} = DocumentProcessor.process_single_file_with_report(fixture)
       chunks = Chunk.list_by_document(document.id)
       stored = Repo.get!(Document, document.id)
-      summary = stored.metadata["ingestion"]
-
       assert chunks != []
       assert report.failed_chunks == 0
       assert report.ingested_chunks == length(chunks)
+      assert report.total_chunks == length(chunks)
       assert Enum.sort(Enum.uniq(Enum.map(chunks, & &1.language))) == unquote(expected)
-      assert summary["detected_languages"] == unquote(expected)
-      assert summary["indexed_languages"] == unquote(expected)
-      assert summary["total_chunks_detected"] == length(chunks)
-      assert summary["total_chunks_indexed"] == length(chunks)
-      assert summary["total_chunks_simple_indexed"] == 0
-      assert summary["errors"] == []
+      assert report.failed_chunk_indices == []
+      assert DocumentIngestionSummary.current(stored) == nil
+      refute Repo.exists?(IngestJob)
       assert stored.source == document.source
       assert stored.content == File.read!(fixture)
 
@@ -105,23 +102,31 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     end
   end
 
-  test "the real chunk worker indexes multilingual payloads and finalizes document metadata" do
+  test "the real chunk worker indexes multilingual payloads and finalizes the run summary" do
     fixture = Path.join(@fixture_dir, "english_french_arabic.md")
-    assert {:ok, document, payloads} = DocumentProcessor.prepare_file_chunks(fixture)
 
     {:ok, job} =
       %IngestJob{}
       |> IngestJob.changeset(%{
         file_path: fixture,
-        document_id: document.id,
+        mode: "inline",
         status: "processing"
       })
       |> Repo.insert()
 
-    IngestChunkJob.upsert_many(job.id, document.id, payloads)
-    assert :ok = DocumentIngestionSummary.refresh(job, new_run: true)
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert :ok =
+               IngestWorker.perform(%Oban.Job{
+                 args: %{"job_id" => job.id},
+                 attempt: 1,
+                 max_attempts: 3
+               })
+    end)
 
-    for {_payload, index} <- payloads do
+    job = Repo.get!(IngestJob, job.id)
+    document = Repo.get!(Document, job.document_id)
+
+    for index <- 1..job.total_chunks do
       chunk_job = Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: index)
 
       assert :ok =
@@ -134,13 +139,12 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
 
     stored = Repo.get!(Document, document.id)
     chunks = Chunk.list_by_document(document.id)
-    summary = stored.metadata["ingestion"]
+    summary = DocumentIngestionSummary.current(stored)
 
     assert Repo.get!(IngestJob, job.id).status == "completed"
     assert summary["status"] == "completed"
     assert summary["detected_languages"] == ~w(arabic english french)
-    assert summary["indexed_languages"] == ~w(arabic english french)
-    assert summary["total_chunks_detected"] == length(payloads)
+    assert summary["total_chunks_detected"] == job.total_chunks
     assert summary["total_chunks_indexed"] == length(chunks)
     assert summary["total_chunks_simple_indexed"] == 0
     assert Enum.sort(Enum.uniq(Enum.map(chunks, & &1.language))) == ~w(arabic english french)
@@ -152,7 +156,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     end
   end
 
-  test "a real embedding HTTP failure records the unindexed language and retry repairs metadata" do
+  test "a direct embedding failure reports the failed chunk and direct retry repairs the index" do
     fixture = Path.join(@fixture_dir, "english_french.md")
 
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
@@ -170,15 +174,10 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     assert {:ok, document, report} = DocumentProcessor.process_single_file_with_report(fixture)
     assert report.failed_chunks == 1
     assert [failed_index] = report.failed_chunk_indices
-    summary = Repo.get!(Document, document.id).metadata["ingestion"]
-    assert summary["total_chunks_detected"] == 2
-    assert summary["total_chunks_indexed"] == 1
-    assert summary["total_chunks_simple_indexed"] == 0
-    assert summary["detected_languages"] == ~w(english french)
-    assert summary["indexed_languages"] == ["english"]
-
-    assert [%{"chunk_index" => ^failed_index, "language" => "french", "code" => "chunk_failed"}] =
-             summary["errors"]
+    assert report.total_chunks == 2
+    assert report.ingested_chunks == 1
+    assert [%{language: "english"}] = Chunk.list_by_document(document.id)
+    refute Chunk.get_by_index(document.id, failed_index)
 
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
       conn
@@ -193,9 +192,10 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
              )
 
     assert retry_report.failed_chunks == 0
-    assert summary = Repo.get!(Document, document.id).metadata["ingestion"]
-    assert summary["total_chunks_indexed"] == 2
-    assert summary["indexed_languages"] == ~w(english french)
-    assert summary["errors"] == []
+    assert retry_report.ingested_chunks == 2
+    assert retry_report.failed_chunk_indices == []
+    assert %{language: "french"} = Chunk.get_by_index(document.id, failed_index)
+    assert DocumentIngestionSummary.current(Repo.get!(Document, document.id)) == nil
+    refute Repo.exists?(IngestJob)
   end
 end

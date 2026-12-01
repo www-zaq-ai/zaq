@@ -28,6 +28,36 @@ defmodule Zaq.IngestionTest do
   alias Zaq.SystemConfigFixtures
 
   defmodule ExternalDataSourceBridgeStub do
+    def get_file(provider, params, _context) do
+      id = params["file_id"]
+      attrs = %{"provider" => provider, "config_id" => params["config_id"]}
+
+      record =
+        if id == "pdf-123" do
+          %Record{
+            id: id,
+            kind: :file,
+            name: "External Deck.pdf",
+            mime_type: "application/pdf",
+            url: "https://drive.example/pdf-123",
+            attributes: attrs
+          }
+        else
+          %Record{
+            id: id,
+            kind: :file,
+            name: "External Doc",
+            url: "https://drive.example/file-123",
+            mime_type: "application/vnd.google-apps.document",
+            parent_id: "folder-123",
+            parent_ids: ["folder-123"],
+            attributes: attrs
+          }
+        end
+
+      {:ok, %{record: record}}
+    end
+
     def download_document(provider, params, _context) do
       send(self(), {:download_document, provider, params})
 
@@ -180,6 +210,48 @@ defmodule Zaq.IngestionTest do
   test "process_data_source_changes rejects invalid requests" do
     assert {:error, :invalid_request} = Ingestion.process_data_source_changes(nil)
     assert {:error, :invalid_request} = Ingestion.process_data_source_changes([])
+  end
+
+  test "permission sync does not replace a projection until every page is complete" do
+    assert {:ok, document} =
+             Document.create(%{source: "data_source/disk/42/grants", content: "unchanged"})
+
+    everyone = Permissions.everyone_team_id()
+
+    assert {:ok, _} =
+             Permissions.replace(document, [%{team_id: everyone, access_rights: ["read"]}])
+
+    page = %Zaq.Contracts.RecordPage{
+      resource_type: :permission,
+      records: [],
+      pagination: %{has_more?: true, cursor: "next"}
+    }
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.opts[:action] == :data_source_list_permissions
+      assert event.request.params == %{"config_id" => 42, "file_id" => "grants"}
+      %{event | response: {:ok, page}}
+    end)
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.request.params["page_token"] == "next"
+      %{event | response: {:error, :upstream_unavailable}}
+    end)
+
+    context = %{node_router: Zaq.NodeRouterMock}
+
+    assert {:error, {:document_sync_failed, "grants", :upstream_unavailable}} =
+             Ingestion.sync_data_source_permission_projection("disk", 42, ["grants"], context)
+
+    assert Permissions.public?(document)
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      %{event | response: {:ok, %{page | pagination: %{has_more?: false}}}}
+    end)
+
+    assert :ok = Ingestion.sync_data_source_permission_projection("disk", 42, ["grants"], context)
+    refute Permissions.public?(document)
+    assert Repo.get!(Document, document.id) == document
   end
 
   test "watch helpers return neutral values for invalid inputs" do
@@ -389,7 +461,7 @@ defmodule Zaq.IngestionTest do
       {:ok, tmp_dir: tmp_dir}
     end
 
-    test "stores converted content on the canonical source and imports permissions" do
+    test "stores converted content on the canonical source and syncs grants independently" do
       record =
         %Record{
           id: "file-123",
@@ -466,6 +538,38 @@ defmodule Zaq.IngestionTest do
       stored_record = Repo.get!(IngestJob, job.id).source_record
       refute Map.has_key?(stored_record, "content")
       refute Map.has_key?(stored_record, "raw")
+      assert Ingestion.list_document_permissions(source_doc.id) == []
+
+      grants =
+        Enum.map(
+          [
+            {"owner", "owner@example.com", ["read", "write"]},
+            {"reader", "reader@example.com", ["read"]},
+            {"writer", "writer@example.com", ["read", "write"]}
+          ],
+          fn {id, email, rights} ->
+            %Record{
+              id: id,
+              kind: :permission,
+              attributes: %{"principal_key" => email, "access_rights" => rights}
+            }
+          end
+        )
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+        assert event.opts[:action] == :data_source_list_permissions
+        %{event | response: {:ok, %{records: grants}}}
+      end)
+
+      assert :ok =
+               Ingestion.sync_data_source_permission_projection(
+                 "google_drive",
+                 42,
+                 ["file-123"],
+                 %{
+                   node_router: Zaq.NodeRouterMock
+                 }
+               )
 
       source_perms = Ingestion.list_document_permissions(source_doc.id)
 
@@ -541,6 +645,48 @@ defmodule Zaq.IngestionTest do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, %{jobs: jobs, removed: 0}} = Ingestion.process_data_source_changes(request)
         assert Enum.map(jobs, & &1.source_record["id"]) |> Enum.sort() == ["child-1", "direct-1"]
+      end)
+    end
+
+    test "permission-only deltas queue grant retries for direct and inherited watches without indexing" do
+      {:ok, _folder} =
+        Document.create(%{source: "data_source/google_drive/42/folder", watch_status: "watched"})
+
+      {:ok, direct} =
+        Document.create(%{
+          source: "data_source/google_drive/42/direct",
+          watch_status: "watched",
+          content: "original"
+        })
+
+      {:ok, child} =
+        Document.create(%{
+          source: "data_source/google_drive/42/child",
+          metadata: %{"provider_parent_ids" => ["folder"]},
+          content: "original"
+        })
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:ok, %{jobs: [], removed: 0}} =
+                 Ingestion.process_data_source_changes(%{
+                   provider: "google_drive",
+                   config_id: 42,
+                   signals: [
+                     %{provider_record_id: "direct", change_type: :permissions_changed},
+                     %{provider_record_id: "child", change_type: "permission_changed"}
+                   ]
+                 })
+
+        for document <- [direct, child] do
+          assert [_] =
+                   Oban.Testing.all_enqueued(
+                     repo: Repo,
+                     worker: Zaq.Ingestion.SyncSourcePermissionsWorker,
+                     args: %{"source" => document.source}
+                   )
+
+          assert Repo.get!(Document, document.id) == document
+        end
       end)
     end
 

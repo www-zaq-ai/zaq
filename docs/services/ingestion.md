@@ -112,7 +112,7 @@ trusted actor for a current Back Office super admin. A signed source Record
 identifies the document; a read handle or an actorless workflow does not grant
 indexing access.
 
-For indexing, set `include_source_snapshot: true` in the trusted
+For indexing, set `include_indexing_metadata: true` in the trusted
 `DownloadDocument` Action context and pass its Record to conversion and storage.
 The requested source fields travel with the downloaded content when available.
 Start storage with a new UUID as `attempt_id`, that `record`, converted
@@ -121,14 +121,17 @@ with its successful `embedding` result. Set `embedding.chunk_index` to the
 original chunk index after mapping the embedding result's batch `index` back
 to the submitted chunk. Keep the model, dimension, and vector in the embedding.
 
-Setup verifies `provenance_ref` and uses the signed source identity, metadata,
-and permissions without contacting the source again. Agents can still see the
-Record's display fields; editing those fields does not change what is indexed
-as source metadata or permissions. Disk grants come from its sharing UI, and
-external grants come from the provider. An explicitly empty projection removes
-existing indexed grants; missing permissions leave the index untouched and
-return `missing_permission_projection`. The snapshot does not sign or validate
-the generated Markdown, chunks, or vectors.
+Setup verifies `provenance_ref` and uses the signed source identity and metadata
+without contacting the source again. Changing the Record's display fields does
+not change what is indexed as source metadata. The snapshot does not sign or
+validate the generated Markdown, chunks, or vectors.
+
+Indexing existing documents leaves their grants alone. Creating a source-backed
+document schedules a separate permission sync. Until that succeeds, the new
+document has no grants for ordinary readers. Permission changes and watch
+notifications reconcile grants through the same sync without waiting for
+embedding. A complete empty projection revokes grants; a failed or incomplete
+read leaves the current projection intact.
 
 Send later batches or retry failed indices with the same `attempt_id` and
 `items` alone. A committed index returns `already_stored` on replay. Errors on
@@ -155,6 +158,8 @@ attempt stays superseded.
 For independent downloads, conversions, or embeddings whose results might
 never be indexed, skip reservation. Storage then orders refreshes when they
 first store, even if their source snapshots were downloaded in another order.
+The ordinary ingestion queue uses the original enqueue time so the same
+request ordering applies across both entry points.
 
 ## Modules
 
@@ -309,11 +314,13 @@ if those continue failing, investigate provider access and metadata-fetch errors
   persisted chunks. Chunk writes invalidate it across nodes via PubSub; the
   30-second expiry repairs missed invalidations and direct database deletions.
 
-- Async ingestion keeps the current run's detected/indexed/simple-indexed
-  counts, language lists and final chunk errors in `documents.metadata.ingestion`.
-  These metrics are derived from child-job and persisted-chunk state rather than
-  incremented by concurrent workers. The BO status views render accessible
-  language chips and a three-part progress bar from that metadata.
+- The Back Office reads progress from the `IngestJob` whose request time matches
+  the document's current generation, including jobs started in inline mode.
+  Its child jobs supply detected languages and errors even for failed chunks;
+  matching indexed chunks supply the language-neutral count. Progress callbacks
+  update jobs, not documents. Older documents can still display their historical
+  metadata summary. Direct `DocumentProcessor` calls return an in-memory report
+  and do not create progress records.
 - Uses `LanguageDetector` to persist each chunk's detected language. Native
   `content_tsv` uses the installed PostgreSQL configuration of that name or
   `simple` when unavailable; the generated column and one shared GIN index are
@@ -321,7 +328,8 @@ if those continue failing, investigate provider access and metadata-fetch errors
   See [language indexing operations](../operations/language-indexing.md) for
   optional extension installation and rebuild precautions.
 - Current limitation: `prepare_file_chunks/1` materializes all chunk payloads in memory before persistence/scheduling
-- External data-source records persist their signed `materialization_handle` when available.
+- Queued source ingestion persists source identity and requests a fresh Record
+  at execution time.
   `RecordSource.materialize/1` redeems handles through `Zaq.Materialization`; records without
   handles are reissued from trusted provider/config/file attributes before download.
 - Binary staging in `RecordSource` follows the downloaded representation: a safe,

@@ -108,6 +108,10 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocument do
     Map.put(options, "required_record_fields", ~w(name url source_mime_type parents permissions))
   end
 
+  defp request_indexing_fields(options, %{include_indexing_metadata: true}) do
+    Map.put(options, "required_record_fields", ~w(name url source_mime_type parents))
+  end
+
   defp request_indexing_fields(options, _context), do: options
 
   defp materialization_options(params) do

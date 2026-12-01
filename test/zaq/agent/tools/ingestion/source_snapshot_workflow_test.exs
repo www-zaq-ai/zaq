@@ -31,6 +31,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
   @dimension 1536
   @source_mime "application/vnd.google-apps.spreadsheet"
   @indexing_fields ~w(name url source_mime_type parents permissions)
+  @metadata_fields @indexing_fields -- ["permissions"]
 
   defmodule Provider do
     @moduledoc false
@@ -104,7 +105,8 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
       {:ok, %{record: source(id)}}
     end
 
-    def get_file(_config, %{"file_id" => id, "include_permissions" => true}, _context) do
+    def get_file(_config, %{"file_id" => id, "include_permissions" => include?}, _context)
+        when is_boolean(include?) do
       send(self(), :source_metadata_loaded)
       {:ok, %{record: source(id)}}
     end
@@ -228,13 +230,20 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
          config: config,
          context: context
        } do
-    assert {:ok, %{record: downloaded}} = download(config, "report", context)
+    assert {:ok, %{record: downloaded}} =
+             download_with_fields(
+               config,
+               "report",
+               Map.put(context, :include_indexing_metadata, true),
+               @metadata_fields
+             )
+
     assert_received :downloaded
     assert_received :source_metadata_loaded
-    assert_received :source_permissions_loaded
+    refute_received :source_permissions_loaded
     assert {:ok, claims} = Provenance.verify(downloaded)
     assert claims["source_metadata"]["mime_type"] == @source_mime
-    assert claims["permissions"] == %{"state" => "loaded", "entries" => []}
+    assert claims["permissions"] == %{"state" => "not_loaded", "entries" => nil}
 
     assert {:ok, {:ok, %{record: visible}, []}} =
              Factory.after_tool_call(
@@ -248,7 +257,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
              "name" => "Quarterly report",
              "parent_ids" => ["folder", "root"],
              "mime_type" => "text/csv",
-             "permissions" => [],
+             "permissions" => nil,
              "attributes" => %{"encoding" => "base64"}
            } = visible
 

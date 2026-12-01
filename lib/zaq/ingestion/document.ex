@@ -19,7 +19,7 @@ defmodule Zaq.Ingestion.Document do
   import Ecto.Changeset
   import Ecto.Query
 
-  alias Zaq.Ingestion.Chunk
+  alias Zaq.Ingestion.{Chunk, ExternalSource, SyncSourcePermissionsWorker}
   alias Zaq.Permissions.DocumentPermission, as: Permission
   alias Zaq.Repo
 
@@ -78,11 +78,44 @@ defmodule Zaq.Ingestion.Document do
   If a document with the same source exists, its content and metadata are updated.
   """
   def upsert(attrs, requested_at \\ DateTime.utc_now()) do
+    changeset =
+      %__MODULE__{} |> changeset(attrs) |> put_change(:chunk_refresh_started_at, requested_at)
+
+    case ExternalSource.coordinates(get_field(changeset, :source)) do
+      {:ok, _coordinates} -> upsert_source(changeset, requested_at)
+      :error -> replace_content(changeset, requested_at)
+    end
+  end
+
+  defp upsert_source(changeset, requested_at) do
+    Repo.transaction(fn ->
+      case insert_if_missing(changeset) do
+        {:inserted, document} -> schedule_initial_permissions!(document)
+        :exists -> replace_content(changeset, requested_at)
+        {:error, _reason} = error -> error
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp schedule_initial_permissions!(document) do
+    case schedule_permissions(document) do
+      {:ok, _document} = result -> result
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp replace_content(changeset, requested_at) do
     replace =
       from(document in __MODULE__,
         where:
           is_nil(document.chunk_refresh_started_at) or
-            document.chunk_refresh_started_at <= ^requested_at,
+            document.chunk_refresh_started_at < ^requested_at or
+            (document.chunk_refresh_started_at == ^requested_at and
+               is_nil(document.chunk_refresh_id)),
         update: [
           set: [
             content: fragment("EXCLUDED.content"),
@@ -96,9 +129,7 @@ defmodule Zaq.Ingestion.Document do
         ]
       )
 
-    %__MODULE__{}
-    |> changeset(attrs)
-    |> put_change(:chunk_refresh_started_at, requested_at)
+    changeset
     |> Repo.insert(
       on_conflict: replace,
       conflict_target: :source,
@@ -118,18 +149,42 @@ defmodule Zaq.Ingestion.Document do
   Inserts a document only if no record with the same source exists.
   Used by upload tracking to make a file visible in the browser without
   overwriting content from a prior ingestion run.
+
+  Use `sync_permissions?: true` inside the indexing transaction to enqueue
+  initial permission sync only if a new source-backed document is inserted.
   """
-  def insert_new(attrs) do
-    %__MODULE__{}
-    |> changeset(attrs)
+  def insert_new(attrs, opts \\ []) do
+    changeset = changeset(%__MODULE__{}, attrs)
+
+    case insert_if_missing(changeset) do
+      :exists ->
+        case Repo.get_by(__MODULE__, source: get_field(changeset, :source)) do
+          nil -> {:error, :stale_refresh}
+          doc -> {:ok, doc}
+        end
+
+      {:inserted, doc} ->
+        if Keyword.get(opts, :sync_permissions?, false),
+          do: schedule_permissions(doc),
+          else: {:ok, doc}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp insert_if_missing(changeset) do
+    changeset
     |> Repo.insert(on_conflict: :nothing, conflict_target: :source, returning: true)
     |> case do
-      {:ok, %__MODULE__{id: nil}} ->
-        {:ok, Repo.get_by!(__MODULE__, source: attrs[:source] || attrs["source"])}
-
-      {:ok, %__MODULE__{} = doc} ->
-        {:ok, doc}
+      {:ok, %__MODULE__{id: nil}} -> :exists
+      {:ok, %__MODULE__{} = doc} -> {:inserted, doc}
+      {:error, _reason} = error -> error
     end
+  end
+
+  defp schedule_permissions(doc) do
+    with :ok <- SyncSourcePermissionsWorker.enqueue(doc.source), do: {:ok, doc}
   end
 
   @doc """

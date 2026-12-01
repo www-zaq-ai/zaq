@@ -64,7 +64,6 @@ defmodule Zaq.Ingestion.RecordSource do
       "owners" => safe_owners(record.owners),
       "permissions" => safe_permissions(record.permissions),
       "attributes" => safe_attributes(record.attributes || %{}),
-      "materialization_handle" => record.materialization_handle,
       "provenance_ref" => record.provenance_ref
     }
   end
@@ -87,6 +86,18 @@ defmodule Zaq.Ingestion.RecordSource do
   end
 
   def from_storage_map(_), do: {:error, :invalid_source_record}
+
+  @doc "Acquires a current Record for a queued source before materializing it."
+  def materialize_job(%Record{} = record, context) do
+    context = data_source_context(context)
+
+    context =
+      Map.put(context, :event_opts, data_source_bridge_module: context.data_source_bridge_module)
+
+    with {:ok, fresh} <- ExternalSource.fetch_record(ExternalSource.source(record), context) do
+      materialize_external(fresh, context)
+    end
+  end
 
   defp materialize_external(%Record{} = record, context) do
     with {:ok, %{record: %Record{} = downloaded}} <- download_external(record, context),
@@ -419,7 +430,8 @@ defmodule Zaq.Ingestion.RecordSource do
           :ingestion_data_source_bridge_module,
           Zaq.Channels.DataSourceBridge
         ),
-      node_router: Map.get(context, :node_router) || Map.get(context, "node_router")
+      node_router: Map.get(context, :node_router) || Map.get(context, "node_router"),
+      skip_permissions: Map.get(context, :skip_permissions) == true
     })
   end
 
