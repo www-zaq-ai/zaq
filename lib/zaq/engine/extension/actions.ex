@@ -1,12 +1,12 @@
 defmodule Zaq.Engine.Extension.Actions do
   @moduledoc """
-  Translates Extension operations through Registry and the validated Action contract.
-  This is a transport consumer, not an Action catalog or alternate execution engine.
+  Exposes Registry tools and private system Actions through the validated Action contract.
   """
 
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Engine.Extension.{ActionJson, Invocation}
+  alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionDescription,
@@ -16,6 +16,27 @@ defmodule Zaq.Engine.Extension.Actions do
   }
 
   alias Zaq.{Event, NodeRouter}
+
+  @system_actions [
+    %{
+      key: "system.read_public_config",
+      label: "Read public configuration",
+      description: "Read an allowlisted effective configuration value.",
+      module: ReadPublicConfig
+    },
+    %{
+      key: "system.read_setting",
+      label: "Read gateway setting",
+      description: "Read the value, storage mode and revision of a private gateway setting.",
+      module: ReadSetting
+    },
+    %{
+      key: "system.write_setting",
+      label: "Write gateway setting",
+      description: "Conditionally write a private gateway setting in clear or encrypted mode.",
+      module: WriteSetting
+    }
+  ]
 
   @doc "Executes the confidential Engine hop and returns completion through a synchronous Event hop."
   @spec handle_event(Event.t()) :: Event.t()
@@ -80,7 +101,7 @@ defmodule Zaq.Engine.Extension.Actions do
     if size in 1..100 and byte_size(invocation.page_token) <= 256 and
          String.valid?(invocation.page_token) do
       entries =
-        Registry.tools()
+        catalog()
         |> Enum.sort_by(& &1.key)
         |> Enum.filter(&(&1.key > invocation.page_token))
 
@@ -154,15 +175,17 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp lookup(key) do
-    case Registry.resolve_modules([key]) do
-      {:ok, [module]} ->
+    case Enum.find(catalog(), &(&1.key == key)) do
+      %{module: module} = descriptor ->
         Code.ensure_loaded!(module)
-        {:ok, Enum.find(Registry.tools(), &(&1.key == key))}
+        {:ok, descriptor}
 
       _ ->
         :unknown
     end
   end
+
+  defp catalog, do: Registry.tools() ++ @system_actions
 
   defp metadata(descriptor) do
     version =

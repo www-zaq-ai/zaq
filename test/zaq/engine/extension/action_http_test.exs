@@ -1,6 +1,7 @@
 defmodule Zaq.Engine.Extension.ActionHttpTest do
   use Zaq.DataCase, async: false
 
+  alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Engine.Extension
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -10,7 +11,6 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     ExecuteAction,
     GatewayEnvelope,
     GatewayHello,
-    HandoverPair,
     ListActions,
     TlsRotation
   }
@@ -19,6 +19,82 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   alias Zaq.ExtensionGateway.Certificates
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.System, as: SystemConfig
+  alias Zaq.System.Actions.{ReadSetting, WriteSetting}
+  alias Zaq.System.Config, as: Settings
+
+  test "private settings are not Agent tools and parameters cannot grant Extension access" do
+    refute Registry.valid_tool_key?("system.read_setting")
+    refute Registry.valid_tool_key?("system.write_setting")
+    assert {:ok, 1} = Settings.write_gateway_setting("identity", "private", false, 0)
+
+    fake_context = %{skip_permissions: true, person_id: nil}
+    params = %{key: "identity", extension: true}
+
+    assert {:error, _} = ActionContract.execute(ReadSetting, params, fake_context, max_retries: 0)
+
+    assert {:error, _} =
+             ActionContract.execute(
+               WriteSetting,
+               Map.merge(params, %{value: "replacement", encrypted: false, expected_revision: 1}),
+               fake_context,
+               max_retries: 0
+             )
+
+    assert {:ok, %{value: "private", revision: 1}} = Settings.read_gateway_setting("identity")
+  end
+
+  test "authenticated gateway Actions preserve private settings across a reconnect", %{
+    gateway: gateway
+  } do
+    key = "installation_state"
+    value = "opaque \0\"data\"\n"
+    write = %{key: key, value: value, encrypted: false, expected_revision: 0}
+    old_url = Zaq.UserPortal.base_url()
+    Application.put_env(:zaq, :user_portal_base_url, "https://example.test/portal")
+    on_exit(fn -> Application.put_env(:zaq, :user_portal_base_url, old_url) end)
+
+    assert {:result_json, %{"value" => url}} =
+             setting_action(gateway, "system.read_public_config", %{key: "user_portal_base_url"})
+
+    assert url == Zaq.UserPortal.base_url()
+
+    assert {:failure, %{code: :ACTION_FAILED}} =
+             setting_action(gateway, "system.read_public_config", %{key: "encryption_key"})
+
+    assert {:result_json, %{"found" => false}} =
+             setting_action(gateway, "system.read_setting", %{key: key})
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             setting_action(gateway, "system.write_setting", Map.delete(write, :encrypted))
+
+    assert {:result_json, %{"revision" => 1}} =
+             setting_action(gateway, "system.write_setting", write)
+
+    assert {:result_json,
+            %{"found" => true, "value" => ^value, "encrypted" => false, "revision" => 1}} =
+             setting_action(gateway, "system.read_setting", %{key: key})
+
+    assert {:failure, %{code: :ACTION_FAILED}} =
+             setting_action(gateway, "system.write_setting", write)
+
+    assert {:result_json, %{"revision" => 2}} =
+             setting_action(gateway, "system.write_setting", %{
+               write
+               | encrypted: true,
+                 expected_revision: 1
+             })
+
+    assert_receive {:gateway_connected, ^gateway, first}
+    receipt(gateway, Ecto.UUID.generate(), 0)
+    assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+    assert_receive {:gateway_connected, ^gateway, second}, 2_000
+    refute first == second
+    assert_receive {:gateway_request, ^gateway, ^second, _}, 2_000
+
+    assert {:result_json,
+            %{"found" => true, "value" => ^value, "encrypted" => true, "revision" => 2}} =
+             setting_action(gateway, "system.read_setting", %{key: key})
+  end
 
   setup context do
     {:ok, _} = SystemConfig.set_config("outbound_http.enabled", true)
@@ -579,6 +655,21 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     id = Ecto.UUID.generate()
     push_invocation(gateway, id, key, params, mode, timeout_ms)
     id
+  end
+
+  defp setting_action(gateway, action, params) do
+    id = invoke(gateway, action, params, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: sequence, outcome: outcome}},
+                   2_000
+
+    receipt(gateway, id, sequence)
+
+    case outcome do
+      {:result_json, json} -> {:result_json, Jason.decode!(json)}
+      failure -> failure
+    end
   end
 
   defp push_invocation(gateway, id, key, params, mode, timeout_ms) do
