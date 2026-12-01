@@ -9,7 +9,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.System.EmailConfig
-  alias Zaq.Types.EncryptedString
   alias ZaqWeb.ChangesetErrors
   alias ZaqWeb.Components.ConnectionSettings
   alias ZaqWeb.Components.DesignSystem.Input
@@ -19,8 +18,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   alias ZaqWeb.Live.BO.Communication.EmailConnectorSelection, as: ConnectorSelection
 
   @smtp_provider "email:smtp"
-  alias Zaq.ConnectorConfig.SmtpSettings, as: SmtpHelpers
-  alias Zaq.Utils.ParseUtils
 
   @impl true
   def mount(_params, _session, socket) do
@@ -67,40 +64,52 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
     do: ConnectionSettings.switch_settings_tab(params, socket)
 
   def handle_event("select_connector", %{"id" => id}, socket) do
-    case Enum.find(socket.assigns.configs, &(to_string(&1.id) == id)) do
-      nil ->
-        {:noreply, put_flash(socket, :error, "Connector not found.")}
+    with %{} = selected <- Enum.find(socket.assigns.configs, &(to_string(&1.id) == id)),
+         {:ok, snapshot} <-
+           email_settings(socket, :snapshot, %{
+             provider: @smtp_provider,
+             selected_config_id: selected.id
+           }) do
+      socket = ConnectorSelection.refresh(socket, snapshot)
+      config = current_email_config(socket)
+      changeset = EmailConfig.changeset(config, %{})
 
-      selected ->
-        socket = assign(socket, :selected_config_id, selected.id)
-        config = current_email_config(socket)
-        changeset = EmailConfig.changeset(config, %{})
+      {:noreply,
+       socket
+       |> load_capabilities()
+       |> assign(:settings_tab, :main)
+       |> assign(:form, to_form(changeset))
+       |> assign(:email_enabled, config.enabled)
+       |> assign(:smtp_warnings, smtp_warnings(changeset))
+       |> assign(:save_status, :idle)
+       |> assign(:test_status, :idle)}
+    else
+      _ -> {:noreply, put_flash(socket, :error, "Connector not found.")}
+    end
+  end
+
+  def handle_event("new_connector", _params, socket) do
+    case email_settings(socket, :snapshot, %{
+           provider: @smtp_provider,
+           selected_config_id: :new
+         }) do
+      {:ok, snapshot} ->
+        socket = ConnectorSelection.refresh(socket, snapshot)
+        changeset = EmailConfig.changeset(current_email_config(socket), %{})
 
         {:noreply,
          socket
          |> load_capabilities()
          |> assign(:settings_tab, :main)
          |> assign(:form, to_form(changeset))
-         |> assign(:email_enabled, config.enabled)
+         |> assign(:email_enabled, false)
          |> assign(:smtp_warnings, smtp_warnings(changeset))
          |> assign(:save_status, :idle)
          |> assign(:test_status, :idle)}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Unable to load SMTP configuration.")}
     end
-  end
-
-  def handle_event("new_connector", _params, socket) do
-    socket = assign(socket, :selected_config_id, :new)
-    changeset = EmailConfig.changeset(current_email_config(socket), %{})
-
-    {:noreply,
-     socket
-     |> load_capabilities()
-     |> assign(:settings_tab, :main)
-     |> assign(:form, to_form(changeset))
-     |> assign(:email_enabled, false)
-     |> assign(:smtp_warnings, smtp_warnings(changeset))
-     |> assign(:save_status, :idle)
-     |> assign(:test_status, :idle)}
   end
 
   @impl true
@@ -420,28 +429,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   defp maybe_add_warning(warnings, true, id, message),
     do: warnings ++ [%{id: id, message: message}]
 
-  defp selected_channel(socket),
-    do: ConnectorSelection.selected_channel(socket, @smtp_provider)
-
-  defp current_email_config(socket) do
-    channel = selected_channel(socket)
-    settings = if channel, do: channel.settings || %{}, else: %{}
-
-    %EmailConfig{
-      enabled: if(channel, do: channel.enabled, else: false),
-      relay: map_get(settings, "relay"),
-      port: parse_int(map_get(settings, "port"), 587),
-      transport_mode: map_get(settings, "transport_mode") || "starttls",
-      tls: map_get(settings, "tls") || "enabled",
-      tls_verify: map_get(settings, "tls_verify") || "verify_peer",
-      ca_cert_path: blank_to_nil(map_get(settings, "ca_cert_path")),
-      username: map_get(settings, "username"),
-      password: decrypt_password_value(map_get(settings, "password")),
-      from_email: map_get(settings, "from_email") || "noreply@zaq.local",
-      from_name: map_get(settings, "from_name") || "ZAQ",
-      file_delivery: FileSettings.from_connection(channel)
-    }
-  end
+  defp current_email_config(socket), do: socket.assigns.email_config
 
   defp save_email_settings(_socket, %Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
@@ -495,19 +483,4 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
        do: %{channel_config_id: id}
 
   defp test_routing_context(_socket), do: nil
-
-  defp decrypt_password_value(value) do
-    case EncryptedString.decrypt(value) do
-      {:ok, decrypted} -> decrypted
-      {:error, _reason} -> nil
-    end
-  end
-
-  defp parse_int(str, default), do: ParseUtils.parse_int(str, default)
-
-  defp blank_to_nil(value) do
-    if blank?(value), do: nil, else: value
-  end
-
-  defp map_get(map, key), do: SmtpHelpers.map_get(map, key)
 end

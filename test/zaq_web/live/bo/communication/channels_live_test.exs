@@ -398,6 +398,69 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
   end
 
+  test "removed optional declarations can be cleared while saving an unrelated edit", %{
+    conn: conn
+  } do
+    BridgeFake.put(
+      :capability_snapshot,
+      {:ok,
+       %{
+         resolved: %{file: :native},
+         file_delivery: %{
+           limits: %{
+             max_upload_request_bytes: %{value: 8_000_000, configurable: true},
+             max_attachment_bytes_per_message: %{value: 8_000_000, configurable: true}
+           }
+         }
+       }}
+    )
+
+    stored = %{
+      "max_upload_request_bytes" => 4_000_000,
+      "max_attachment_bytes_per_message" => 5_000_000
+    }
+
+    config = insert_channel_config(%{settings: %{"file_delivery" => stored}})
+    file_tab_capabilities()
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    view |> element("#edit-config-#{config.id}") |> render_click()
+    view |> element("#channel-settings-selector button[phx-value-tab=advanced]") |> render_click()
+
+    for input <- ["max_upload_request_mb", "max_attachment_total_mb"] do
+      assert has_element?(view, "#channel-file-delivery-clear-#{input}")
+
+      refute has_element?(
+               view,
+               "input[type=number][name='form[settings][file_delivery][#{input}]']"
+             )
+    end
+
+    view
+    |> form("#config-form",
+      form: %{
+        name: "Recovered connector",
+        settings: %{file_delivery: %{max_upload_request_mb: "", max_attachment_total_mb: ""}}
+      }
+    )
+    |> render_change()
+
+    assert Repo.reload!(config).settings["file_delivery"] == stored
+    assert has_element?(view, "#channel-file-delivery-clear-max_upload_request_mb[checked]")
+    view |> form("#config-form") |> render_submit()
+    refute has_element?(view, "#config-form")
+
+    saved = Repo.reload!(config)
+    assert saved.name == "Recovered connector"
+    refute Map.has_key?(saved.settings["file_delivery"], "max_upload_request_bytes")
+    refute Map.has_key?(saved.settings["file_delivery"], "max_attachment_bytes_per_message")
+
+    view |> element("#edit-config-#{config.id}") |> render_click()
+    assert has_element?(view, "input[name='form[name]'][value='Recovered connector']")
+    refute has_element?(view, "#channel-file-delivery-clear-max_upload_request_mb")
+    refute has_element?(view, "#channel-file-delivery-clear-max_attachment_total_mb")
+  end
+
   test "obsolete fixed overrides clear only on Save and survive Cancel", %{conn: conn} do
     file_tab_capabilities()
 

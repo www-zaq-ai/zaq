@@ -63,6 +63,18 @@ defmodule Zaq.ConnectorConfig.FileSettings do
     )
   end
 
+  @doc "Adds file-local errors and retained capability facts to a caller-owned error map."
+  @spec enrich_errors(map(), Ecto.Changeset.t()) :: map()
+  def enrich_errors(errors, changeset) do
+    file_errors = errors(changeset)
+    errors = if file_errors == %{}, do: errors, else: Map.put(errors, :file_delivery, file_errors)
+
+    case validation_capabilities(changeset) do
+      nil -> errors
+      result -> Map.put(errors, :capabilities, result)
+    end
+  end
+
   @doc "Validates an embedded file-settings field using cached capability facts."
   @spec validate_changeset(Ecto.Changeset.t(), atom(), term()) :: Ecto.Changeset.t()
   def validate_changeset(changeset, field, snapshot) do

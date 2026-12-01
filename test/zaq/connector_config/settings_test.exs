@@ -7,6 +7,33 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
   alias Zaq.ConnectorConfig.FileSettings
 
   describe "file settings" do
+    test "file error enrichment preserves caller messages and optional capability results" do
+      ordinary = %{settings: ["Connection invalid"], name: ["Required"]}
+      changeset = Ecto.Changeset.change({%{}, %{settings: :map}})
+      assert FileSettings.enrich_errors(ordinary, changeset) == ordinary
+
+      snapshot = %{resolved: %{file: :native}}
+
+      for capabilities <- [nil, {:ok, snapshot}, {:error, :unavailable}] do
+        invalid =
+          FileSettings.add_errors(
+            changeset,
+            :settings,
+            %{"max_attachment_mb" => "Above transport ceiling"},
+            capabilities: capabilities
+          )
+
+        errors = FileSettings.enrich_errors(ordinary, invalid)
+        assert errors.settings == ["Connection invalid"]
+        assert errors.name == ["Required"]
+        assert errors.file_delivery == %{"max_attachment_mb" => "Above transport ceiling"}
+
+        if is_nil(capabilities),
+          do: refute(Map.has_key?(errors, :capabilities)),
+          else: assert(errors.capabilities == capabilities)
+      end
+    end
+
     test "declared numeric rules validate effective values for every shared consumer" do
       snapshot = %{
         resolved: %{file: :native},

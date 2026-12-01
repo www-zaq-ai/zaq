@@ -142,14 +142,13 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
   end
 
   defp persist(config, params, opts) do
-    policy_changed? =
+    policy =
       case Map.fetch(params, "live_updates") do
-        {:ok, policy} ->
-          normalize_live_updates(policy) != LiveUpdates.from_settings(config.settings)
-
-        :error ->
-          false
+        {:ok, submitted} -> normalize_live_updates(submitted)
+        :error -> :omitted
       end
+
+    policy_changed? = policy != :omitted and policy != LiveUpdates.from_settings(config.settings)
 
     settings =
       initial_settings(config)
@@ -161,7 +160,7 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
       |> put_setting(params, "same_site")
       |> put_setting(params, "file_delivery")
 
-    with {:ok, settings} <- initial_live_updates(config, settings, params),
+    with {:ok, settings} <- initial_live_updates(config, settings, policy),
          :ok <- validate_settings(settings),
          :ok <-
            enablement(
@@ -177,24 +176,22 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
              )
            ),
          :ok <- persist_routing(saved.id, params) do
-      persist_live_updates(saved, params)
+      persist_live_updates(saved, policy)
     end
   end
 
-  defp initial_live_updates(%ChannelConfig{id: nil}, settings, %{"live_updates" => policy}) do
-    with {:ok, normalized} <- normalize_live_updates(policy),
-         do: {:ok, Map.put(settings, "live_updates", normalized)}
-  end
+  defp initial_live_updates(%ChannelConfig{id: nil}, settings, {:ok, normalized}),
+    do: {:ok, Map.put(settings, "live_updates", normalized)}
 
-  defp initial_live_updates(_config, settings, _params), do: {:ok, settings}
+  defp initial_live_updates(%ChannelConfig{id: nil}, _settings, {:error, _} = error), do: error
 
-  defp persist_live_updates(config, %{"live_updates" => policy}) do
-    with {:ok, normalized} <- normalize_live_updates(policy) do
-      persist_normalized_live_updates(config, normalized)
-    end
-  end
+  defp initial_live_updates(_config, settings, _policy), do: {:ok, settings}
 
-  defp persist_live_updates(config, _params), do: {:ok, config}
+  defp persist_live_updates(config, {:ok, normalized}),
+    do: persist_normalized_live_updates(config, normalized)
+
+  defp persist_live_updates(_config, {:error, _} = error), do: error
+  defp persist_live_updates(config, :omitted), do: {:ok, config}
 
   defp persist_normalized_live_updates(config, normalized) do
     if LiveUpdates.from_settings(config.settings) == {:ok, normalized} do
@@ -253,8 +250,6 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
   end
 
   defp persistence_result({:error, invalid}) do
-    file_errors = FileSettings.errors(invalid)
-
     remaining = %{
       invalid
       | errors:
@@ -263,16 +258,10 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
           end)
     }
 
-    errors = Ecto.Changeset.traverse_errors(remaining, fn {message, _metadata} -> message end)
-
     errors =
-      if file_errors == %{}, do: errors, else: Map.put(errors, :file_delivery, file_errors)
-
-    errors =
-      case FileSettings.validation_capabilities(invalid) do
-        nil -> errors
-        result -> Map.put(errors, :capabilities, result)
-      end
+      remaining
+      |> Ecto.Changeset.traverse_errors(fn {message, _metadata} -> message end)
+      |> FileSettings.enrich_errors(invalid)
 
     {:error, {:validation, errors}}
   end
