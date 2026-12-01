@@ -299,6 +299,8 @@
                 snapshot={@capabilities_snapshot}
                 unavailable={@capabilities_error}
                 settings={@form[:file_delivery].value || %{}}
+                params={Map.get(@form.params, "file_delivery", %{})}
+                stored_settings={@form.source.data.file_delivery}
                 errors={ZaqWeb.Components.FileDeliverySettings.errors(@form.source)}
               />
             </:advanced>

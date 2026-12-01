@@ -384,6 +384,7 @@
                 snapshot={@capabilities_snapshot}
                 unavailable={@capabilities_error}
                 settings={Map.get(@form.params, "file_delivery", %{})}
+                stored_settings={if @selected, do: @selected.file_delivery, else: %{}}
                 errors={@file_errors}
               />
             </:advanced>

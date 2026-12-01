@@ -1397,6 +1397,8 @@
             heading={false}
             snapshot={@capabilities_snapshot}
             unavailable={@capabilities_error}
+            params={get_in(@form.params, ["settings", "file_delivery"]) || %{}}
+            stored_settings={Zaq.ConnectorConfig.FileSettings.from_connection(@changeset.data)}
             settings={
               Map.get(
                 Ecto.Changeset.get_field(@changeset, :settings) || %{},

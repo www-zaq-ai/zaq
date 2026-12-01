@@ -95,8 +95,6 @@ defmodule Zaq.Engine.ChannelConfig do
 
         case FileSettings.merge_form(existing, form) do
           {:ok, file_settings} ->
-            settings = Map.merge(changeset.data.settings || %{}, settings)
-
             changeset
             |> put_change(:settings, Map.put(settings, "file_delivery", file_settings))
             |> prepare_file_validation(opts)

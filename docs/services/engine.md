@@ -300,9 +300,12 @@ derived requirements. Byte overrides are positive integers; form MB values use
 1,000,000 bytes with at most six decimal places and no rounding. Counts are positive
 integers. The boolean `send_on_file_failure` defaults to true (`:continue`); explicit
 false selects `:abort`. Forms and persistence share `Zaq.ConnectorConfig.FileSettings`.
-SMTP saves retain unrelated settings. Every retrieval save checks capabilities
+SMTP saves retain unrelated settings. Retrieval configuration saves check capabilities
 for its effective proposed configuration during write preparation, including
-enablement and changed transport settings with unchanged file overrides. The
+enablement and changed transport settings with unchanged file overrides. A native
+connector update that only disables it, with unchanged policy, retains its settings
+without requiring usable file capabilities. Engine authorization, row locking,
+revision and archive checks still apply. The
 existing Channels snapshot event carries the proposal confidentially; BO cached
 facts provide feedback only. FileSettings uses Ecto for effective type, required
 and numeric checks, retaining domain checks for fixed/inapplicable overrides and

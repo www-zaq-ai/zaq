@@ -63,16 +63,24 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
   attr :name, :string, required: true
   attr :snapshot, :any, default: nil
   attr :settings, :any, default: %{}
+  attr :stored_settings, :any, default: nil
+  attr :params, :any, default: %{}
   attr :errors, :map, default: %{}
   attr :heading, :boolean, default: true
   attr :unavailable, :boolean, default: false
 
   def section(assigns) do
+    params = if is_map(assigns.params), do: assigns.params, else: %{}
+
     assigns =
       assigns
       |> assign(:visible?, FileSettings.visible?(assigns.snapshot))
       |> assign(:fields, fields(assigns.snapshot))
-      |> assign(:values, FileSettings.form_values(assigns.settings))
+      |> assign(:values, Map.merge(FileSettings.form_values(assigns.settings), params))
+      |> assign(
+        :stored_values,
+        FileSettings.form_values(assigns.stored_settings || assigns.settings)
+      )
       |> assign(
         :required_errors,
         case FileSettings.validate(%{}, assigns.snapshot) do
@@ -124,6 +132,35 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
               {field.label}: <strong>{limit_text(definition.value, field)}</strong>
             </p>
             <p :if={is_integer(definition.value)} class="zaq-text-caption">Fixed transport limit</p>
+            <label
+              :if={
+                Map.has_key?(@values, field.input) || Map.has_key?(@values, to_string(field.key)) ||
+                  Map.has_key?(@stored_values, field.input) ||
+                  Map.has_key?(@stored_values, to_string(field.key))
+              }
+              class="zaq-text-body-sm zaq-layout-row"
+            >
+              <input
+                type="hidden"
+                name={@name <> "[" <> field.input <> "]"}
+                value={
+                  Map.get(
+                    @stored_values,
+                    field.input,
+                    Map.get(@stored_values, to_string(field.key), "")
+                  )
+                }
+              />
+              <input
+                id={@id <> "-clear-" <> field.input}
+                type="checkbox"
+                name={@name <> "[" <> field.input <> "]"}
+                value=""
+                checked={Map.get(@values, field.input) == ""}
+                class="zaq-focus-visible accent-[var(--zaq-border-color-accent)]"
+                aria-label={"Clear stored override for " <> field.label}
+              /> Clear stored override
+            </label>
           <% end %>
           <FieldHint.field_messages
             :if={!definition.configurable || definition.value == :not_applicable}

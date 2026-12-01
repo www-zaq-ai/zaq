@@ -8,6 +8,8 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   return the exact previous/new revision pair so it can retain unsaved fields.
   Grouped connector edits validate ordinary fields and policy inside one transaction;
   widgets compose policy saves inside their existing configuration transaction.
+  Disabling only the enabled flag retains settings and policy without requiring
+  usable file capabilities; authorization and lifecycle checks still apply.
   Runtime resolution is a read-only projection of trusted incoming routing, not
   an authorization grant. Status updates are outside this policy.
   """
@@ -69,10 +71,7 @@ defmodule Zaq.Engine.LiveUpdateSettings do
          :ok <- generic_connector(config),
          {:ok, descriptor} <- ConnectorLifecycle.context(id, config.provider, config.kind),
          :ok <- validate_revision(revision, descriptor.revision),
-         {:ok, saved} <-
-           update_configuration(config, params,
-             defer_file_validation: LiveUpdates.from_settings(config.settings) != {:ok, policy}
-           ) do
+         {:ok, saved} <- update_configuration(config, params, policy) do
       if LiveUpdates.from_settings(config.settings) == {:ok, policy},
         do: snapshot(saved),
         else: save_locked(id, policy, nil) |> configuration_result()
@@ -82,10 +81,18 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   defp generic_connector(%{provider: "web_widget"}), do: {:error, :invalid_request}
   defp generic_connector(_config), do: :ok
 
-  defp update_configuration(config, params, opts) do
-    attrs = Map.take(params, ~w(name url token enabled settings))
+  defp update_configuration(config, params, policy) do
+    policy_changed? = LiveUpdates.from_settings(config.settings) != {:ok, policy}
 
-    config |> ChannelConfig.changeset(attrs, opts) |> Repo.update() |> configuration_result()
+    changeset =
+      if params in [%{"enabled" => false}, %{"enabled" => "false"}] and not policy_changed? do
+        Ecto.Changeset.change(config, enabled: false)
+      else
+        attrs = Map.take(params, ~w(name url token enabled settings))
+        ChannelConfig.changeset(config, attrs, defer_file_validation: policy_changed?)
+      end
+
+    changeset |> Repo.update() |> configuration_result()
   end
 
   defp configuration_result({:error, %Ecto.Changeset{} = changeset}) do

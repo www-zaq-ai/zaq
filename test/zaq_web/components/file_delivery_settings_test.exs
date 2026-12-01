@@ -23,6 +23,33 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
     refute html =~ "type=\"number\""
   end
 
+  test "fixed Clear submits the stored value when unchecked and a later blank when checked" do
+    snapshot = %{
+      resolved: %{file: :native},
+      file_delivery: %{limits: %{max_attachments_per_message: %{value: 2, configurable: false}}}
+    }
+
+    html =
+      render_settings(snapshot,
+        name: "connection[file_delivery]",
+        stored_settings: %{"max_attachments_per_message" => 3},
+        settings: %{"max_attachments_per_message" => ""}
+      )
+
+    tree = LazyHTML.from_fragment(html)
+
+    inputs =
+      LazyHTML.query(tree, "input[name='connection[file_delivery][max_attachments_per_message]']")
+
+    assert LazyHTML.attribute(inputs, "type") == ["hidden", "checkbox"]
+    assert LazyHTML.attribute(inputs, "value") == ["3", ""]
+
+    assert LazyHTML.query(tree, "#file-settings-clear-max_attachments_per_message[checked]")
+           |> Enum.count() == 1
+
+    refute html =~ ~s(type="number")
+  end
+
   test "declared bounds and effective requirements drive all file controls" do
     definition = %{
       value: :unresolved,

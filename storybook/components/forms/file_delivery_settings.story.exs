@@ -22,7 +22,7 @@ defmodule Storybook.Components.Forms.FileDeliverySettings do
               }
             }
           },
-          settings: %{"max_attachments_per_message" => 4, "send_on_file_failure" => false},
+          settings: %{"max_attachment_bytes" => 4_000_000, "max_attachments_per_message" => 4, "send_on_file_failure" => false},
           errors: %{"max_encoded_message_mb" => "Required for file delivery"}
         }
       },
