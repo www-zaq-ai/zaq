@@ -60,7 +60,13 @@ defmodule Zaq.Ingestion.ExternalSource do
   end
 
   defp fetch_file({provider, config_id, id}, source, context) do
-    request = %{provider: provider, params: %{"config_id" => config_id, "file_id" => id}}
+    params =
+      context
+      |> Map.take([:required_record_fields])
+      |> Map.new(fn {key, value} -> {Atom.to_string(key), value} end)
+      |> Map.merge(%{"config_id" => config_id, "file_id" => id})
+
+    request = %{provider: provider, params: params}
 
     :channels
     |> Helper.build_and_dispatch_invoke_event(

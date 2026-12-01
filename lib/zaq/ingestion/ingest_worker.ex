@@ -12,13 +12,11 @@ defmodule Zaq.Ingestion.IngestWorker do
   require Logger
 
   alias Zaq.Accounts.BOActor
-  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Telemetry
   alias Zaq.Ingestion
 
   alias Zaq.Ingestion.{
     Chunk,
-    ChunkLanguages,
     ChunkRefresh,
     IngestChunkJob,
     IngestChunkWorker,
@@ -69,20 +67,13 @@ defmodule Zaq.Ingestion.IngestWorker do
     do: {:error, :no_searchable_content}
 
   defp finish_preparation(job, document, :processed_inline, dimensions) do
-    requested_at = Map.get(document, :chunk_refresh_started_at) || job.inserted_at
-
-    with {:ok, _} <-
-           ChunkRefresh.pipeline_write(
-             document.id,
-             fn -> :ok end,
-             requested_at
-           ) do
+    with :ok <- ChunkRefresh.check_pipeline_write(document.id, job.inserted_at) do
       finalize_inline_job(job, document, dimensions)
     end
   end
 
   defp finish_preparation(job, document, payloads, dimensions) do
-    with {:ok, _} <- prepare_chunk_jobs(document, job.inserted_at) do
+    with :ok <- ChunkRefresh.check_pipeline_write(document.id, job.inserted_at) do
       schedule_chunk_jobs(job, document, payloads, dimensions)
     end
   end
@@ -130,7 +121,8 @@ defmodule Zaq.Ingestion.IngestWorker do
     opts =
       Keyword.merge(opts,
         on_progress: progress_reporter(job),
-        refresh_requested_at: job.inserted_at
+        refresh_requested_at: job.inserted_at,
+        reset_chunks: true
       )
 
     if Code.ensure_loaded?(proc) and function_exported?(proc, :prepare_file_chunks, 2) do
@@ -162,8 +154,8 @@ defmodule Zaq.Ingestion.IngestWorker do
     actor = Map.get(stored_context, "actor") || Map.get(stored_context, :actor)
 
     with {:ok, record} <- RecordSource.from_storage_map(source_record),
-         {:ok, context} <- job_source_context(record, actor, stored_context) do
-      RecordSource.materialize_job(record, context)
+         {:ok, fresh_record, context} <- authorized_job_record(record, actor, stored_context) do
+      RecordSource.materialize(fresh_record, context)
     end
   end
 
@@ -172,11 +164,31 @@ defmodule Zaq.Ingestion.IngestWorker do
     {:ok, %{path: path, processor_opts: [], cleanup_paths: []}}
   end
 
-  defp job_source_context(record, nil, stored_context) do
-    {:ok, %{skip_permissions: watched_delivery?(record, stored_context)}}
+  defp authorized_job_record(record, nil, %{"watch_delivery" => true}) do
+    lookup = %{
+      skip_permissions: true,
+      required_record_fields: ~w(name url source_mime_type parents)
+    }
+
+    with {:ok, fresh_record} <- RecordSource.fetch_job_record(record, lookup) do
+      if Ingestion.watched_source_record?(fresh_record) do
+        {:ok, fresh_record, %{skip_permissions: true}}
+      else
+        {:error, :watch_no_longer_active}
+      end
+    end
   end
 
-  defp job_source_context(_record, actor, _stored_context) do
+  defp authorized_job_record(record, actor, _stored_context) do
+    with {:ok, context} <- job_actor_context(actor),
+         {:ok, fresh_record} <- RecordSource.fetch_job_record(record, context) do
+      {:ok, fresh_record, context}
+    end
+  end
+
+  defp job_actor_context(nil), do: {:ok, %{}}
+
+  defp job_actor_context(actor) do
     with {:ok, user} <- BOActor.current_user(actor) do
       {:ok,
        %{
@@ -187,25 +199,6 @@ defmodule Zaq.Ingestion.IngestWorker do
          skip_permissions: user.role.name == "super_admin"
        }}
     end
-  end
-
-  defp watched_delivery?(record, %{"watch_delivery" => true}),
-    do: Ingestion.watched_source_record?(record)
-
-  defp watched_delivery?(record, _legacy_context) do
-    case Provenance.verify(record) do
-      {:ok, %{"provider" => provider, "config_id" => config_id} = claims} ->
-        legacy_watch_matches?(record, provider, config_id, claims["parent_id"])
-
-      _ ->
-        false
-    end
-  end
-
-  defp legacy_watch_matches?(record, provider, config_id, parent_id) do
-    record.attributes["provider"] == provider and
-      to_string(record.attributes["config_id"]) == to_string(config_id) and
-      Ingestion.watched_source_record?(%{record | parent_ids: List.wrap(parent_id)})
   end
 
   defp cleanup_materialized({:ok, %{cleanup_paths: paths}}) when is_list(paths) do
@@ -223,18 +216,6 @@ defmodule Zaq.Ingestion.IngestWorker do
         Logger.warning("Failed to remove materialized ingestion file #{path}: #{inspect(reason)}")
         :ok
     end
-  end
-
-  defp prepare_chunk_jobs(document, requested_at) do
-    ChunkRefresh.pipeline_write(
-      document.id,
-      fn -> Chunk.delete_by_document(document.id, invalidate?: false) end,
-      requested_at
-    )
-    |> tap(fn
-      {:ok, {count, _}} when count > 0 -> ChunkLanguages.invalidate()
-      _ -> :ok
-    end)
   end
 
   defp schedule_chunk_jobs(job, document, indexed_payloads, telemetry_dimensions) do
@@ -336,6 +317,7 @@ defmodule Zaq.Ingestion.IngestWorker do
   end
 
   defp structural_error?(:stale_refresh), do: true
+  defp structural_error?(:watch_no_longer_active), do: true
 
   defp structural_error?(:dimension_mismatch), do: true
   defp structural_error?(:no_searchable_content), do: true

@@ -382,6 +382,50 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:error, :stale_refresh} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
   end
 
+  test "a pending reservation prevents an older pipeline from replacing an indexed document" do
+    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
+    source = source_record()
+    canonical_source = "data_source/google_drive/7/file"
+    context = context(super_admin())
+
+    assert {:ok, document} =
+             Document.upsert(
+               %{source: canonical_source, content: "Original"},
+               DateTime.add(requested_at, -1, :second)
+             )
+
+    assert {:ok, _} = insert(document, 1, "original chunk")
+    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context)
+
+    assert {:error, :stale_refresh} =
+             Document.upsert(%{source: canonical_source, content: "Out of order"}, requested_at,
+               reset_chunks?: true
+             )
+
+    assert Repo.get!(Document, document.id) == document
+    assert [%{content: "original chunk"}] = Chunk.list_by_document(document.id)
+  end
+
+  test "a pending reservation fences writes from an initialized pipeline generation" do
+    source = source_record()
+    canonical_source = "data_source/google_drive/7/file"
+    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
+    assert {:ok, document} = Document.upsert(%{source: canonical_source}, requested_at)
+    assert {:ok, _} = insert(document, 1, "committed before reservation")
+    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context(super_admin()))
+
+    assert {:error, :stale_refresh} = ChunkRefresh.check_pipeline_write(document.id, requested_at)
+
+    assert {:error, :stale_refresh} =
+             ChunkRefresh.pipeline_write(
+               document.id,
+               fn -> Chunk.delete_by_document(document.id) end,
+               requested_at
+             )
+
+    assert [%{content: "committed before reservation"}] = Chunk.list_by_document(document.id)
+  end
+
   test "chunk replay reads identity under lock without selecting document content or the vector" do
     context = context(super_admin())
     id = Ecto.UUID.generate()

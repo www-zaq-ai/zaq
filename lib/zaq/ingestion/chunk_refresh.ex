@@ -123,14 +123,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
       when is_integer(index) and index > 0 and is_function(insert_chunk, 1) do
     with {:ok, id} <- cast_id(attempt_id),
          {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]) do
-      Repo.transaction(fn ->
-        attempt = Repo.get(__MODULE__, id)
-
-        document =
-          unwrap(current_document(attempt, user.id, nil, configuration(context), &lock_version/1))
-
-        insert_once(document, index, insert_chunk)
-      end)
+      Repo.transaction(fn -> insert_for_attempt(id, user.id, context, index, insert_chunk) end)
       |> tap(fn
         {:ok, :stored} -> ChunkLanguages.invalidate()
         _ -> :ok
@@ -138,6 +131,35 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     end
   rescue
     _error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, :chunk_insert_failed}
+  end
+
+  defp insert_for_attempt(id, user_id, context, index, insert_chunk) do
+    attempt = Repo.get(__MODULE__, id)
+    if attempt, do: lock_source(attempt.source)
+
+    document =
+      unwrap(current_document(attempt, user_id, nil, configuration(context), &lock_version/1))
+
+    insert_once(document, index, insert_chunk)
+  end
+
+  @doc "Runs pipeline document setup only if no newer Action has reserved the source."
+  @spec pipeline_setup(String.t(), DateTime.t(), (-> {:ok, term()} | {:error, term()})) ::
+          {:ok, term()} | {:error, term()}
+  def pipeline_setup(source, requested_at, write) when is_binary(source) do
+    Repo.transaction(fn ->
+      lock_source(source)
+
+      if newer_reservation?(source, requested_at) do
+        {:error, :stale_refresh}
+      else
+        write.()
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      {:error, _reason} = error -> error
+    end
   end
 
   defp insert_once(document, index, insert_chunk) do
@@ -150,55 +172,89 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   end
 
   @doc """
-  Keeps in-flight ingestion jobs from modifying a document after a storage
-  Action has replaced it. A full ingestion run establishes a new version via
-  `Document.upsert/1` before it schedules any chunk writes.
+  Runs a pipeline chunk mutation under the source and document locks.
+  The initialized generation and any pending Action reservation can fence the write.
   """
   @spec pipeline_write(pos_integer(), (-> term()), DateTime.t() | nil) ::
           {:ok, term()} | {:error, :stale_refresh}
   def pipeline_write(document_id, write, requested_at) when is_function(write, 0) do
     Repo.transaction(fn ->
-      document = lock_version(document_id)
-      if obsolete_pipeline_write?(document, requested_at), do: :stale, else: {:written, write.()}
+      case read_pipeline_version(document_id) do
+        %Document{source: source} ->
+          write_pipeline_chunk(source, document_id, requested_at, write)
+
+        nil when is_nil(requested_at) ->
+          {:ok, write.()}
+
+        nil ->
+          {:error, :stale_refresh}
+      end
     end)
     |> case do
-      {:ok, :stale} -> {:error, :stale_refresh}
-      {:ok, {:written, result}} -> {:ok, result}
+      {:ok, result} -> result
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp write_pipeline_chunk(source, document_id, requested_at, write) do
+    lock_source(source)
+
+    with %Document{source: ^source} = document <- lock_version(document_id),
+         :ok <- check_pipeline_version(document, requested_at) do
+      {:ok, write.()}
+    else
+      _ -> {:error, :stale_refresh}
     end
   end
 
   @doc "Checks a queued write before embedding. The write must still check under lock."
   @spec check_pipeline_write(pos_integer() | nil, DateTime.t()) ::
           :ok | {:error, :stale_refresh}
-  def check_pipeline_write(nil, _requested_at), do: {:error, :stale_refresh}
-
   def check_pipeline_write(document_id, requested_at) do
-    document =
-      Repo.one(
-        from document in Document,
-          where: document.id == ^document_id,
-          select: struct(document, [:chunk_refresh_id, :chunk_refresh_started_at])
-      )
-
-    if obsolete_pipeline_write?(document, requested_at),
-      do: {:error, :stale_refresh},
-      else: :ok
+    document_id |> read_pipeline_version() |> check_pipeline_version(requested_at)
   end
 
-  defp obsolete_pipeline_write?(nil, %DateTime{}), do: true
+  defp read_pipeline_version(nil), do: nil
 
-  defp obsolete_pipeline_write?(%Document{chunk_refresh_id: id}, _requested_at)
+  defp read_pipeline_version(document_id) do
+    Repo.one(
+      from document in Document,
+        where: document.id == ^document_id,
+        select: struct(document, [:source, :chunk_refresh_id, :chunk_refresh_started_at])
+    )
+  end
+
+  defp check_pipeline_version(nil, _requested_at), do: {:error, :stale_refresh}
+
+  defp check_pipeline_version(%Document{chunk_refresh_id: id}, _requested_at)
        when not is_nil(id),
-       do: true
+       do: {:error, :stale_refresh}
 
-  defp obsolete_pipeline_write?(
-         %Document{chunk_refresh_started_at: %DateTime{} = current},
-         %DateTime{} = requested
-       ),
-       do: DateTime.compare(current, requested) == :gt
+  defp check_pipeline_version(%Document{} = document, requested_at) do
+    current = document.chunk_refresh_started_at
+    requested_at = requested_at || current
 
-  defp obsolete_pipeline_write?(_document, _requested_at), do: false
+    if (current && DateTime.after?(current, requested_at)) ||
+         newer_reservation?(document.source, requested_at),
+       do: {:error, :stale_refresh},
+       else: :ok
+  end
+
+  defp newer_reservation?(source, requested_at) do
+    case ExternalSource.coordinates(source) do
+      {:ok, _coordinates} ->
+        case latest_attempt(source) do
+          %{reserved_at: %DateTime{} = reserved_at} ->
+            is_nil(requested_at) or DateTime.compare(reserved_at, requested_at) != :lt
+
+          _ ->
+            false
+        end
+
+      :error ->
+        false
+    end
+  end
 
   defp start_refresh(id, identity, markdown, user, context, reservation_id) do
     config = configuration(context)
@@ -371,16 +427,17 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     do: {:error, :invalid_refresh_reservation}
 
   defp check_latest(%__MODULE__{id: id, source: source}) do
-    latest_id =
-      Repo.one(
-        from attempt in __MODULE__,
-          where: attempt.source == ^source,
-          order_by: [desc: attempt.generation],
-          limit: 1,
-          select: attempt.id
-      )
+    if match?(%{id: ^id}, latest_attempt(source)), do: :ok, else: {:error, :stale_refresh}
+  end
 
-    if latest_id == id, do: :ok, else: {:error, :stale_refresh}
+  defp latest_attempt(source) do
+    Repo.one(
+      from attempt in __MODULE__,
+        where: attempt.source == ^source,
+        order_by: [desc: attempt.generation],
+        limit: 1,
+        select: map(attempt, [:id, :reserved_at])
+    )
   end
 
   defp check_current(%Document{source: source, chunk_refresh_id: id} = doc, id, source),

@@ -111,6 +111,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   defmodule ExternalDataSourceBridgeStub do
     def get_file(provider, params, context) do
       send(self(), {:get_file, provider, params, context})
+      parent_ids = Process.get(:fresh_parent_ids, [])
 
       {:ok,
        %{
@@ -119,6 +120,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
            kind: :file,
            name: params["file_id"] <> ".pdf",
            mime_type: "application/pdf",
+           parent_ids: parent_ids,
            attributes: %{"provider" => provider, "config_id" => params["config_id"]}
          }
        }}
@@ -143,6 +145,60 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   end
 
   describe "perform/1" do
+    test "does not materialize a queued inherited watch when the fresh Record has moved" do
+      bridge = Application.get_env(:zaq, :ingestion_data_source_bridge_module)
+
+      Application.put_env(
+        :zaq,
+        :ingestion_data_source_bridge_module,
+        ExternalDataSourceBridgeStub
+      )
+
+      on_exit(fn ->
+        if bridge,
+          do: Application.put_env(:zaq, :ingestion_data_source_bridge_module, bridge),
+          else: Application.delete_env(:zaq, :ingestion_data_source_bridge_module)
+      end)
+
+      prefix = "data_source/google_drive/cfg-watch/"
+
+      assert {:ok, _} =
+               Ingestion.mark_watch_active(%{source: prefix <> "watched", kind: :folder}, %{})
+
+      document = create_document(%{source: prefix <> "moved-file", content: "Visible original"})
+
+      record =
+        signed_record(%Record{
+          id: "moved-file",
+          kind: :file,
+          name: "Moved.pdf",
+          parent_ids: ["watched"],
+          attributes: %{"provider" => "google_drive", "config_id" => "cfg-watch"}
+        })
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:ok, %{jobs: [job]}} =
+                 Ingestion.process_data_source_changes(%{
+                   provider: "google_drive",
+                   config_id: "cfg-watch",
+                   records: [record]
+                 })
+
+        Process.put(:fresh_parent_ids, ["unwatched"])
+
+        assert {:cancel, :watch_no_longer_active} =
+                 IngestWorker.perform(%Oban.Job{
+                   args: %{"job_id" => job.id},
+                   attempt: 1,
+                   max_attempts: 3
+                 })
+
+        assert_received {:get_file, "google_drive", %{"file_id" => "moved-file"}, _lookup}
+        refute_received {:download_document, _, _}
+        assert Repo.get!(Document, document.id) == document
+      end)
+    end
+
     test "fails instead of waiting forever when conversion produces only page markers" do
       original_processor = Application.get_env(:zaq, :document_processor)
 
@@ -631,7 +687,12 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
       expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, opts ->
         assert opts[:source_override] == source
-        {:ok, doc} = Document.upsert(%{source: source, content: "Public content"})
+
+        {:ok, doc} =
+          Document.upsert(
+            %{source: source, content: "Public content"},
+            opts[:refresh_requested_at]
+          )
 
         {:ok, _chunk} =
           Chunk.create(%{document_id: doc.id, content: "Public content", chunk_index: 1})

@@ -86,7 +86,9 @@ defmodule Zaq.Ingestion do
   ingestion, except permission-only changes. Grant reconciliation runs separately
   for both kinds of change. Removed records delete the watched documents and chunks.
   """
-  def process_data_source_changes(request) when is_map(request) do
+  def process_data_source_changes(request, context \\ %{})
+
+  def process_data_source_changes(request, context) when is_map(request) do
     provider = read_stringish(request, [:provider, "provider"])
     config_id = read_stringish(request, [:config_id, "config_id"])
 
@@ -104,14 +106,14 @@ defmodule Zaq.Ingestion do
 
     content_changes = Enum.reject(records, &permission_only_change?/1)
 
-    with :ok <- reconcile_watched_permissions(records, provider, config_id),
+    with :ok <- reconcile_watched_permissions(records, provider, config_id, context),
          {:ok, jobs} <-
            ingest_records_with_context(content_changes, :async, %{watch_delivery: true}) do
       {:ok, %{jobs: jobs, removed: removed_count}}
     end
   end
 
-  def process_data_source_changes(_request), do: {:error, :invalid_request}
+  def process_data_source_changes(_request, _context), do: {:error, :invalid_request}
 
   defp permission_only_change?(record), do: permission_change_type?(record.change_type)
 
@@ -124,19 +126,143 @@ defmodule Zaq.Ingestion do
         "permissions_changed"
       ]
 
-  defp reconcile_watched_permissions(records, provider, config_id) do
-    records
-    |> Enum.filter(&(&1.kind == :file))
-    |> Enum.map(&data_source_record_source(provider, config_id, &1.id))
-    |> Enum.reject(&is_nil/1)
-    |> Enum.uniq()
-    |> Enum.reduce_while(:ok, fn source, :ok ->
-      case sync_source_permissions(source) do
-        :ok -> {:cont, :ok}
-        {:error, _reason} -> permission_retry(source)
-      end
-    end)
+  defp reconcile_watched_permissions([], _provider, _config_id, _context), do: :ok
+
+  defp reconcile_watched_permissions(records, provider, config_id, context) do
+    folders =
+      records
+      |> Enum.filter(
+        &(permission_only_change?(&1) and watched_permission_folder?(&1, provider, config_id))
+      )
+      |> Enum.map(& &1.id)
+      |> Enum.uniq()
+
+    with {:ok, descendants} <- watched_descendant_sources(folders, provider, config_id, context) do
+      files = for %Record{kind: :file, id: id} <- records, id not in folders, do: id
+      sources = Enum.map(files, &data_source_record_source(provider, config_id, &1))
+
+      sources
+      |> Enum.concat(descendants)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> Enum.reduce_while(:ok, fn source, :ok -> reconcile_or_retry(source, context) end)
+    end
   end
+
+  defp reconcile_or_retry(source, context) do
+    case sync_source_permissions(source, context) do
+      :ok -> {:cont, :ok}
+      {:error, _reason} -> permission_retry(source)
+    end
+  end
+
+  defp watched_permission_folder?(%Record{kind: :folder}, _provider, _config_id), do: true
+
+  defp watched_permission_folder?(record, provider, config_id) do
+    case Document.get_by_source(data_source_record_source(provider, config_id, record.id)) do
+      %Document{metadata: %{"entry_type" => "folder"}} -> true
+      _ -> false
+    end
+  end
+
+  defp watched_descendant_sources([], _provider, _config_id, _context), do: {:ok, []}
+
+  defp watched_descendant_sources(folders, provider, config_id, context) do
+    with {:ok, {folders_seen, files}} <-
+           walk_watch_folders(folders, provider, config_id, context, {MapSet.new(), MapSet.new()}) do
+      prefix = "data_source/#{provider}/#{config_id}/"
+      sources = Enum.map(files, &(prefix <> &1))
+      parents = MapSet.to_list(folders_seen)
+
+      descendants =
+        Repo.all(
+          from document in Document,
+            where:
+              not is_nil(document.content) and
+                fragment("starts_with(?, ?)", document.source, ^prefix),
+            where:
+              document.source in ^sources or
+                fragment(
+                  "?->'provider_parent_ids' \\?| ?",
+                  document.metadata,
+                  type(^parents, {:array, :string})
+                ) or
+                fragment(
+                  "?->>'provider_parent_id' = ANY(?)",
+                  document.metadata,
+                  type(^parents, {:array, :string})
+                ),
+            select: document.source
+        )
+
+      {:ok, descendants}
+    end
+  end
+
+  defp walk_watch_folders([], _provider, _config_id, _context, acc), do: {:ok, acc}
+
+  defp walk_watch_folders([id | rest], provider, config_id, context, {seen, files} = acc) do
+    if MapSet.member?(seen, id) do
+      walk_watch_folders(rest, provider, config_id, context, acc)
+    else
+      folder = put_data_source_attrs(%Record{kind: :folder, id: id}, provider, config_id)
+
+      with {:ok, {children, files}} <-
+             read_watch_children(folder, context, nil, MapSet.new(), {[], files}) do
+        walk_watch_folders(
+          children ++ rest,
+          provider,
+          config_id,
+          context,
+          {MapSet.put(seen, id), files}
+        )
+      end
+    end
+  end
+
+  defp read_watch_children(folder, context, cursor, seen, acc) do
+    case RecordSource.watch_children_page(folder, context, cursor) do
+      {:ok, %RecordPage{records: records, pagination: pagination}} when is_list(records) ->
+        acc = Enum.reduce(records, acc, &collect_watch_child/2)
+
+        case watch_children_cursor(pagination || %{}, seen) do
+          {:ok, nil} ->
+            {:ok, acc}
+
+          {:ok, next} ->
+            read_watch_children(folder, context, next, MapSet.put(seen, next), acc)
+
+          {:error, _reason} = error ->
+            error
+        end
+
+      {:error, _reason} = error ->
+        error
+
+      _ ->
+        {:error, :incomplete_watch_children}
+    end
+  end
+
+  defp watch_children_cursor(%{truncated?: true}, _seen), do: {:error, :incomplete_watch_children}
+
+  defp watch_children_cursor(%{has_more?: true} = pagination, seen) do
+    cursor = pagination[:cursor]
+
+    if is_binary(cursor) and cursor != "" and not MapSet.member?(seen, cursor),
+      do: {:ok, cursor},
+      else: {:error, :incomplete_watch_children}
+  end
+
+  defp watch_children_cursor(_pagination, _seen), do: {:ok, nil}
+
+  defp collect_watch_child(%Record{kind: :folder, id: id}, {folders, files}),
+    do: {[id | folders], files}
+
+  defp collect_watch_child(%Record{kind: :file, id: id}, {folders, files}),
+    do: {folders, MapSet.put(files, id)}
+
+  defp collect_watch_child(_record, acc), do: acc
 
   defp permission_retry(source) do
     case SyncSourcePermissionsWorker.enqueue(source) do
@@ -682,10 +808,10 @@ defmodule Zaq.Ingestion do
   end
 
   @doc "Reconciles indexed grants with the current source without touching content."
-  def sync_source_permissions(source) do
+  def sync_source_permissions(source, context \\ %{}) do
     case ExternalSource.coordinates(source) do
       {:ok, {provider, config_id, file_id}} ->
-        sync_source_permissions(source, provider, %{"config_id" => config_id}, file_id, %{})
+        sync_source_permissions(source, provider, %{"config_id" => config_id}, file_id, context)
 
       :error ->
         {:error, :invalid_source}
@@ -1183,11 +1309,17 @@ defmodule Zaq.Ingestion do
   end
 
   defp watched_data_source_record?(%Record{} = record, provider, config_id) do
+    watched_data_source_record?(record, provider, config_id, &watch_parent_ids(record, &1))
+  end
+
+  defp watched_data_source_record?(_record, _provider, _config_id), do: false
+
+  defp watched_data_source_record?(record, provider, config_id, parent_ids) do
     source = data_source_record_source(provider, config_id, record.id)
 
     if is_binary(source) do
       document = Document.get_by_source(source)
-      parents = watch_parent_ids(record, document)
+      parents = parent_ids.(document)
       inherited = inherited_watch_for_parent_ids(provider, config_id, parents)
       state = data_source_record_watch_state(document, inherited)
 
@@ -1196,8 +1328,6 @@ defmodule Zaq.Ingestion do
       false
     end
   end
-
-  defp watched_data_source_record?(_record, _provider, _config_id), do: false
 
   defp watch_parent_ids(%Record{parent_ids: parents} = record, %Document{} = document)
        when parents in [nil, []] do
@@ -1213,7 +1343,8 @@ defmodule Zaq.Ingestion do
     watched_data_source_record?(
       record,
       ExternalSource.provider(record),
-      ExternalSource.config_id(record)
+      ExternalSource.config_id(record),
+      fn _document -> record.parent_ids end
     )
   end
 

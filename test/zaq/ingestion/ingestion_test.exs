@@ -6,6 +6,7 @@ defmodule Zaq.IngestionTest do
   import Mox
 
   alias Zaq.Accounts.People
+  alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
@@ -15,6 +16,7 @@ defmodule Zaq.IngestionTest do
 
   alias Zaq.Ingestion.{
     Chunk,
+    ChunkRefresh,
     Document,
     DocumentAccess,
     DocumentChunker,
@@ -576,6 +578,42 @@ defmodule Zaq.IngestionTest do
       assert permission_rights(source_perms, "owner@example.com") == ["read", "write"]
       assert permission_rights(source_perms, "reader@example.com") == ["read"]
       assert permission_rights(source_perms, "writer@example.com") == ["read", "write"]
+    end
+
+    test "a later Action reservation preserves the index when a queued job starts" do
+      source = "data_source/google_drive/42/file-123"
+      document = create_document_with_chunks(source, 1)
+      original_chunks = Chunk.list_by_document(document.id)
+      assert {:ok, _} = Permissions.grant_public(document)
+
+      user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+      actor = %{user_id: user.id}
+
+      record =
+        signed_record(%Record{
+          id: "file-123",
+          kind: :file,
+          name: "Original",
+          attributes: %{"provider" => "google_drive", "config_id" => "42"}
+        })
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:ok, [job]} = Ingestion.ingest_records([record], %{actor: actor, mode: :async})
+        assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), record, %{actor: actor})
+
+        assert {:cancel, :stale_refresh} =
+                 IngestWorker.perform(%Oban.Job{
+                   args: %{"job_id" => job.id},
+                   attempt: 1,
+                   max_attempts: 3
+                 })
+
+        refute Repo.exists?(from c in IngestChunkJob, where: c.ingest_job_id == ^job.id)
+      end)
+
+      assert Repo.get!(Document, document.id) == document
+      assert Chunk.list_by_document(document.id) == original_chunks
+      assert Permissions.public?(document)
     end
 
     test "base64 external originals use job-scoped temporary artifacts" do

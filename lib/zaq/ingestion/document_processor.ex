@@ -165,17 +165,19 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
     with {:ok, content} <- DocumentConversion.read_file(file_path, opts),
          {:ok, source} <- extract_source(content, file_path, opts),
+         chunks =
+           content
+           |> DocumentChunker.parse_layout(format: :markdown)
+           |> DocumentChunker.chunk_sections(),
          {:ok, document} <-
            store_document(
              content,
              source,
              source_metadata(opts),
              document_title(opts),
-             requested_at
+             requested_at,
+             Keyword.get(opts, :reset_chunks, false) and chunks != []
            ) do
-      sections = DocumentChunker.parse_layout(content, format: :markdown)
-      chunks = DocumentChunker.chunk_sections(sections)
-
       indexed_payloads =
         chunks
         |> Enum.with_index(1)
@@ -198,6 +200,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   def process_single_file_with_report(file_path, opts \\ []) do
     Logger.info("Processing file: #{file_path}")
     requested_at = Keyword.get_lazy(opts, :refresh_requested_at, &DateTime.utc_now/0)
+    reset_chunks? = Keyword.get(opts, :reset_chunks, true)
 
     with {:ok, content} <- DocumentConversion.read_file(file_path, opts),
          {:ok, source} <- extract_source(content, file_path, opts),
@@ -207,13 +210,16 @@ defmodule Zaq.Ingestion.DocumentProcessor do
              source,
              source_metadata(opts),
              document_title(opts),
-             requested_at
+             requested_at,
+             reset_chunks?
            ),
          {:ok, report} <-
-           process_and_store_chunks_report(
+           store_chunks_report(
              content,
              document.id,
-             Keyword.put(opts, :refresh_requested_at, requested_at)
+             opts,
+             reset_chunks?,
+             requested_at
            ) do
       Logger.info("Successfully processed: #{source}")
       {:ok, document, report}
@@ -256,15 +262,15 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   Upserts a `Zaq.Ingestion.Document` record.
   """
   def store_document(content, source, metadata \\ %{}, title \\ nil) do
-    store_document(content, source, metadata, title, DateTime.utc_now())
+    store_document(content, source, metadata, title, DateTime.utc_now(), false)
   end
 
-  defp store_document(content, source, metadata, title, requested_at) do
+  defp store_document(content, source, metadata, title, requested_at, reset_chunks?) do
     attrs =
       %{content: content, source: source, metadata: metadata}
       |> maybe_put_title(title)
 
-    case Document.upsert(attrs, requested_at) do
+    case Document.upsert(attrs, requested_at, reset_chunks?: reset_chunks?) do
       {:ok, document} ->
         Logger.info("Document stored with ID: #{document.id}, source: #{source}")
         {:ok, document}
@@ -313,16 +319,16 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     * `:retry_chunk_indices` - list of chunk indices to re-process without resetting all chunks.
   """
   def process_and_store_chunks_report(content, document_id, opts \\ []) do
-    reset_chunks = Keyword.get(opts, :reset_chunks, true)
-    retry_chunk_indices = Keyword.get(opts, :retry_chunk_indices)
+    reset_chunks? = Keyword.get(opts, :reset_chunks, true)
     requested_at = Keyword.get(opts, :refresh_requested_at)
 
-    if reset_chunks do
-      delete_pipeline_chunks(document_id, requested_at, fn ->
-        Chunk.delete_by_document(document_id, invalidate?: false)
-      end)
+    with :ok <- reset_pipeline_chunks(reset_chunks?, document_id, requested_at) do
+      store_chunks_report(content, document_id, opts, reset_chunks?, requested_at)
     end
+  end
 
+  defp store_chunks_report(content, document_id, opts, reset_chunks?, requested_at) do
+    retry_chunk_indices = Keyword.get(opts, :retry_chunk_indices)
     sections = DocumentChunker.parse_layout(content, format: :markdown)
     chunks = DocumentChunker.chunk_sections(sections)
 
@@ -334,8 +340,18 @@ defmodule Zaq.Ingestion.DocumentProcessor do
       selected_chunks
       |> Task.async_stream(
         fn {chunk, index} ->
-          maybe_delete_chunk_before_store(reset_chunks, document_id, index, requested_at)
-          {index, store_chunk_with_metadata(chunk, document_id, index, requested_at)}
+          result =
+            with :ok <-
+                   maybe_delete_chunk_before_store(
+                     reset_chunks?,
+                     document_id,
+                     index,
+                     requested_at
+                   ) do
+              store_chunk_with_metadata(chunk, document_id, index, requested_at)
+            end
+
+          {index, result}
         end,
         timeout: chunk_processing_timeout(),
         max_concurrency: chunk_processing_concurrency(),
@@ -373,6 +389,9 @@ defmodule Zaq.Ingestion.DocumentProcessor do
            failed_chunk_indices: failed_chunk_indices
          }}
 
+      {:error, :stale_refresh} = error ->
+        error
+
       structural_error ->
         Logger.error("Structural error while storing chunks: #{inspect(structural_error)}")
         {:error, "Structural chunk processing error: #{inspect(structural_error)}"}
@@ -389,6 +408,14 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
   defp select_chunks(chunks, _retry_chunk_indices), do: Enum.with_index(chunks, 1)
 
+  defp reset_pipeline_chunks(false, _document_id, _requested_at), do: :ok
+
+  defp reset_pipeline_chunks(true, document_id, requested_at) do
+    delete_pipeline_chunks(document_id, requested_at, fn ->
+      Chunk.delete_by_document(document_id, invalidate?: false)
+    end)
+  end
+
   defp maybe_delete_chunk_before_store(true, _document_id, _index, _requested_at), do: :ok
 
   defp maybe_delete_chunk_before_store(false, document_id, index, requested_at) do
@@ -399,11 +426,13 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
   defp delete_pipeline_chunks(document_id, requested_at, delete) do
     case ChunkRefresh.pipeline_write(document_id, delete, requested_at) do
-      {:ok, {count, _}} when count > 0 -> ChunkLanguages.invalidate()
-      _ -> :ok
-    end
+      {:ok, {count, _}} ->
+        if count > 0, do: ChunkLanguages.invalidate()
+        :ok
 
-    :ok
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   defp chunk_to_payload(%DocumentChunker.Chunk{} = chunk) do

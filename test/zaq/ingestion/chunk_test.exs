@@ -3,6 +3,7 @@ defmodule Zaq.Ingestion.ChunkTest do
   use Zaq.DataCase, async: true, group: :ingestion_chunk_schema
 
   alias Zaq.Ingestion.{Chunk, Document}
+  alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
 
   setup do
@@ -68,6 +69,21 @@ defmodule Zaq.Ingestion.ChunkTest do
   end
 
   describe "create/1" do
+    test "runtime table setup ensures a non-unique chunk coordinate index", %{document: doc} do
+      Repo.query!("DROP INDEX IF EXISTS chunks_document_id_chunk_index_index")
+      assert :ok = Chunk.create_table(1536)
+
+      assert %{rows: [[definition]]} =
+               Repo.query!(
+                 "SELECT pg_get_indexdef('chunks_document_id_chunk_index_index'::regclass)"
+               )
+
+      assert definition =~ "USING btree (document_id, chunk_index)"
+      refute definition =~ "UNIQUE"
+      assert {:ok, _} = Chunk.create(chunk_attrs(doc))
+      assert {:ok, _} = Chunk.create(chunk_attrs(doc))
+    end
+
     test "inserts a chunk", %{document: doc} do
       assert {:ok, chunk} = Chunk.create(chunk_attrs(doc))
       assert chunk.content == "This is a test chunk."

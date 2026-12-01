@@ -1,10 +1,10 @@
 defmodule Zaq.Ingestion.DataSourcePermissionsTest do
   use Zaq.DataCase, async: true
 
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Event
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.Document
+  alias Zaq.Ingestion.{Document, ExternalPermissions}
   alias Zaq.Permissions
 
   defmodule StubNodeRouter do
@@ -13,6 +13,11 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
 
       response =
         case opts[:action] do
+          :data_source_list_files ->
+            params = event.request.params
+            page = {params["filters"]["parent"], params["page_token"]}
+            {:ok, Map.fetch!(Process.get(:children), page)}
+
           :data_source_list_permissions ->
             Process.get(
               :permission_response,
@@ -27,10 +32,104 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
                  ]
                }}
             )
+            |> permission_response(event.request.params["file_id"])
         end
 
       %{event | response: response}
     end
+
+    defp permission_response(responses, file) when is_map(responses),
+      do: Map.fetch!(responses, file)
+
+    defp permission_response(response, _file), do: response
+  end
+
+  test "a folder-only permission change reconciles scoped indexed children and grandchildren" do
+    prefix = "data_source/google_drive/12/"
+
+    assert {:ok, _} =
+             Ingestion.mark_watch_active(%{source: prefix <> "root", kind: :folder}, %{})
+
+    for {source, parent} <- [
+          {prefix <> "child", "root"},
+          {prefix <> "nested", "subfolder"},
+          {"data_source/google_drive/123/child", "root"}
+        ] do
+      {:ok, document} =
+        Document.create(%{
+          source: source,
+          content: "indexed",
+          metadata: %{"provider_parent_ids" => [parent]}
+        })
+
+      grants = [
+        %Record{
+          id: "inherited-public",
+          kind: :permission,
+          attributes: %{"type" => "public", "access_rights" => ["read"]}
+        }
+      ]
+
+      assert {:ok, _} =
+               ExternalPermissions.replace_from_source(document, "google_drive", "file", grants)
+
+      assert Permissions.public?(document)
+    end
+
+    child = Document.get_by_source(prefix <> "child")
+    nested = Document.get_by_source(prefix <> "nested")
+
+    Process.put(:children, %{
+      {"root", nil} => %RecordPage{
+        resource_type: :file,
+        records: [%Record{id: "child", kind: :file}],
+        pagination: %{has_more?: true, cursor: "next-page"}
+      },
+      {"root", "next-page"} => %RecordPage{
+        resource_type: :file,
+        records: [%Record{id: "subfolder", kind: :folder}]
+      },
+      {"subfolder", nil} => %RecordPage{
+        resource_type: :file,
+        records: [%Record{id: "nested", kind: :file}]
+      }
+    })
+
+    direct_grant = %Record{
+      id: "direct-public",
+      kind: :permission,
+      attributes: %{"type" => "public", "access_rights" => ["read"]}
+    }
+
+    Process.put(:permission_response, %{
+      "child" => {:ok, %{records: []}},
+      "nested" => {:ok, %{records: [direct_grant]}}
+    })
+
+    assert {:ok, %{jobs: [], removed: 0}} =
+             Ingestion.process_data_source_changes(
+               %{
+                 provider: "google_drive",
+                 config_id: "12",
+                 signals: [
+                   %{provider_record_id: "root", change_type: :permissions_changed},
+                   %{provider_record_id: "root", change_type: :permissions_changed}
+                 ]
+               },
+               %{node_router: StubNodeRouter}
+             )
+
+    for id <- ~w(child nested) do
+      assert_received {:dispatch, :data_source_list_permissions,
+                       %{params: %{"file_id" => ^id, "config_id" => "12"}}, _, _}
+
+      refute_received {:dispatch, :data_source_list_permissions, %{params: %{"file_id" => ^id}},
+                       _, _}
+    end
+
+    refute Permissions.can?(nil, :read, child)
+    assert Permissions.can?(nil, :read, nested)
+    assert Permissions.public?(Document.get_by_source("data_source/google_drive/123/child"))
   end
 
   test "incremental source changes reuse indexed-document permission synchronization" do

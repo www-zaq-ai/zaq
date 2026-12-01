@@ -266,7 +266,8 @@ defmodule Zaq.Ingestion.Chunk do
     EctoSQL.query!(
       Repo,
       """
-      CREATE INDEX IF NOT EXISTS chunks_document_id_index ON chunks (document_id)
+      CREATE INDEX IF NOT EXISTS chunks_document_id_chunk_index_index
+      ON chunks (document_id, chunk_index)
       """,
       []
     )

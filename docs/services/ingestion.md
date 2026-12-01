@@ -159,7 +159,9 @@ For independent downloads, conversions, or embeddings whose results might
 never be indexed, skip reservation. Storage then orders refreshes when they
 first store, even if their source snapshots were downloaded in another order.
 The ordinary ingestion queue uses the original enqueue time so the same
-request ordering applies across both entry points.
+request ordering applies across both entry points. A newer reservation fences
+queued setup and chunk writes even before storage starts. Ingestion replaces
+the document content and clears its old chunks in the same guarded transaction.
 
 ## Modules
 
@@ -174,9 +176,8 @@ returning content; an absent actor never grants access.
 - `ingest_records/2` — the entry point; takes `%Zaq.Contracts.Record{}` values from any data-source bridge and a `%{mode: :async | :inline}` map, and answers `{:ok, jobs}` or `{:error, {:partial_failure, jobs, errors}}`
 - `ingest_record/2` — one record; a file record becomes a job, a folder record is expanded through `RecordSource.list_children/1` and fanned back into `ingest_records/2`
 
-Persisted source-record `materialization_context` contains only the actor. The `node_router`
-module is a runtime dependency and is never serialized into new job data. Router injection
-remains available for immediate operations such as folder expansion and materialization.
+Persisted source-record `materialization_context` carries the actor or trusted
+watch-delivery intent. Router selection is a runtime dependency.
 
 **Job queries**
 - `list_jobs/1` — paginated job list with optional status filter
@@ -190,8 +191,8 @@ remains available for immediate operations such as folder expansion and material
 - Disk is treated like any other data source: `Zaq.Channels.DiskBridge` returns stable
   provider records and Storage-owned materialization handles.
 - Ingestion identifies indexed records by the generic source convention
-  `data_source/<provider>/<config>/<record-id>` and imports canonical record permissions
-  into ordinary document permissions during ingestion.
+  `data_source/<provider>/<config>/<record-id>` and refreshes effective provider
+  grants independently of indexing.
 - Mounted volumes, file paths, bytes, rename/delete, and live file metadata are Storage
   concerns, not Ingestion concerns.
 
@@ -205,10 +206,14 @@ remains available for immediate operations such as folder expansion and material
 - `count_watched_provider_documents/2` — counts watched provider documents for a data-source config.
 - `data_source_inherited_watch/3`, `data_source_record_watch_state/2`, `data_source_record_watch_active?/1` — shared BO/processing helpers for direct and inherited folder watch state.
 
-Watch changes carrying canonical Record maps are reconstructed with `Record.from_map/1`,
-preserving verified provenance, permission projections, handles, and canonical metadata
-before job persistence. Invalid canonical projections are not scheduled. Sparse removal
-signals retain their existing deletion and watch-filtering behavior.
+Folder-only permission notifications reconcile indexed descendants within the
+same provider configuration, including through folders that have no indexed
+document. Each file's effective permissions come from the provider. These
+notifications do not queue content ingestion.
+
+Watch jobs fetch the current file Record and check its direct watch or current
+parent IDs before downloading. An inherited watch does not follow a file moved
+outside the watched folder.
 
 Previously failed jobs whose stored `source_record` lacks valid provenance are not repaired
 by retrying: retry reuses the same snapshot. After deploying the watch fix, manually ingest
