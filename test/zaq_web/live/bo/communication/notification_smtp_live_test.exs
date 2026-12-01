@@ -88,6 +88,21 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     end
   end
 
+  defmodule FixedSmtpBridge do
+    alias Zaq.Channels.EmailBridge
+
+    def capability_snapshot(config) do
+      {:ok, snapshot} = EmailBridge.capability_snapshot(config)
+
+      {:ok,
+       put_in(snapshot, [:file_delivery, :limits, :max_attachments_per_message], %{
+         value: 2,
+         configurable: false,
+         required: false
+       })}
+    end
+  end
+
   setup :verify_on_exit!
 
   setup %{conn: conn} do
@@ -346,6 +361,85 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
 
     {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/email/smtp")
     assert has_element?(reloaded, "#smtp-file-delivery-max_attachment_mb[value='1.5'][max='2']")
+  end
+
+  test "fixed SMTP Clear undo restores the override and reselect discards unsaved clearing",
+       %{conn: conn} do
+    config = insert_smtp_channel(%{})
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"max_attachments_per_message" => 3})
+      )
+      |> Repo.update!()
+
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :email, &Map.put(&1, :bridge, FixedSmtpBridge))
+    )
+
+    on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/email/smtp")
+    control = "#smtp-file-delivery-clear-max_attachments_per_message"
+
+    view
+    |> form("#smtp-config-form",
+      email_config: %{file_delivery: %{max_attachments_per_message: ""}}
+    )
+    |> render_change()
+
+    assert has_element?(view, control <> "[checked]")
+
+    view
+    |> form("#smtp-config-form",
+      email_config: %{file_delivery: %{max_attachments_per_message: "3"}}
+    )
+    |> render_change()
+
+    assert has_element?(view, control <> ":not([checked])")
+
+    view
+    |> form("#smtp-config-form", email_config: %{from_name: "Unrelated draft"})
+    |> render_change()
+
+    view |> form("#smtp-config-form") |> render_submit()
+    assert render(view) =~ "Fixed or unavailable transport limits cannot be overridden"
+    assert Repo.reload!(config).settings == config.settings
+
+    view
+    |> form("#smtp-config-form",
+      email_config: %{file_delivery: %{max_attachments_per_message: ""}}
+    )
+    |> render_change()
+
+    assert has_element?(view, control <> "[checked]")
+    assert Repo.reload!(config).settings == config.settings
+
+    view
+    |> element("#smtp-connector-#{config.id} button[phx-click=select_connector]")
+    |> render_click()
+
+    assert has_element?(view, control <> ":not([checked])")
+
+    view
+    |> form("#smtp-config-form",
+      email_config: %{file_delivery: %{max_attachments_per_message: ""}}
+    )
+    |> render_change()
+
+    view |> form("#smtp-config-form") |> render_submit()
+
+    refute Map.has_key?(
+             Repo.reload!(config).settings["file_delivery"],
+             "max_attachments_per_message"
+           )
+
+    {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/email/smtp")
+    refute has_element?(reloaded, control)
   end
 
   test "SMTP untouched file controls ignore usage markers and still reject unknown settings", %{

@@ -89,6 +89,26 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     end
   end
 
+  defmodule ScopedCapabilityBridge do
+    def capability_snapshot(config) do
+      count = get_in(config.settings, ["live_updates", "enabled"])
+      count = if count == false, do: 1, else: Map.get(config.settings, "declared_count", 8)
+
+      {:ok,
+       %{
+         labels: %{file: "Files per message: #{count}"},
+         resolved: %{file: :native},
+         file_delivery: %{
+           limits: %{
+             max_attachments_per_message: %{value: count, configurable: true, required: false}
+           }
+         }
+       }}
+    end
+
+    def sync_runtime(_, _), do: :ok
+  end
+
   defmodule MattermostAPIFake do
     def send_message(_channel_id, _message), do: fetch_state(:send_message, {:ok, %{id: "sent"}})
     def clear_channel(_channel_id), do: fetch_state(:clear_channel, :ok)
@@ -376,6 +396,168 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     render_submit(view, "save", payload)
     refute has_element?(view, "#config-form")
     assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
+  end
+
+  test "obsolete fixed overrides clear only on Save and survive Cancel", %{conn: conn} do
+    file_tab_capabilities()
+
+    config =
+      insert_channel_config(%{
+        settings: %{"file_delivery" => %{"max_attachment_bytes" => 4_000_000}}
+      })
+
+    BridgeFake.put(
+      :capability_snapshot,
+      {:ok,
+       %{
+         resolved: %{file: :native},
+         file_delivery: %{
+           limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: false}}
+         }
+       }}
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+
+    for cancel? <- [true, false] do
+      view |> element("#edit-config-#{config.id}") |> render_click()
+
+      view
+      |> element("#channel-settings-selector button[phx-value-tab=advanced]")
+      |> render_click()
+
+      assert render(view) =~ "1 MB"
+
+      refute has_element?(
+               view,
+               "input[type=number][name='form[settings][file_delivery][max_attachment_mb]']"
+             )
+
+      assert has_element?(view, "#channel-file-delivery-clear-max_attachment_mb:not([checked])")
+      assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
+
+      view
+      |> form("#config-form", form: %{settings: %{file_delivery: %{max_attachment_mb: ""}}})
+      |> render_change()
+
+      assert has_element?(view, "#channel-file-delivery-clear-max_attachment_mb[checked]")
+      assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
+      assert BridgeFake.calls(:sync_runtime) == []
+
+      if cancel? do
+        render_click(view, "close_modal")
+        assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
+      else
+        view |> form("#config-form") |> render_submit()
+        refute has_element?(view, "#config-form")
+
+        refute Map.has_key?(
+                 Repo.reload!(config).settings["file_delivery"],
+                 "max_attachment_bytes"
+               )
+      end
+    end
+
+    view |> element("#edit-config-#{config.id}") |> render_click()
+    assert render(view) =~ "1 MB"
+    refute has_element?(view, "#channel-file-delivery-clear-max_attachment_mb")
+  end
+
+  test "capability dialogs keep editor scope and reload provider facts after every exit", %{
+    conn: conn
+  } do
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :mattermost, &Map.put(&1, :bridge, ScopedCapabilityBridge))
+    )
+
+    config = insert_channel_config(%{enabled: false, settings: %{"declared_count" => 2}})
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+
+    for rejected? <- [false, true] do
+      view |> element("#edit-config-#{config.id}") |> render_click()
+      observe_capability_lookups()
+      render_click(view, "open_capabilities")
+      assert has_element?(view, "#channel-file-delivery-max_attachments_per_message[max='2']")
+      assert has_element?(view, "#capabilities-modal", "Files per message: 2")
+      render_click(view, "close_capabilities")
+      render_click(view, "open_capabilities")
+      assert capability_lookup_count() == 0
+      render_click(view, "close_capabilities")
+
+      if rejected? do
+        render_submit(view, "save", %{
+          "form" => %{"settings" => %{"file_delivery" => %{"max_attachments_per_message" => "3"}}},
+          "live_updates" => %{"enabled" => "false"}
+        })
+
+        assert has_element?(
+                 view,
+                 "#channel-file-delivery-max_attachments_per_message[max='1'][value='3']"
+               )
+
+        assert render(view) =~ "Must not exceed the transport limit"
+        render_click(view, "open_capabilities")
+        render_click(view, "close_capabilities")
+        assert render(view) =~ "Must not exceed the transport limit"
+      end
+
+      render_click(view, "close_modal")
+      before = capability_lookup_count()
+      render_click(view, "open_capabilities")
+      assert capability_lookup_count() == before + 1
+      assert has_element?(view, "#capabilities-modal")
+      assert has_element?(view, "#capabilities-modal", "Files per message: 8")
+      render_click(view, "close_capabilities")
+      render_click(view, "open_capabilities")
+      assert capability_lookup_count() == before + 1
+      render_click(view, "close_capabilities")
+      assert Repo.reload!(config).settings == config.settings
+    end
+  end
+
+  test "fixed channel override Clear undo retains the stored override through unrelated changes",
+       %{conn: conn} do
+    file_tab_capabilities()
+
+    config =
+      insert_channel_config(%{
+        settings: %{"file_delivery" => %{"max_attachment_bytes" => 4_000_000}}
+      })
+
+    BridgeFake.put(
+      :capability_snapshot,
+      {:ok,
+       %{
+         resolved: %{file: :native},
+         file_delivery: %{
+           limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: false}}
+         }
+       }}
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    view |> element("#edit-config-#{config.id}") |> render_click()
+
+    view
+    |> form("#config-form", form: %{settings: %{file_delivery: %{max_attachment_mb: ""}}})
+    |> render_change()
+
+    assert has_element?(view, "#channel-file-delivery-clear-max_attachment_mb[checked]")
+
+    view
+    |> form("#config-form", form: %{settings: %{file_delivery: %{max_attachment_mb: "4"}}})
+    |> render_change()
+
+    assert has_element?(view, "#channel-file-delivery-clear-max_attachment_mb:not([checked])")
+    view |> form("#config-form", form: %{name: "Unrelated draft"}) |> render_change()
+    view |> form("#config-form") |> render_submit()
+    assert render(view) =~ "Fixed or unavailable transport limits cannot be overridden"
+    assert Repo.reload!(config).settings == config.settings
+    assert Repo.reload!(config).name == config.name
   end
 
   test "failed selected capability lookup is recoverable and preserves all drafts", %{conn: conn} do
@@ -705,6 +887,91 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert Repo.reload!(config).name == "Retained Drive"
   end
 
+  test "draft changes reuse base URL presence and Save checks concurrent removal", %{conn: conn} do
+    file_tab_capabilities()
+    config = insert_channel_config(%{})
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :mattermost, &Map.put(&1, :ingress_mode, :webhook))
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    ref = observe_base_url_reads(view)
+    view |> element("#edit-config-#{config.id}") |> render_click()
+    assert_received {:base_url_read, ^ref}
+    refute_received {:base_url_read, ^ref}
+
+    :ok = ZaqSystem.set_global_base_url(nil)
+
+    for size <- ["1", "2", "3"] do
+      view
+      |> form("#config-form",
+        form: %{name: "Cached draft", settings: %{file_delivery: %{max_attachment_mb: size}}}
+      )
+      |> render_change()
+
+      refute render(view) =~ "Global base URL is required for webhook/watch"
+    end
+
+    refute_received {:base_url_read, ^ref}
+
+    html = view |> form("#config-form") |> render_submit()
+    assert_received {:base_url_read, ^ref}
+    refute_received {:base_url_read, ^ref}
+    assert html =~ "Global base URL is required for webhook/watch"
+    assert Repo.reload!(config).name == config.name
+    assert BridgeFake.calls(:sync_runtime) == []
+
+    :ok = ZaqSystem.set_global_base_url("https://restored.example")
+    view |> form("#config-form") |> render_submit()
+    assert_received {:base_url_read, ^ref}
+    refute has_element?(view, "#config-form")
+    assert Repo.reload!(config).name == "Cached draft"
+  end
+
+  test "providers without base URL requirements do not read it for edit validate or Save", %{
+    conn: conn
+  } do
+    config = insert_channel_config(%{})
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    ref = observe_base_url_reads(view)
+    view |> element("#edit-config-#{config.id}") |> render_click()
+
+    for name <- ["First draft", "Second draft", "Final draft"] do
+      view |> form("#config-form", form: %{name: name}) |> render_change()
+    end
+
+    view |> form("#config-form") |> render_submit()
+    refute has_element?(view, "#config-form")
+    assert Repo.reload!(config).name == "Final draft"
+    refute_received {:base_url_read, ^ref}
+  end
+
+  defp observe_base_url_reads(view) do
+    ref = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        ref,
+        [:zaq, :repo, :query],
+        &__MODULE__.record_base_url_read/4,
+        {self(), view.pid, ref}
+      )
+
+    on_exit(fn -> :telemetry.detach(ref) end)
+    ref
+  end
+
+  def record_base_url_read(_event, _measurements, metadata, {owner, view_pid, ref}) do
+    if self() == view_pid and "system.global.base_url" in (metadata[:params] || []) and
+         String.starts_with?(metadata.query, "SELECT") do
+      send(owner, {:base_url_read, ref})
+    end
+  end
+
   test "shows empty state and modal controls", %{conn: conn} do
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
@@ -897,6 +1164,113 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     assert archived_at
     refute has_element?(view, "#config-card-#{config.id}")
+  end
+
+  test "Enable rejects retained overrides above current limits without syncing runtime", %{
+    conn: conn
+  } do
+    file_tab_capabilities()
+
+    config =
+      insert_channel_config(%{
+        enabled: false,
+        settings: %{"file_delivery" => %{"max_attachment_bytes" => 4_000_000}}
+      })
+
+    BridgeFake.put(
+      :capability_snapshot,
+      {:ok,
+       %{
+         resolved: %{file: :native},
+         file_delivery: %{
+           limits: %{
+             max_attachment_bytes: %{value: 1_000_000, configurable: true, required: false}
+           }
+         }
+       }}
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    html = view |> element("#toggle-config-#{config.id}", "Enable") |> render_click()
+    assert html =~ "Must not exceed the transport limit"
+    refute Repo.reload!(config).enabled
+    assert BridgeFake.calls(:sync_runtime) == []
+
+    file_tab_capabilities()
+    view |> element("#toggle-config-#{config.id}", "Enable") |> render_click()
+    assert Repo.reload!(config).enabled
+    view |> element("#toggle-config-#{config.id}", "Disable") |> render_click()
+    refute Repo.reload!(config).enabled
+    assert length(BridgeFake.calls(:sync_runtime)) == 2
+  end
+
+  for failure <- [:limit, :lookup] do
+    @tag disable_failure: failure
+    test "Disable shuts down the connector despite #{failure} validation failure", %{
+      conn: conn,
+      disable_failure: failure
+    } do
+      file_tab_capabilities()
+
+      settings =
+        if failure == :limit,
+          do: %{"file_delivery" => %{"max_attachment_bytes" => 4_000_000}},
+          else: %{}
+
+      config = insert_channel_config(%{settings: settings})
+
+      snapshot =
+        if failure == :lookup,
+          do: {:error, :unavailable},
+          else:
+            {:ok,
+             %{
+               resolved: %{file: :native},
+               file_delivery: %{
+                 limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: true}}
+               }
+             }}
+
+      BridgeFake.put(:capability_snapshot, snapshot)
+      {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+      observe_capability_lookups()
+      html = view |> element("#toggle-config-#{config.id}", "Disable") |> render_click()
+      saved = Repo.reload!(config)
+      refute saved.enabled
+      assert saved.settings == config.settings
+      assert html =~ "#{config.name} disabled."
+      id = config.id
+
+      assert [{%{id: ^id, enabled: true}, %{id: ^id, enabled: false}}] =
+               BridgeFake.calls(:sync_runtime)
+
+      assert capability_lookup_count() == 0
+    end
+  end
+
+  test "Disable retains its committed state and reports a runtime shutdown failure", %{conn: conn} do
+    config = insert_channel_config(%{})
+    BridgeFake.put(:capability_snapshot, {:error, :unavailable})
+    BridgeFake.put(:sync_runtime_result, {:error, :offline})
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    html = view |> element("#toggle-config-#{config.id}", "Disable") |> render_click()
+    refute Repo.reload!(config).enabled
+    assert html =~ "#{config.name} disabled."
+    assert html =~ "Runtime sync failed: :offline"
+    assert [{%{enabled: true}, %{enabled: false}}] = BridgeFake.calls(:sync_runtime)
+  end
+
+  test "Disable rechecks the current actor before changing persistence or runtime", %{
+    conn: conn,
+    user: user
+  } do
+    config = insert_channel_config(%{})
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    Repo.delete!(user)
+    html = view |> element("#toggle-config-#{config.id}", "Disable") |> render_click()
+    assert html =~ "Unable to update connector"
+    assert Repo.reload!(config).enabled
+    assert BridgeFake.calls(:sync_runtime) == []
   end
 
   test "archiving a connector preserves the Person identity bound to it", %{conn: conn} do

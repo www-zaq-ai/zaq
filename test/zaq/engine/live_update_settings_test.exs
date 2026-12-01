@@ -212,6 +212,100 @@ defmodule Zaq.Engine.LiveUpdateSettingsTest do
     assert {:error, :stale_connector} = manage(request, actor)
   end
 
+  test "state-only Disable preserves unusable settings and rejects stale or archived targets", %{
+    actor: actor
+  } do
+    config =
+      connector()
+      |> Ecto.Changeset.change(
+        provider: "mattermost",
+        enabled: true,
+        settings: %{"file_delivery" => %{"max_attachment_bytes" => 0}}
+      )
+      |> Repo.update!()
+
+    {:ok, snapshot} = manage(%{op: :snapshot, id: config.id}, actor)
+
+    request = %{
+      op: :save_configuration,
+      id: config.id,
+      revision: snapshot.revision,
+      params: %{"enabled" => false},
+      policy: snapshot.policy
+    }
+
+    assert {:error, :unauthorized} = manage(request, nil)
+    assert Repo.reload!(config).enabled
+    assert {:ok, %{id: id}} = manage(request, actor)
+    assert id == config.id
+    refute Repo.reload!(config).enabled
+    assert Repo.reload!(config).settings == config.settings
+    assert {:error, :stale_connector} = manage(request, actor)
+
+    {:ok, current} = manage(%{op: :snapshot, id: config.id}, actor)
+
+    assert {:ok, %{id: ^id}} =
+             manage(
+               %{request | revision: current.revision, params: %{"enabled" => "false"}},
+               actor
+             )
+
+    assert Repo.reload!(config).settings == config.settings
+
+    Repo.update!(
+      Ecto.Changeset.change(Repo.reload!(config), archived_at: ~U[2026-11-30 00:00:00Z])
+    )
+
+    assert {:error, :connector_not_found} = manage(%{request | revision: current.revision}, actor)
+  end
+
+  test "Disable cannot bypass validation of accompanying fields or a changed policy", %{
+    actor: actor
+  } do
+    config =
+      connector()
+      |> Ecto.Changeset.change(
+        provider: "mattermost",
+        enabled: true,
+        settings: %{"file_delivery" => %{"max_attachment_bytes" => 0}}
+      )
+      |> Repo.update!()
+
+    {:ok, snapshot} = manage(%{op: :snapshot, id: config.id}, actor)
+
+    request = %{
+      op: :save_configuration,
+      id: config.id,
+      revision: snapshot.revision,
+      params: %{"enabled" => false},
+      policy: snapshot.policy
+    }
+
+    assert {:error, {:configuration, _}} =
+             manage(%{request | params: %{"enabled" => false, "name" => ""}}, actor)
+
+    assert Repo.reload!(config).enabled
+
+    assert {:error, {:validation, _}} =
+             manage(%{request | policy: %{"min_interval_ms" => 0}}, actor)
+
+    assert Repo.reload!(config).enabled
+
+    assert {:error, {:configuration, _}} =
+             manage(%{request | policy: %{"enabled" => false}}, actor)
+
+    assert Repo.reload!(config).enabled
+
+    assert {:error, {:configuration, _}} =
+             manage(
+               %{request | params: %{"enabled" => false, "settings" => config.settings}},
+               actor
+             )
+
+    assert Repo.reload!(config).enabled
+    assert Repo.reload!(config).settings == config.settings
+  end
+
   test "native grouped editing cannot bypass widget-specific configuration validation", %{
     actor: actor
   } do
