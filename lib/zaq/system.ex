@@ -74,9 +74,12 @@ defmodule Zaq.System do
   @skill_resource_prefix "system.agent_skills.resources"
   @web_browsing_prefix "system.web_browsing"
   @web_browsing_fields ~w(allowed_domains provider config_id scope_id folder_id folder_path)a
+  @gateway_state_key Config.gateway_state_key()
   # ── Generic key/value ─────────────────────────────────────────────────
 
-  @doc "Returns the stored value for `key`, or `nil`."
+  @doc "Returns the stored value for `key`, or `nil`. Excludes private gateway settings."
+  def get_config(@gateway_state_key), do: nil
+
   def get_config(key) do
     case Repo.get_by(Config, key: key) do
       nil -> nil
@@ -84,7 +87,9 @@ defmodule Zaq.System do
     end
   end
 
-  @doc "Upserts a single config entry."
+  @doc "Upserts a single config entry outside the reserved gateway settings namespace."
+  def set_config(@gateway_state_key, _value), do: {:error, :reserved_config_key}
+
   def set_config(key, value) do
     string_value = to_string(value)
 
