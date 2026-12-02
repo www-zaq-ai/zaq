@@ -639,7 +639,8 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :prepare_http_request, _context) do
     case event.request do
       %Zaq.HttpRequest{} = request ->
-        %{event | response: OutboundHttp.prepare(request)}
+        extension? = event.opts[:confidential] == true and event.opts[:extension] == true
+        %{event | response: OutboundHttp.prepare(request, extension: extension?)}
 
       other ->
         %{event | response: {:error, {:invalid_request, other}}}

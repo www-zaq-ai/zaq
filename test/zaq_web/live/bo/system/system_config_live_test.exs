@@ -219,6 +219,53 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   end
 
   describe "outbound HTTP configuration" do
+    test "admins edit the custom Authorization allowlist and select a provider scheme", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
+
+      params = %{
+        "allowed_methods_text" => "GET",
+        "custom_authorization_schemes_text" => "GatewayEnrollment\ngatewayenrollment"
+      }
+
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "must contain up to 32 unique custom HTTP scheme names"
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+
+      params = Map.put(params, "custom_authorization_schemes_text", "GatewayEnrollment")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+
+      assert System.get_outbound_http_policy().custom_authorization_schemes == [
+               "GatewayEnrollment"
+             ]
+
+      assert render_click(view, "new_http_credential_provider") =~ "Custom Authorization scheme"
+
+      html =
+        render_submit(view, "save_http_credential_provider", %{
+          "http_credential_provider" => %{
+            "name" => "Enrollment provider",
+            "auth_kind" => "custom",
+            "placement" => "authorization",
+            "authorization_scheme" => "GatewayEnrollment",
+            "host_patterns_text" => "portal.example.com",
+            "enabled" => "true"
+          }
+        })
+
+      assert html =~ "HTTP credential provider saved."
+
+      assert [%{authorization_scheme: "GatewayEnrollment"}] =
+               System.list_http_credential_providers()
+
+      params = Map.put(params, "custom_authorization_schemes_text", "")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+    end
+
     test "saves global outbound HTTP policy", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
 

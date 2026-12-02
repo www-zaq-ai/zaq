@@ -26,13 +26,14 @@ defmodule Zaq.Engine.Connect.MutationEvents do
   alias Zaq.Repo
 
   @doc "Persists a Connect changeset and its notification atomically; empty updates are silent."
-  @spec persist(Changeset.t(), String.t()) :: {:ok, Credential.t() | Grant.t()} | {:error, term()}
-  def persist(%Changeset{} = changeset, kind) do
-    Repo.transaction(fn -> persist_and_enqueue(changeset, kind) end)
+  @spec persist(Changeset.t(), String.t(), keyword()) ::
+          {:ok, Credential.t() | Grant.t()} | {:error, term()}
+  def persist(%Changeset{} = changeset, kind, opts \\ []) do
+    Repo.transaction(fn -> persist_and_enqueue(changeset, kind, opts) end)
   end
 
-  defp persist_and_enqueue(changeset, kind) do
-    case Repo.insert_or_update(changeset) do
+  defp persist_and_enqueue(changeset, kind, opts) do
+    case Repo.insert_or_update(changeset, opts) do
       {:ok, record} ->
         if changeset.data.__meta__.state == :built or map_size(changeset.changes) > 0,
           do: enqueue(record, kind)
@@ -48,7 +49,12 @@ defmodule Zaq.Engine.Connect.MutationEvents do
   @spec delete(Credential.t() | Grant.t()) :: {:ok, Credential.t() | Grant.t()} | {:error, term()}
   def delete(%schema{id: id}) when schema in [Credential, Grant] do
     Repo.transaction(fn ->
-      record = Repo.one(from r in schema, where: r.id == ^id, lock: "FOR UPDATE")
+      record =
+        Repo.one(from(r in schema, where: r.id == ^id, lock: "FOR UPDATE"),
+          log: false,
+          telemetry_event: nil
+        )
+
       if is_nil(record), do: Repo.rollback(:not_found)
 
       deleted = Repo.delete!(Changeset.change(record))

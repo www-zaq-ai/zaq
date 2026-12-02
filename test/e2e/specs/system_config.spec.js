@@ -178,6 +178,58 @@ test.describe("System Config", () => {
     })
   })
 
+  test("custom Authorization schemes and provider selection persist across reloads", async ({ page }) => {
+    const path = `${CONFIG_PATH}?tab=outbound_http`
+    const scheme = "GatewayEnrollment"
+    const providerName = `E2E enrollment provider ${Date.now()}`
+    await gotoBackOfficeLive(page, path)
+
+    const schemes = page.getByRole("textbox", { name: "Permitted custom Authorization schemes" })
+    const savePolicy = page.getByRole("button", { name: "Save policy" })
+    const originalSchemes = await schemes.inputValue()
+    const provider = page.getByRole("row").filter({ hasText: providerName })
+
+    try {
+      await schemes.fill(`${scheme}\n${scheme.toLowerCase()}`)
+      await savePolicy.click()
+      await expect(page.getByText("must contain up to 32 unique custom HTTP scheme names")).toBeVisible()
+
+      await schemes.fill(scheme)
+      await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      await gotoBackOfficeLive(page, path)
+      await expect(schemes).toHaveValue(scheme)
+
+      await page.getByRole("button", { name: "New provider" }).click()
+      const dialog = page.getByRole("dialog", { name: "New HTTP Provider" })
+      await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(providerName)
+      await dialog.locator('select[name="http_credential_provider[auth_kind]"]').selectOption("custom")
+      await dialog.getByRole("textbox", { name: "Custom Authorization scheme" }).fill(scheme)
+      await dialog.getByRole("textbox", { name: "Host patterns" }).fill("portal.example.com")
+      await expectFlashDuringAction(page, "HTTP credential provider saved.", () =>
+        dialog.getByRole("button", { name: "Save provider" }).click()
+      )
+      await gotoBackOfficeLive(page, path)
+      await expect(provider).toContainText(`custom · authorization · ${scheme}`)
+
+      await schemes.fill("")
+      await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      await gotoBackOfficeLive(page, path)
+      await expect(schemes).toHaveValue("")
+      await expect(provider).toContainText(`custom · authorization · ${scheme}`)
+    } finally {
+      await gotoBackOfficeLive(page, path)
+      if (await provider.count()) {
+        await expectFlashDuringAction(page, "HTTP credential provider deleted.", () =>
+          provider.getByRole("button", { name: "Delete" }).click()
+        )
+      }
+      if ((await schemes.inputValue()) !== originalSchemes) {
+        await schemes.fill(originalSchemes)
+        await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      }
+    }
+  })
+
   test.describe("RAG configuration", () => {
     test("specialized models filter by purpose, persist independently, reset and clear", async ({ page }) => {
       const credential = await createE2EAiCredential(page, {

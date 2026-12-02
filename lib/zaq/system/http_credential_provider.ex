@@ -9,6 +9,7 @@ defmodule Zaq.System.HttpCredentialProvider do
 
   use Ecto.Schema
   import Ecto.Changeset
+  alias Zaq.System.HttpAuthorizationSchemes
 
   @auth_kinds ~w(bearer basic api_key custom)
   @placements ~w(authorization header query)
@@ -18,6 +19,8 @@ defmodule Zaq.System.HttpCredentialProvider do
     field :auth_kind, :string
     field :placement, :string
     field :parameter_name, :string
+    field :authorization_scheme, :string
+    field :gateway_managed, :boolean, default: false
     field :host_patterns, {:array, :string}, default: []
     field :enabled, :boolean, default: true
     field :metadata, :map, default: %{}
@@ -36,6 +39,7 @@ defmodule Zaq.System.HttpCredentialProvider do
       :auth_kind,
       :placement,
       :parameter_name,
+      :authorization_scheme,
       :host_patterns,
       :enabled,
       :metadata
@@ -47,8 +51,52 @@ defmodule Zaq.System.HttpCredentialProvider do
     |> normalize_parameter_name()
     |> normalize_host_patterns()
     |> validate_parameter_name()
+    |> validate_authorization_scheme()
+    |> validate_gateway_placement()
     |> validate_host_patterns()
+    |> validate_required(:host_patterns)
     |> unique_constraint(:name)
+  end
+
+  defp validate_gateway_placement(%Ecto.Changeset{data: %{gateway_managed: true}} = changeset) do
+    changeset =
+      changeset
+      |> validate_length(:host_patterns, max: 32)
+      |> validate_change(:host_patterns, fn :host_patterns, patterns ->
+        if Enum.all?(patterns, &(byte_size(&1) <= 254)),
+          do: [],
+          else: [host_patterns: "must contain host patterns of at most 254 bytes"]
+      end)
+
+    if get_field(changeset, :auth_kind) == "custom" and
+         get_field(changeset, :placement) == "authorization" do
+      changeset
+    else
+      add_error(
+        changeset,
+        :placement,
+        "must use custom Authorization for a gateway-managed provider"
+      )
+    end
+  end
+
+  defp validate_gateway_placement(changeset), do: changeset
+
+  defp validate_authorization_scheme(changeset) do
+    scheme = get_field(changeset, :authorization_scheme)
+
+    case {get_field(changeset, :auth_kind), get_field(changeset, :placement)} do
+      {"custom", "authorization"} ->
+        if HttpAuthorizationSchemes.valid_name?(scheme),
+          do: changeset,
+          else: add_error(changeset, :authorization_scheme, "must be a valid custom scheme name")
+
+      _ ->
+        if is_nil(scheme),
+          do: changeset,
+          else:
+            add_error(changeset, :authorization_scheme, "requires custom Authorization placement")
+    end
   end
 
   defp normalize_parameter_name(changeset) do

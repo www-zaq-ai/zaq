@@ -2,6 +2,8 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   use Zaq.DataCase, async: false
 
   alias Zaq.Agent.Tools.{ActionContract, Registry}
+  alias Zaq.Agent.Tools.General.HttpRequest
+  alias Zaq.Engine.Connect
   alias Zaq.Engine.Extension
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -198,6 +200,173 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
       settings: settings,
       url: "http://127.0.0.1:#{port}/private"
     }
+  end
+
+  test "manages a scoped credential and injects, replaces and retires it through Channels",
+       %{gateway: gateway, url: url} do
+    use_scheme = %{schemes: ["GatewayEnrollment"]}
+    owner = %{key: "custom_authorization_schemes"}
+    assert {:result_json, %{"value" => []}} = config_action(gateway, "read_public_config", owner)
+
+    assert {:result_json, %{"schemes" => ["GatewayEnrollment"]}} =
+             config_action(gateway, "replace_http_authorization_schemes", use_scheme)
+
+    refute Registry.valid_tool_key?("http.save_credential")
+    refute Registry.valid_tool_key?("system.replace_http_authorization_schemes")
+
+    provider = %{
+      name: "Enrollment provider",
+      authorization_scheme: "gatewayenrollment",
+      host_patterns: ["127.0.0.1"],
+      enabled: true
+    }
+
+    assert {:result_json, %{"id" => provider_id}} =
+             http_management(gateway, "save_provider", provider)
+
+    assert {:ok, bo_provider} =
+             SystemConfig.create_http_credential_provider(
+               Map.merge(provider, %{
+                 name: "BO only",
+                 placement: "authorization",
+                 auth_kind: "custom"
+               })
+             )
+
+    assert {:result_json, %{"items" => [%{"id" => ^provider_id}]}} =
+             http_management(gateway, "list_providers", %{})
+
+    assert {:result_json, %{"error" => "not_found"}} =
+             http_management(gateway, "save_provider", Map.put(provider, :id, bo_provider.id))
+
+    token = "enc:looks-like-ciphertext"
+    credential = %{provider_id: provider_id, name: "Enrollment credential", token: token}
+
+    assert {:result_json, %{"error" => "not_found"}} =
+             http_management(gateway, "save_credential", %{
+               credential
+               | provider_id: bo_provider.id
+             })
+
+    assert {:result_json, %{"id" => id, "name" => name, "provider_id" => ^provider_id}} =
+             http_management(gateway, "save_credential", credential)
+
+    assert {:ok, %{api_key: ^token}} = Connect.fetch_credential(id)
+
+    assert %{rows: [[ciphertext]]} =
+             Zaq.Repo.query!("SELECT api_key FROM connect_credentials WHERE id = $1", [id])
+
+    assert String.starts_with?(ciphertext, "enc:")
+    refute ciphertext =~ token
+
+    assert {:result_json,
+            %{"items" => [%{"id" => ^id, "name" => ^name, "provider_id" => ^provider_id}]}} =
+             http_management(gateway, "list_credentials", %{provider_id: provider_id})
+
+    assert {:result_json, %{"error" => "provider_in_use"}} =
+             http_management(gateway, "delete_provider", %{id: provider_id})
+
+    assert_receive {:gateway_connected, ^gateway, first}
+    receipt(gateway, Ecto.UUID.generate(), 0)
+    assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+    assert_receive {:gateway_connected, ^gateway, second}, 2_000
+    refute first == second
+    assert_receive {:gateway_request, ^gateway, ^second, _}, 2_000
+
+    request = %{
+      method: "GET",
+      url: URI.to_string(%{URI.parse(url) | path: "/inspect-authorization"}),
+      credential_id: id
+    }
+
+    assert {:error, _} = ActionContract.execute(HttpRequest, request, %{}, max_retries: 0)
+
+    assert {:result_json, %{"status" => 200}} =
+             setting_action(gateway, "general.http_request", request)
+
+    assert_receive {:http_authorization, ["GatewayEnrollment " <> ^token]}
+
+    replacement = "replacement-token"
+    update = credential |> Map.put(:id, id) |> Map.put(:token, replacement)
+    assert {:result_json, %{"id" => ^id}} = http_management(gateway, "save_credential", update)
+
+    assert {:result_json, %{"status" => 200}} =
+             setting_action(gateway, "general.http_request", request)
+
+    assert_receive {:http_authorization, ["GatewayEnrollment " <> ^replacement]}
+
+    provider_update = Map.put(provider, :id, provider_id)
+
+    for rejected <- [%{enabled: false}, %{host_patterns: ["elsewhere.example.com"]}] do
+      assert {:result_json, %{"id" => ^provider_id}} =
+               http_management(gateway, "save_provider", Map.merge(provider_update, rejected))
+
+      assert {:failure, %{code: :ACTION_FAILED}} =
+               setting_action(gateway, "general.http_request", request)
+
+      refute_received {:http_authorization, _}
+    end
+
+    assert {:result_json, %{"id" => ^provider_id}} =
+             http_management(gateway, "save_provider", provider_update)
+
+    assert {:result_json, %{"schemes" => []}} =
+             config_action(gateway, "replace_http_authorization_schemes", %{schemes: []})
+
+    assert {:failure, %{code: :ACTION_FAILED}} =
+             setting_action(gateway, "general.http_request", request)
+
+    refute_received {:http_authorization, _}
+    assert {:ok, %{api_key: ^replacement}} = Connect.fetch_credential(id)
+
+    assert {:result_json, %{"schemes" => ["GatewayEnrollment"]}} =
+             config_action(gateway, "replace_http_authorization_schemes", use_scheme)
+
+    assert {:result_json, %{"deleted" => true}} =
+             http_management(gateway, "delete_credential", %{provider_id: provider_id, id: id})
+
+    assert {:failure, %{code: :ACTION_FAILED}} =
+             setting_action(gateway, "general.http_request", request)
+
+    refute_received {:http_authorization, _}
+
+    assert {:result_json, %{"deleted" => true}} =
+             http_management(gateway, "delete_provider", %{id: provider_id})
+  end
+
+  test "rejects invalid schemes and secret-bearing header input", %{gateway: gateway, url: url} do
+    for schemes <- [
+          ["GatewayEnrollment", "gatewayenrollment"],
+          ["Bad\r\nScheme"],
+          [""],
+          ["Bearer"]
+        ] do
+      assert {:result_json, %{"error" => "invalid_configuration"}} =
+               config_action(gateway, "replace_http_authorization_schemes", %{schemes: schemes})
+    end
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             http_management(gateway, "save_credential", %{
+               provider_id: 1,
+               name: "Enrollment credential",
+               token: "secret\r\nInjected: secret"
+             })
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             config_action(gateway, "replace_http_authorization_schemes", %{
+               schemes: ["GatewayEnrollment"],
+               enabled: true
+             })
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             http_management(gateway, "list_providers", %{gateway_managed: false})
+
+    assert {:failure, %{code: :ACTION_FAILED}} =
+             setting_action(gateway, "general.http_request", %{
+               method: "GET",
+               url: url,
+               headers: %{"Authorization" => "literal-secret"}
+             })
   end
 
   @tag capabilities: ["health.v1"]
@@ -709,6 +878,12 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
       failure -> failure
     end
   end
+
+  defp config_action(gateway, action, params),
+    do: setting_action(gateway, "system." <> action, params)
+
+  defp http_management(gateway, action, params),
+    do: setting_action(gateway, "http." <> action, params)
 
   defp push_invocation(gateway, id, key, params, mode, timeout_ms) do
     ExtensionGateway.push(gateway, %GatewayEnvelope{

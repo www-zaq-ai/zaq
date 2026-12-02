@@ -3,7 +3,40 @@ defmodule Zaq.System.OutboundHttpPolicyTest do
   use ExUnitProperties
 
   alias Zaq.System
+  alias Zaq.System.HttpAuthorizationSchemes
   alias Zaq.System.OutboundHttpPolicy
+
+  property "custom scheme lookup is case insensitive and preserves its configured spelling" do
+    check all(suffix <- StreamData.string(:alphanumeric, min_length: 1, max_length: 32)) do
+      name = "Custom-" <> suffix
+      look_up = String.downcase(name, :ascii)
+
+      assert HttpAuthorizationSchemes.resolve([name], look_up) == name
+      assert HttpAuthorizationSchemes.validate([name, look_up]) == :error
+      assert HttpAuthorizationSchemes.validate([name <> "\n"]) == :error
+    end
+  end
+
+  test "an allowlist replacement changes only that setting and the last write wins" do
+    assert {:ok, _} = System.set_config("outbound_http.allowed_methods", ~s(["GET","POST"]))
+    assert {:ok, ["SchemeOne"]} = System.replace_http_authorization_schemes(["SchemeOne"])
+    bo_policy = System.get_outbound_http_policy()
+    assert {:ok, ["SchemeTwo"]} = System.replace_http_authorization_schemes(["SchemeTwo"])
+
+    unrelated = OutboundHttpPolicy.changeset(bo_policy, %{enabled: true})
+
+    assert {:ok, %{custom_authorization_schemes: ["SchemeTwo"]}} =
+             System.save_outbound_http_policy(unrelated)
+
+    bo_update =
+      OutboundHttpPolicy.changeset(bo_policy, %{custom_authorization_schemes: ["SchemeOne"]})
+
+    assert {:ok, %{custom_authorization_schemes: ["SchemeOne"], allowed_methods: ["GET", "POST"]}} =
+             System.save_outbound_http_policy(bo_update)
+
+    assert {:ok, []} = System.replace_http_authorization_schemes([])
+    assert System.get_outbound_http_policy().custom_authorization_schemes == []
+  end
 
   describe "changeset/2" do
     test "secure defaults keep outbound HTTP disabled and private protections on" do

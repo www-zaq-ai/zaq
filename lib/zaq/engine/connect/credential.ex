@@ -21,6 +21,7 @@ defmodule Zaq.Engine.Connect.Credential do
   schema "connect_credentials" do
     field :name, :string
     field :provider, :string
+    field :gateway_managed, :boolean, default: false
     field :auth_kind, :string
     field :user_level, :boolean, default: false
 
@@ -54,6 +55,7 @@ defmodule Zaq.Engine.Connect.Credential do
           id: integer() | nil,
           name: String.t() | nil,
           provider: String.t() | nil,
+          gateway_managed: boolean(),
           auth_kind: String.t() | nil,
           user_level: boolean() | nil,
           personal_credential_policy: :disabled | :optional | :required,
@@ -118,6 +120,7 @@ defmodule Zaq.Engine.Connect.Credential do
     |> validate_inclusion(:request_format, @request_formats)
     |> validate_length(:name, min: 2, max: 255)
     |> validate_length(:provider, min: 2, max: 255)
+    |> validate_gateway_configuration()
     |> validate_auth_fields()
     |> unique_constraint(:name)
     |> check_constraint(:personal_credential_policy,
@@ -125,6 +128,25 @@ defmodule Zaq.Engine.Connect.Credential do
     )
     |> check_constraint(:secret_binding, name: :connect_credentials_secret_binding_check)
     |> check_constraint(:auth_kind, name: :connect_credentials_no_auth_check)
+  end
+
+  defp validate_gateway_configuration(%Ecto.Changeset{data: %{gateway_managed: true}} = changeset) do
+    changeset
+    |> validate_inclusion(:auth_kind, ["api_key"])
+    |> validate_inclusion(:secret_binding, [:configuration])
+    |> validate_inclusion(:personal_credential_policy, [:disabled])
+    |> validate_inclusion(:user_level, [false])
+    |> validate_gateway_provider()
+  end
+
+  defp validate_gateway_configuration(changeset), do: changeset
+
+  defp validate_gateway_provider(%Ecto.Changeset{data: %{id: nil}} = changeset), do: changeset
+
+  defp validate_gateway_provider(changeset) do
+    validate_change(changeset, :provider, fn :provider, _ ->
+      [provider: "cannot change for a gateway-managed credential"]
+    end)
   end
 
   defp validate_auth_fields(changeset) do

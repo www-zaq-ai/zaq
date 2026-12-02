@@ -182,15 +182,18 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
   def run(params, context) do
     node_router = Map.get(context, :node_router, NodeRouter)
     confidential? = Keyword.get(Map.get(context, :event_opts, []), :confidential) == true
+    extension? = confidential? and Map.get(context, :extension) == true
 
-    execute(params, node_router, confidential?)
+    execute(params, node_router, confidential?, extension?)
   end
 
-  defp execute(params, node_router, confidential?) do
+  defp execute(params, node_router, confidential?, extension?) do
     opts =
       if confidential?,
         do: [action: :http_request, confidential: true],
         else: [action: :http_request]
+
+    opts = if extension?, do: Keyword.put(opts, :extension, true), else: opts
 
     case HttpRequest.build(params) do
       {:ok, request} ->

@@ -335,8 +335,19 @@ Outbound HTTP for agents/workflows is controlled from `/bo/system-config?tab=out
 - Global policy is persisted under `outbound_http.*` system config keys and read through `Zaq.System.get_outbound_http_policy/0`.
 - The default posture is fail-closed: disabled, redirects off, safe methods only, and private/special-use networks blocked.
 - Dynamic HTTP credential providers live in `http_credential_providers` and define auth kind, placement, parameter name, enabled state, and destination host patterns.
+- In the Outbound HTTP tab, administrators can enter up to 32 custom
+  Authorization scheme names, one per line. Names are HTTP tokens of at most
+  64 ASCII characters. Case-insensitive duplicates and the built-in `Basic`
+  and `Bearer` names are rejected. The default empty list disables custom schemes.
+- A provider with `custom` authentication and `Authorization` placement selects
+  one approved scheme. ZAQ matches the name case-insensitively and uses the
+  spelling from the global list in the header. Each request checks current policy,
+  provider status, and allowed hosts, so removing a name stops later dispatches.
 - Auth Credentials store encrypted secret material in `connect_credentials`; HTTP credentials reference providers with `provider: "http:<provider_id>"`.
 - Agents pass only `credential_id` to `http_request`; plaintext secrets are resolved and rendered by Engine, then consumed only by Channels for the immediate transport call.
+- [Gateway HTTP management Actions](extension-actions.md#outbound-http-management)
+  use this same storage and policy. Gateway-managed credential references require
+  an authenticated Extension HTTP Action.
 
 ## MCP Endpoint Runtime Configuration
 

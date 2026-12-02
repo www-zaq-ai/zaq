@@ -978,6 +978,11 @@ defmodule Zaq.Channels.Api do
         do: [action: :prepare_http_request, confidential: true],
         else: [action: :prepare_http_request]
 
+    preparation_opts =
+      if event.opts[:extension] == true and preparation_opts[:confidential] == true,
+        do: Keyword.put(preparation_opts, :extension, true),
+        else: preparation_opts
+
     response =
       request
       |> Event.new(:engine, opts: preparation_opts)

@@ -121,7 +121,7 @@ defmodule Zaq.Engine.Connect do
   def fetch_credential(nil), do: {:error, :not_found}
 
   def fetch_credential(id) do
-    case Repo.get(Credential, id) do
+    case Repo.get(Credential, id, log: false, telemetry_event: nil) do
       %Credential{} = credential -> {:ok, credential}
       nil -> {:error, :not_found}
     end
@@ -132,13 +132,13 @@ defmodule Zaq.Engine.Connect do
     Credential.changeset(credential, attrs)
   end
 
-  @spec create_credential(map()) :: {:ok, Credential.t()} | {:error, mutation_error()}
-  def create_credential(attrs) do
-    %Credential{}
+  @spec create_credential(map(), keyword()) :: {:ok, Credential.t()} | {:error, mutation_error()}
+  def create_credential(attrs, opts \\ []) do
+    %Credential{gateway_managed: opts[:gateway_managed] == true}
     |> Credential.changeset(attrs)
     |> validate_provider_reference()
     |> encrypt_secret_fields(@secret_fields)
-    |> MutationEvents.persist("credential_created")
+    |> persist_credential("credential_created")
   end
 
   @spec update_credential(Credential.t(), map()) ::
@@ -150,8 +150,14 @@ defmodule Zaq.Engine.Connect do
     |> Credential.changeset(attrs)
     |> validate_provider_reference()
     |> encrypt_secret_fields(@secret_fields)
-    |> MutationEvents.persist("credential_updated")
+    |> persist_credential("credential_updated")
   end
+
+  defp persist_credential(%Changeset{data: %Credential{gateway_managed: true}} = changeset, kind) do
+    MutationEvents.persist(changeset, kind, log: false, telemetry_event: nil)
+  end
+
+  defp persist_credential(changeset, kind), do: MutationEvents.persist(changeset, kind)
 
   @doc "Saves an administrator's auth-mode change through the canonical configuration/grant transaction."
   def update_admin_credential(%Credential{} = credential, attrs) when is_map(attrs) do
