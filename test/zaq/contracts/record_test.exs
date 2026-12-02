@@ -5,6 +5,7 @@ defmodule Zaq.Contracts.RecordTest do
   alias Plug.Crypto.{KeyGenerator, MessageVerifier}
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
+  alias Zaq.Materialization.Handle
 
   # Every field that must never leave the struct. Kept as a literal here on purpose: if the
   # struct grows a field carrying provider internals, one of
@@ -218,6 +219,29 @@ defmodule Zaq.Contracts.RecordTest do
       decoded = record(%{provenance_ref: nil}) |> Jason.encode!() |> Jason.decode!()
 
       assert {:error, _errors} = Zoi.parse(Record.zoi_type(), decoded)
+    end
+
+    test "only the opt-in attachment schema restores a lazy file using its signed handle" do
+      {:ok, handle} =
+        Handle.issue("communication_media", %{"reference" => "attachment-42"})
+
+      file = %{"id" => "42", "kind" => "file", "materialization_handle" => handle}
+      schema = Record.zoi_type(verify_provenance: false, allow_handle_only: true)
+
+      assert {:ok, %Record{id: "42", content: nil, materialization_handle: ^handle}} =
+               Zoi.parse(schema, file)
+
+      assert {:error, :missing_record_provenance} = Record.from_map(file)
+      assert {:error, _errors} = Zoi.parse(Record.zoi_type(verify_provenance: false), file)
+
+      for invalid <- [
+            Map.delete(file, "materialization_handle"),
+            Map.put(file, "materialization_handle", handle <> "tampered"),
+            Map.put(file, "provenance_ref", "invalid provenance"),
+            Map.put(file, "content", "already downloaded")
+          ] do
+        assert {:error, _errors} = Zoi.parse(schema, invalid)
+      end
     end
   end
 

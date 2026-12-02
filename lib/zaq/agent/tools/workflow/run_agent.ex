@@ -47,6 +47,10 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
 
   - `agent_id` — required. ID of the configured agent (same identifier channels use).
   - `input`    — required. The user message / task prompt (supports `{{variable}}`).
+  - `attachments` — optional canonical Record or ordered list of Records
+    (default `[]`). Accepts structs or public JSON with signed provenance or
+    a signed lazy-file handle. The receiving agent gets an attachment list
+    with handles still unresolved. Attachments are excluded from template substitution.
   - `context`  — optional. Ordered list of prior turns to seed the agent. Each turn
     is a **string-keyed map** (not a tuple), e.g.
     `%{"role" => "user", "content" => "hi"}`, where `"role"` is `"user"`,
@@ -78,39 +82,39 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
       # => {:ok, %{output: "Hi John..."}}
   """
 
+  alias Zaq.Contracts.Record
+
+  @attachment Record.zoi_type(verify_provenance: false, allow_handle_only: true)
+
   use Zaq.Engine.Workflows.Action,
     name: "run_agent",
-    description: "Run a configured agent with template-variable substitution.",
-    schema: [
-      agent_id: [type: :integer, required: true, doc: "ID of the configured agent."],
-      input: [
-        type: :string,
-        required: true,
-        doc: "Task/user message. Supports {{variable}} substitution."
-      ],
-      context: [
-        # {:list, :any}, not {:list, :map}: as an LLM tool, args arrive as
-        # string-keyed maps decoded from JSON, and NimbleOptions' :map type rejects
-        # non-atom keys. Each entry's shape is validated in normalize_context_entry/2.
-        type: {:list, :any},
-        required: false,
-        default: [],
-        doc:
-          ~s|Ordered prior turns to seed the agent. Each entry is a string-keyed map | <>
-            ~s|whose "role" is "user", "assistant", or "tool", plus "content" | <>
-            ~s|(supports {{variable}}). Extra keys depend on the role: "assistant" may | <>
-            ~s|add "tool_calls"; "tool" may add "tool_call_id" and "name". | <>
-            ~s|E.g. %{"role" => "user", "content" => "hi"}.|
-      ],
-      context_max_size: [
-        type: :integer,
-        required: false,
-        doc:
-          "Optional token budget for the seeded context (default 5000). When the " <>
-            "seed turns exceed it, the oldest are dropped (newest kept) before the " <>
-            "context is built."
-      ]
-    ],
+    description: "Run a configured agent with a text task and optional Record attachments.",
+    schema:
+      Zoi.object(%{
+        agent_id: Zoi.integer(description: "ID of the configured agent."),
+        input: Zoi.string(description: "Task/user message. Supports {{variable}} substitution."),
+        attachments:
+          Zoi.union([Zoi.list(@attachment), @attachment],
+            description:
+              "A canonical Record or an ordered list. Pass Records as returned by their tools."
+          )
+          |> Zoi.default([]),
+        context:
+          Zoi.list(Zoi.any(),
+            description: """
+            Ordered prior turns to seed the agent. Each is a string-keyed map with
+            "role" ("user", "assistant", or "tool") and "content" (supports {{variable}}).
+            Assistant turns may include "tool_calls"; tool turns may include "tool_call_id" and "name".
+            """
+          )
+          |> Zoi.default([]),
+        context_max_size:
+          Zoi.integer(
+            description:
+              "Token budget for seeded context (default 5000). Oldest turns drop first."
+          )
+          |> Zoi.optional()
+      }),
     output_schema: [
       output: [type: :string, required: true, doc: "Agent response text."]
     ]
@@ -149,11 +153,12 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     node_router = node_router(context)
     vars = build_vars(params)
     resolved_input = substitute(input, vars)
+    attachments = params |> fetch_param(:attachments) |> List.wrap()
     ai_context = build_context(params, vars)
     context_max_size = context_max_size(params)
 
     resolved_input
-    |> build_incoming(context, context_max_size)
+    |> build_incoming(attachments, context, context_max_size)
     |> build_event(agent_id, context, ai_context)
     |> node_router.dispatch()
     |> Map.get(:response)
@@ -168,9 +173,10 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
   # metadata.run_id (and metadata.step_index) carry the run/step identity as data
   # only. The scope decision belongs to Executor.derive_scope/2, which maps them to
   # "workflow:run:<run_id>:step:<step_index>" — one isolated agent server per step.
-  defp build_incoming(content, context, context_max_size) do
+  defp build_incoming(content, attachments, context, context_max_size) do
     %Incoming{
       content: content,
+      attachments: attachments,
       channel_id: channel_id(context),
       author_id: author_id(context),
       provider: nil,
@@ -451,17 +457,19 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
   # Nested maps (e.g. `row` as set by EnsurePerson) are spread one level deep
   # so their keys become top-level {{variable}} substitutions. Flat keys always
   # win over keys that came from a nested map. Internal workflow keys
-  # (__cascade__) and the structured `context` param are excluded entirely.
+  # (__cascade__) and the structured context and attachment params are excluded.
   defp build_vars(params) do
     dropped =
       Map.drop(params, [
         :agent_id,
         :input,
+        :attachments,
         :context,
         :context_max_size,
         :__cascade__,
         "agent_id",
         "input",
+        "attachments",
         "context",
         "context_max_size",
         "__cascade__"
@@ -471,7 +479,9 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
       dropped
       |> Enum.flat_map(fn
         {_k, v} when is_map(v) ->
-          Enum.map(v, fn {nk, nv} -> {to_string(nk), to_string_safe(nv)} end)
+          v
+          |> Map.drop([:attachments, "attachments"])
+          |> Enum.map(fn {nk, nv} -> {to_string(nk), to_string_safe(nv)} end)
 
         _ ->
           []

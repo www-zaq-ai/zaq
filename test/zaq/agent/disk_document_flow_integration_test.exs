@@ -9,7 +9,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
   alias Zaq.Accounts.People
   alias Zaq.Agent.Executor
+  alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.Tools.DataSource.GetDocument
+  alias Zaq.Agent.Tools.Workflow.RunAgent
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows
   alias Zaq.Storage
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.VolumeConfig
@@ -58,10 +62,12 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       source: source
     }
 
-    {:ok, Map.put(scope, :agent, configured_agent(scope))}
+    {:ok, scope}
   end
 
   test "search, download, create and list preserve disk identity and content", context do
+    context = Map.put(context, :agent, configured_agent(context))
+
     search =
       ask(context, "Search disk documents for source.md", "search_documents", %{
         provider: "disk",
@@ -127,6 +133,104 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     refute_received {:llm_tool_call, _, _}
     refute_received {:llm_tool_result, _, _}
     refute_received {:openai_request, _, _, _, _}
+  end
+
+  test "GetDocument supplies a lazy Record that the workflow agent downloads", context do
+    router = Application.fetch_env!(:zaq, :node_router)
+    Application.put_env(:zaq, :node_router, Zaq.NodeRouter)
+    on_exit(fn -> Application.put_env(:zaq, :node_router, router) end)
+
+    answer = "I read the workflow document."
+
+    routes = [
+      %{
+        match: &String.starts_with?(&1, "Read the workflow document"),
+        tool: "download_document",
+        arguments: fn message ->
+          refute message =~ @source_content
+
+          assert [_, handle] =
+                   Regex.run(~r/"materialization_handle":"(mat_[A-Za-z0-9_-]+)"/, message)
+
+          %{materialization_handle: handle}
+        end
+      }
+    ]
+
+    {child, endpoint} =
+      ToolCallingLLMStub.server(routes,
+        final_response: answer
+      )
+
+    start_supervised!(child)
+
+    agent =
+      IntegrationAgent.create!(
+        endpoint,
+        "workflow-#{context.directory}",
+        "Download the attached document and read it.",
+        ["data_source.download_document"]
+      )
+
+    on_exit(fn -> ServerManager.stop_server(agent) end)
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Read a Disk document",
+        status: "active",
+        nodes: [
+          %{
+            name: "get_document",
+            type: "action",
+            module: inspect(GetDocument),
+            index: 0,
+            params: %{
+              "provider" => "disk",
+              "document_id" => context.source.id,
+              "config_id" => context.config_id
+            }
+          },
+          %{
+            name: "read",
+            type: "action",
+            module: inspect(RunAgent),
+            index: 1,
+            params: %{"agent_id" => agent.id, "input" => "Read the workflow document"}
+          }
+        ],
+        edges: [
+          %{"from" => "get_document", "to" => "read", "mapping" => %{"attachments" => "record"}}
+        ]
+      })
+
+    actor = %{person: %{id: context.person.id}, provider: :web}
+
+    assert {:ok, run} =
+             Workflows.create_and_start_run(workflow, %{"actor" => actor, "assigns" => %{}})
+
+    assert_received {:llm_tool_call, "download_document",
+                     %{"materialization_handle" => "mat_" <> _}}
+
+    assert_received {:llm_tool_result, "download_document",
+                     %{"ok" => true, "result" => %{"record" => %{"content" => @source_content}}}}
+
+    refute_received {:llm_stub_error, _}
+
+    assert %{status: "completed", results: %{"record" => record}} =
+             Workflows.get_step_run_by_name(run.id, "get_document")
+
+    assert record["id"] == context.source.id
+    assert record["content"] == nil
+    assert is_binary(record["materialization_handle"])
+
+    assert_received {:openai_request, "POST", "/v1/responses", _, initial_request}
+    refute String.contains?(initial_request, record["materialization_handle"])
+    refute String.contains?(initial_request, record["provenance_ref"])
+
+    assert %{status: "completed", results: %{"output" => ^answer}} =
+             Workflows.get_step_run_by_name(run.id, "read")
+
+    assert run.status == "completed"
   end
 
   defp ask(context, message, tool, arguments) do

@@ -935,6 +935,9 @@ for model ownership and migration.
 - Assistant messages use their original response body without added attribution.
   Legitimate body text and attachment functionality are preserved. Attachment
   formatting continues to use the exact runtime's opaque aliases for both roles.
+- `workflow.run_agent` forwards ordered Records as incoming attachments. It leaves
+  their handles unresolved. The receiving agent sees them through the ordinary
+  attachment presentation path and can request content with its enabled tools.
 - Persisted input uses the authorized stored-message projection, never a fresh
   clock or later incoming timestamp hint. For non-persisted Engine-resolved input,
   only an existing trusted source time is shown; otherwise the time annotation is
