@@ -4,13 +4,17 @@ defmodule Zaq.System.Actions.WriteSetting do
   use Jido.Action,
     name: "write_setting",
     description: "Set a gateway setting at its expected revision with an explicit storage mode.",
-    schema: [
-      key: [type: :string, required: true],
-      value: [type: :string, required: true],
-      encrypted: [type: :boolean, required: true],
-      expected_revision: [type: :non_neg_integer, required: true]
-    ],
-    output_schema: [revision: [type: :pos_integer, required: true]]
+    schema:
+      Zoi.object(
+        %{
+          key: Zoi.string(),
+          value: Zoi.string(),
+          encrypted: Zoi.boolean(),
+          expected_revision: Zoi.integer() |> Zoi.min(0)
+        },
+        unrecognized_keys: :error
+      ),
+    output_schema: Zoi.object(%{revision: Zoi.integer() |> Zoi.min(1)}, unrecognized_keys: :error)
 
   alias Zaq.System.Config
 

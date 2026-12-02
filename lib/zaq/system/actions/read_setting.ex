@@ -4,13 +4,17 @@ defmodule Zaq.System.Actions.ReadSetting do
   use Jido.Action,
     name: "read_setting",
     description: "Read a gateway setting and its revision.",
-    schema: [key: [type: :string, required: true]],
-    output_schema: [
-      found: [type: :boolean, required: true],
-      value: [type: :string],
-      encrypted: [type: :boolean],
-      revision: [type: :pos_integer]
-    ]
+    schema: Zoi.object(%{key: Zoi.string()}, unrecognized_keys: :error),
+    output_schema:
+      Zoi.object(
+        %{
+          found: Zoi.boolean(),
+          value: Zoi.string() |> Zoi.optional(),
+          encrypted: Zoi.boolean() |> Zoi.optional(),
+          revision: Zoi.integer() |> Zoi.min(1) |> Zoi.optional()
+        },
+        unrecognized_keys: :error
+      )
 
   alias Zaq.System.Config
 

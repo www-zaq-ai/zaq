@@ -4,8 +4,8 @@ defmodule Zaq.System.Actions.ReadPublicConfig do
   use Jido.Action,
     name: "read_public_config",
     description: "Read a public ZAQ configuration value.",
-    schema: [key: [type: :string, required: true]],
-    output_schema: [value: [type: :string, required: true]]
+    schema: Zoi.object(%{key: Zoi.string()}, unrecognized_keys: :error),
+    output_schema: Zoi.object(%{value: Zoi.string()}, unrecognized_keys: :error)
 
   alias Zaq.Config
 
