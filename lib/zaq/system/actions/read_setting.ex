@@ -1,24 +1,42 @@
 defmodule Zaq.System.Actions.ReadSetting do
-  @moduledoc "Reads a private persisted setting for the authenticated gateway."
+  @moduledoc "Reads a persisted setting under a namespace supplied by trusted context."
 
   use Jido.Action,
     name: "read_setting",
-    description: "Read a gateway setting and its revision.",
-    schema: Zoi.object(%{key: Zoi.string()}, unrecognized_keys: :error),
-    output_schema:
+    description: "Read a stored setting, optionally decrypting its value.",
+    schema:
       Zoi.object(
         %{
-          found: Zoi.boolean(),
-          value: Zoi.string() |> Zoi.optional(),
-          encrypted: Zoi.boolean() |> Zoi.optional(),
-          revision: Zoi.integer() |> Zoi.min(1) |> Zoi.optional()
+          key: Zoi.string() |> Zoi.regex(~r/^[a-z0-9][a-z0-9_.-]{0,127}(?![\s\S])/),
+          decrypt: Zoi.boolean()
         },
+        unrecognized_keys: :error
+      ),
+    output_schema:
+      Zoi.object(
+        %{found: Zoi.boolean(), value: Zoi.string() |> Zoi.optional()},
         unrecognized_keys: :error
       )
 
-  alias Zaq.System.Config
+  alias Zaq.System, as: Settings
+  alias Zaq.System.SecretConfig
 
   @impl Jido.Action
-  def run(%{key: key}, %{extension: true}), do: Config.read_gateway_setting(key)
+  def run(%{key: key, decrypt: decrypt}, %{settings_prefix: prefix})
+      when is_binary(prefix) and byte_size(prefix) > 0 do
+    case Settings.get_config(prefix <> key, log: false, telemetry_event: nil) do
+      nil -> {:ok, %{found: false}}
+      value -> setting_result(value, decrypt)
+    end
+  end
+
   def run(_params, _context), do: {:error, :permission_denied}
+
+  defp setting_result(value, false), do: {:ok, %{found: true, value: value}}
+
+  defp setting_result(value, true) do
+    with {:ok, plaintext} <- SecretConfig.decrypt_strict(value) do
+      {:ok, %{found: true, value: plaintext}}
+    end
+  end
 end

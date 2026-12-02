@@ -92,19 +92,15 @@ defmodule Zaq.System.SecretConfig do
     end
   end
 
-  @doc "Decrypts a value known to be encrypted, rejecting plaintext and malformed ciphertext."
-  @spec decrypt_strict(binary(), keyword()) :: {:ok, binary()} | {:error, atom() | tuple()}
-  def decrypt_strict(value, opts \\ []) when is_binary(value) do
-    decrypt_encrypted(value, opts)
-  end
-
   @doc "Returns `true` when value uses the `enc:` payload format."
   @spec encrypted?(String.t()) :: boolean()
   def encrypted?(value) when is_binary(value), do: String.starts_with?(value, "#{@prefix}:")
 
-  defp decrypt_encrypted(value, opts) do
+  @doc "Decrypts a value known to be encrypted, rejecting plaintext and malformed ciphertext."
+  @spec decrypt_strict(binary()) :: {:ok, binary()} | {:error, atom() | tuple()}
+  def decrypt_strict(value) when is_binary(value) do
     with [@prefix, key_id, nonce_b64, tag_b64, ciphertext_b64] <- String.split(value, ":"),
-         {:ok, key, configured_key_id} <- fetch_key_material(opts),
+         {:ok, key, configured_key_id} <- fetch_key_material([]),
          :ok <- ensure_key_id(key_id, configured_key_id),
          {:ok, nonce} <- Base.decode64(nonce_b64, padding: false),
          {:ok, tag} <- Base.decode64(tag_b64, padding: false),

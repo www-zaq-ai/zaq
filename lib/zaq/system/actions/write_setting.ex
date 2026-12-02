@@ -1,31 +1,45 @@
 defmodule Zaq.System.Actions.WriteSetting do
-  @moduledoc "Conditionally writes a private persisted setting for the authenticated gateway."
+  @moduledoc "Writes a persisted setting under a namespace supplied by trusted context."
 
   use Jido.Action,
     name: "write_setting",
-    description: "Set a gateway setting at its expected revision with an explicit storage mode.",
+    description: "Upsert a stored setting in clear or encrypted form.",
     schema:
       Zoi.object(
         %{
-          key: Zoi.string(),
+          key: Zoi.string() |> Zoi.regex(~r/^[a-z0-9][a-z0-9_.-]{0,127}(?![\s\S])/),
           value: Zoi.string(),
-          encrypted: Zoi.boolean(),
-          expected_revision: Zoi.integer() |> Zoi.min(0)
+          encrypted: Zoi.boolean()
         },
         unrecognized_keys: :error
       ),
-    output_schema: Zoi.object(%{revision: Zoi.integer() |> Zoi.min(1)}, unrecognized_keys: :error)
+    output_schema: Zoi.object(%{}, unrecognized_keys: :error)
 
-  alias Zaq.System.Config
+  alias Zaq.System, as: Settings
+  alias Zaq.System.SecretConfig
 
   @impl Jido.Action
-  def run(%{key: key, value: value, encrypted: encrypted, expected_revision: revision}, %{
-        extension: true
-      }) do
-    with {:ok, revision} <- Config.write_gateway_setting(key, value, encrypted, revision) do
-      {:ok, %{revision: revision}}
+  def run(%{key: key, value: value, encrypted: encrypted}, %{settings_prefix: prefix})
+      when is_binary(prefix) and byte_size(prefix) > 0 do
+    with {:ok, stored} <- stored_value(value, encrypted),
+         {:ok, _} <-
+           Settings.set_config(prefix <> key, stored,
+             empty_values: [],
+             log: false,
+             telemetry_event: nil
+           ) do
+      {:ok, %{}}
+    else
+      {:error, %Ecto.Changeset{}} -> {:error, :persistence_failed}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   def run(_params, _context), do: {:error, :permission_denied}
+
+  defp stored_value(value, true), do: SecretConfig.encrypt(value)
+
+  defp stored_value(value, false) do
+    if :binary.match(value, <<0>>) == :nomatch, do: {:ok, value}, else: {:error, :invalid_value}
+  end
 end

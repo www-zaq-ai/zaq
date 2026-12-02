@@ -5,7 +5,7 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Engine.Extension.{ActionJson, Invocation}
+  alias Zaq.Engine.Extension.{ActionJson, Invocation, PublicConfig}
   alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -17,6 +17,9 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Zaq.{Event, NodeRouter}
 
+  @base_context %{skip_permissions: true, event_opts: [confidential: true], extension: true}
+  @settings_prefix "system.extension.gateway_state."
+
   @system_actions [
     %{
       key: "system.read_public_config",
@@ -27,13 +30,13 @@ defmodule Zaq.Engine.Extension.Actions do
     %{
       key: "system.read_setting",
       label: "Read gateway setting",
-      description: "Read the value, storage mode and revision of a private gateway setting.",
+      description: "Read a gateway setting, optionally decrypting its value.",
       module: ReadSetting
     },
     %{
       key: "system.write_setting",
       label: "Write gateway setting",
-      description: "Conditionally write a private gateway setting in clear or encrypted mode.",
+      description: "Upsert a gateway setting in clear or encrypted form.",
       module: WriteSetting
     }
   ]
@@ -143,10 +146,8 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp execute_action(module, params, invocation) do
-    context = %{skip_permissions: true, event_opts: [confidential: true], extension: true}
-
     # The stream owns waiting deadlines; Jido must not kill a timed-out side effect.
-    case ActionContract.execute(module, params, context,
+    case ActionContract.execute(module, params, action_context(module),
            max_retries: 0,
            timeout: 0,
            telemetry: :silent
@@ -162,6 +163,14 @@ defmodule Zaq.Engine.Extension.Actions do
         failure(:ACTION_FAILED, true)
     end
   end
+
+  defp action_context(ReadPublicConfig),
+    do: Map.put(@base_context, :read_public_config, &PublicConfig.read/1)
+
+  defp action_context(module) when module in [ReadSetting, WriteSetting],
+    do: Map.put(@base_context, :settings_prefix, @settings_prefix)
+
+  defp action_context(_module), do: @base_context
 
   defp output_schema(module, invocation) do
     if function_exported?(module, :output_schema, 0) do

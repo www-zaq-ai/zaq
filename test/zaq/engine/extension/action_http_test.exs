@@ -19,28 +19,38 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   alias Zaq.ExtensionGateway.Certificates
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.System, as: SystemConfig
-  alias Zaq.System.Actions.{ReadSetting, WriteSetting}
-  alias Zaq.System.Config, as: Settings
+  alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
 
   test "private settings are not Agent tools and parameters cannot grant Extension access" do
     refute Registry.valid_tool_key?("system.read_setting")
     refute Registry.valid_tool_key?("system.write_setting")
-    assert {:ok, 1} = Settings.write_gateway_setting("identity", "private", false, 0)
+    row_key = "system.extension.gateway_state.identity"
+    assert {:ok, _} = SystemConfig.set_config(row_key, "private")
 
-    fake_context = %{skip_permissions: true, person_id: nil}
-    params = %{key: "identity", extension: true}
+    fake_context = %{skip_permissions: true, person_id: nil, extension: true}
+    params = %{key: "identity", decrypt: false}
+    write = %{key: "identity", value: "replacement", encrypted: false}
 
     assert {:error, _} = ActionContract.execute(ReadSetting, params, fake_context, max_retries: 0)
+    assert {:error, _} = ActionContract.execute(WriteSetting, write, fake_context, max_retries: 0)
 
     assert {:error, _} =
              ActionContract.execute(
                WriteSetting,
-               Map.merge(params, %{value: "replacement", encrypted: false, expected_revision: 1}),
+               Map.put(write, :settings_prefix, ""),
                fake_context,
                max_retries: 0
              )
 
-    assert {:ok, %{value: "private", revision: 1}} = Settings.read_gateway_setting("identity")
+    assert {:error, _} =
+             ActionContract.execute(
+               ReadPublicConfig,
+               %{key: "user_portal_base_url"},
+               fake_context,
+               max_retries: 0
+             )
+
+    assert SystemConfig.get_config(row_key) == "private"
   end
 
   test "authenticated gateway Actions preserve private settings across a reconnect", %{
@@ -48,7 +58,8 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   } do
     key = "installation_state"
     value = "opaque \0\"data\"\n"
-    write = %{key: key, value: value, encrypted: false, expected_revision: 0}
+    write = %{key: key, value: "", encrypted: false}
+    read = %{key: key, decrypt: false}
     old_url = Zaq.UserPortal.base_url()
     Application.put_env(:zaq, :user_portal_base_url, "https://example.test/portal")
     on_exit(fn -> Application.put_env(:zaq, :user_portal_base_url, old_url) end)
@@ -61,28 +72,36 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     assert {:failure, %{code: :ACTION_FAILED}} =
              setting_action(gateway, "system.read_public_config", %{key: "encryption_key"})
 
-    assert {:result_json, %{"found" => false}} =
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
              setting_action(gateway, "system.read_setting", %{key: key})
+
+    assert {:result_json, %{"found" => false}} =
+             setting_action(gateway, "system.read_setting", read)
 
     assert {:failure, %{code: :INVALID_ARGUMENT}} =
              setting_action(gateway, "system.write_setting", Map.delete(write, :encrypted))
 
-    assert {:result_json, %{"revision" => 1}} =
-             setting_action(gateway, "system.write_setting", write)
+    assert setting_action(gateway, "system.write_setting", write) == {:result_json, %{}}
 
-    assert {:result_json,
-            %{"found" => true, "value" => ^value, "encrypted" => false, "revision" => 1}} =
-             setting_action(gateway, "system.read_setting", %{key: key})
+    assert setting_action(gateway, "system.read_setting", read) ==
+             {:result_json, %{"found" => true, "value" => ""}}
 
     assert {:failure, %{code: :ACTION_FAILED}} =
-             setting_action(gateway, "system.write_setting", write)
+             setting_action(gateway, "system.read_setting", %{read | decrypt: true})
 
-    assert {:result_json, %{"revision" => 2}} =
-             setting_action(gateway, "system.write_setting", %{
-               write
-               | encrypted: true,
-                 expected_revision: 1
-             })
+    assert setting_action(gateway, "system.write_setting", %{
+             write
+             | encrypted: true,
+               value: value
+           }) ==
+             {:result_json, %{}}
+
+    assert {:result_json, %{"found" => true, "value" => stored}} =
+             setting_action(gateway, "system.read_setting", read)
+
+    refute stored =~ value
+    assert SystemConfig.get_config("system.extension.gateway_state." <> key) == stored
+    assert SystemConfig.get_config(key) == nil
 
     assert_receive {:gateway_connected, ^gateway, first}
     receipt(gateway, Ecto.UUID.generate(), 0)
@@ -91,9 +110,8 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     refute first == second
     assert_receive {:gateway_request, ^gateway, ^second, _}, 2_000
 
-    assert {:result_json,
-            %{"found" => true, "value" => ^value, "encrypted" => true, "revision" => 2}} =
-             setting_action(gateway, "system.read_setting", %{key: key})
+    assert setting_action(gateway, "system.read_setting", %{read | decrypt: true}) ==
+             {:result_json, %{"found" => true, "value" => value}}
   end
 
   setup context do

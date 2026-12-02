@@ -7,7 +7,7 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
   alias Zaq.System, as: SystemConfig
-  alias Zaq.System.Config, as: Settings
+  alias Zaq.System.SecretConfig
 
   @tag :commercial_gateway
   test "real Rust settings Actions use the authenticated stream and private ZAQ settings" do
@@ -43,8 +43,9 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
 
     await_probe(gateway, "")
 
-    assert {:ok, %{found: true, encrypted: true, revision: 2}} =
-             Settings.read_gateway_setting("installation_state")
+    stored = SystemConfig.get_config("system.extension.gateway_state.installation_state")
+    assert {:ok, value} = SecretConfig.decrypt_strict(stored)
+    refute value == ""
   end
 
   @tag :commercial_gateway

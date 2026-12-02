@@ -60,34 +60,36 @@ describe their schemas before use. They are outside the configured Agent tool re
   The value identifies the portal; it does not identify a ZAQ installation or
   convey trust in any signing key. Gateway appends contract-defined endpoint
   paths such as `/api/gateway/v1/bindings/enroll` to the configured base.
-- `system.read_setting` accepts `{"key":"installation_state"}`. Absent entries
-  return `{"found":false}`. Present entries return `found: true`, `value` (string),
-  `encrypted` (boolean) and `revision` (integer). Reads restore the original
-  value in both storage modes and fail if encrypted data cannot be decrypted.
-- `system.write_setting` takes `key`, `value`, `encrypted` and
-  `expected_revision`; all are required. Revision `0` creates only and returns
-  `{"revision":1}`. A positive expected revision updates only an exact match and
-  increments it. Revisions never exceed the largest safe JSON integer. An
-  explicit update may change storage mode. Success is returned after commit.
+- `system.read_setting` accepts `{"key":"installation_state","decrypt":true}`.
+  Both fields are required. Absent entries return `{"found":false}`; present
+  entries return `{"found":true,"value":"..."}`. With `decrypt: false`, the
+  result is the stored string, including ciphertext if the value was encrypted.
+  With `decrypt: true`, plaintext, invalid ciphertext and unavailable keys all
+  fail the read of a present value.
+- `system.write_setting` takes `key`, `value` (string) and `encrypted` (boolean);
+  all are required. `encrypted: true` encrypts before storage. Successful writes
+  return `{}` after an ordinary atomic upsert. If writes overlap, the last write
+  to the row wins. ZAQ does not store a separate encryption-mode field.
 
 Keys are 1–128 lowercase ASCII letters, digits, underscores, dots or hyphens
-and start with a letter or digit. The JSON-encoded value string is limited to
-128 KiB, including quotes and escapes. The negotiated complete-envelope bounds
-also apply. Gateway owns any Base64 encoding needed to carry binary data as a
-string. The database namespace allows 64 entries and 4 MiB of stored JSON,
-including encrypted payload overhead.
+and start with a letter or digit. The negotiated complete-envelope bounds
+apply to requests and replies. Gateway owns any Base64 encoding needed to carry
+binary data as a string. PostgreSQL text cannot store a literal NUL; encode
+values containing it before using clear storage. Empty strings are stored as
+values, distinct from absence.
 
 State belongs to the ZAQ database and its configured authenticated gateway
-deployment. Reconnects and credential handover retain this namespace; request
-arguments cannot select it or use it to access other ZAQ settings. Use separate
+deployment. Extension prepends `system.extension.gateway_state.` to each key.
+Reconnects and credential handover retain this namespace; request arguments
+cannot select a different prefix or access other ZAQ settings. Use separate
 ZAQ databases for separate trust domains. Gateway must select the intended ZAQ
 stream when multiple installations are connected.
 
-An Action failure such as a revision conflict or crypto failure uses the existing
-`ACTION_FAILED` outcome. It does not mean the entry is absent. If a timeout or
-disconnect leaves a write uncertain, read the current value and revision before
-deciding whether to submit another conditional write. Never replay a write
-automatically. See [settings custody and backups](system-config.md#gateway-settings-custody).
+An execution failure such as a crypto failure uses the existing `ACTION_FAILED`
+outcome. It does not mean the entry is absent. If a timeout or disconnect leaves
+a write uncertain, Gateway reads the current value and reconciles with the
+stored winner. Never replay a write automatically. See
+[settings custody and backups](system-config.md#gateway-settings-custody).
 
 ## Negotiation
 
@@ -217,8 +219,8 @@ Rust gateway, including byte-preserved JSON numbers above 2^53. The opt-in
 
 With a matching Gateway revision, the same Rust interoperability suite runs
 `action_probe --system-settings` against an isolated ZAQ database transaction.
-It checks Action discovery, the portal URL, encrypted state, revision conflicts
-and Health over the authenticated local stream.
+It checks Action discovery, the portal URL, clear and encrypted state, explicit
+decryption, overwrite and Health over the authenticated local stream.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

@@ -441,11 +441,13 @@ growth in long-lived nodes.
 ### Gateway settings custody
 
 The [gateway settings Actions](extension-actions.md#gateway-configuration-and-settings)
-store state in a reserved `system_configs` namespace. The value is not available
-through generic configuration access, settings displays or normal settings
-exports. Use encrypted writes for sensitive data, including installation private
-keys and outstanding enrollment proofs. ZAQ rejects encrypted writes without a
-valid encryption key and rejects reads of invalid or undecryptable ciphertext.
+store state in ordinary `system_configs` rows under a prefix selected by
+Extension. Trusted server code can read or write these rows using the same
+configuration functions as other settings. Keep the values out of logs, traces,
+settings displays and ordinary configuration exports. Use encrypted writes for
+sensitive data, including installation private keys and outstanding enrollment
+proofs. ZAQ rejects encrypted writes without a valid encryption key. When the
+caller requests decryption, invalid or undecryptable ciphertext fails the read.
 
 Encryption protects storage at rest. ZAQ can return the original value over the
 authenticated local stream, and administrators with the database and encryption
