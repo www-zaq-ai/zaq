@@ -1,5 +1,5 @@
 defmodule Zaq.System.Actions.ReadSetting do
-  @moduledoc "Reads a persisted setting under a namespace supplied by trusted context."
+  @moduledoc "Reads a persisted setting with an optional key prefix from trusted context."
 
   use Jido.Action,
     name: "read_setting",
@@ -22,12 +22,15 @@ defmodule Zaq.System.Actions.ReadSetting do
   alias Zaq.System.SecretConfig
 
   @impl Jido.Action
-  def run(%{key: key, decrypt: decrypt}, %{settings_prefix: prefix})
-      when is_binary(prefix) and byte_size(prefix) > 0 do
+  def run(%{key: key, decrypt: decrypt}, %{settings_prefix: prefix}) when is_binary(prefix) do
     case Settings.get_config(prefix <> key, log: false, telemetry_event: nil) do
       nil -> {:ok, %{found: false}}
       value -> setting_result(value, decrypt)
     end
+  end
+
+  def run(params, context) when is_map(context) and not is_map_key(context, :settings_prefix) do
+    run(params, %{settings_prefix: ""})
   end
 
   def run(_params, _context), do: {:error, :permission_denied}

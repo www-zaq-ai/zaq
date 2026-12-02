@@ -24,33 +24,53 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   test "private settings are not Agent tools and parameters cannot grant Extension access" do
     refute Registry.valid_tool_key?("system.read_setting")
     refute Registry.valid_tool_key?("system.write_setting")
-    row_key = "system.extension.gateway_state.identity"
+    prefix = "system.extension.gateway_state."
+    row_key = prefix <> "identity"
     assert {:ok, _} = SystemConfig.set_config(row_key, "private")
 
-    fake_context = %{skip_permissions: true, person_id: nil, extension: true}
     params = %{key: "identity", decrypt: false}
     write = %{key: "identity", value: "replacement", encrypted: false}
 
-    assert {:error, _} = ActionContract.execute(ReadSetting, params, fake_context, max_retries: 0)
-    assert {:error, _} = ActionContract.execute(WriteSetting, write, fake_context, max_retries: 0)
+    assert {:ok, %{found: false}} =
+             ActionContract.execute(ReadSetting, params, %{}, max_retries: 0)
 
-    assert {:error, _} =
+    assert {:ok, %{}} = ActionContract.execute(WriteSetting, write, %{}, max_retries: 0)
+
+    assert {:ok, %{found: true, value: "replacement"}} =
+             ActionContract.execute(ReadSetting, params, %{}, max_retries: 0)
+
+    assert {:ok, %{}} =
              ActionContract.execute(
                WriteSetting,
-               Map.put(write, :settings_prefix, ""),
-               fake_context,
+               Map.put(write, :settings_prefix, prefix),
+               %{},
+               max_retries: 0
+             )
+
+    assert SystemConfig.get_config(row_key) == "private"
+  end
+
+  test "public config uses the allowlist and returns the configured value unchanged" do
+    value = "not a URL"
+    old_url = Zaq.UserPortal.base_url()
+    Application.put_env(:zaq, :user_portal_base_url, value)
+    on_exit(fn -> Application.put_env(:zaq, :user_portal_base_url, old_url) end)
+
+    assert {:ok, %{value: ^value}} =
+             ActionContract.execute(
+               ReadPublicConfig,
+               %{key: "user_portal_base_url"},
+               %{},
                max_retries: 0
              )
 
     assert {:error, _} =
              ActionContract.execute(
                ReadPublicConfig,
-               %{key: "user_portal_base_url"},
-               fake_context,
+               %{key: "encryption_key"},
+               %{},
                max_retries: 0
              )
-
-    assert SystemConfig.get_config(row_key) == "private"
   end
 
   test "authenticated gateway Actions preserve private settings across a reconnect", %{

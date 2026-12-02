@@ -54,9 +54,9 @@ describe their schemas before use. They are outside the configured Agent tool re
 
 - `system.read_public_config` accepts `{"key":"user_portal_base_url"}` and returns
   `{"value":"https://portal.example"}`. This is the effective boot configuration from
-  `USER_PORTAL_BASE_URL`. Updating the environment requires restarting ZAQ. The
-  configured URL may have a path prefix and must use HTTPS, or HTTP on loopback
-  for local development. User info, query strings and fragments are rejected.
+  `USER_PORTAL_BASE_URL`. Updating the environment requires restarting ZAQ.
+  The Action checks the key against its allowlist and returns the configured
+  value unchanged. Gateway validates the URL before using it.
   The value identifies the portal; it does not identify a ZAQ installation or
   convey trust in any signing key. Gateway appends contract-defined endpoint
   paths such as `/api/gateway/v1/bindings/enroll` to the configured base.
@@ -79,7 +79,8 @@ values containing it before using clear storage. Empty strings are stored as
 values, distinct from absence.
 
 State belongs to the ZAQ database and its configured authenticated gateway
-deployment. Extension prepends `system.extension.gateway_state.` to each key.
+deployment. The settings Actions use keys as supplied unless trusted caller
+context provides a prefix. Extension supplies `system.extension.gateway_state.`.
 Reconnects and credential handover retain this namespace; request arguments
 cannot select a different prefix or access other ZAQ settings. Use separate
 ZAQ databases for separate trust domains. Gateway must select the intended ZAQ

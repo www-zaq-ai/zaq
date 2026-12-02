@@ -5,7 +5,7 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Engine.Extension.{ActionJson, Invocation, PublicConfig}
+  alias Zaq.Engine.Extension.{ActionJson, Invocation}
   alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -163,9 +163,6 @@ defmodule Zaq.Engine.Extension.Actions do
         failure(:ACTION_FAILED, true)
     end
   end
-
-  defp action_context(ReadPublicConfig),
-    do: Map.put(@base_context, :read_public_config, &PublicConfig.read/1)
 
   defp action_context(module) when module in [ReadSetting, WriteSetting],
     do: Map.put(@base_context, :settings_prefix, @settings_prefix)

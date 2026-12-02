@@ -1,5 +1,5 @@
 defmodule Zaq.System.Actions.WriteSetting do
-  @moduledoc "Writes a persisted setting under a namespace supplied by trusted context."
+  @moduledoc "Writes a persisted setting with an optional key prefix from trusted context."
 
   use Jido.Action,
     name: "write_setting",
@@ -20,7 +20,7 @@ defmodule Zaq.System.Actions.WriteSetting do
 
   @impl Jido.Action
   def run(%{key: key, value: value, encrypted: encrypted}, %{settings_prefix: prefix})
-      when is_binary(prefix) and byte_size(prefix) > 0 do
+      when is_binary(prefix) do
     with {:ok, stored} <- stored_value(value, encrypted),
          {:ok, _} <-
            Settings.set_config(prefix <> key, stored,
@@ -33,6 +33,10 @@ defmodule Zaq.System.Actions.WriteSetting do
       {:error, %Ecto.Changeset{}} -> {:error, :persistence_failed}
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  def run(params, context) when is_map(context) and not is_map_key(context, :settings_prefix) do
+    run(params, %{settings_prefix: ""})
   end
 
   def run(_params, _context), do: {:error, :permission_denied}

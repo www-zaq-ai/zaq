@@ -1,5 +1,5 @@
 defmodule Zaq.System.Actions.ReadPublicConfig do
-  @moduledoc "Reads public application configuration using the caller's trusted allowlist."
+  @moduledoc "Reads allowlisted application configuration as stored."
 
   use Jido.Action,
     name: "read_public_config",
@@ -7,10 +7,15 @@ defmodule Zaq.System.Actions.ReadPublicConfig do
     schema: Zoi.object(%{key: Zoi.string()}, unrecognized_keys: :error),
     output_schema: Zoi.object(%{value: Zoi.string()}, unrecognized_keys: :error)
 
-  @impl Jido.Action
-  def run(%{key: key}, %{read_public_config: read}) when is_function(read, 1) do
-    with {:ok, value} <- read.(key), do: {:ok, %{value: value}}
-  end
+  alias Zaq.Config
 
-  def run(_params, _context), do: {:error, :permission_denied}
+  @public_keys %{"user_portal_base_url" => :user_portal_base_url}
+
+  @impl Jido.Action
+  def run(%{key: key}, _context) do
+    case Map.fetch(@public_keys, key) do
+      {:ok, config_key} -> {:ok, %{value: Config.get(:zaq, config_key, nil)}}
+      :error -> {:error, :unknown_config_key}
+    end
+  end
 end
