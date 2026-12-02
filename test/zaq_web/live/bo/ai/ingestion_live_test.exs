@@ -1,5 +1,6 @@
 defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   use ZaqWeb.ConnCase, async: false
+  use ExUnitProperties
 
   import Ecto.Query
   import Mox
@@ -24,6 +25,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Storage.StorageEntry
   alias Zaq.System, as: ZaqSystem
   alias Zaq.SystemConfigFixtures
+  alias ZaqWeb.Live.BO.AI.BOActor
 
   defmodule ProviderBrowserBridgeStub do
     def list_files(provider, params, context) do
@@ -316,6 +318,46 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
   end
 
+  defmodule BulkPermissionRouter do
+    def dispatch(event) do
+      state = Agent.get(Application.fetch_env!(:zaq, :bulk_permission_test_state), & &1)
+      send(state.owner, {:bulk_permission_event, event})
+
+      case Map.fetch(state.failures, event.request.params["file_id"]) do
+        {:ok, {:after_write, reason}} ->
+          event = Zaq.NodeRouter.dispatch(event)
+          %{event | response: {:error, reason}}
+
+        {:ok, reason} ->
+          %{event | response: {:error, reason}}
+
+        :error ->
+          Zaq.NodeRouter.dispatch(event)
+      end
+    end
+  end
+
+  defmodule BulkPermissionBridge do
+    defdelegate list_files(provider, params, context), to: DataSourceBridge
+    defdelegate list_source_scopes(provider, params), to: DataSourceBridge
+    defdelegate capability_snapshot(provider, params), to: DataSourceBridge
+
+    def list_permissions(provider, params, context) do
+      state = Agent.get(Application.fetch_env!(:zaq, :bulk_permission_test_state), & &1)
+      send(state.owner, {:bulk_permission_read, provider, params, context})
+
+      Map.get_lazy(state.reads, params["file_id"], fn ->
+        DataSourceBridge.list_permissions(provider, params, context)
+      end)
+    end
+
+    def replace_permissions(provider, params, context) do
+      state = Agent.get(Application.fetch_env!(:zaq, :bulk_permission_test_state), & &1)
+      send(state.owner, {:bulk_permission_write, provider, params, context})
+      DataSourceBridge.replace_permissions(provider, params, context)
+    end
+  end
+
   setup do
     SystemConfigFixtures.seed_embedding_config(%{model: "test-model", dimension: "1536"})
     :ok
@@ -494,6 +536,16 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   defp source_entry(relative_path, kind \\ "file") do
     EntryCatalog.get_active("default", relative_path) ||
       elem(EntryCatalog.ensure("default", relative_path, kind), 1)
+  end
+
+  defp open_bulk_share(view, paths) do
+    for path <- paths, do: render_hook(view, "toggle_select", %{"path" => path})
+    render_hook(view, "share_selected", %{})
+  end
+
+  defp set_bulk_right(view, right, mode) do
+    view |> form("#bulk-permission-right-0-#{right}") |> render_change(%{"value" => mode})
+    assert has_element?(view, "#bulk-right-0-#{right}[data-mode=#{mode}]")
   end
 
   defp open_upload_modal(view) do
@@ -3968,6 +4020,1571 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       refute has_element?(view, "button", "Save Permissions")
       assert [_] = Zaq.Ingestion.list_document_permissions(doc1.id)
       assert [_] = Zaq.Ingestion.list_document_permissions(doc2.id)
+    end
+  end
+
+  describe "bulk permissions in the existing share modal" do
+    setup do
+      owner = self()
+      state = start_supervised!({Agent, fn -> %{owner: owner, failures: %{}, reads: %{}} end})
+
+      keys = [
+        :ingestion_node_router_module,
+        :ingestion_data_source_bridge_module,
+        :bulk_permission_test_state
+      ]
+
+      original = Map.new(keys, &{&1, Application.get_env(:zaq, &1)})
+      Application.put_env(:zaq, :ingestion_node_router_module, BulkPermissionRouter)
+      Application.put_env(:zaq, :ingestion_data_source_bridge_module, BulkPermissionBridge)
+      Application.put_env(:zaq, :bulk_permission_test_state, state)
+      on_exit(fn -> Enum.each(original, fn {key, value} -> restore_env(key, value) end) end)
+
+      {:ok, person} =
+        People.create_person(%{
+          full_name: "Bulk Recipient",
+          email: "bulk-#{System.unique_integer([:positive])}@example.com"
+        })
+
+      {:ok, team} = People.create_team(%{name: "Bulk Team #{System.unique_integer([:positive])}"})
+      %{person: person, team: team, bulk_state: state}
+    end
+
+    test "summarizes common and mixed person/team rights without double counting inheritance", %{
+      conn: conn,
+      person: person,
+      team: team,
+      tmp_dir: tmp_dir
+    } do
+      File.cp!(Path.join(tmp_dir, "alpha.md"), Path.join(tmp_dir, "docs/alpha.md"))
+      File.cp!(Path.join(tmp_dir, "notes.txt"), Path.join(tmp_dir, "docs/notes.txt"))
+      alpha = source_entry("docs/alpha.md")
+      notes = source_entry("docs/notes.txt")
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+
+      for {entry, rights} <- [
+            {alpha, ~w(read write)},
+            {notes, ~w(read)},
+            {child, ~w(read)},
+            {folder, ~w(read)}
+          ] do
+        {:ok, _} =
+          Permissions.grant(%StorageEntry{id: entry.id}, %{
+            person_id: person.id,
+            access_rights: rights
+          })
+      end
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          team_id: team.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          team_id: team.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/alpha.md", "docs/notes.txt", "docs/readme.md"])
+      person_row = "#bulk-shared-permissions [data-principal='person:#{person.id}']"
+      team_row = "#bulk-shared-permissions [data-principal='team:#{team.id}']"
+      assert has_element?(view, person_row, "Access on 3 of 3 files")
+
+      assert has_element?(
+               view,
+               person_row,
+               "read: All — 3 of 3 files (3 file-level, 3 inherited)"
+             )
+
+      assert has_element?(view, person_row, "write: Mixed — 1 of 3 files")
+      assert has_element?(view, team_row, "Access on 3 of 3 files")
+      assert has_element?(view, team_row, "read: All — 3 of 3 files (0 file-level, 3 inherited)")
+      assert has_element?(view, team_row, "write: Mixed — 1 of 3 files")
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "search finds names emails and teams without discarding pending rights or frozen files",
+         %{
+           conn: conn,
+           person: person,
+           team: team
+         } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          team_id: team.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+
+      view
+      |> form("#share-permission-search-form", %{query: "  BULK RECIPIENT  "})
+      |> render_change()
+
+      assert has_element?(view, "[data-principal='person:#{person.id}']")
+      refute has_element?(view, "[data-principal='team:#{team.id}']")
+      refute has_element?(view, "[data-directory-target='person:#{person.id}']")
+      refute has_element?(view, "[data-directory-target='team:#{team.id}']")
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+      set_bulk_right(view, "update", "add")
+
+      view
+      |> form("#share-permission-search-form", %{query: String.upcase(team.name)})
+      |> render_change()
+
+      assert has_element?(view, "[data-principal='team:#{team.id}']")
+
+      assert has_element?(
+               view,
+               "[data-principal='person:#{person.id}'][data-editing=true]",
+               person.full_name
+             )
+
+      assert has_element?(
+               view,
+               "[data-principal='person:#{person.id}'] #bulk-permission-editor-0"
+             )
+
+      assert has_element?(view, "#bulk-right-0-update[data-mode=add]")
+
+      view
+      |> form("#share-permission-search-form", %{query: String.upcase(person.email)})
+      |> render_change()
+
+      assert has_element?(view, "[data-principal='person:#{person.id}']")
+      refute has_element?(view, "[data-principal='team:#{team.id}']")
+
+      view
+      |> form("#share-permission-search-form", %{query: "no-such-recipient"})
+      |> render_change()
+
+      assert has_element?(view, "#share-search-empty")
+
+      assert has_element?(
+               view,
+               "#bulk-shared-permissions [data-principal='person:#{person.id}']",
+               person.full_name
+             )
+
+      refute has_element?(view, "#share-directory-results [data-directory-target]")
+
+      assert has_element?(
+               view,
+               "[data-principal='person:#{person.id}'] #bulk-permission-editor-0"
+             )
+
+      assert :sys.get_state(view.pid).socket.assigns.selected ==
+               MapSet.new(["alpha.md", "notes.txt"])
+
+      assert length(:sys.get_state(view.pid).socket.assigns.share_modal_bulk_targets) == 2
+      refute_received {:bulk_permission_event, _}
+      render_hook(view, "confirm_share", %{})
+
+      assert [%{access_rights: alpha_rights}] = Permissions.list(%StorageEntry{id: alpha.id})
+      assert MapSet.new(alpha_rights) == MapSet.new(~w(read update))
+      grants = Permissions.list(%StorageEntry{id: notes.id})
+      assert Enum.any?(grants, &(&1.person_id == person.id and &1.access_rights == ["update"]))
+      assert Enum.any?(grants, &(&1.team_id == team.id and &1.access_rights == ["write"]))
+    end
+
+    test "clearing search restores results and closing resets it for bulk and single sharing", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> form("#share-permission-search-form", %{query: "missing"}) |> render_change()
+      assert has_element?(view, "#share-search-empty")
+      view |> form("#share-permission-search-form", %{query: ""}) |> render_change()
+      refute has_element?(view, "#share-search-empty")
+      assert has_element?(view, "[data-principal='person:#{person.id}']")
+      view |> form("#share-permission-search-form", %{query: "missing"}) |> render_change()
+      render_hook(view, "close_modal", %{})
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_search == ""
+      render_hook(view, "share_item", %{"path" => "alpha.md", "type" => "file"})
+      assert has_element?(view, "#share-permission-search[value='']")
+      assert has_element?(view, "#current-share-permissions", person.full_name)
+      view |> form("#share-permission-search-form", %{query: "missing"}) |> render_change()
+      refute has_element?(view, "#current-share-permissions")
+      view |> form("#share-permission-search-form", %{query: person.email}) |> render_change()
+      assert has_element?(view, "#current-share-permissions", person.full_name)
+    end
+
+    test "bulk chip menus select Keep Add Remove and disable removing inherited-only rights", %{
+      conn: conn,
+      person: person,
+      tmp_dir: tmp_dir
+    } do
+      File.cp!(Path.join(tmp_dir, "notes.txt"), Path.join(tmp_dir, "docs/notes.txt"))
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+
+      {:ok, parent} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: child.id}, %{
+          person_id: person.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/readme.md", "docs/notes.txt"])
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+      assert has_element?(view, "#bulk-right-0-read[data-mode=keep]", "2/2")
+
+      assert has_element?(
+               view,
+               "#bulk-right-0-read [data-select-value=remove][data-select-disabled=true]"
+             )
+
+      refute has_element?(view, "#bulk-permission-editor-0 select")
+      set_bulk_right(view, "read", "add")
+      assert has_element?(view, "#bulk-right-0-read[data-mode=add]")
+      set_bulk_right(view, "read", "keep")
+      assert has_element?(view, "#bulk-right-0-read[data-mode=keep]")
+      set_bulk_right(view, "write", "add")
+      assert has_element?(view, "#bulk-right-0-write[data-mode=add]")
+      set_bulk_right(view, "write", "remove")
+      assert has_element?(view, "#bulk-right-0-write[data-mode=remove]")
+      set_bulk_right(view, "write", "keep")
+      assert has_element?(view, "#bulk-right-0-write[data-mode=keep]")
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      assert [%{id: parent_id}] = Permissions.list(%StorageEntry{id: folder.id})
+      assert parent_id == parent.id
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "recipient keys protect right edits and Undo after pending indexes shift", %{
+      conn: conn,
+      person: person,
+      team: team
+    } do
+      {:ok, other} =
+        People.create_person(%{
+          full_name: "Other Recipient",
+          email: "other-inline-#{System.unique_integer([:positive])}@example.com"
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+
+      for value <- ["person:#{person.id}", "team:#{team.id}", "person:#{other.id}"] do
+        render_hook(view, "add_permission_target", %{"value" => value})
+      end
+
+      render_hook(view, "remove_pending", %{"index" => "0", "target" => "person:#{person.id}"})
+
+      render_hook(view, "set_bulk_permission_right", %{
+        "index" => "1",
+        "target" => "team:#{team.id}",
+        "right" => "write",
+        "value" => "add"
+      })
+
+      [team_entry, other_entry] = :sys.get_state(view.pid).socket.assigns.share_modal_pending
+      assert team_entry.type == :team and team_entry.id == team.id
+      assert MapSet.new(team_entry.access_rights) == MapSet.new(~w(read write))
+      assert other_entry.id == other.id and other_entry.access_rights == ["read"]
+      render_hook(view, "remove_pending", %{"index" => "1", "target" => "team:#{team.id}"})
+
+      assert [%{type: :person, id: id}] =
+               :sys.get_state(view.pid).socket.assigns.share_modal_pending
+
+      assert id == other.id
+
+      render_hook(view, "set_bulk_permission_right", %{
+        "index" => "0",
+        "target" => "team:#{team.id}",
+        "right" => "delete",
+        "value" => "add"
+      })
+
+      render_hook(view, "remove_pending", %{"index" => "0", "target" => "team:#{team.id}"})
+
+      assert [%{id: ^id, access_rights: ["read"]}] =
+               :sys.get_state(view.pid).socket.assigns.share_modal_pending
+
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "one recipient row contains current access inline changes Done and Undo", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      row = "[data-principal='person:#{person.id}']"
+
+      assert has_element?(
+               view,
+               "#{row} [data-testid=recipient-access-summary]",
+               "Read on 1 of 2 files · Mixed"
+             )
+
+      refute has_element?(view, "#{row} [data-testid=recipient-access-summary]", "None")
+      refute has_element?(view, "#bulk-permission-editor-0")
+      view |> element("#{row} button[phx-click=add_permission_target]") |> render_click()
+      assert has_element?(view, "#{row} #bulk-permission-editor-0")
+      set_bulk_right(view, "read", "add")
+      assert has_element?(view, "#{row} #bulk-right-preview-0-read", "1/2 → 2/2 files")
+      assert has_element?(view, "#share-pending-count", "1 pending change")
+      view |> element("#{row} button[phx-click=close_permission_editor]") |> render_click()
+      refute has_element?(view, "#bulk-permission-editor-0")
+      assert has_element?(view, "#{row} #bulk-right-preview-0-read", "Add read on 1 file(s)")
+      assert has_element?(view, "#{row} [data-testid=recipient-access-summary]", "Read on 1 of 2")
+      assert render(view) |> LazyHTML.from_document() |> LazyHTML.query(row) |> Enum.count() == 1
+      view |> element("#{row} button[phx-click=add_permission_target]") |> render_click()
+      assert has_element?(view, "#bulk-right-0-read[data-mode=add]")
+      view |> element("#{row} button[phx-click=remove_pending]") |> render_click()
+      assert has_element?(view, "#share-pending-count", "0 pending changes")
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      refute has_element?(view, "#bulk-right-preview-0-read")
+      assert [%{access_rights: ["read"]}] = Permissions.list(%StorageEntry{id: alpha.id})
+      assert Permissions.list(%StorageEntry{id: source_entry("notes.txt").id}) == []
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "Done discards an unchanged editor without changing observed grants", %{
+      conn: conn,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          team_id: team.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md"])
+      row = "[data-principal='team:#{team.id}']"
+      view |> element("#{row} button[phx-click=add_permission_target]") |> render_click()
+      view |> element("#{row} button[phx-click=close_permission_editor]") |> render_click()
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_pending == []
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_expanded_target == nil
+
+      assert has_element?(
+               view,
+               "#{row} [data-testid=recipient-access-summary]",
+               "Write on 1 of 1 files · All"
+             )
+
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "directory search adds a recipient into one inline row and preserves earlier grants", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, recipient} =
+        People.create_person(%{
+          full_name: "Directory Recipient",
+          email: "directory-#{System.unique_integer([:positive])}@example.com"
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> form("#share-permission-search-form", %{query: person.email}) |> render_change()
+      refute has_element?(view, "[data-directory-target='person:#{person.id}']")
+
+      view
+      |> form("#share-permission-search-form", %{query: String.upcase(recipient.email)})
+      |> render_change()
+
+      view |> element("[data-directory-target='person:#{recipient.id}'] button") |> render_click()
+      row = "[data-principal='person:#{recipient.id}']"
+      assert has_element?(view, "#{row} #bulk-permission-editor-0")
+      assert has_element?(view, "#bulk-right-0-read[data-mode=add]")
+      refute has_element?(view, "[data-directory-target='person:#{recipient.id}']")
+      assert render(view) |> LazyHTML.from_document() |> LazyHTML.query(row) |> Enum.count() == 1
+      view |> form("#share-permission-search-form", %{query: "no-match"}) |> render_change()
+      view |> form("#share-permission-search-form", %{query: "no-match"}) |> render_submit()
+      assert has_element?(view, "#{row} #bulk-right-preview-0-read")
+      assert has_element?(view, "#share-pending-count", "1 pending change")
+      render_hook(view, "confirm_share", %{})
+
+      for path <- ["alpha.md", "notes.txt"] do
+        grants = Permissions.list(%StorageEntry{id: source_entry(path).id})
+        assert Enum.any?(grants, &(&1.person_id == recipient.id and &1.access_rights == ["read"]))
+      end
+
+      assert Enum.any?(
+               Permissions.list(%StorageEntry{id: alpha.id}),
+               &(&1.person_id == person.id)
+             )
+    end
+
+    test "Edit sends the native button value used by a browser click", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      selector = "[data-principal='person:#{person.id}'] button"
+      button = render(view) |> LazyHTML.from_document() |> LazyHTML.query(selector)
+      native_value = List.first(LazyHTML.attribute(button, "value")) || ""
+      assert native_value == "person:#{person.id}"
+      view |> element(selector) |> render_click(%{"value" => native_value})
+      assert has_element?(view, "#bulk-permission-editor-0")
+      assert has_element?(view, "#bulk-right-0-read[data-mode=keep]")
+    end
+
+    test "editing existing sharing defaults every right to Keep and cannot save a no-op", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ~w(read write)
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+
+      for right <- ~w(read write update delete) do
+        assert has_element?(view, "#bulk-right-0-#{right}[data-mode=keep]")
+      end
+
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+
+      render_hook(view, "set_bulk_permission_right", %{
+        "index" => "0",
+        "right" => "write",
+        "value" => "replace"
+      })
+
+      render_hook(view, "set_bulk_permission_right", %{
+        "index" => "0",
+        "right" => "manage",
+        "value" => "remove"
+      })
+
+      render_hook(view, "set_bulk_permission_right", %{
+        "index" => "invalid",
+        "right" => "write",
+        "value" => "remove"
+      })
+
+      render_hook(view, "confirm_share", %{})
+      refute_received {:bulk_permission_event, _}
+      assert [%{access_rights: rights}] = Permissions.list(%StorageEntry{id: alpha.id})
+      assert MapSet.new(rights) == MapSet.new(~w(read write))
+    end
+
+    test "per-right edits use fresh grants, preserve differing rights and propagate the trusted actor",
+         %{
+           conn: conn,
+           person: person,
+           team: team
+         } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      for {entry, rights} <- [{alpha, ~w(read write)}, {notes, ~w(read delete)}] do
+        {:ok, _} =
+          Permissions.grant(%StorageEntry{id: entry.id}, %{
+            person_id: person.id,
+            access_rights: rights
+          })
+
+        {:ok, _} =
+          Permissions.grant(%StorageEntry{id: entry.id}, %{
+            team_id: team.id,
+            access_rights: ["write"]
+          })
+      end
+
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      expected_actor = BOActor.build(:sys.get_state(view.pid).socket.assigns.current_user)
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+      set_bulk_right(view, "write", "remove")
+      set_bulk_right(view, "update", "add")
+
+      assert has_element?(
+               view,
+               "#bulk-right-preview-0-write",
+               "Remove file-level write on 1 file(s)"
+             )
+
+      assert has_element?(view, "#bulk-right-preview-0-update", "Add update on 2 file(s)")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ~w(read write delete)
+        })
+
+      render_hook(view, "confirm_share", %{"actor" => %{person_id: -1}, "file_id" => "forged"})
+
+      for entry <- [alpha, notes] do
+        grants = Permissions.list(%StorageEntry{id: entry.id})
+        assert [%{access_rights: rights}] = Enum.filter(grants, &(&1.person_id == person.id))
+        assert MapSet.new(rights) == MapSet.new(~w(read update delete))
+        assert Enum.any?(grants, &(&1.team_id == team.id and &1.access_rights == ["write"]))
+        file_id = entry.id
+
+        assert_received {:bulk_permission_event,
+                         %Zaq.Event{request: %{params: %{"file_id" => ^file_id}}} = event}
+
+        assert event.actor == expected_actor
+        assert event.opts[:action] == :data_source_replace_permissions
+        assert event.request.provider == "disk"
+        assert event.request.params["config_id"] == config_id_for("disk")
+        assert event.request.params["file_id"] == entry.id
+
+        assert_received {:bulk_permission_write, "disk", %{"file_id" => ^file_id} = params,
+                         context}
+
+        assert params == event.request.params
+        assert context.actor == expected_actor
+      end
+
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    test "removing direct rights preserves inheritance and can remove a principal's last direct right",
+         %{
+           conn: conn,
+           person: person,
+           team: team,
+           tmp_dir: tmp_dir
+         } do
+      File.cp!(Path.join(tmp_dir, "notes.txt"), Path.join(tmp_dir, "docs/notes.txt"))
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+      notes = source_entry("docs/notes.txt")
+
+      {:ok, parent} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          person_id: person.id,
+          access_rights: ~w(read write)
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: child.id}, %{
+          person_id: person.id,
+          access_rights: ~w(read delete)
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          person_id: person.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          team_id: team.id,
+          access_rights: ["update"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/readme.md", "docs/notes.txt"])
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+
+      for right <- ~w(read write), do: set_bulk_right(view, right, "remove")
+
+      assert has_element?(
+               view,
+               "#bulk-right-preview-0-read",
+               "inherited access on 2 file(s) stays unchanged"
+             )
+
+      render_hook(view, "confirm_share", %{})
+      assert [%{id: id}] = Permissions.list(%StorageEntry{id: folder.id})
+      assert id == parent.id
+      assert [%{access_rights: ["delete"]}] = Permissions.list(%StorageEntry{id: child.id})
+
+      assert [%{team_id: team_id, access_rights: ["update"]}] =
+               Permissions.list(%StorageEntry{id: notes.id})
+
+      assert team_id == team.id
+    end
+
+    test "adding an inherited right does not materialize it as a direct grant", %{
+      conn: conn,
+      person: person,
+      tmp_dir: tmp_dir
+    } do
+      File.cp!(Path.join(tmp_dir, "notes.txt"), Path.join(tmp_dir, "docs/notes.txt"))
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+      notes = source_entry("docs/notes.txt")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: child.id}, %{
+          person_id: person.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/readme.md", "docs/notes.txt"])
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      set_bulk_right(view, "write", "add")
+      render_hook(view, "confirm_share", %{})
+      assert [%{access_rights: ["write"]}] = Permissions.list(%StorageEntry{id: child.id})
+      assert [%{access_rights: ["write"]}] = Permissions.list(%StorageEntry{id: notes.id})
+    end
+
+    test "unknown shared access stays unknown and failed removals retain intent for retry", %{
+      conn: conn,
+      team: team,
+      bulk_state: state
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      for entry <- [alpha, notes],
+          do:
+            Permissions.grant(%StorageEntry{id: entry.id}, %{
+              team_id: team.id,
+              access_rights: ~w(read write)
+            })
+
+      Agent.update(state, &%{&1 | reads: %{notes.id => {:error, :temporary_failure}}})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      assert has_element?(view, "#bulk-shared-permissions", "Sharing is unknown for 1 file(s)")
+
+      assert has_element?(
+               view,
+               "[data-principal='team:#{team.id}']",
+               "write: Unknown — 1 of 2 files"
+             )
+
+      view |> element("[data-principal='team:#{team.id}'] button") |> render_click()
+      set_bulk_right(view, "write", "remove")
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 1 of 2 files."
+      assert [%{access_rights: ["read"]}] = Permissions.list(%StorageEntry{id: alpha.id})
+      assert :sys.get_state(view.pid).socket.assigns.selected == MapSet.new(["notes.txt"])
+      assert has_element?(view, "#bulk-right-0-write[data-mode=remove]")
+      Agent.update(state, &%{&1 | reads: %{}})
+      view |> element("button[phx-click=refresh_bulk_permissions]") |> render_click()
+      assert has_element?(view, "[data-principal='team:#{team.id}']", "write: All — 1 of 1 files")
+      render_hook(view, "confirm_share", %{})
+      assert [%{access_rights: ["read"]}] = Permissions.list(%StorageEntry{id: notes.id})
+    end
+
+    test "a projection failure after removing the last shared grant can still be retried", %{
+      conn: conn,
+      person: person,
+      bulk_state: state
+    } do
+      alpha = source_entry("alpha.md")
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read"]
+        })
+
+      Agent.update(
+        state,
+        &%{
+          &1
+          | failures: %{
+              alpha.id => {:after_write, {:document_sync_failed, alpha.id, :unavailable}}
+            }
+        }
+      )
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md"])
+      view |> element("[data-principal='person:#{person.id}'] button") |> render_click()
+      set_bulk_right(view, "read", "remove")
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.list(%StorageEntry{id: alpha.id}) == []
+      assert has_element?(view, "button[phx-click=confirm_share]:not([disabled])")
+      assert has_element?(view, "#bulk-right-0-read[data-mode=remove]")
+      Agent.update(state, &%{&1 | failures: %{}})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 1 of 1 files."
+    end
+
+    property "per-right Keep Add Remove preserves differing grants and is idempotent", %{
+      conn: conn,
+      person: person,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      check all(
+              a <- list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              b <- list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              modes <- list_of(member_of(~w(keep add remove)), length: 4),
+              Enum.any?(modes, &(&1 != "keep")),
+              max_runs: 8
+            ) do
+        for {entry, rights} <- [{alpha, a}, {notes, b}] do
+          {:ok, _} =
+            Permissions.replace(%StorageEntry{id: entry.id}, [
+              %{person_id: person.id, access_rights: rights},
+              %{team_id: team.id, access_rights: ["update"]}
+            ])
+        end
+
+        {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+        for _attempt <- 1..2 do
+          open_bulk_share(view, ["alpha.md", "notes.txt"])
+          render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+
+          for {right, mode} <- Enum.zip(~w(read write update delete), modes) do
+            render_hook(view, "set_bulk_permission_right", %{
+              "index" => "0",
+              "right" => right,
+              "value" => mode
+            })
+          end
+
+          render_hook(view, "confirm_share", %{})
+
+          for {entry, original} <- [{alpha, a}, {notes, b}] do
+            expected =
+              for {right, mode} <- Enum.zip(~w(read write update delete), modes),
+                  mode == "add" or (mode == "keep" and right in original),
+                  do: right
+
+            grants = Permissions.list(%StorageEntry{id: entry.id})
+
+            rights =
+              grants
+              |> Enum.filter(&(&1.person_id == person.id))
+              |> Enum.flat_map(& &1.access_rights)
+
+            assert MapSet.new(rights) == MapSet.new(expected)
+            assert Enum.any?(grants, &(&1.team_id == team.id and &1.access_rights == ["update"]))
+          end
+        end
+
+        GenServer.stop(view.pid)
+      end
+    end
+
+    test "adds to differing grants, preserves inherited and public access, and refreshes projections",
+         %{conn: conn, person: person, team: team} do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+      {:ok, alpha_doc} = Document.create(%{source: disk_source("alpha.md"), content: "alpha"})
+      {:ok, notes_doc} = Document.create(%{source: disk_source("notes.txt"), content: "notes"})
+
+      {:ok, child_doc} =
+        Document.create(%{source: disk_source("docs/readme.md"), content: "child"})
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          team_id: team.id,
+          access_rights: ["update"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          team_id: team.id,
+          access_rights: ["read"]
+        })
+
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: folder.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      refute has_element?(view, "#bulk-permissions-button")
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "toggle_select", %{"path" => "notes.txt"})
+      render_hook(view, "toggle_select", %{"path" => "docs"})
+      assert has_element?(view, "#bulk-permissions-button", "Permissions (2)")
+      view |> element("#bulk-permissions-button") |> render_click()
+      assert render(view) =~ "Folders are excluded"
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+
+      assert render(view) =~ "Permissions saved for 2 of 2 files."
+
+      assert [%{access_rights: alpha_rights}] =
+               Enum.filter(
+                 Permissions.list(%StorageEntry{id: alpha.id}),
+                 &(&1.person_id == person.id)
+               )
+
+      assert MapSet.new(alpha_rights) == MapSet.new(["read", "write"])
+
+      assert Enum.any?(
+               Permissions.list(%StorageEntry{id: notes.id}),
+               &(&1.team_id == team.id and &1.access_rights == ["update"])
+             )
+
+      assert Enum.any?(
+               Permissions.list(%StorageEntry{id: notes.id}),
+               &(&1.person_id == person.id and &1.access_rights == ["read"])
+             )
+
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+      assert Permissions.list(%StorageEntry{id: child.id}) == []
+
+      assert Enum.any?(
+               Ingestion.list_document_permissions(alpha_doc.id),
+               &(&1.person_id == person.id)
+             )
+
+      assert Enum.any?(
+               Ingestion.list_document_permissions(notes_doc.id),
+               &(&1.team_id == team.id)
+             )
+
+      assert Ingestion.list_document_permissions(child_doc.id) == []
+
+      assert :sys.get_state(view.pid).socket.assigns.ingestion_map["notes.txt"].permissions_count ==
+               2
+
+      refute has_element?(view, "button[phx-click=confirm_share]")
+    end
+
+    test "all-public selection starts checked and can remove only public grants", %{
+      conn: conn,
+      person: person,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, alpha_doc} = Document.create(%{source: disk_source("alpha.md"), content: "alpha"})
+      {:ok, notes_doc} = Document.create(%{source: disk_source("notes.txt"), content: "notes"})
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["write"]
+        })
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: notes.id}, %{
+          team_id: team.id,
+          access_rights: ["update"]
+        })
+
+      for entry <- [alpha, notes], do: Permissions.grant_public(%StorageEntry{id: entry.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      assert has_element?(view, "[data-testid=public-toggle] [aria-checked=true]")
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      view |> element("[data-testid=public-toggle] button") |> render_click()
+      assert has_element?(view, "#bulk-public-preview", "Remove file-level public access from 2")
+      refute has_element?(view, "button[phx-click=confirm_share][disabled]")
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+
+      assert [%{person_id: person_id, access_rights: ["write"]}] =
+               Permissions.list(%StorageEntry{id: alpha.id})
+
+      assert person_id == person.id
+
+      assert [%{team_id: team_id, access_rights: ["update"]}] =
+               Permissions.list(%StorageEntry{id: notes.id})
+
+      assert team_id == team.id
+      refute Permissions.public?(Repo.get!(Document, alpha_doc.id))
+      refute Permissions.public?(Repo.get!(Document, notes_doc.id))
+    end
+
+    test "not-public selection starts unchecked and previews public additions", %{conn: conn} do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      assert has_element?(view, "[data-testid=public-toggle] [aria-checked=false]")
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      view |> element("[data-testid=public-toggle] button") |> render_click()
+
+      assert has_element?(
+               view,
+               "#bulk-public-preview",
+               "Make 2 file(s) public; 0 already public."
+             )
+
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    test "mixed selection defaults to Keep and leaves public access unchanged when adding a team",
+         %{conn: conn, team: team} do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      assert has_element?(view, "#bulk-public-access-status", "Mixed — 1 of 2 files are public.")
+      assert has_element?(view, "#bulk-public-access-form input[value=keep][checked]")
+      refute has_element?(view, "[data-testid=public-toggle]")
+      assert has_element?(view, "button[phx-click=confirm_share][disabled]")
+      render_hook(view, "add_permission_target", %{"value" => "team:#{team.id}"})
+      assert has_element?(view, "#bulk-public-preview", "Public access will stay unchanged.")
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+
+      for entry <- [alpha, notes] do
+        assert Enum.any?(Permissions.list(%StorageEntry{id: entry.id}), &(&1.team_id == team.id))
+      end
+    end
+
+    test "mixed selection can explicitly make all files public", %{conn: conn} do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> form("#bulk-public-access-form", %{value: "make_public"}) |> render_change()
+
+      assert has_element?(
+               view,
+               "#bulk-public-preview",
+               "Make 1 file(s) public; 1 already public."
+             )
+
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    test "mixed selection can explicitly remove file-level public access", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          person_id: person.id,
+          access_rights: ["read", "write"]
+        })
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      view |> form("#bulk-public-access-form", %{value: "remove_public"}) |> render_change()
+      assert has_element?(view, "#bulk-public-preview", "Remove file-level public access from 1")
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+
+      assert [%{person_id: person_id, access_rights: rights}] =
+               Permissions.list(%StorageEntry{id: alpha.id})
+
+      assert person_id == person.id
+      assert MapSet.new(rights) == MapSet.new(["read", "write"])
+    end
+
+    test "inherited-only public access stays checked and read-only while person grants can be added",
+         %{conn: conn, person: person} do
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+      {:ok, parent_public} = Permissions.grant_public(%StorageEntry{id: folder.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/readme.md"])
+      assert has_element?(view, "[data-testid=public-toggle] [aria-checked=true][disabled]")
+      assert has_element?(view, "[data-testid=bulk-file-access]", "Public · inherited")
+      render_hook(view, "toggle_public", %{})
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_public_change == :keep
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      assert [%{id: parent_id}] = Permissions.list(%StorageEntry{id: folder.id})
+      assert parent_id == parent_public.id
+      assert [%{person_id: person_id}] = Permissions.list(%StorageEntry{id: child.id})
+      assert person_id == person.id
+    end
+
+    test "removing direct public grants keeps inherited public access and its projections", %{
+      conn: conn,
+      tmp_dir: tmp_dir
+    } do
+      File.write!(Path.join(tmp_dir, "docs/second.md"), "second")
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+      second = source_entry("docs/second.md")
+
+      {:ok, child_doc} =
+        Document.create(%{source: disk_source("docs/readme.md"), content: "child"})
+
+      {:ok, second_doc} =
+        Document.create(%{source: disk_source("docs/second.md"), content: "second"})
+
+      {:ok, parent_public} = Permissions.grant_public(%StorageEntry{id: folder.id})
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: child.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      open_bulk_share(view, ["docs/readme.md", "docs/second.md"])
+      view |> element("[data-testid=public-toggle] button") |> render_click()
+      assert has_element?(view, "#bulk-public-preview", "Remove file-level public access from 1")
+      assert render(view) =~ "Public access inherited from a folder: 2"
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.list(%StorageEntry{id: child.id}) == []
+      assert Permissions.list(%StorageEntry{id: second.id}) == []
+      assert [%{id: parent_id}] = Permissions.list(%StorageEntry{id: folder.id})
+      assert parent_id == parent_public.id
+      assert Permissions.public?(Repo.get!(Document, child_doc.id))
+      assert Permissions.public?(Repo.get!(Document, second_doc.id))
+    end
+
+    test "unknown access is distinct from mixed and must be refreshed before choosing a public change",
+         %{conn: conn, bulk_state: state} do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      Agent.update(state, &%{&1 | reads: %{alpha.id => {:error, :temporary_failure}}})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      assert has_element?(view, "#bulk-public-access-status", "Public access unknown for 1 of 2")
+      assert has_element?(view, "#bulk-public-access-form input[value=make_public][disabled]")
+      assert has_element?(view, "[data-testid=bulk-file-access]", "Unknown")
+      render_hook(view, "set_bulk_public_access", %{"value" => "make_public"})
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_public_change == :keep
+      Agent.update(state, &%{&1 | reads: %{}})
+      view |> element("button[phx-click=refresh_bulk_permissions]") |> render_click()
+      assert has_element?(view, "[data-testid=public-toggle] [aria-checked=false]")
+      view |> element("[data-testid=public-toggle] button") |> render_click()
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    test "partial removal failure keeps the requested action for retry", %{
+      conn: conn,
+      bulk_state: state
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      for entry <- [alpha, notes], do: Permissions.grant_public(%StorageEntry{id: entry.id})
+      Agent.update(state, &%{&1 | failures: %{notes.id => :permission_denied}})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      render_hook(view, "toggle_public", %{})
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_public_change == :remove_public
+      assert has_element?(view, "#bulk-public-preview", "Remove file-level public access from 1")
+      Agent.update(state, &%{&1 | failures: %{}})
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+      assert render(view) =~ "Permissions saved for 1 of 1 files."
+    end
+
+    test "projection failure after a public removal retries even when the grant is already gone",
+         %{conn: conn, bulk_state: state} do
+      alpha = source_entry("alpha.md")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+
+      Agent.update(
+        state,
+        &%{
+          &1
+          | failures: %{
+              alpha.id => {:after_write, {:document_sync_failed, alpha.id, :unavailable}}
+            }
+        }
+      )
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md"])
+      render_hook(view, "toggle_public", %{})
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: alpha.id})
+      assert has_element?(view, "button[phx-click=confirm_share]:not([disabled])")
+      assert :sys.get_state(view.pid).socket.assigns.share_modal_public_change == :remove_public
+      assert render(view) =~ "document_sync_failed"
+      assert_received {:bulk_permission_event, _event}
+      Agent.update(state, &%{&1 | failures: %{}})
+      render_hook(view, "confirm_share", %{})
+      assert_received {:bulk_permission_event, _event}
+      assert render(view) =~ "Permissions saved for 1 of 1 files."
+    end
+
+    test "Keep preserves public changes made after the modal was opened", %{
+      conn: conn,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      open_bulk_share(view, ["alpha.md", "notes.txt"])
+      :ok = Permissions.revoke_public(%StorageEntry{id: alpha.id})
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: notes.id})
+      render_hook(view, "add_permission_target", %{"value" => "team:#{team.id}"})
+      render_hook(view, "confirm_share", %{})
+      refute Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    property "public operations preserve other grants and remain idempotent", %{
+      conn: conn,
+      person: person,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      check all(
+              a_public <- boolean(),
+              b_public <- boolean(),
+              rights <-
+                list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              change <- member_of(["keep", "make_public", "remove_public"]),
+              max_runs: 8
+            ) do
+        for {entry, public?} <- [{alpha, a_public}, {notes, b_public}] do
+          {:ok, _} =
+            Permissions.replace(%StorageEntry{id: entry.id}, [
+              %{person_id: person.id, access_rights: rights}
+            ])
+
+          if public?, do: Permissions.grant_public(%StorageEntry{id: entry.id})
+        end
+
+        {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+        for _attempt <- 1..2 do
+          open_bulk_share(view, ["alpha.md", "notes.txt"])
+          render_hook(view, "set_bulk_public_access", %{"value" => change})
+          render_hook(view, "add_permission_target", %{"value" => "team:#{team.id}"})
+          render_hook(view, "confirm_share", %{})
+
+          for {entry, original_public?} <- [{alpha, a_public}, {notes, b_public}] do
+            expected_public? =
+              case change do
+                "keep" -> original_public?
+                "make_public" -> true
+                "remove_public" -> false
+              end
+
+            assert Permissions.public?(%StorageEntry{id: entry.id}) == expected_public?
+            grants = Permissions.list(%StorageEntry{id: entry.id})
+
+            assert [%{access_rights: actual_rights}] =
+                     Enum.filter(grants, &(&1.person_id == person.id))
+
+            assert MapSet.new(actual_rights) == MapSet.new(rights)
+            assert Enum.any?(grants, &(&1.team_id == team.id and &1.access_rights == ["read"]))
+          end
+        end
+
+        GenServer.stop(view.pid)
+      end
+    end
+
+    test "bulk file list stays frozen and shows only failed files on retry", %{
+      conn: conn,
+      person: person,
+      bulk_state: state
+    } do
+      notes = source_entry("notes.txt")
+      Agent.update(state, &%{&1 | failures: %{notes.id => :permission_denied}})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      for path <- ["alpha.md", "notes.txt", "docs"],
+          do: render_hook(view, "toggle_select", %{"path" => path})
+
+      render_hook(view, "share_selected", %{})
+      assert has_element?(view, "#bulk-permission-files li span", "alpha.md")
+      assert has_element?(view, "#bulk-permission-files li span", "notes.txt")
+      refute has_element?(view, "#bulk-permission-files li span", "docs")
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      assert has_element?(view, "#bulk-permission-files li span", "alpha.md")
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      refute has_element?(view, "#bulk-permission-files li span", "alpha.md")
+      assert has_element?(view, "#bulk-permission-files li span", "notes.txt")
+      render_hook(view, "close_modal", %{})
+      render_hook(view, "share_item", %{"path" => "alpha.md"})
+      refute has_element?(view, "#bulk-permission-files")
+      assert has_element?(view, "button", "Save Permissions")
+    end
+
+    test "uses fresh permissions and frozen file identities even when the selection changes", %{
+      conn: conn,
+      person: person,
+      team: team
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "toggle_select", %{"path" => "notes.txt"})
+
+      {:ok, _} =
+        Permissions.grant(%StorageEntry{id: alpha.id}, %{
+          team_id: team.id,
+          access_rights: ["delete"]
+        })
+
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      assert length(Permissions.list(%StorageEntry{id: alpha.id})) == 2
+      assert Permissions.list(%StorageEntry{id: notes.id}) == []
+    end
+
+    test "preserves direct and inherited public grants together without copying ancestor grants",
+         %{conn: conn, person: person, team: team} do
+      folder = source_entry("docs", "directory")
+      child = source_entry("docs/readme.md")
+
+      {:ok, inherited} =
+        Permissions.grant(%StorageEntry{id: folder.id}, %{
+          team_id: team.id,
+          access_rights: ["update"]
+        })
+
+      {:ok, parent_public} = Permissions.grant_public(%StorageEntry{id: folder.id})
+      {:ok, child_public} = Permissions.grant_public(%StorageEntry{id: child.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "navigate", %{"path" => "docs"})
+      render_hook(view, "toggle_select", %{"path" => "docs/readme.md"})
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "remove_permission", %{"id" => to_string(inherited.id)})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 1 of 1 files."
+      parent_grants = Permissions.list(%StorageEntry{id: folder.id})
+
+      assert Enum.map(parent_grants, & &1.id) |> Enum.sort() ==
+               Enum.sort([inherited.id, parent_public.id])
+
+      child_grants = Permissions.list(%StorageEntry{id: child.id})
+      assert length(child_grants) == 2
+      assert Enum.any?(child_grants, &(&1.person_id == person.id))
+      assert Enum.any?(child_grants, &(&1.team_id == child_public.team_id))
+      refute Enum.any?(child_grants, &(&1.team_id == team.id))
+    end
+
+    test "bulk public toggle adds access and switching it off preserves existing public files", %{
+      conn: conn
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      {:ok, _} = Permissions.grant_public(%StorageEntry{id: alpha.id})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      for path <- ["alpha.md", "notes.txt"],
+          do: render_hook(view, "toggle_select", %{"path" => path})
+
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "toggle_public", %{})
+      render_hook(view, "toggle_public", %{})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Add a person, team, or public access first."
+      refute_received {:bulk_permission_event, _}
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      refute Permissions.public?(%StorageEntry{id: notes.id})
+      render_hook(view, "toggle_public", %{})
+      render_hook(view, "confirm_share", %{})
+      assert Permissions.public?(%StorageEntry{id: alpha.id})
+      assert Permissions.public?(%StorageEntry{id: notes.id})
+    end
+
+    test "partial failures retain only failed targets and retry them", %{
+      conn: conn,
+      person: person,
+      bulk_state: state
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+      Agent.update(state, &%{&1 | failures: %{notes.id => :permission_denied}})
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      for path <- ["alpha.md", "notes.txt"],
+          do: render_hook(view, "toggle_select", %{"path" => path})
+
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 1 of 2 files."
+      assert render(view) =~ "notes.txt: :permission_denied"
+      assert :sys.get_state(view.pid).socket.assigns.selected == MapSet.new(["notes.txt"])
+      assert length(Permissions.list(%StorageEntry{id: alpha.id})) == 1
+      assert Permissions.list(%StorageEntry{id: notes.id}) == []
+      assert_received {:bulk_permission_event, %{request: %{params: %{"file_id" => alpha_id}}}}
+      assert alpha_id == alpha.id
+      assert_received {:bulk_permission_event, %{request: %{params: %{"file_id" => notes_id}}}}
+      assert notes_id == notes.id
+      Agent.update(state, &%{&1 | failures: %{}})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 1 of 1 files."
+      assert_received {:bulk_permission_event, %{request: %{params: %{"file_id" => ^notes_id}}}}
+      refute_received {:bulk_permission_event, _}
+      assert length(Permissions.list(%StorageEntry{id: notes.id})) == 1
+    end
+
+    test "read failures and incomplete permission pages never replace grants", %{
+      conn: conn,
+      person: person,
+      bulk_state: state
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      Agent.update(
+        state,
+        &%{
+          &1
+          | reads: %{
+              alpha.id => {:error, :unsupported},
+              notes.id =>
+                {:ok,
+                 %RecordPage{
+                   resource_type: :permission,
+                   records: [],
+                   pagination: %{has_more?: true}
+                 }}
+            }
+        }
+      )
+
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      for path <- ["alpha.md", "notes.txt"],
+          do: render_hook(view, "toggle_select", %{"path" => path})
+
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 0 of 2 files."
+      assert render(view) =~ "alpha.md: :unsupported"
+      assert render(view) =~ "notes.txt: :permissions_cannot_be_preserved"
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "empty, folder-only, and stale selections cannot write", %{conn: conn} do
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "share_selected", %{})
+      assert render(view) =~ "Select at least one file"
+      render_hook(view, "toggle_select", %{"path" => "docs"})
+      refute has_element?(view, "#bulk-permissions-button")
+      render_hook(view, "share_selected", %{})
+      assert render(view) =~ "Folders are excluded"
+      render_hook(view, "toggle_select", %{"path" => "missing.md"})
+      render_hook(view, "share_selected", %{})
+      assert render(view) =~ "Selection is stale"
+      render_hook(view, "confirm_share", %{})
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "navigation invalidates frozen targets and cancellation cannot submit", %{
+      conn: conn,
+      person: person
+    } do
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "navigate", %{"path" => "docs"})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 0 of 1 files."
+      render_hook(view, "close_modal", %{})
+      render_hook(view, "confirm_share", %{})
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "provider-managed permissions reject forged bulk events", %{conn: conn} do
+      create_provider_config()
+      Application.put_env(:zaq, :ingestion_data_source_bridge_module, ProviderBrowserBridgeStub)
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion/google_drive")
+      render_hook(view, "toggle_select", %{"path" => "file-1"})
+      refute has_element?(view, "#bulk-permissions-button")
+      render_hook(view, "share_selected", %{})
+      assert render(view) =~ "This data source does not support permission updates."
+      refute has_element?(view, "button[phx-click=confirm_share]")
+      refute_received {:bulk_permission_event, _}
+    end
+
+    test "propagates the trusted actor and exact provider/config/file identity", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+      config_id = config_id_for("disk")
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+      current_user = :sys.get_state(view.pid).socket.assigns.current_user
+      expected_actor = BOActor.build(current_user)
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+
+      render_hook(view, "confirm_share", %{
+        "file_id" => "forged",
+        "config_id" => "forged",
+        "actor" => %{person_id: -1}
+      })
+
+      assert_received {:bulk_permission_event, %Zaq.Event{} = event}
+      assert event.next_hop.destination == :channels
+      assert event.opts[:action] == :data_source_replace_permissions
+      assert event.actor == expected_actor
+      assert event.request.provider == "disk"
+      assert event.request.params["config_id"] == config_id
+      assert event.request.params["file_id"] == alpha.id
+
+      assert_received {:bulk_permission_read, "disk",
+                       %{"config_id" => ^config_id, "file_id" => file_id}, context}
+
+      assert file_id == alpha.id
+      assert context.actor == expected_actor
+      assert_received {:bulk_permission_write, "disk", params, context}
+      assert params == event.request.params
+      assert context.actor == expected_actor
+    end
+
+    test "nil People identity on an ordinary BO actor never grants bypass", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+      {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+      :sys.replace_state(view.pid, fn state ->
+        user = %{state.socket.assigns.current_user | role: %{name: "staff"}}
+        %{state | socket: Phoenix.Component.assign(state.socket, :current_user, user)}
+      end)
+
+      render_hook(view, "toggle_select", %{"path" => "alpha.md"})
+      render_hook(view, "share_selected", %{})
+      render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+      render_hook(view, "confirm_share", %{})
+      assert render(view) =~ "Permissions saved for 0 of 1 files."
+      assert_received {:bulk_permission_event, event}
+      assert event.actor.person_id == nil
+      assert event.actor.skip_permissions == false
+      assert_received {:bulk_permission_write, "disk", _, context}
+      refute context.skip_permissions
+      assert Permissions.list(%StorageEntry{id: alpha.id}) == []
+    end
+
+    property "adding grants preserves each files rights and is idempotent", %{
+      conn: conn,
+      person: person
+    } do
+      alpha = source_entry("alpha.md")
+      notes = source_entry("notes.txt")
+
+      check all(
+              a <- list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              b <- list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              additions <-
+                list_of(member_of(~w(read write update delete)), min_length: 1, max_length: 4),
+              max_runs: 8
+            ) do
+        for {entry, rights} <- [{alpha, a}, {notes, b}] do
+          {:ok, _} =
+            Permissions.replace(%StorageEntry{id: entry.id}, [
+              %{person_id: person.id, access_rights: rights}
+            ])
+        end
+
+        {:ok, view, _} = live(conn, ~p"/bo/ingestion")
+
+        for _attempt <- 1..2 do
+          for path <- ["alpha.md", "notes.txt"],
+              do: render_hook(view, "toggle_select", %{"path" => path})
+
+          render_hook(view, "share_selected", %{})
+          render_hook(view, "add_permission_target", %{"value" => "person:#{person.id}"})
+
+          for right <- ~w(read write update delete), right in additions != (right == "read") do
+            render_hook(view, "toggle_permission_right", %{"index" => "0", "right" => right})
+          end
+
+          render_hook(view, "confirm_share", %{})
+
+          for {entry, original} <- [{alpha, a}, {notes, b}] do
+            assert [%{access_rights: rights}] = Permissions.list(%StorageEntry{id: entry.id})
+            assert MapSet.new(rights) == MapSet.union(MapSet.new(original), MapSet.new(additions))
+          end
+        end
+
+        GenServer.stop(view.pid)
+      end
     end
   end
 

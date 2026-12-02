@@ -70,6 +70,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   attr :create_item_supported, :boolean, default: false
   attr :selected_watchable_count, :integer, default: 0
   attr :selected_watched_count, :integer, default: 0
+  attr :selected_file_count, :integer, default: 0
   attr :watch_supported, :boolean, default: true
   attr :watch_disabled_reason, :string, default: nil
   attr :active_jobs_count, :integer, default: 0
@@ -234,6 +235,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   attr :share_modal_pending, :list, required: true
   attr :share_modal_read_only, :boolean, default: false
   attr :share_modal_notice, :string, default: nil
+  attr :share_modal_bulk, :boolean, default: false
+  attr :share_modal_files, :list, default: []
+  attr :share_modal_bulk_access, :map, default: nil
+  attr :share_modal_public_change, :atom, default: :keep
+  attr :share_modal_search, :string, default: ""
+  attr :share_modal_expanded_target, :string, default: nil
 
   def modal_share(assigns) do
     ModalShare.modal_share(assigns)

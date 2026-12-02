@@ -18,6 +18,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileBrowserHeader do
   attr :create_item_supported, :boolean, default: false
   attr :selected_watchable_count, :integer, default: 0
   attr :selected_watched_count, :integer, default: 0
+  attr :selected_file_count, :integer, default: 0
   attr :watch_supported, :boolean, default: true
   attr :watch_disabled_reason, :string, default: nil
   attr :active_jobs_count, :integer, default: 0
@@ -69,6 +70,15 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileBrowserHeader do
         </svg>
         Delete ({MapSet.size(@selected)})
       </button>
+      <.button
+        :if={Map.get(@action_capabilities, :share, false) and @selected_file_count > 0}
+        id="bulk-permissions-button"
+        variant={:tertiary}
+        icon="hero-share"
+        phx-click="share_selected"
+      >
+        Permissions ({@selected_file_count})
+      </.button>
       <button
         :if={@selected_watchable_count > 0}
         id="bulk-watch-button"

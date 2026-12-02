@@ -34,6 +34,12 @@
         />
         <.file_browser_header
           selected={@selected}
+          selected_file_count={
+            Enum.count(
+              @entries,
+              &(&1.kind == :file and MapSet.member?(@selected, record_path(&1)))
+            )
+          }
           ingest_mode={@ingest_mode}
           embedding_ready={@embedding_ready}
           selected_watchable_count={
@@ -159,6 +165,12 @@
     share_modal_pending={@share_modal_pending}
     share_modal_read_only={@share_modal_read_only}
     share_modal_notice={@share_modal_notice}
+    share_modal_bulk={is_list(@share_modal_bulk_targets)}
+    share_modal_files={@share_modal_bulk_targets || []}
+    share_modal_bulk_access={@share_modal_bulk_access}
+    share_modal_public_change={@share_modal_public_change}
+    share_modal_search={@share_modal_search}
+    share_modal_expanded_target={@share_modal_expanded_target}
   />
   <.modal_watch_error
     :if={@modal == :watch_error}
