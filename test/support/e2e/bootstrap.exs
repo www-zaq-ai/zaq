@@ -78,7 +78,7 @@ seed_files =
 IO.puts("[e2e-bootstrap] Pre-indexing #{length(seed_files)} source files")
 
 Enum.each(seed_files, fn source_path ->
-  {:ok, _document} = Zaq.E2E.DocumentProcessorFake.process_single_file(source_path)
+  :ok = Zaq.E2E.DocumentProcessorFake.seed_file!(source_path)
 end)
 
 ensure_role = fn role_name ->

@@ -567,6 +567,24 @@ defmodule Zaq.Ingestion.RecordSourceTest do
     assert :error = RecordSource.materialize(external_record(), router_context())
   end
 
+  test "materialize/1 retains strict Base64 input while standalone conversion can normalize it" do
+    for content <- ["YWJjZA", "YWJj\nZA==", "_____w=="] do
+      downloaded = %Record{
+        id: "strict",
+        kind: :file,
+        name: "strict.md",
+        content: content,
+        attributes: %{"encoding" => "base64"}
+      }
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+        %{event | response: {:ok, %{record: downloaded}}}
+      end)
+
+      assert :error = RecordSource.materialize(external_record(), router_context())
+    end
+  end
+
   test "serializes and deserializes storage maps with datetime fallbacks" do
     datetime = ~U[2026-06-23 06:00:00Z]
 
@@ -587,12 +605,12 @@ defmodule Zaq.Ingestion.RecordSourceTest do
     storage = RecordSource.to_storage_map(record)
     assert storage["kind"] == "directory"
     assert storage["modified_at"] == DateTime.to_iso8601(datetime)
-    assert storage["materialization_handle"] == "signed-handle"
+    refute Map.has_key?(storage, "materialization_handle")
 
     assert {:ok, decoded} = RecordSource.from_storage_map(storage)
     assert decoded.kind == :folder
     assert decoded.modified_at == datetime
-    assert decoded.materialization_handle == "signed-handle"
+    assert is_nil(decoded.materialization_handle)
 
     nil_storage = RecordSource.to_storage_map(%Record{id: "r7", kind: :file, modified_at: nil})
     assert nil_storage["modified_at"] == nil

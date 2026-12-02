@@ -99,6 +99,13 @@ defmodule Zaq.MixProject do
       {:swoosh, "~> 1.16"},
       {:gen_smtp, "~> 1.2"},
       {:req, "~> 0.6", override: true},
+      # Preserve trailers on empty chunked HTTP/1.1 responses (sneako/finch#412).
+      # Remove this override when a compatible Hex release contains the fix (zaq-bjp).
+      {:finch, github: "sneako/finch", branch: "main", override: true},
+      {:grpc, "~> 1.1.0"},
+      {:grpc_server, "~> 1.1.0", only: :test},
+      {:gun, "~> 2.7.0"},
+      {:protobuf, "~> 0.17"},
       # Wake queued Finch callers after borrower cancellation (upstream PR #54).
       # Replace this pin with a Hex release containing the fix when available.
       {:nimble_pool,
@@ -117,7 +124,7 @@ defmodule Zaq.MixProject do
       {:hammer, "~> 7.5.0"},
       {:pgvector, "~> 0.3.1"},
       {:oban, "~> 2.20.3"},
-      {:mdex, "~> 0.13.5"},
+      {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
       {:lingua, "~> 0.3.6"},
@@ -125,9 +132,9 @@ defmodule Zaq.MixProject do
       {:sage, "~> 0.6.3"},
 
       # Jido Ecosystem
-      # {:llm_db, "~> 2026.5", runtime: false, override: true},
+      {:llm_db, "~> 2026.5", runtime: false, override: true},
       # https://github.com/agentjido/llmdb/pull/389
-      {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
+      # {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
       {:jido, "~> 2.4"},
       {:jido_action, github: "agentjido/jido_action", branch: "main", override: true},
       {:lua, "~> 1.0.2"},

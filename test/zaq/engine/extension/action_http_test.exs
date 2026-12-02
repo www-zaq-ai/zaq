@@ -1,0 +1,635 @@
+defmodule Zaq.Engine.Extension.ActionHttpTest do
+  use Zaq.DataCase, async: false
+
+  alias Zaq.Engine.Extension
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    ActionLimits,
+    ActionReceipt,
+    ActionRequest,
+    ExecuteAction,
+    GatewayEnvelope,
+    GatewayHello,
+    HandoverPair,
+    ListActions,
+    TlsRotation
+  }
+
+  alias Zaq.ExtensionGateway
+  alias Zaq.ExtensionGateway.Certificates
+  alias Zaq.ExtensionGateway.ControlledHttp
+  alias Zaq.System, as: SystemConfig
+
+  setup context do
+    {:ok, _} = SystemConfig.set_config("outbound_http.enabled", true)
+    {:ok, _} = SystemConfig.set_config("outbound_http.block_loopback", false)
+    parent = self()
+    server = start_supervised!({Bandit, plug: {ControlledHttp, parent}, port: 0})
+    {:ok, {_address, port}} = ThousandIsland.listener_info(server)
+    directory = Path.join(System.tmp_dir!(), "zah-#{System.unique_integer([:positive])}")
+    settings = ExtensionGateway.certificates!(directory)
+
+    limits = %ActionLimits{
+      max_concurrent: Map.get(context, :max_concurrent, 2),
+      max_unreceipted_replies: Map.get(context, :max_unreceipted_replies, 8),
+      max_unreceipted_bytes: Map.get(context, :max_unreceipted_bytes, 1_048_576),
+      max_timeout_ms: 5_000,
+      max_json_depth: 32,
+      max_reply_envelope_bytes: 262_144,
+      receipt_timeout_ms: 5_000
+    }
+
+    capabilities = Map.get(context, :capabilities, ["health.v1", "actions.v1"])
+
+    gateway =
+      ExtensionGateway.start!(directory,
+        notify: if(Map.get(context, :handover, false), do: {:handover, parent}, else: parent),
+        hello:
+          {:hello,
+           %GatewayHello{
+             selected_version: 1,
+             capabilities: capabilities,
+             max_envelope_bytes: 262_144,
+             action_limits: if("actions.v1" in capabilities, do: limits)
+           }}
+      )
+
+    action_supervisor = start_supervised!({Task.Supervisor, []})
+
+    runtime =
+      start_supervised!(
+        {Extension,
+         name: nil,
+         settings: settings,
+         reconnect_interval_ms: 20,
+         action_supervisor: action_supervisor}
+      )
+
+    on_exit(fn ->
+      if Map.get(context, :handover, false) and Process.alive?(runtime),
+        do: GenServer.stop(runtime)
+
+      ExtensionGateway.stop(gateway)
+      File.rm_rf!(directory)
+    end)
+
+    assert_receive {:gateway_request, ^gateway, _, _}, 2_000
+    Phoenix.PubSub.subscribe(Zaq.PubSub, "node_router:events")
+
+    %{
+      gateway: gateway,
+      runtime: runtime,
+      action_supervisor: action_supervisor,
+      directory: directory,
+      settings: settings,
+      url: "http://127.0.0.1:#{port}/private"
+    }
+  end
+
+  @tag capabilities: ["health.v1"]
+  test "health-only peers reject Action requests and reconnect without dispatching HTTP",
+       %{gateway: gateway, url: url} do
+    # setup's gateway_request is the completed negotiation barrier.
+    assert_receive {:gateway_connected, ^gateway, initial}, 2_000
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC)
+    assert_receive {:gateway_rejection, ^gateway, %{code: :UNSUPPORTED_OPERATION}}, 2_000
+    assert_receive {:gateway_connected, ^gateway, replacement}, 2_000
+    refute replacement == initial
+    assert_receive {:gateway_request, ^gateway, ^replacement, _}, 2_000
+    refute_receive {:gateway_action_reply, ^gateway, ^id, _}, 100
+    refute_receive {:http_waiting, _}, 100
+  end
+
+  test "a real Channels HTTP Action can wait while another invocation finishes without leaking either hop",
+       context do
+    %{gateway: gateway, url: url} = context
+
+    http_id =
+      invoke(
+        gateway,
+        "general.http_request",
+        %{method: "GET", url: url, headers: %{"x-private" => "request-marker"}},
+        :ASYNC
+      )
+
+    assert_receive {:gateway_action_reply, ^gateway, ^http_id,
+                    %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, http_id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+    math_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^math_id,
+                    %{sequence: 2, outcome: {:result_json, json}}},
+                   2_000
+
+    assert Jason.decode!(json) == %{"result" => 5.0}
+    receipt(gateway, math_id, 2)
+    send(http, :release)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^http_id,
+                    %{sequence: 3, outcome: {:result_json, json}}},
+                   2_000
+
+    assert Jason.decode!(json)["body"] == %{"private" => "response-marker"}
+    receipt(gateway, http_id, 3)
+    refute_receive {:node_router_event, %Zaq.Event{request: %{request: %Zaq.HttpRequest{}}}}
+    refute_receive {:node_router_event, %Zaq.Event{request: %Zaq.HttpRequest{}}}
+  end
+
+  @tag max_concurrent: 1
+  test "deadline expiry sends one outcome but retains execution capacity until the real HTTP worker exits",
+       context do
+    %{gateway: gateway, runtime: runtime, url: url} = context
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC, 500)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+
+    worker =
+      runtime
+      |> :sys.get_state()
+      |> Map.fetch!(:actions)
+      |> Map.fetch!(:workers)
+      |> Map.values()
+      |> hd()
+
+    monitor = Process.monitor(worker.pid)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: 2, outcome: {:failure, failure}}},
+                   2_000
+
+    assert failure.code == :DEADLINE_EXCEEDED
+    assert failure.effects_may_have_occurred
+    receipt(gateway, id, 2)
+
+    busy_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^busy_id,
+                    %{sequence: 3, outcome: {:failure, %{code: :RESOURCE_EXHAUSTED}}}},
+                   2_000
+
+    receipt(gateway, busy_id, 3)
+    send(http, :release)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 2_000
+    refute_receive {:gateway_action_reply, ^gateway, ^id, _}
+    next_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^next_id,
+                    %{sequence: 4, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, next_id, 4)
+  end
+
+  @tag handover: true, max_concurrent: 2, max_unreceipted_replies: 2
+  test "routes a lost Action worker to the draining stream and discards old work on close",
+       %{
+         gateway: gateway,
+         runtime: runtime,
+         action_supervisor: action_supervisor,
+         directory: directory,
+         settings: settings,
+         url: url
+       } do
+    %{handler: old_handler, managed: old_managed} = await_handover_hello(gateway)
+    old_monitor = Process.monitor(old_handler)
+
+    next_directory = Path.join(directory, "b")
+    next_settings = ExtensionGateway.certificates!(next_directory)
+
+    next =
+      ExtensionGateway.start!(next_directory,
+        notify: {:handover, self()},
+        response: :manual,
+        hello:
+          {:hello,
+           %GatewayHello{
+             selected_version: 1,
+             capabilities: ["health.v1", "actions.v1"],
+             max_envelope_bytes: 262_144,
+             action_limits: %ActionLimits{
+               max_concurrent: 2,
+               max_unreceipted_replies: 2,
+               max_unreceipted_bytes: 1_048_576,
+               max_timeout_ms: 5_000,
+               max_json_depth: 32,
+               max_reply_envelope_bytes: 262_144,
+               receipt_timeout_ms: 15_000
+             }
+           }}
+      )
+
+    on_exit(fn ->
+      ExtensionGateway.stop(next)
+      File.rm_rf!(next_directory)
+    end)
+
+    next_generation = manifest_generation(next_settings)
+    Certificates.publish!(settings, next_settings)
+
+    before_a = MapSet.new(Task.Supervisor.children(action_supervisor))
+    action_a = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :SYNC)
+    assert_receive {:http_waiting, http_a}, 2_000
+    on_exit(fn -> send(http_a, :release) end)
+    [worker_a] = Task.Supervisor.children(action_supervisor) -- MapSet.to_list(before_a)
+    worker_a_monitor = Process.monitor(worker_a)
+
+    before_b = MapSet.new(Task.Supervisor.children(action_supervisor))
+    action_b = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :SYNC)
+    assert_receive {:http_waiting, http_b}, 2_000
+    on_exit(fn -> send(http_b, :release) end)
+    [worker_b] = Task.Supervisor.children(action_supervisor) -- MapSet.to_list(before_b)
+    worker_b_monitor = Process.monitor(worker_b)
+    assert Process.alive?(worker_b)
+
+    rotation_id = Ecto.UUID.generate()
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: rotation_id,
+      protocol_version: 1,
+      payload: {:tls_rotation, %TlsRotation{credential_generation: next_generation}}
+    })
+
+    candidate = await_handover_hello(next)
+    candidate_handler = candidate.handler
+    assert rotation_id != ""
+    assert candidate.offer.replacement.predecessor_stream_id == old_managed.stream_id
+    assert candidate.offer.replacement.credential_generation == next_generation
+
+    pair = %Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair{
+      predecessor_stream_id: old_managed.stream_id,
+      successor_stream_id: candidate.managed.stream_id,
+      credential_generation: next_generation
+    }
+
+    assert_receive {:gateway_probe, ^next, ^candidate_handler, probe_id, _received_at, true},
+                   3_000
+
+    ExtensionGateway.push(next, %GatewayEnvelope{
+      request_id: probe_id,
+      protocol_version: 1,
+      payload:
+        {:health_response, %Zaq.Engine.Extension.Rpc.Gateway.V1.HealthResponse{status: "ok"}}
+    })
+
+    assert_control(gateway, old_handler, :handover_ready, pair)
+
+    commit_id = Ecto.UUID.generate()
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: commit_id,
+      protocol_version: 1,
+      payload: {:handover_commit, pair}
+    })
+
+    assert_control(next, candidate.handler, :handover_cutover_ack, pair)
+
+    Process.exit(worker_a, :kill)
+    assert_receive {:DOWN, ^worker_a_monitor, :process, ^worker_a, :killed}, 2_000
+
+    assert_receive {:gateway_action_reply, ^gateway, ^action_a,
+                    %{sequence: sequence_a, outcome: {:failure, %{code: :INTERNAL}}}},
+                   3_000
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: action_a,
+      protocol_version: 1,
+      payload: {:action_receipt, %ActionReceipt{sequence: sequence_a}}
+    })
+
+    ExtensionGateway.stop(gateway)
+    assert_receive {:DOWN, ^old_monitor, :process, ^old_handler, _reason}, 3_000
+    assert Process.alive?(worker_b)
+    list_id = Ecto.UUID.generate()
+
+    ExtensionGateway.push(next, %GatewayEnvelope{
+      request_id: list_id,
+      protocol_version: 1,
+      payload:
+        {:action_request,
+         %Zaq.Engine.Extension.Rpc.Gateway.V1.ActionRequest{
+           timeout_ms: 5_000,
+           operation: {:list, %ListActions{page_size: 1}}
+         }}
+    })
+
+    assert_receive {:gateway_action_reply, ^next, ^list_id,
+                    %{sequence: list_sequence, outcome: {:listed, %{actions: [_ | _]}}}},
+                   3_000
+
+    receipt(next, list_id, list_sequence)
+
+    before_c = MapSet.new(Task.Supervisor.children(action_supervisor))
+    action_c = invoke(next, "general.http_request", %{method: "GET", url: url}, :SYNC)
+    assert_receive {:http_waiting, http_c}, 2_000
+    on_exit(fn -> send(http_c, :release) end)
+    [worker_c] = Task.Supervisor.children(action_supervisor) -- MapSet.to_list(before_c)
+    worker_c_monitor = Process.monitor(worker_c)
+    assert Process.alive?(worker_b)
+
+    saturated_id = invoke(next, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^next, ^saturated_id,
+                    %{
+                      sequence: saturated_sequence,
+                      outcome: {:failure, %{code: :RESOURCE_EXHAUSTED}}
+                    }},
+                   3_000
+
+    receipt(next, saturated_id, saturated_sequence)
+
+    send(http_b, :release)
+    assert_receive {:DOWN, ^worker_b_monitor, :process, ^worker_b, :normal}, 3_000
+
+    before_d = MapSet.new(Task.Supervisor.children(action_supervisor))
+    action_d = invoke(next, "general.http_request", %{method: "GET", url: url}, :SYNC)
+    assert_receive {:http_waiting, http_d}, 2_000
+    on_exit(fn -> send(http_d, :release) end)
+    [worker_d] = Task.Supervisor.children(action_supervisor) -- MapSet.to_list(before_d)
+    worker_d_monitor = Process.monitor(worker_d)
+    assert Process.alive?(worker_c)
+    assert Process.alive?(worker_d)
+
+    send(http_c, :release)
+    assert_receive {:DOWN, ^worker_c_monitor, :process, ^worker_c, :normal}, 3_000
+
+    assert_receive {:gateway_action_reply, ^next, ^action_c,
+                    %{sequence: sequence_c, outcome: {:result_json, _}}},
+                   3_000
+
+    receipt(next, action_c, sequence_c)
+
+    send(http_d, :release)
+    assert_receive {:DOWN, ^worker_d_monitor, :process, ^worker_d, :normal}, 3_000
+
+    assert_receive {:gateway_action_reply, ^next, ^action_d,
+                    %{sequence: sequence_d, outcome: {:result_json, _}}},
+                   3_000
+
+    receipt(next, action_d, sequence_d)
+
+    later_list_id = Ecto.UUID.generate()
+
+    ExtensionGateway.push(next, %GatewayEnvelope{
+      request_id: later_list_id,
+      protocol_version: 1,
+      payload:
+        {:action_request,
+         %Zaq.Engine.Extension.Rpc.Gateway.V1.ActionRequest{
+           timeout_ms: 5_000,
+           operation: {:list, %ListActions{page_size: 1}}
+         }}
+    })
+
+    assert_receive {:gateway_action_reply, ^next, ^later_list_id,
+                    %{sequence: later_sequence, outcome: {:listed, %{actions: [_ | _]}}}},
+                   3_000
+
+    receipt(next, later_list_id, later_sequence)
+    refute_receive {:gateway_action_reply, ^next, ^action_b, _}, 0
+    assert Process.alive?(candidate_handler)
+    assert Process.alive?(runtime)
+  end
+
+  @tag max_concurrent: 1
+  test "a reconnect fences an old HTTP completion and does not release its running-worker slot",
+       context do
+    %{gateway: gateway, runtime: runtime, url: url} = context
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+
+    worker =
+      runtime
+      |> :sys.get_state()
+      |> Map.fetch!(:actions)
+      |> Map.fetch!(:workers)
+      |> Map.values()
+      |> hd()
+
+    monitor = Process.monitor(worker.pid)
+    assert_receive {:gateway_connected, ^gateway, first_connection}, 1_000
+    receipt(gateway, id, 0)
+    assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+    assert_receive {:gateway_connected, ^gateway, next_connection}, 2_000
+    assert first_connection != next_connection
+    assert_receive {:gateway_request, ^gateway, ^next_connection, _}, 2_000
+    busy_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^busy_id,
+                    %{sequence: 1, outcome: {:failure, %{code: :RESOURCE_EXHAUSTED}}}},
+                   2_000
+
+    receipt(gateway, busy_id, 1)
+    send(http, :release)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 2_000
+    refute_receive {:gateway_action_reply, ^gateway, ^id, _}
+    next_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^next_id,
+                    %{sequence: 2, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, next_id, 2)
+  end
+
+  @tag max_concurrent: 1, max_unreceipted_bytes: 262_656
+  test "a worker surviving runtime restart still holds capacity and its result never reaches the new stream",
+       %{gateway: gateway, runtime: runtime, url: url} do
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC)
+    assert_receive {:gateway_connected, ^gateway, first}, 2_000
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+    worker = :sys.get_state(runtime).actions.workers |> Map.values() |> hd()
+    worker_monitor = Process.monitor(worker.pid)
+    runtime_monitor = Process.monitor(runtime)
+    Process.exit(runtime, :kill)
+    assert_receive {:DOWN, ^runtime_monitor, :process, ^runtime, :killed}, 2_000
+
+    assert_receive {:gateway_connected, ^gateway, replacement}, 2_000
+    refute replacement == first
+    assert_receive {:gateway_request, ^gateway, ^replacement, _}, 2_000
+
+    busy_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^busy_id,
+                    %{sequence: 1, outcome: {:failure, %{code: :RESOURCE_EXHAUSTED}}}},
+                   2_000
+
+    receipt(gateway, busy_id, 1)
+    send(http, :release)
+    assert_receive {:DOWN, ^worker_monitor, :process, _, _}, 2_000
+    next_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^next_id,
+                    %{sequence: 2, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, next_id, 2)
+    refute_receive {:gateway_action_reply, ^gateway, ^id, _}
+  end
+
+  @tag max_concurrent: 1, max_unreceipted_bytes: 262_656
+  test "a known rejection fits in the small credit left by a running worker",
+       %{gateway: gateway, url: url} do
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+    busy_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^busy_id,
+                    %{sequence: 2, outcome: {:failure, %{code: :RESOURCE_EXHAUSTED}}}},
+                   2_000
+
+    receipt(gateway, busy_id, 2)
+    send(http, :release)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: 3, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, id, 3)
+    refute_received {:gateway_rejection, ^gateway, _}
+  end
+
+  test "a replacement runtime rejects a live invocation ID even with a free worker slot",
+       %{gateway: gateway, runtime: runtime, url: url} do
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :ASYNC)
+    assert_receive {:gateway_connected, ^gateway, first}, 2_000
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}},
+                   2_000
+
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+    worker = :sys.get_state(runtime).actions.workers |> Map.values() |> hd()
+    worker_monitor = Process.monitor(worker.pid)
+    runtime_monitor = Process.monitor(runtime)
+    Process.exit(runtime, :kill)
+    assert_receive {:DOWN, ^runtime_monitor, :process, ^runtime, :killed}, 2_000
+    assert_receive {:gateway_connected, ^gateway, replacement}, 2_000
+    refute replacement == first
+    assert_receive {:gateway_request, ^gateway, ^replacement, _}, 2_000
+
+    fresh_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^fresh_id,
+                    %{sequence: 1, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, fresh_id, 1)
+    push_invocation(gateway, id, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC, 5_000)
+    assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+    assert Process.alive?(worker.pid)
+    send(http, :release)
+    assert_receive {:DOWN, ^worker_monitor, :process, _, _}, 2_000
+    refute_received {:gateway_action_reply, ^gateway, ^id, _}
+  end
+
+  @tag max_unreceipted_bytes: 262_656
+  test "lack of full reply credit returns a bounded failure while the original request completes",
+       %{gateway: gateway, url: url} do
+    id = invoke(gateway, "general.http_request", %{method: "GET", url: url}, :SYNC)
+    assert_receive {:http_waiting, http}, 2_000
+    rejected_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :ASYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^rejected_id,
+                    %{sequence: 1, outcome: {:failure, failure}}},
+                   2_000
+
+    assert failure.code == :RESOURCE_EXHAUSTED
+    refute failure.effects_may_have_occurred
+    receipt(gateway, rejected_id, 1)
+    send(http, :release)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: 2, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, id, 2)
+    fresh_id = invoke(gateway, "arithmetic.add", %{value: 2.0, amount: 3.0}, :SYNC)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^fresh_id,
+                    %{sequence: 3, outcome: {:result_json, _}}},
+                   2_000
+
+    receipt(gateway, fresh_id, 3)
+    refute_received {:gateway_rejection, ^gateway, _}
+  end
+
+  defp invoke(gateway, key, params, mode, timeout_ms \\ 5_000) do
+    id = Ecto.UUID.generate()
+    push_invocation(gateway, id, key, params, mode, timeout_ms)
+    id
+  end
+
+  defp push_invocation(gateway, id, key, params, mode, timeout_ms) do
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload:
+        {:action_request,
+         %ActionRequest{
+           timeout_ms: timeout_ms,
+           operation:
+             {:execute,
+              %ExecuteAction{key: key, arguments_json: Jason.encode!(params), mode: mode}}
+         }}
+    })
+  end
+
+  defp receipt(gateway, id, sequence) do
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload: {:action_receipt, %ActionReceipt{sequence: sequence}}
+    })
+  end
+
+  defp await_handover_hello(gateway) do
+    assert_receive {:gateway_client_hello, ^gateway, handler, hello_id, offer}, 3_000
+    assert_receive {:gateway_server_hello, ^gateway, ^handler, ^hello_id, server_hello}, 3_000
+    monitor = Process.monitor(handler)
+    on_exit(fn -> Process.demonitor(monitor, [:flush]) end)
+
+    %{
+      handler: handler,
+      monitor: monitor,
+      offer: offer,
+      managed: server_hello.managed_tls
+    }
+  end
+
+  defp manifest_generation(shared_root: directory) do
+    directory
+    |> Path.join("current/manifest")
+    |> File.read!()
+    |> Jason.decode!()
+    |> Map.fetch!("credential_generation")
+  end
+
+  defp assert_control(gateway, handler, kind, pair) do
+    assert_receive {:gateway_control, ^gateway, ^handler, id, ^kind, actual}, 3_000
+    assert id != ""
+    assert actual == pair
+    id
+  end
+end

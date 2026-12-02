@@ -189,7 +189,7 @@ test.describe("System Config", () => {
       await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=rag`)
 
       const selections = [
-        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1" },
+        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1.2" },
       ]
       for (const selection of selections) {
         const prefix = `#rag-${selection.kind}`
@@ -214,7 +214,7 @@ test.describe("System Config", () => {
 
       // A forged selection must be rejected by the server, not merely hidden by the dropdown.
       await page.locator('#rag-reranking-model-select input[data-select-value]').evaluate(input => {
-        input.value = "liquid/d1"
+        input.value = "liquid/d1.2"
       })
       await page.locator("#rag-reranking-form").getByRole("button", { name: "Save Re-ranking Settings" }).click()
       await expect(page.locator("#rag-reranking-section .zaq-field-error")).toContainText("is not a compatible model")
@@ -345,20 +345,20 @@ test.describe("System Config", () => {
     const section = page.locator("#decision-model-section")
     await expect(section).toContainText("Used by workflows and enabled agent tools")
     await pickSearchableSelect(page, "#decision-credential-select", credential.name)
-    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1"]')).toHaveCount(1)
+    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1.2"]')).toHaveCount(1)
     await expect(page.locator('#decision-model-select li[data-select-value="cohere/rerank-v3.5"]')).toHaveCount(0)
     await expect(page.locator('#decision-model-select li[data-select-value="openai/gpt-4o"]')).toHaveCount(0)
-    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1")
+    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1.2")
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(page.getByText("Decision model settings saved.")).toBeVisible()
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
     await expect(page.locator("#decision-credential-select input[data-select-value]")).toHaveValue(String(credential.id))
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
     await page.locator("#decision-model-select input[data-select-value]").evaluate(input => { input.value = "cohere/rerank-v3.5" })
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(section.locator(".zaq-field-error")).toContainText("is not a compatible model")
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
 
     const smallModel = await page.locator('#small-model-section input[name="operation_model_config[model]"]').inputValue()
     await pickSearchableSelect(page, "#decision-credential-select", seededCredential.name)
@@ -977,6 +977,31 @@ test.describe("System Config", () => {
       await page.locator(SEL.tabGlobal).click()
       await expect(page).toHaveURL(/tab=global/)
       await expect(page.getByRole("heading", { name: "Global" })).toBeVisible()
+    })
+
+    test("gRPC limit defaults to 64 MiB, rejects invalid values, and persists with a restart hint", async ({ page }) => {
+      const input = page.locator("#global-grpc-limit-input")
+      const save = page.locator("#global-grpc-limit-form button[type='submit']")
+
+      await expect(input).toHaveValue("64")
+      await expect(page.locator("#global-grpc-limit-hint")).toContainText("Engine restart required")
+
+      await input.fill("0")
+      await save.click()
+      await expect.poll(() => input.evaluate(element => element.validity.rangeUnderflow)).toBe(true)
+      await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
+      await expect(input).toHaveValue("64")
+
+      await input.fill("32")
+      await expectFlashDuringAction(
+        page,
+        "gRPC message size saved. Restart each Engine node to apply it.",
+        () => save.click()
+      )
+
+      await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
+      await expect(input).toHaveValue("32")
+      await expect(page.locator("#global-grpc-limit-hint")).toContainText("Engine restart required")
     })
 
     test("renders Language and TimeZone fields", async ({ page }) => {

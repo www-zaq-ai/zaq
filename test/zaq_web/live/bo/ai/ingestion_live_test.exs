@@ -15,6 +15,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Ingestion
   alias Zaq.Ingestion.Chunk
   alias Zaq.Ingestion.Document
+  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.Ingestion.ExternalSource
   alias Zaq.Ingestion.IngestJob
   alias Zaq.Ingestion.JobLifecycle
@@ -2545,9 +2546,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
 
     test "ingest_selected clears selection and shows flash for a file", %{conn: conn} do
-      Mox.stub(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, %{id: nil}}
-      end)
+      Mox.stub(
+        Zaq.DocumentProcessorMock,
+        :prepare_file_chunks,
+        &DocumentProcessor.prepare_file_chunks/2
+      )
 
       source = disk_source("alpha.md")
 
@@ -2570,9 +2573,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
 
     test "ingest_selected clears selection and shows flash for a directory", %{conn: conn} do
-      Mox.stub(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, %{id: nil}}
-      end)
+      Mox.stub(
+        Zaq.DocumentProcessorMock,
+        :prepare_file_chunks,
+        &DocumentProcessor.prepare_file_chunks/2
+      )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
@@ -2591,9 +2596,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     test "ingest_selected processes file without role_id (RBAC-based access)", %{conn: conn} do
       parent = self()
 
-      Mox.stub(Zaq.DocumentProcessorMock, :process_single_file, fn path, _opts ->
+      Mox.stub(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
         send(parent, {:path_ingested, path})
-        {:ok, %{id: nil}}
+        DocumentProcessor.prepare_file_chunks(path, opts)
       end)
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
@@ -4629,9 +4634,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
 
     test "dismiss_ingest_toast clears a successful ingestion toast", %{conn: conn} do
-      Mox.stub(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, %{id: nil}}
-      end)
+      Mox.stub(
+        Zaq.DocumentProcessorMock,
+        :prepare_file_chunks,
+        &DocumentProcessor.prepare_file_chunks/2
+      )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
       render_hook(view, "toggle_select", %{"path" => "alpha.md"})

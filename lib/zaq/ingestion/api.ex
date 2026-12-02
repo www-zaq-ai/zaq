@@ -9,7 +9,17 @@ defmodule Zaq.Ingestion.Api do
   alias Zaq.Event
   alias Zaq.Events.TrustedContext
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{ChunkLanguages, Document, DocumentProcessor, KnowledgeChunks}
+
+  alias Zaq.Ingestion.{
+    ChunkLanguages,
+    Document,
+    DocumentConversion,
+    DocumentIngestionSummary,
+    DocumentProcessor,
+    EmbeddedChunkStorage,
+    KnowledgeChunks
+  }
+
   alias Zaq.InternalBoundaries
   alias Zaq.Permissions
 
@@ -21,6 +31,14 @@ defmodule Zaq.Ingestion.Api do
       )
       when is_list(records) and is_map(params) do
     %{event | response: Ingestion.ingest_records(records, put_actor(params, event.actor))}
+  end
+
+  def handle_event(%Event{request: input} = event, :convert_document_to_markdown, _context) do
+    %{event | response: DocumentConversion.convert_prepared(input)}
+  end
+
+  def handle_event(%Event{request: input} = event, :store_embedded_chunks, _context) do
+    %{event | response: EmbeddedChunkStorage.store(input, %{actor: event.actor})}
   end
 
   def handle_event(%Event{request: request} = event, :process_data_source_changes, _context)
@@ -77,7 +95,7 @@ defmodule Zaq.Ingestion.Api do
                Permissions.can?(person, :read, document,
                  skip_permissions: actor[:skip_permissions] == true
                ) do
-            {:ok, %{content: content, summary: get_in(document.metadata || %{}, ["ingestion"])}}
+            {:ok, %{content: content, summary: DocumentIngestionSummary.current(document)}}
           else
             {:error, :unauthorized}
           end
@@ -87,6 +105,15 @@ defmodule Zaq.Ingestion.Api do
       end
 
     %{event | response: response}
+  end
+
+  def handle_event(
+        %Event{request: %{sources: sources}, actor: %{user_id: user_id} = actor} = event,
+        :ingestion_summaries,
+        _context
+      )
+      when is_list(sources) and not is_nil(user_id) do
+    %{event | response: DocumentIngestionSummary.for_sources(sources, actor)}
   end
 
   def handle_event(

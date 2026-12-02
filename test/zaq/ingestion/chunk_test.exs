@@ -2,7 +2,10 @@ defmodule Zaq.Ingestion.ChunkTest do
   # Embedding setup takes shared chunks DDL locks until sandbox rollback.
   use Zaq.DataCase, async: true, group: :ingestion_chunk_schema
 
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
+
   alias Zaq.Ingestion.{Chunk, Document}
+  alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
 
   setup do
@@ -68,6 +71,21 @@ defmodule Zaq.Ingestion.ChunkTest do
   end
 
   describe "create/1" do
+    test "runtime table setup ensures a non-unique chunk coordinate index", %{document: doc} do
+      Repo.query!("DROP INDEX IF EXISTS chunks_document_id_chunk_index_index")
+      assert :ok = Chunk.create_table(1536)
+
+      assert %{rows: [[definition]]} =
+               Repo.query!(
+                 "SELECT pg_get_indexdef('chunks_document_id_chunk_index_index'::regclass)"
+               )
+
+      assert definition =~ "USING btree (document_id, chunk_index)"
+      refute definition =~ "UNIQUE"
+      assert {:ok, _} = Chunk.create(chunk_attrs(doc))
+      assert {:ok, _} = Chunk.create(chunk_attrs(doc))
+    end
+
     test "inserts a chunk", %{document: doc} do
       assert {:ok, chunk} = Chunk.create(chunk_attrs(doc))
       assert chunk.content == "This is a test chunk."
@@ -94,20 +112,20 @@ defmodule Zaq.Ingestion.ChunkTest do
     end
   end
 
-  describe "list_by_document/1" do
+  describe "list_chunks_by_document/1 fixture query" do
     test "returns chunks ordered by chunk_index", %{document: doc} do
       {:ok, _} = Chunk.create(chunk_attrs(doc, %{chunk_index: 2, content: "Third"}))
       {:ok, _} = Chunk.create(chunk_attrs(doc, %{chunk_index: 0, content: "First"}))
       {:ok, _} = Chunk.create(chunk_attrs(doc, %{chunk_index: 1, content: "Second"}))
 
-      chunks = Chunk.list_by_document(doc.id)
+      chunks = list_chunks_by_document(doc.id)
       assert length(chunks) == 3
       assert Enum.map(chunks, & &1.chunk_index) == [0, 1, 2]
     end
 
     test "returns empty list for document with no chunks", %{document: _doc} do
       {:ok, other_doc} = Document.create(%{source: "other.md", content: "Other"})
-      assert Chunk.list_by_document(other_doc.id) == []
+      assert list_chunks_by_document(other_doc.id) == []
     end
   end
 
@@ -204,7 +222,7 @@ defmodule Zaq.Ingestion.ChunkTest do
       {:ok, _} = Chunk.create(chunk_attrs(doc, %{chunk_index: 1}))
 
       assert {2, nil} = Chunk.delete_by_document(doc.id)
-      assert Chunk.list_by_document(doc.id) == []
+      assert list_chunks_by_document(doc.id) == []
     end
   end
 

@@ -15,6 +15,8 @@ defmodule Zaq.Ingestion.RecordSource do
   and row/plain-text downloads continue to use Markdown.
   """
 
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.General.DecodeBase64
   alias Zaq.Channels.Materializers.DataSourceDocument
   alias Zaq.Contracts.Record
   alias Zaq.Event
@@ -62,7 +64,6 @@ defmodule Zaq.Ingestion.RecordSource do
       "owners" => safe_owners(record.owners),
       "permissions" => safe_permissions(record.permissions),
       "attributes" => safe_attributes(record.attributes || %{}),
-      "materialization_handle" => record.materialization_handle,
       "provenance_ref" => record.provenance_ref
     }
   end
@@ -86,9 +87,23 @@ defmodule Zaq.Ingestion.RecordSource do
 
   def from_storage_map(_), do: {:error, :invalid_source_record}
 
+  @doc "Acquires a current Record for the identity stored on a queued job."
+  @spec fetch_job_record(Record.t(), map()) :: {:ok, Record.t()} | {:error, term()}
+  def fetch_job_record(%Record{} = record, context) do
+    fields = Map.take(context, [:required_record_fields])
+    context = data_source_context(context)
+
+    context =
+      context
+      |> Map.merge(fields)
+      |> Map.put(:event_opts, data_source_bridge_module: context.data_source_bridge_module)
+
+    ExternalSource.fetch_record(ExternalSource.source(record), context)
+  end
+
   defp materialize_external(%Record{} = record, context) do
     with {:ok, %{record: %Record{} = downloaded}} <- download_external(record, context),
-         {:ok, stored} <- store_download(record, downloaded) do
+         {:ok, stored} <- store_download(record, downloaded, context) do
       source = ExternalSource.source(record)
 
       {:ok,
@@ -137,34 +152,85 @@ defmodule Zaq.Ingestion.RecordSource do
     end
   end
 
-  defp store_download(record, %Record{content: rows}) when is_list(rows) do
+  defp store_download(record, %Record{content: rows}, _context) when is_list(rows) do
     record
     |> TemporaryMaterializationStore.write_markdown(rows_to_markdown(rows))
     |> with_cleanup_root()
   end
 
-  defp store_download(record, %Record{content: content} = downloaded)
+  defp store_download(record, %Record{content: content} = downloaded, context)
        when is_binary(content) do
-    encoding = attr(downloaded, "encoding") || attr(downloaded, :encoding)
+    extension =
+      if download_encoding(downloaded) == "base64",
+        do: download_extension(record, downloaded),
+        else: ".md"
 
-    if encoding == "base64" do
-      with {:ok, binary} <- Base.decode64(content),
-           {:ok, stored} <-
-             TemporaryMaterializationStore.write_original(
-               record,
-               binary,
-               extension_for(record, downloaded)
-             ) do
-        {:ok, Map.put(stored, :cleanup_paths, [stored.root_path])}
-      end
-    else
+    with {:ok, bytes} <- download_bytes(downloaded, :ingestion, context) do
       record
-      |> TemporaryMaterializationStore.write_markdown(content)
+      |> TemporaryMaterializationStore.write_original(bytes, extension)
       |> with_cleanup_root()
     end
   end
 
-  defp store_download(_record, _downloaded), do: {:error, :unsupported_downloaded_record}
+  defp store_download(_record, _downloaded, _context),
+    do: {:error, :unsupported_downloaded_record}
+
+  @doc """
+  Reads bytes from a retrieved Record without exposing the decoded value as an
+  Action result. Ingestion keeps its padded Base64 and text fallback contract;
+  standalone conversion accepts the decoder's standard alphabet semantics and
+  enforces the configured byte limit before and after decoding.
+  """
+  @spec download_bytes(Record.t(), :ingestion | {:conversion, pos_integer()}, map()) ::
+          {:ok, binary()} | {:error, atom()} | :error
+  def download_bytes(%Record{content: content} = record, mode, context) when is_binary(content) do
+    case {download_encoding(record), mode} do
+      {"base64", :ingestion} ->
+        decode_ingestion_base64(content, context)
+
+      {"base64", {:conversion, max_bytes}} ->
+        with :ok <- check_size(content, div(max_bytes + 2, 3) * 4),
+             {:ok, bytes} <- decode_base64(content, context),
+             :ok <- check_size(bytes, max_bytes) do
+          {:ok, bytes}
+        end
+
+      {_encoding, :ingestion} ->
+        {:ok, content}
+
+      {encoding, {:conversion, max_bytes}} when encoding in [nil, "utf-8"] ->
+        with :ok <- check_size(content, max_bytes), do: {:ok, content}
+
+      {_encoding, {:conversion, _max_bytes}} ->
+        {:error, :invalid_document_encoding}
+    end
+  end
+
+  defp download_encoding(record), do: attr(record, "encoding") || attr(record, :encoding)
+
+  defp decode_ingestion_base64(content, context) do
+    with true <- padded_base64?(content),
+         {:ok, bytes} <- decode_base64(content, context) do
+      {:ok, bytes}
+    else
+      _ -> :error
+    end
+  end
+
+  defp decode_base64(content, context) do
+    case ActionContract.execute(DecodeBase64, %{data: content, variant: "standard"}, context,
+           trace_payload: false
+         ) do
+      {:ok, %{decoded: bytes}} -> {:ok, bytes}
+      _ -> {:error, :invalid_document_encoding}
+    end
+  end
+
+  defp padded_base64?(content),
+    do: rem(byte_size(content), 4) == 0 and not Regex.match?(~r/\s/, content)
+
+  defp check_size(content, max_bytes) when byte_size(content) <= max_bytes, do: :ok
+  defp check_size(_content, _max_bytes), do: {:error, :document_too_large}
 
   defp with_cleanup_root({:ok, %{root_path: root_path} = stored}),
     do: {:ok, Map.put(stored, :cleanup_paths, [root_path])}
@@ -172,25 +238,39 @@ defmodule Zaq.Ingestion.RecordSource do
   defp with_cleanup_root(error), do: error
 
   defp list_external_children(%Record{} = record, context) do
-    params = %{
-      "config_id" => ExternalSource.config_id(record),
-      "filters" => %{"parent" => ExternalSource.file_id(record), "include_shared" => false},
-      "include_permissions" => true
-    }
+    with {:ok, %Zaq.Contracts.RecordPage{records: records}} <-
+           external_children_page(record, context, %{"include_permissions" => true}) do
+      {:ok, Enum.map(records || [], &inherit_external_attrs(&1, record))}
+    end
+  end
+
+  @doc "Reads a page of child identities for a trusted provider watch delivery."
+  @spec watch_children_page(Record.t(), map(), String.t() | nil) ::
+          {:ok, Zaq.Contracts.RecordPage.t()} | {:error, term()}
+  def watch_children_page(%Record{} = folder, context, cursor) do
+    params = if cursor, do: %{"page_token" => cursor}, else: %{}
+    external_children_page(folder, Map.put(context, :skip_permissions, true), params)
+  end
+
+  defp external_children_page(record, context, params) do
+    params =
+      %{
+        "config_id" => ExternalSource.config_id(record),
+        "filters" => %{"parent" => ExternalSource.file_id(record), "include_shared" => false}
+      }
+      |> Map.merge(params)
+
+    opts = data_source_opts(:data_source_list_files)
+
+    opts =
+      if context[:skip_permissions], do: Keyword.put(opts, :skip_permissions, true), else: opts
 
     Event.new(%{provider: ExternalSource.provider(record), params: params}, :channels,
       actor: Map.get(context, :actor) || Map.get(context, "actor"),
-      opts: data_source_opts(:data_source_list_files)
+      opts: opts
     )
     |> node_router(context).dispatch()
     |> Map.get(:response)
-    |> case do
-      {:ok, %Zaq.Contracts.RecordPage{records: records}} ->
-        {:ok, Enum.map(records || [], &inherit_external_attrs(&1, record))}
-
-      error ->
-        error
-    end
   end
 
   defp inherit_external_attrs(%Record{} = child, %Record{} = parent) do
@@ -256,7 +336,9 @@ defmodule Zaq.Ingestion.RecordSource do
     Protocol.UndefinedError -> ""
   end
 
-  defp extension_for(%Record{} = original, %Record{} = downloaded) do
+  @doc "Returns the safe extension for the downloaded representation, not the source format."
+  @spec download_extension(Record.t(), Record.t()) :: String.t()
+  def download_extension(%Record{} = original, %Record{} = downloaded) do
     extension = ArtifactType.filename_extension(downloaded.name)
     nonspecific? = ArtifactType.nonspecific_mime?(downloaded.mime_type)
     canonical_extension = ArtifactType.canonical_extension(downloaded.mime_type)
@@ -364,7 +446,8 @@ defmodule Zaq.Ingestion.RecordSource do
           :ingestion_data_source_bridge_module,
           Zaq.Channels.DataSourceBridge
         ),
-      node_router: Map.get(context, :node_router) || Map.get(context, "node_router")
+      node_router: Map.get(context, :node_router) || Map.get(context, "node_router"),
+      skip_permissions: Map.get(context, :skip_permissions) == true
     })
   end
 

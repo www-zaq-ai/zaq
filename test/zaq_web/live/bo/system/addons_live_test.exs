@@ -34,10 +34,19 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
   describe "no add-ons" do
     test "shows marketing page when no add-on package loaded", %{conn: conn} do
-      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+      {:ok, view, html} = live(conn, ~p"/bo/addons")
       assert html =~ "Unlock the full power of ZAQ"
       assert html =~ "Request Add-ons"
       assert html =~ "Available with Add-ons"
+
+      render_async(view, 3_000)
+      assert has_element?(view, "#addons-extension-health:not([data-status='checking'])")
+
+      assert has_element?(
+               view,
+               "#addons-extension-health + div h2",
+               "Unlock the full power of ZAQ"
+             )
     end
 
     test "validate event keeps socket/render state unchanged", %{conn: conn} do
@@ -417,6 +426,104 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
       assert html =~ ~r/Time Left.*?text-emerald-600/s
     end
+
+    test "renders day and hour breakdown for short expiration", %{conn: conn} do
+      expires_at =
+        DateTime.utc_now()
+        |> DateTime.add(1, :day)
+        |> DateTime.add(3, :hour)
+        |> DateTime.add(30, :minute)
+
+      store_addon(DateTime.to_iso8601(expires_at))
+
+      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+
+      assert_time_left(html, "1 day 3h")
+    end
+
+    test "renders hour and minute breakdown for short expiration", %{conn: conn} do
+      expires_at =
+        DateTime.utc_now()
+        |> DateTime.add(2, :hour)
+        |> DateTime.add(17, :minute)
+        |> DateTime.add(30, :second)
+
+      store_addon(DateTime.to_iso8601(expires_at))
+
+      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+
+      assert_time_left(html, "2h 17min")
+    end
+
+    test "renders minutes for expiration under an hour", %{conn: conn} do
+      expires_at =
+        DateTime.utc_now()
+        |> DateTime.add(12, :minute)
+        |> DateTime.add(30, :second)
+
+      store_addon(DateTime.to_iso8601(expires_at))
+
+      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+
+      assert_time_left(html, "12min")
+    end
+
+    test "renders no icon for an unknown enabled feature", %{conn: conn} do
+      FeatureStore.store(
+        %{
+          "license_key" => "lic_unknown_feature",
+          "company" => %{"name" => "Date Corp"},
+          "expires_at" => DateTime.utc_now() |> DateTime.add(90, :day) |> DateTime.to_iso8601(),
+          "features" => [
+            %{"name" => "future_feature", "description" => "Future feature", "icon" => "custom"},
+            %{"name" => "ontology", "description" => "Knowledge graph management"}
+          ]
+        },
+        []
+      )
+
+      {:ok, _view, html} = live(conn, ~p"/bo/addons")
+      document = LazyHTML.from_fragment(html)
+
+      unknown_card = feature_card(document, "future_feature")
+      ontology_card = feature_card(document, "Ontology Management")
+
+      assert unknown_card
+      assert LazyHTML.text(unknown_card) =~ "Active"
+      assert Enum.empty?(LazyHTML.query(unknown_card, "svg"))
+      assert ontology_card
+      refute Enum.empty?(LazyHTML.query(ontology_card, "svg circle[cx='12'][cy='12'][r='3']"))
+    end
+  end
+
+  defp assert_time_left(html, expected) do
+    status_cards =
+      html
+      |> LazyHTML.from_fragment()
+      |> LazyHTML.query("div.grid.grid-cols-4 > div")
+
+    time_left_card =
+      Enum.find(status_cards, fn card ->
+        card
+        |> LazyHTML.query("p")
+        |> Enum.map(&(LazyHTML.text(&1) |> String.trim()))
+        |> List.first() == "Time Left"
+      end)
+
+    assert time_left_card
+    [_, time_left_value | _] = time_left_card |> LazyHTML.query("p") |> Enum.to_list()
+    assert LazyHTML.text(time_left_value) |> String.trim() == expected
+    assert LazyHTML.attribute(time_left_value, "class") |> List.first() =~ "text-red-600"
+  end
+
+  defp feature_card(document, name) do
+    document
+    |> LazyHTML.query("div.grid.grid-cols-2 > div")
+    |> Enum.find(fn card ->
+      card
+      |> LazyHTML.query("p")
+      |> Enum.any?(&(LazyHTML.text(&1) |> String.trim() == name))
+    end)
   end
 
   defp store_addon(expires_at) do

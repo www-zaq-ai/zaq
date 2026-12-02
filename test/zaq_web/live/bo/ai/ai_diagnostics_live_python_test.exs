@@ -15,19 +15,27 @@ defmodule ZaqWeb.Live.BO.AI.AIDiagnosticsLivePythonTest do
     scripts_dir =
       Path.join(System.tmp_dir!(), "zaq-ai-diagnostics-#{System.unique_integer([:positive])}")
 
-    original_config = Application.get_env(:zaq, Runner)
+    original_config = Application.fetch_env(:zaq, Runner)
+
+    runner_config =
+      case original_config do
+        {:ok, config} when is_list(config) -> config
+        _ -> []
+      end
 
     Application.put_env(
       :zaq,
       Runner,
-      Keyword.put(original_config || [], :scripts_dir, scripts_dir)
+      Keyword.put(runner_config, :scripts_dir, scripts_dir)
     )
 
     on_exit(fn ->
-      if is_nil(original_config) do
-        Application.delete_env(:zaq, Runner)
-      else
-        Application.put_env(:zaq, Runner, original_config)
+      case original_config do
+        :error ->
+          Application.delete_env(:zaq, Runner)
+
+        {:ok, config} ->
+          Application.put_env(:zaq, Runner, config)
       end
 
       File.rm_rf!(scripts_dir)
@@ -92,8 +100,81 @@ defmodule ZaqWeb.Live.BO.AI.AIDiagnosticsLivePythonTest do
     assert render(view) =~ "available"
   end
 
+  test "PDF diagnostic reports a failed Python probe and escapes its output", %{
+    conn: conn,
+    scripts_dir: scripts_dir
+  } do
+    python_path = Path.join([scripts_dir, ".venv", "bin", "python3"])
+    File.mkdir_p!(Path.dirname(python_path))
+
+    File.write!(
+      python_path,
+      "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 2\nprintf 'PDF probe <failed>\\n' >&2\nexit 17\n"
+    )
+
+    File.chmod!(python_path, 0o755)
+
+    {:ok, view, _html} = live(conn, ~p"/bo/ai-diagnostics")
+
+    pdf_python_row_html =
+      element(view, "div.flex.justify-between.items-center.gap-2", "PDF Python")
+      |> render()
+
+    assert normalized_text(pdf_python_row_html) =~ "not tested"
+
+    File.cd!(scripts_dir, fn ->
+      render_hook(view, "test_pdf_pipeline", %{})
+    end)
+
+    pdf_python_row_html =
+      element(view, "div.flex.justify-between.items-center.gap-2", "PDF Python")
+      |> render()
+
+    assert normalized_text(pdf_python_row_html) =~ "Python unavailable: PDF probe <failed>"
+    assert pdf_python_row_html =~ "Python unavailable: PDF probe &lt;failed&gt;"
+    refute pdf_python_row_html =~ "PDF probe <failed>"
+  end
+
+  test "PDF diagnostic reports an Erlang error when Python cannot be launched", %{
+    conn: conn,
+    scripts_dir: scripts_dir
+  } do
+    python_path = Path.join([scripts_dir, ".venv", "bin", "python3"])
+    File.mkdir_p!(Path.dirname(python_path))
+    File.write!(python_path, "#!/bin/sh\nexit 0\n")
+    File.chmod!(python_path, 0o644)
+
+    {:ok, view, _html} = live(conn, ~p"/bo/ai-diagnostics")
+
+    pdf_python_row_html =
+      element(view, "div.flex.justify-between.items-center.gap-2", "PDF Python")
+      |> render()
+
+    assert normalized_text(pdf_python_row_html) =~ "not tested"
+
+    File.cd!(scripts_dir, fn ->
+      render_hook(view, "test_pdf_pipeline", %{})
+    end)
+
+    pdf_python_row_html =
+      element(view, "div.flex.justify-between.items-center.gap-2", "PDF Python")
+      |> render()
+
+    assert normalized_text(pdf_python_row_html) =~ "Erlang error: :eacces"
+    refute pdf_python_row_html =~ scripts_dir
+    refute pdf_python_row_html =~ "stacktrace"
+  end
+
   defp write_python_script(scripts_dir, contents) do
     path = Path.join(scripts_dir, "image_to_text.py")
     File.write!(path, contents)
+  end
+
+  defp normalized_text(html) do
+    html
+    |> LazyHTML.from_fragment()
+    |> LazyHTML.text()
+    |> String.replace(~r/\s+/, " ")
+    |> String.trim()
   end
 end

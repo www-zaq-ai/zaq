@@ -20,6 +20,14 @@ if System.get_env("PHX_SERVER") do
   config :zaq, ZaqWeb.Endpoint, server: true
 end
 
+extension_settings =
+  case System.get_env("ZAQ_EXTENSION_SHARED_ROOT") do
+    nil -> []
+    root -> [shared_root: root]
+  end
+
+config :zaq, Zaq.Engine.Extension.Client, extension_settings
+
 llm_pool_size =
   System.get_env("REQ_LLM_POOL_SIZE") || System.get_env("REQ_LLM_POOL_COUNT") || "50"
 

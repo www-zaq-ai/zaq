@@ -372,6 +372,55 @@ for cache refresh/expiry and eventual-consistency limitations.
 
 ---
 
+## Outbound HTTP response formats
+
+The registered `general.http_request` Action accepts `response_format: "decoded"`
+(default) or `"raw"`. Both use `HttpRequest.build/2`, Channels dispatch, Engine's
+`OutboundHttp.prepare/2`, and `Channels.HttpClient`. Destination, DNS, credential
+and method policies apply to both; redirects and transport retries remain disabled.
+
+Decoded responses retain their existing body decoding, post-reception truncation,
+and comma-joined header values. Raw responses return a Base64 `body`, the explicit
+`body_encoding: "base64"` marker, and lowercase header names mapped to value lists.
+Raw responses also include a separate `trailers` map with lowercase names and value
+lists, empty when absent. Headers and trailers are not merged, even when they share
+a name. Duplicate values retain their order. Both formats filter `set-cookie`,
+`authorization`, and `proxy-authorization` response headers; raw trailers use the
+same filtering. Raw mode rejects retained non-UTF-8 header or trailer values with
+`:invalid_response_headers` so the result remains JSON-safe without rewriting
+signing metadata.
+
+Trailers remain separate from initial headers even when a chunked HTTP/1.1
+response has an empty body.
+
+Raw bytes are the HTTP entity after transfer framing, before content decoding or
+decompression. Raw requests send `accept-encoding: identity`; if the peer sends
+compressed content anyway, its bytes and `content-encoding` are preserved. The
+caller owns signatures and protocol interpretation. The same contract applies to
+non-2xx responses, with `success: false`.
+
+Raw reception counts every body chunk against the policy's `max_response_bytes`,
+independently of `Content-Length`. An overflow stops reception and returns
+`:response_too_large`; a disconnect before completion returns a transport error.
+Neither produces a truncated success. Complete raw responses have `truncated: false`.
+The byte limit precedes Base64 expansion; callers transporting the result inside
+another envelope must account for that expansion, headers and trailers.
+
+Trusted Action context `event_opts: [confidential: true]` suppresses observer
+broadcasts for both the HTTP request and Engine preparation. Caller parameters
+cannot enable it. Failures arising within the Action's `run/2` become
+`confidential_http_request_failed` Jido errors with safe classification details
+before error logging; ordinary error behavior is preserved.
+
+Action parameters must be safe for ordinary validation diagnostics. Callers pass
+`credential_id`, not credential values: Engine prepares BO-managed credentials and
+Channels injects them at the outbound edge. Jido validates the Action schema before
+`run/2`, and its schema-error diagnostics are unchanged by `confidential: true`.
+The flag is not a blanket secrecy guarantee for arbitrary Action inputs. Generic
+request/response payloads are not secrets by name, so confidential callers must use
+a non-debug execution log level (for example `log_level: :info`) rather than enable
+payload-bearing debug logs. This does not suppress schema-error diagnostics.
+
 ## Module Map
 
 | Module                              | File                                         | Role                                            |
@@ -695,7 +744,7 @@ Channels action after locator and actor validation.
 - `:data_source_download_resource`
 - `:data_source_list_files`
 - `:data_source_create_file`
-- `:data_source_get_file`
+- `:data_source_get_file` — returns a signed metadata Record.
 - `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`; Channels verifies record provenance, derives provider/config/file identity from signed claims, and forwards only update fields to the provider bridge. The agent-facing `update_document` tool requires mutations under `changes` (`name`, `content`, `path`, `parent_id`, `mime_type`); `path` means destination parent path and must be omitted for content-only edits and renames.
 - `:data_source_delete_file` — accepts `%{record: %Zaq.Contracts.Record{}}`; Channels translates the record to provider parameters at the data-source bridge boundary.
 - `:data_source_search_files`
@@ -949,6 +998,12 @@ Shared routing helpers pass normalized incoming envelopes to Engine admission.
 Engine persists the prompt before Agent execution and finalizes the outcome before
 delivery; bridges do not write whole exchanges.
 
+BO capability modals display "Capabilities unavailable" after a failed lookup and
+retry when opened again. This applies to generic communication channels, data-source
+providers, SMTP, IMAP and widgets. Successful snapshots, including empty results,
+remain cached for modal reopening. Retries preserve drafts and other page state;
+data-source connector refreshes also update capability data and failure state.
+
 ---
 
 ## Jido Chat Bridge
@@ -1106,6 +1161,17 @@ ingress, SMTP delivery, and lazy attachment materialization. SMTP sends use
 outbound sends — SMTP settings are read from `channel_configs.settings` for
 provider `"email:smtp"`.
 
+`capability_snapshot/1` uses the shared delivery capability contract, independently
+of connector readiness. Both email providers report `text: :native` and
+`threads: :native`; replies originating from an IMAP inbox use its SMTP binding.
+Unsupported delivery features are omitted, including attachments, streaming,
+reactions, typing indicators, and message editing. IMAP attachment reception is
+outside this contract, which has no separate receive-capability dimension.
+The `mode` describes ingress: `none` for SMTP and `imap_idle` for IMAP.
+Shared normalization supplies capability labels and unsupported detection.
+The SMTP and IMAP BO pages reuse the existing display and `:channel_capability_snapshot` event
+with provider scope, including when no connector is configured or several exist.
+
 - `send_reply/2` — sends to `outgoing.channel_id` (the recipient address). Subject and html_body are read from `outgoing.metadata` (supports both atom and string keys).
 - `from_listener/3` — generic sink callback for inbound email listeners; orchestration is bridge-owned.
 - `to_internal/2` — resolves the provider adapter and delegates payload normalization to the adapter.
@@ -1235,6 +1301,15 @@ stored-map projections; none of these shared helpers accesses Repo or credential
 ## Web Bridge
 
 `Zaq.Channels.WebBridge` serves the ChatLive web channel.
+
+For the built-in `web` and `web_widget` providers, `capability_snapshot/1` reports
+text, streaming, and message editing over `websocket`; widgets also support typing
+indicators. Media attachments, reactions, and threaded replies are unsupported.
+These delivery capabilities are independent of connector readiness; the snapshot
+retains adapter `runtime` and `installation` flags for widget enablement. Custom
+providers retain their adapter flags without inheriting the built-in delivery
+profile. The widget BO page loads the shared snapshot with provider scope and
+displays it in the existing capabilities modal, without requiring a connector.
 
 BO history retrieval dispatches the Engine-owned authorized `:display_history`
 operation; it does not enrich the older unscoped message reader with private

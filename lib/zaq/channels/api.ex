@@ -613,6 +613,14 @@ defmodule Zaq.Channels.Api do
       when is_map(params) do
     data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
 
+    params = Map.drop(params, ["required_record_fields", :required_record_fields])
+
+    params =
+      case event.opts[:required_record_fields] do
+        [_ | _] = fields -> Map.put(params, "required_record_fields", fields)
+        _ -> params
+      end
+
     %{
       event
       | response:
@@ -973,9 +981,14 @@ defmodule Zaq.Channels.Api do
         :http_request,
         _context
       ) do
+    preparation_opts =
+      if Keyword.get(event.opts, :confidential) == true,
+        do: [action: :prepare_http_request, confidential: true],
+        else: [action: :prepare_http_request]
+
     response =
       request
-      |> Event.new(:engine, opts: [action: :prepare_http_request])
+      |> Event.new(:engine, opts: preparation_opts)
       |> NodeRouter.dispatch()
       |> Map.fetch!(:response)
       |> case do

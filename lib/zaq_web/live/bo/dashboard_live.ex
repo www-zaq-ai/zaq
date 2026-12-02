@@ -6,11 +6,13 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
   import ZaqWeb.Dashboard.MetricOverview, only: [metric_overview: 1]
   import ZaqWeb.Dashboard.ServicesStatusTable, only: [services_status_table: 1]
   import ZaqWeb.Components.DesignSystem.AddonUpsellCard, only: [addon_upsell_card: 1]
+  import ZaqWeb.Components.ExtensionHealth, only: [extension_health: 1]
 
   alias Zaq.Addons.FeatureStore
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Telemetry.Contracts.DashboardChart
   alias Zaq.NodeRouter
+  alias ZaqWeb.Live.BO.ExtensionHealthPolling
 
   @kpi_range "30d"
 
@@ -41,14 +43,16 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
           end
       end
 
-    {:ok,
-     assign(socket,
-       current_path: "/bo/dashboard",
-       addon_data: addon_data,
-       days_left: days_left,
-       services: refresh_services(),
-       metric_cards: telemetry_metrics
-     )}
+    socket =
+      assign(socket,
+        current_path: "/bo/dashboard",
+        addon_data: addon_data,
+        days_left: days_left,
+        services: refresh_services(),
+        metric_cards: telemetry_metrics
+      )
+
+    {:ok, ExtensionHealthPolling.attach(socket)}
   end
 
   # -- Node event handlers --

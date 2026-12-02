@@ -24,6 +24,8 @@ defmodule Zaq.Ingestion.Chunk do
   alias Zaq.Repo
   alias Zaq.Repo.ExtensionChecks
 
+  @type t :: %__MODULE__{}
+
   schema "chunks" do
     belongs_to :document, Document
     field :content, :string
@@ -85,17 +87,6 @@ defmodule Zaq.Ingestion.Chunk do
   end
 
   @doc """
-  Returns all chunks for a given document, ordered by chunk_index.
-  """
-  def list_by_document(document_id) do
-    from(c in __MODULE__,
-      where: c.document_id == ^document_id,
-      order_by: [asc: c.chunk_index]
-    )
-    |> Repo.all()
-  end
-
-  @doc """
   Returns the chunk at `chunk_index` within a document, or `nil` if there is none.
 
   `chunk_index` is the chunk's ordinal position in the source, assigned at
@@ -113,6 +104,15 @@ defmodule Zaq.Ingestion.Chunk do
       where: c.document_id == ^document_id and c.chunk_index == ^chunk_index
     )
     |> Repo.one()
+  end
+
+  @doc "Checks whether an index is stored without loading the chunk or its vector."
+  @spec index_exists?(pos_integer(), pos_integer()) :: boolean()
+  def index_exists?(document_id, chunk_index) do
+    Repo.exists?(
+      from chunk in __MODULE__,
+        where: chunk.document_id == ^document_id and chunk.chunk_index == ^chunk_index
+    )
   end
 
   @doc """
@@ -172,12 +172,14 @@ defmodule Zaq.Ingestion.Chunk do
 
   @doc """
   Deletes all chunks for a given document.
-  Used before re-ingesting a document.
+  Pass `invalidate?: false` when the caller invalidates after its transaction commits.
   """
-  def delete_by_document(document_id) do
+  def delete_by_document(document_id, opts \\ []) do
     from(c in __MODULE__, where: c.document_id == ^document_id)
     |> Repo.delete_all()
-    |> tap(fn _ -> ChunkLanguages.invalidate() end)
+    |> tap(fn {count, _} ->
+      if count > 0 and Keyword.get(opts, :invalidate?, true), do: ChunkLanguages.invalidate()
+    end)
   end
 
   @doc "Deletes a single chunk by document and chunk index."
@@ -253,7 +255,8 @@ defmodule Zaq.Ingestion.Chunk do
     EctoSQL.query!(
       Repo,
       """
-      CREATE INDEX IF NOT EXISTS chunks_document_id_index ON chunks (document_id)
+      CREATE INDEX IF NOT EXISTS chunks_document_id_chunk_index_index
+      ON chunks (document_id, chunk_index)
       """,
       []
     )
