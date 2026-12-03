@@ -1,12 +1,12 @@
 defmodule Zaq.Engine.Extension.Actions do
   @moduledoc """
-  Translates Extension operations through Registry and the validated Action contract.
-  This is a transport consumer, not an Action catalog or alternate execution engine.
+  Exposes Registry tools and private system Actions through the validated Action contract.
   """
 
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Engine.Extension.{ActionJson, Invocation}
+  alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionDescription,
@@ -16,6 +16,30 @@ defmodule Zaq.Engine.Extension.Actions do
   }
 
   alias Zaq.{Event, NodeRouter}
+
+  @base_context %{skip_permissions: true, event_opts: [confidential: true], extension: true}
+  @settings_prefix "system.extension.gateway_state."
+
+  @system_actions [
+    %{
+      key: "system.read_public_config",
+      label: "Read public configuration",
+      description: "Read an allowlisted effective configuration value.",
+      module: ReadPublicConfig
+    },
+    %{
+      key: "system.read_setting",
+      label: "Read gateway setting",
+      description: "Read a gateway setting, optionally decrypting its value.",
+      module: ReadSetting
+    },
+    %{
+      key: "system.write_setting",
+      label: "Write gateway setting",
+      description: "Upsert a gateway setting in clear or encrypted form.",
+      module: WriteSetting
+    }
+  ]
 
   @doc "Executes the confidential Engine hop and returns completion through a synchronous Event hop."
   @spec handle_event(Event.t()) :: Event.t()
@@ -80,7 +104,7 @@ defmodule Zaq.Engine.Extension.Actions do
     if size in 1..100 and byte_size(invocation.page_token) <= 256 and
          String.valid?(invocation.page_token) do
       entries =
-        Registry.tools()
+        catalog()
         |> Enum.sort_by(& &1.key)
         |> Enum.filter(&(&1.key > invocation.page_token))
 
@@ -122,10 +146,8 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp execute_action(module, params, invocation) do
-    context = %{skip_permissions: true, event_opts: [confidential: true], extension: true}
-
     # The stream owns waiting deadlines; Jido must not kill a timed-out side effect.
-    case ActionContract.execute(module, params, context,
+    case ActionContract.execute(module, params, action_context(module),
            max_retries: 0,
            timeout: 0,
            telemetry: :silent
@@ -142,6 +164,11 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
+  defp action_context(module) when module in [ReadSetting, WriteSetting],
+    do: Map.put(@base_context, :settings_prefix, @settings_prefix)
+
+  defp action_context(_module), do: @base_context
+
   defp output_schema(module, invocation) do
     if function_exported?(module, :output_schema, 0) do
       case module.output_schema() do
@@ -154,15 +181,17 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp lookup(key) do
-    case Registry.resolve_modules([key]) do
-      {:ok, [module]} ->
+    case Enum.find(catalog(), &(&1.key == key)) do
+      %{module: module} = descriptor ->
         Code.ensure_loaded!(module)
-        {:ok, Enum.find(Registry.tools(), &(&1.key == key))}
+        {:ok, descriptor}
 
       _ ->
         :unknown
     end
   end
+
+  defp catalog, do: Registry.tools() ++ @system_actions
 
   defp metadata(descriptor) do
     version =

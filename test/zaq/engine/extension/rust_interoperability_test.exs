@@ -7,6 +7,46 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
   alias Zaq.System, as: SystemConfig
+  alias Zaq.System.SecretConfig
+
+  @tag :commercial_gateway
+  test "real Rust settings Actions use the authenticated stream and private ZAQ settings" do
+    binary = System.fetch_env!("GATEWAY_ACTION_PROBE_BINARY")
+    portal_url = "https://example.test/portal"
+    previous_url = Application.fetch_env(:zaq, :user_portal_base_url)
+    Application.put_env(:zaq, :user_portal_base_url, portal_url)
+
+    on_exit(fn ->
+      case previous_url do
+        {:ok, value} -> Application.put_env(:zaq, :user_portal_base_url, value)
+        :error -> Application.delete_env(:zaq, :user_portal_base_url)
+      end
+    end)
+
+    root = Path.join(System.tmp_dir!(), "zgs-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    gateway =
+      Rust.start!(root,
+        binary: binary,
+        args: ["--system-settings", portal_url],
+        notify: self()
+      )
+
+    on_exit(fn -> Rust.stop(gateway) end)
+    action_supervisor = start_supervised!({Task.Supervisor, []})
+
+    start_supervised!(
+      {Extension, name: nil, settings: [shared_root: root], action_supervisor: action_supervisor}
+    )
+
+    await_probe(gateway, "")
+
+    stored = SystemConfig.get_config("system.extension.gateway_state.installation_state")
+    assert {:ok, value} = SecretConfig.decrypt_strict(stored)
+    refute value == ""
+  end
 
   @tag :commercial_gateway
   test "real Rust Connect lists and describes Actions and executes concurrent SYNC and ASYNC over mTLS UDS" do
