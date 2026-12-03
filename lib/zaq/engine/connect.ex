@@ -46,6 +46,7 @@ defmodule Zaq.Engine.Connect do
   alias Zaq.Utils.Map, as: MapUtils
 
   @secret_fields ~w(client_secret api_key access_token refresh_token private_key)a
+  @credential_query_opts [log: false, telemetry_event: nil]
 
   @type mutation_error ::
           Changeset.t()
@@ -113,19 +114,44 @@ defmodule Zaq.Engine.Connect do
     |> Repo.all()
   end
 
+  @doc "Lists a bounded page of credential IDs and names matching trusted filters."
+  def list_credentials(opts) do
+    Credential
+    |> where(^Keyword.get(opts, :filters, []))
+    |> select([credential], map(credential, [:id, :name]))
+    |> Repo.all_by_id(opts)
+  end
+
   @spec get_credential!(integer() | String.t()) :: Credential.t()
   def get_credential!(id), do: Repo.get!(Credential, id)
 
-  @spec fetch_credential(integer() | String.t() | nil) ::
+  @doc "Fetches a credential by ID, applying any trusted field and access-scope filters."
+  @spec fetch_credential(integer() | String.t() | nil, keyword()) ::
           {:ok, Credential.t()} | {:error, :not_found}
-  def fetch_credential(nil), do: {:error, :not_found}
+  def fetch_credential(id, opts \\ [])
+  def fetch_credential(nil, _opts), do: {:error, :not_found}
 
-  def fetch_credential(id) do
-    case Repo.get(Credential, id, log: false, telemetry_event: nil) do
+  def fetch_credential(id, opts) do
+    opts
+    |> credential_query()
+    |> get_credential(id)
+  end
+
+  defp get_credential(query, id) do
+    case Repo.get(query, id, @credential_query_opts) do
       %Credential{} = credential -> {:ok, credential}
       nil -> {:error, :not_found}
     end
   end
+
+  defp credential_query(opts) do
+    Credential
+    |> where(^Keyword.get(opts, :filters, []))
+    |> filter_access_scopes(opts[:access_scopes])
+  end
+
+  defp filter_access_scopes(query, nil), do: query
+  defp filter_access_scopes(query, scopes), do: where(query, [c], c.access_scope in ^scopes)
 
   @spec change_credential(Credential.t(), map()) :: Changeset.t()
   def change_credential(%Credential{} = credential, attrs \\ %{}) do
@@ -134,30 +160,48 @@ defmodule Zaq.Engine.Connect do
 
   @spec create_credential(map(), keyword()) :: {:ok, Credential.t()} | {:error, mutation_error()}
   def create_credential(attrs, opts \\ []) do
-    %Credential{gateway_managed: opts[:gateway_managed] == true}
-    |> Credential.changeset(attrs)
-    |> validate_provider_reference()
-    |> encrypt_secret_fields(@secret_fields)
-    |> persist_credential("credential_created")
+    credential = %Credential{access_scope: Keyword.get(opts, :access_scope, "shared")}
+    persist_credential(credential, attrs, "credential_created", opts)
   end
 
   @spec update_credential(Credential.t(), map()) ::
           {:ok, Credential.t()} | {:error, mutation_error()}
   def update_credential(%Credential{} = credential, attrs) do
     attrs = drop_blank_secret_attrs(attrs, ["client_secret", "api_key", :client_secret, :api_key])
-
-    credential
-    |> Credential.changeset(attrs)
-    |> validate_provider_reference()
-    |> encrypt_secret_fields(@secret_fields)
-    |> persist_credential("credential_updated")
+    persist_credential(credential, attrs, "credential_updated", [])
   end
 
-  defp persist_credential(%Changeset{data: %Credential{gateway_managed: true}} = changeset, kind) do
-    MutationEvents.persist(changeset, kind, log: false, telemetry_event: nil)
+  @doc "Updates a credential selected by ID and trusted filters."
+  def update_credential(id, attrs, opts) do
+    query = opts |> credential_query() |> lock("FOR UPDATE")
+
+    MutationEvents.persist(
+      fn ->
+        with {:ok, credential} <- get_credential(query, id) do
+          prepare_credential_changeset(credential, attrs, opts)
+        end
+      end,
+      "credential_updated",
+      @credential_query_opts
+    )
   end
 
-  defp persist_credential(changeset, kind), do: MutationEvents.persist(changeset, kind)
+  defp persist_credential(credential, attrs, kind, opts) do
+    MutationEvents.persist(
+      fn -> prepare_credential_changeset(credential, attrs, opts) end,
+      kind,
+      @credential_query_opts
+    )
+  end
+
+  defp prepare_credential_changeset(credential, attrs, opts) do
+    changeset =
+      credential
+      |> Credential.changeset(attrs)
+      |> encrypt_secret_fields(@secret_fields, opts[:plaintext_secrets] == true)
+
+    validate_provider_reference(changeset, opts)
+  end
 
   @doc "Saves an administrator's auth-mode change through the canonical configuration/grant transaction."
   def update_admin_credential(%Credential{} = credential, attrs) when is_map(attrs) do
@@ -230,6 +274,11 @@ defmodule Zaq.Engine.Connect do
 
   @spec delete_credential(Credential.t()) :: {:ok, Credential.t()} | {:error, mutation_error()}
   def delete_credential(%Credential{} = credential), do: MutationEvents.delete(credential)
+
+  @doc "Deletes a credential selected by ID and trusted filters."
+  def delete_credential(id, opts) do
+    MutationEvents.delete(Credential, id, Keyword.get(opts, :filters, []))
+  end
 
   @spec list_grants(keyword()) :: [Grant.t()]
   def list_grants(opts \\ []) do
@@ -353,31 +402,39 @@ defmodule Zaq.Engine.Connect do
     end
   end
 
-  defp validate_provider_reference(%Changeset{} = changeset) do
+  defp validate_provider_reference(%Changeset{} = changeset, opts) do
     provider = Changeset.get_field(changeset, :provider)
 
     case HttpCredentialProviderRef.parse(provider) do
       {:ok, {:static, _provider}} ->
-        changeset
+        {:ok, changeset}
 
       {:ok, {:http, id}} ->
-        validate_http_provider_exists(changeset, id)
+        validate_http_provider_exists(changeset, id, Keyword.get(opts, :provider_filters, []))
 
       {:error, :invalid_http_provider_id} ->
-        Changeset.add_error(changeset, :provider, "is not a valid HTTP provider reference")
+        {:error,
+         Changeset.add_error(changeset, :provider, "is not a valid HTTP provider reference")}
 
       {:error, :invalid_provider_ref} ->
-        Changeset.add_error(changeset, :provider, "is invalid")
+        {:error, Changeset.add_error(changeset, :provider, "is invalid")}
     end
   end
 
-  defp validate_http_provider_exists(changeset, id) do
-    case Repo.get(HttpCredentialProvider, id) do
-      %HttpCredentialProvider{} ->
-        changeset
+  defp validate_http_provider_exists(changeset, id, filters) do
+    # Hold a shared lock until the reference and its mutation notification commit.
+    query = from p in HttpCredentialProvider, where: p.id == ^id, select: p.id, lock: "FOR SHARE"
+
+    case Repo.one(where(query, ^filters)) do
+      id when is_integer(id) ->
+        {:ok, changeset}
+
+      nil when filters != [] ->
+        {:error, :not_found}
 
       nil ->
-        Changeset.add_error(changeset, :provider, "does not reference an existing HTTP provider")
+        {:error,
+         Changeset.add_error(changeset, :provider, "does not reference an existing HTTP provider")}
     end
   end
 
@@ -845,21 +902,21 @@ defmodule Zaq.Engine.Connect do
     end)
   end
 
-  defp encrypt_secret_fields(%Changeset{} = changeset, fields) do
-    Enum.reduce(fields, changeset, &encrypt_secret_field(&2, &1))
+  defp encrypt_secret_fields(%Changeset{} = changeset, fields, plaintext? \\ false) do
+    Enum.reduce(fields, changeset, &encrypt_secret_field(&2, &1, plaintext?))
   end
 
-  defp encrypt_secret_field(%Changeset{} = changeset, field) do
+  defp encrypt_secret_field(%Changeset{} = changeset, field, plaintext?) do
     case Changeset.get_change(changeset, field) do
       nil -> changeset
       "" -> changeset
-      value when is_binary(value) -> maybe_encrypt_secret(changeset, field, value)
+      value when is_binary(value) -> maybe_encrypt_secret(changeset, field, value, plaintext?)
       _ -> changeset
     end
   end
 
-  defp maybe_encrypt_secret(changeset, field, value) do
-    if EncryptedString.encrypted?(value) do
+  defp maybe_encrypt_secret(changeset, field, value, plaintext?) do
+    if not plaintext? and EncryptedString.encrypted?(value) do
       changeset
     else
       case EncryptedString.encrypt(value) do
@@ -867,7 +924,9 @@ defmodule Zaq.Engine.Connect do
           Changeset.put_change(changeset, field, encrypted)
 
         {:error, reason} ->
-          Changeset.add_error(changeset, field, encryption_error_message(reason))
+          Changeset.add_error(changeset, field, encryption_error_message(reason),
+            validation: :encryption
+          )
       end
     end
   end

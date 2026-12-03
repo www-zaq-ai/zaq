@@ -20,7 +20,7 @@ defmodule Zaq.System.HttpCredentialProvider do
     field :placement, :string
     field :parameter_name, :string
     field :authorization_scheme, :string
-    field :gateway_managed, :boolean, default: false
+    field :access_scope, :string, default: "shared"
     field :host_patterns, {:array, :string}, default: []
     field :enabled, :boolean, default: true
     field :metadata, :map, default: %{}
@@ -52,35 +52,10 @@ defmodule Zaq.System.HttpCredentialProvider do
     |> normalize_host_patterns()
     |> validate_parameter_name()
     |> validate_authorization_scheme()
-    |> validate_gateway_placement()
     |> validate_host_patterns()
     |> validate_required(:host_patterns)
     |> unique_constraint(:name)
   end
-
-  defp validate_gateway_placement(%Ecto.Changeset{data: %{gateway_managed: true}} = changeset) do
-    changeset =
-      changeset
-      |> validate_length(:host_patterns, max: 32)
-      |> validate_change(:host_patterns, fn :host_patterns, patterns ->
-        if Enum.all?(patterns, &(byte_size(&1) <= 254)),
-          do: [],
-          else: [host_patterns: "must contain host patterns of at most 254 bytes"]
-      end)
-
-    if get_field(changeset, :auth_kind) == "custom" and
-         get_field(changeset, :placement) == "authorization" do
-      changeset
-    else
-      add_error(
-        changeset,
-        :placement,
-        "must use custom Authorization for a gateway-managed provider"
-      )
-    end
-  end
-
-  defp validate_gateway_placement(changeset), do: changeset
 
   defp validate_authorization_scheme(changeset) do
     scheme = get_field(changeset, :authorization_scheme)

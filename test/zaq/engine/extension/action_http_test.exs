@@ -281,6 +281,16 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
 
     assert {:error, _} = ActionContract.execute(HttpRequest, request, %{}, max_retries: 0)
 
+    assert {:error, _} =
+             ActionContract.execute(
+               HttpRequest,
+               Map.put(request, :credential_access, %{access_scopes: ["extension"]}),
+               %{event_opts: [confidential: true]},
+               max_retries: 0
+             )
+
+    refute_received {:http_authorization, _}
+
     assert {:result_json, %{"status" => 200}} =
              setting_action(gateway, "general.http_request", request)
 

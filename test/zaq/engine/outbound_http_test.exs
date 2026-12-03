@@ -8,7 +8,7 @@ defmodule Zaq.Engine.OutboundHttpTest do
   alias Zaq.System.{HttpCredentialProvider, HttpCredentialProviderRef, OutboundHttpPolicy}
 
   defmodule ConnectStub do
-    def fetch_credential(id), do: Process.get({__MODULE__, :fetch_credential}).(id)
+    def fetch_credential(id, _opts), do: Process.get({__MODULE__, :fetch_credential}).(id)
   end
 
   defmodule SystemStub do

@@ -512,8 +512,20 @@ defmodule Zaq.System do
     |> Repo.all()
   end
 
+  @doc "Lists a bounded page of HTTP providers selected by trusted management options."
+  def list_http_credential_providers(opts) do
+    opts
+    |> http_credential_providers()
+    |> select([p], map(p, [:id, :name, :authorization_scheme, :host_patterns, :enabled]))
+    |> Repo.all_by_id(opts)
+  end
+
   @doc "Gets a BO-managed dynamic HTTP credential provider by id."
-  def get_http_credential_provider(id), do: Repo.get(HttpCredentialProvider, id)
+  def get_http_credential_provider(id, opts \\ []),
+    do: Repo.get(http_credential_providers(opts), id)
+
+  defp http_credential_providers(opts),
+    do: where(HttpCredentialProvider, ^Keyword.get(opts, :filters, []))
 
   @doc "Gets a BO-managed dynamic HTTP credential provider by id, raising when absent."
   def get_http_credential_provider!(id), do: Repo.get!(HttpCredentialProvider, id)
@@ -525,7 +537,7 @@ defmodule Zaq.System do
 
   @doc "Creates a BO-managed dynamic HTTP credential provider."
   def create_http_credential_provider(attrs \\ %{}, opts \\ []) do
-    %HttpCredentialProvider{gateway_managed: opts[:gateway_managed] == true}
+    %HttpCredentialProvider{access_scope: Keyword.get(opts, :access_scope, "shared")}
     |> change_http_credential_provider(attrs)
     |> validate_http_provider_scheme()
     |> Repo.insert()
@@ -533,10 +545,22 @@ defmodule Zaq.System do
 
   @doc "Updates a BO-managed dynamic HTTP credential provider."
   def update_http_credential_provider(%HttpCredentialProvider{} = provider, attrs) do
+    persist_http_credential_provider(provider, attrs, [])
+  end
+
+  @doc "Updates an HTTP provider selected by ID and trusted management options."
+  def update_http_credential_provider(id, attrs, opts) do
+    case get_http_credential_provider(id, opts) do
+      nil -> {:error, :not_found}
+      provider -> persist_http_credential_provider(provider, attrs, stale_error_field: :id)
+    end
+  end
+
+  defp persist_http_credential_provider(provider, attrs, opts) do
     provider
     |> change_http_credential_provider(attrs)
     |> validate_http_provider_scheme()
-    |> Repo.update()
+    |> Repo.update(opts)
   end
 
   defp validate_http_provider_scheme(changeset) do
@@ -564,12 +588,15 @@ defmodule Zaq.System do
   end
 
   @doc "Deletes a BO-managed dynamic HTTP credential provider."
-  def delete_http_credential_provider(%HttpCredentialProvider{} = provider) do
+  def delete_http_credential_provider(%HttpCredentialProvider{id: id}),
+    do: delete_http_credential_provider(id, [])
+
+  @doc "Deletes an unused provider selected by ID and trusted management options."
+  def delete_http_credential_provider(id, opts) do
+    query = http_credential_providers(opts)
+
     Repo.transaction(fn ->
-      locked =
-        Repo.one(
-          from p in HttpCredentialProvider, where: p.id == ^provider.id, lock: "FOR UPDATE"
-        )
+      locked = Repo.one(from p in query, where: p.id == ^id, lock: "FOR UPDATE")
 
       case locked && delete_unused_http_provider(locked) do
         {:ok, deleted} -> deleted

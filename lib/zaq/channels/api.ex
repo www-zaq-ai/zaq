@@ -973,15 +973,7 @@ defmodule Zaq.Channels.Api do
         :http_request,
         _context
       ) do
-    preparation_opts =
-      if Keyword.get(event.opts, :confidential) == true,
-        do: [action: :prepare_http_request, confidential: true],
-        else: [action: :prepare_http_request]
-
-    preparation_opts =
-      if event.opts[:extension] == true and preparation_opts[:confidential] == true,
-        do: Keyword.put(preparation_opts, :extension, true),
-        else: preparation_opts
+    preparation_opts = Keyword.put(event.opts, :action, :prepare_http_request)
 
     response =
       request

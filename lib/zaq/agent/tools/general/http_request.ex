@@ -49,6 +49,8 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
     its diagnostics are unchanged, so Action inputs must be safe for ordinary
     validation logging. This flag is not a blanket secrecy guarantee for arbitrary
     inputs. Jido execution logging options remain caller-owned.
+    Trusted credential lookup options may travel as `:credential_access` on a
+    confidential invocation. They are never read from Action inputs.
   """
 
   use Zaq.Engine.Workflows.Action,
@@ -181,20 +183,21 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
   @impl Jido.Action
   def run(params, context) do
     node_router = Map.get(context, :node_router, NodeRouter)
-    confidential? = Keyword.get(Map.get(context, :event_opts, []), :confidential) == true
-    extension? = confidential? and Map.get(context, :extension) == true
 
-    execute(params, node_router, confidential?, extension?)
+    opts =
+      context
+      |> Map.get(:event_opts, [])
+      |> Keyword.take([:confidential, :credential_access])
+      |> Keyword.put(:action, :http_request)
+
+    if opts[:confidential] == true do
+      execute(params, node_router, opts, true)
+    else
+      execute(params, node_router, Keyword.delete(opts, :confidential), false)
+    end
   end
 
-  defp execute(params, node_router, confidential?, extension?) do
-    opts =
-      if confidential?,
-        do: [action: :http_request, confidential: true],
-        else: [action: :http_request]
-
-    opts = if extension?, do: Keyword.put(opts, :extension, true), else: opts
-
+  defp execute(params, node_router, opts, confidential?) do
     case HttpRequest.build(params) do
       {:ok, request} ->
         %{request: request}

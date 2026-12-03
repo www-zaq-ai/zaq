@@ -6,6 +6,7 @@ defmodule Zaq.Engine.Extension.Actions do
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Engine.Extension.{ActionJson, HttpCredentials, Invocation}
+  alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
     ReadPublicConfig,
@@ -23,7 +24,11 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Zaq.{Event, NodeRouter}
 
-  @base_context %{skip_permissions: true, event_opts: [confidential: true], extension: true}
+  @base_context %{
+    skip_permissions: true,
+    event_opts: [confidential: true, credential_access: HttpCredentialContract.execution_access()],
+    extension: true
+  }
   @settings_prefix "system.extension.gateway_state."
 
   @system_actions [

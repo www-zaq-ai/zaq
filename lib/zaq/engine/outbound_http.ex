@@ -19,12 +19,10 @@ defmodule Zaq.Engine.OutboundHttp do
 
   def prepare(%HttpRequest{} = request, opts) when is_list(opts) do
     system = Keyword.get(opts, :system_module, System)
-    connect = Keyword.get(opts, :connect_module, Connect)
     policy = system.get_outbound_http_policy()
-    extension? = opts[:extension] == true
 
     with {:ok, normalized} <- Validator.validate(HttpRequest.to_map(request), policy),
-         {:ok, credential} <- prepare_credential(normalized, connect, system, policy, extension?) do
+         {:ok, credential} <- prepare_credential(normalized, system, policy, opts) do
       {:ok,
        %Prepared{
          method: normalized.method,
@@ -45,18 +43,20 @@ defmodule Zaq.Engine.OutboundHttp do
 
   def prepare(_request, _opts), do: {:error, :invalid_request, "request must be an HTTP request"}
 
-  defp prepare_credential(%{credential_id: nil}, _connect, _system, _policy, _extension?),
-    do: {:ok, nil}
+  defp prepare_credential(%{credential_id: nil}, _system, _policy, _opts), do: {:ok, nil}
 
   defp prepare_credential(
          %{credential_id: credential_id, uri: uri},
-         connect,
          system,
          policy,
-         extension?
+         opts
        ) do
-    with {:ok, %Credential{} = credential} <- connect.fetch_credential(credential_id),
-         :ok <- authorize_credential(credential, extension?),
+    connect = Keyword.get(opts, :connect_module, Connect)
+    event_opts = Keyword.get(opts, :event_opts, [])
+    credential_access = credential_access(event_opts)
+
+    with {:ok, %Credential{} = credential} <-
+           connect.fetch_credential(credential_id, credential_access),
          {:ok, provider_id} <- dynamic_provider_id(credential.provider),
          %HttpCredentialProvider{} = provider <- system.get_http_credential_provider(provider_id),
          :ok <- ensure_provider_enabled(provider),
@@ -72,8 +72,11 @@ defmodule Zaq.Engine.OutboundHttp do
     end
   end
 
-  defp authorize_credential(%Credential{gateway_managed: true}, false), do: {:error, :not_found}
-  defp authorize_credential(%Credential{}, _extension?), do: :ok
+  defp credential_access(opts) do
+    if opts[:confidential] == true,
+      do: Keyword.get(opts, :credential_access, access_scopes: ["shared"]),
+      else: [access_scopes: ["shared"]]
+  end
 
   defp dynamic_provider_id(provider_ref) do
     case HttpCredentialProviderRef.parse(provider_ref) do
