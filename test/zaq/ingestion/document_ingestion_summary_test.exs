@@ -1,69 +1,36 @@
 defmodule Zaq.Ingestion.DocumentIngestionSummaryTest do
-  use ExUnit.Case, async: true
+  use Zaq.DataCase, async: false
   use ExUnitProperties
 
-  alias Zaq.Ingestion.{Chunk, DocumentIngestionSummary, IngestChunkJob}
+  alias Zaq.Ingestion.{Chunk, Document, DocumentIngestionSummary, IngestChunkJob, IngestJob}
+  alias Zaq.Repo
+
+  setup do
+    :ok = Chunk.create_table(1536)
+  end
 
   test "counts language-specific, simple and unindexed chunks without overlapping" do
-    jobs = [
-      job(1, "completed", "french"),
-      job(2, "completed", "japanese"),
-      job(3, "failed_final", "arabic", "Embedding failed"),
-      job(4, "pending", "german")
-    ]
-
-    indexed = [
-      %Chunk{chunk_index: 1, language: "french", metadata: %{"search_configuration" => "french"}},
-      %Chunk{
-        chunk_index: 2,
-        language: "japanese",
-        metadata: %{"search_configuration" => "simple"}
-      }
-    ]
+    statuses = ~w(completed completed failed_final pending)
+    languages = ~w(french japanese arabic german)
+    document = create_run(statuses, languages)
 
     assert %{
              "total_chunks_detected" => 4,
              "total_chunks_indexed" => 2,
              "total_chunks_simple_indexed" => 1,
              "detected_languages" => ["arabic", "french", "german", "japanese"],
-             "indexed_languages" => ["french", "japanese"],
              "errors" => [
                %{"chunk_index" => 3, "language" => "arabic", "message" => "Embedding failed"}
              ]
-           } = DocumentIngestionSummary.build(jobs, indexed)
-  end
+           } = summary = DocumentIngestionSummary.current(document)
 
-  test "a retry clears a resolved failure without double-counting the chunk" do
-    jobs = [job(1, "completed", "english")]
-
-    chunks = [
-      %Chunk{
-        chunk_index: 1,
-        language: "english",
-        metadata: %{"search_configuration" => "english"}
-      }
-    ]
-
-    assert %{"total_chunks_indexed" => 1, "total_chunks_simple_indexed" => 0, "errors" => []} =
-             DocumentIngestionSummary.build(jobs, chunks ++ chunks)
+    refute Map.has_key?(summary, "indexed_languages")
   end
 
   property "simple-indexed is a subset of indexed, and indexed never exceeds detected" do
     check all(statuses <- list_of(member_of(~w(completed pending failed_final)), max_length: 35)) do
-      jobs = for {status, index} <- Enum.with_index(statuses, 1), do: job(index, status, "urdu")
-
-      chunks =
-        for {status, index} <- Enum.with_index(statuses, 1), status == "completed" do
-          %Chunk{
-            chunk_index: index,
-            language: "urdu",
-            metadata: %{
-              "search_configuration" => if(rem(index, 2) == 0, do: "simple", else: "urdu")
-            }
-          }
-        end
-
-      summary = DocumentIngestionSummary.build(jobs, chunks)
+      document = create_run(statuses, List.duplicate("urdu", length(statuses)))
+      summary = DocumentIngestionSummary.current(document)
 
       assert 0 <= summary["total_chunks_simple_indexed"]
       assert summary["total_chunks_simple_indexed"] <= summary["total_chunks_indexed"]
@@ -71,12 +38,50 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryTest do
     end
   end
 
-  defp job(index, status, language, error \\ nil) do
-    %IngestChunkJob{
+  defp create_run(statuses, languages) do
+    job =
+      %IngestJob{}
+      |> IngestJob.changeset(%{
+        file_path: "summary-#{Ecto.UUID.generate()}.md",
+        total_chunks: length(statuses),
+        ingested_chunks: Enum.count(statuses, &(&1 == "completed"))
+      })
+      |> Repo.insert!()
+
+    {:ok, document} = Document.upsert(%{source: job.file_path}, job.inserted_at)
+    Repo.update!(IngestJob.changeset(job, %{document_id: document.id}))
+
+    statuses
+    |> Enum.zip(languages)
+    |> Enum.with_index(1)
+    |> Enum.each(fn {{status, language}, index} ->
+      save_child(job.id, document.id, index, status, language)
+    end)
+
+    document
+  end
+
+  defp save_child(job_id, document_id, index, status, language) do
+    Repo.insert!(%IngestChunkJob{
+      ingest_job_id: job_id,
+      document_id: document_id,
       chunk_index: index,
-      status: status,
       chunk_payload: %{"language" => language},
-      error: error
-    }
+      status: status,
+      error: if(status == "failed_final", do: "Embedding failed")
+    })
+
+    if status == "completed" do
+      configuration = if rem(index, 2) == 0, do: "simple", else: language
+
+      {:ok, _} =
+        Chunk.create(%{
+          document_id: document_id,
+          chunk_index: index,
+          content: "Indexed text",
+          language: language,
+          metadata: %{"search_configuration" => configuration}
+        })
+    end
   end
 end

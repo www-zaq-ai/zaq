@@ -241,7 +241,7 @@ test.describe("System Config", () => {
       await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=rag`)
 
       const selections = [
-        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1" },
+        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1.2" },
       ]
       for (const selection of selections) {
         const prefix = `#rag-${selection.kind}`
@@ -266,7 +266,7 @@ test.describe("System Config", () => {
 
       // A forged selection must be rejected by the server, not merely hidden by the dropdown.
       await page.locator('#rag-reranking-model-select input[data-select-value]').evaluate(input => {
-        input.value = "liquid/d1"
+        input.value = "liquid/d1.2"
       })
       await page.locator("#rag-reranking-form").getByRole("button", { name: "Save Re-ranking Settings" }).click()
       await expect(page.locator("#rag-reranking-section .zaq-field-error")).toContainText("is not a compatible model")
@@ -397,20 +397,20 @@ test.describe("System Config", () => {
     const section = page.locator("#decision-model-section")
     await expect(section).toContainText("Used by workflows and enabled agent tools")
     await pickSearchableSelect(page, "#decision-credential-select", credential.name)
-    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1"]')).toHaveCount(1)
+    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1.2"]')).toHaveCount(1)
     await expect(page.locator('#decision-model-select li[data-select-value="cohere/rerank-v3.5"]')).toHaveCount(0)
     await expect(page.locator('#decision-model-select li[data-select-value="openai/gpt-4o"]')).toHaveCount(0)
-    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1")
+    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1.2")
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(page.getByText("Decision model settings saved.")).toBeVisible()
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
     await expect(page.locator("#decision-credential-select input[data-select-value]")).toHaveValue(String(credential.id))
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
     await page.locator("#decision-model-select input[data-select-value]").evaluate(input => { input.value = "cohere/rerank-v3.5" })
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(section.locator(".zaq-field-error")).toContainText("is not a compatible model")
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
 
     const smallModel = await page.locator('#small-model-section input[name="operation_model_config[model]"]').inputValue()
     await pickSearchableSelect(page, "#decision-credential-select", seededCredential.name)

@@ -2,364 +2,116 @@ defmodule Zaq.Ingestion.ExternalPermissionsTest do
   use Zaq.DataCase, async: true
   use ExUnitProperties
 
-  alias Zaq.Accounts.{People, Person, PersonChannel, Team}
-  alias Zaq.Contracts.Record
-  alias Zaq.Ingestion
-  alias Zaq.Ingestion.Document
-  alias Zaq.Ingestion.ExternalPermissions
-  alias Zaq.Permissions
-  alias Zaq.Repo
-
-  import Ecto.Query
   import ExUnit.CaptureLog
 
-  defp create_document do
-    unique = System.unique_integer([:positive])
-    {:ok, doc} = Document.upsert(%{source: "external-permissions/#{unique}.md"})
-    doc
+  alias Zaq.Accounts.{People, PersonChannel}
+  alias Zaq.Contracts.Record
+  alias Zaq.Ingestion.{Document, ExternalPermissions}
+  alias Zaq.Permissions
+
+  setup do
+    {:ok, document} = Document.upsert(%{source: "external-permissions/test.md"})
+    %{document: document}
   end
 
-  defp permissions_for(doc) do
-    Ingestion.list_document_permissions(doc.id)
+  test "replaces Disk grants with canonical person and team targets", %{document: document} do
+    {:ok, person} = People.create_person(%{full_name: "Disk reader"})
+    {:ok, team} = People.create_team(%{name: "Disk editors"})
+    {:ok, stale_team} = People.create_team(%{name: "Stale team"})
+
+    assert {:ok, _} =
+             Permissions.replace(document, [%{team_id: stale_team.id, access_rights: ["read"]}])
+
+    grants = [
+      disk_grant("person", person.id, ["read"]),
+      disk_grant("team", team.id, ["read", "write"])
+    ]
+
+    assert {:ok, _} = ExternalPermissions.replace_from_source(document, "disk", "file", grants)
+
+    assert Enum.sort(
+             Permissions.list_direct(document)
+             |> Enum.map(&{&1.person_id, &1.team_id, &1.access_rights})
+           ) ==
+             Enum.sort([{person.id, nil, ["read"]}, {nil, team.id, ["read", "write"]}])
   end
 
-  test "imports plain map permission by canonical Person reference with default read rights" do
-    doc = create_document()
-    {:ok, person} = People.create_person(%{full_name: "Provider User"})
-
-    record = %Record{
-      id: "file-1",
-      kind: :file,
-      attributes: %{provider: "slack"},
-      permissions: [
-        %{type: "person", target_id: to_string(person.id), role: "custom_role"}
-      ]
-    }
-
-    assert :ok = ExternalPermissions.apply(record, [doc])
-
-    [permission] = permissions_for(doc)
-    assert permission.person_id == person.id
-    assert permission.access_rights == ["read"]
-    assert permission.person.full_name == "Provider User"
-  end
-
-  test "opaque provider identifiers without connector scope do not invent links or grants" do
-    doc = create_document()
-
-    record = %Record{
-      id: "unscoped",
-      kind: :file,
-      attributes: %{provider: "slack"},
-      permissions: [%{id: "provider-user-1", display_name: "Unscoped provider user"}]
-    }
-
-    assert :ok = ExternalPermissions.apply(record, [doc])
-    assert permissions_for(doc) == []
-    refute Repo.exists?(from p in Person, where: p.full_name == "Unscoped provider user")
-    refute Repo.exists?(from c in PersonChannel, where: c.channel_identifier == "provider-user-1")
-  end
-
-  test "ignores non-map permission principals that cannot be mapped" do
-    doc = create_document()
-
-    record = %Record{
-      id: "file-2",
-      kind: :file,
-      attributes: %{"provider" => "google_drive"},
-      permissions: ["not-a-principal"]
-    }
-
-    log =
-      capture_log(fn ->
-        assert :ok = ExternalPermissions.apply(record, [doc])
-      end)
-
-    assert log =~ "Skipped external permission principal"
-    assert log =~ ~s(record "file-2")
-    assert log =~ ":unmappable_principal"
-    assert permissions_for(doc) == []
-  end
-
-  test "ignores principals with blank id and no email" do
-    doc = create_document()
-
-    record = %Record{
-      id: "file-3",
-      kind: :file,
-      attributes: %{"provider" => "google_drive"},
-      permissions: [%{"id" => "", "display_name" => "Blank Id", "role" => "reader"}]
-    }
-
-    log =
-      capture_log(fn ->
-        assert :ok = ExternalPermissions.apply(record, [doc])
-      end)
-
-    assert log =~ "Skipped external permission principal"
-    assert log =~ ~s(record "file-3")
-    assert log =~ ":unmappable_principal"
-    assert log =~ ~s(role="reader")
-    assert permissions_for(doc) == []
-  end
-
-  test "unsupported data_source fallback leaves no orphan Person or permission" do
-    doc = create_document()
-
-    record = %Record{
-      id: "file-4",
-      kind: :file,
-      attributes: nil,
-      permissions: [%{"id" => "fallback-user", "display_name" => "Fallback User"}]
-    }
-
-    log = capture_log(fn -> assert :ok = ExternalPermissions.apply(record, [doc]) end)
-    assert log =~ "from data_source"
-    assert log =~ "Skipped external permission principal"
-    assert permissions_for(doc) == []
-    refute Repo.exists?(from p in Person, where: p.full_name == "Fallback User")
-    refute Repo.exists?(from c in PersonChannel, where: c.channel_identifier == "fallback-user")
-  end
-
-  test "unsupported provider ID without email is rejected atomically" do
-    doc = create_document()
-
-    record = %Record{
-      id: "unsupported",
-      kind: :file,
-      attributes: %{provider: "google_drive"},
-      permissions: [%{id: "unsupported-id", display_name: "Unsupported"}]
-    }
-
-    log = capture_log(fn -> assert :ok = ExternalPermissions.apply(record, [doc]) end)
-    assert log =~ "from google_drive"
-    assert permissions_for(doc) == []
-    refute Repo.exists?(from p in Person, where: p.full_name == "Unsupported")
-  end
-
-  test "imports Record permission using raw email_address fallback" do
-    doc = create_document()
-
-    record = %Record{
-      id: "file-5",
-      kind: :file,
-      permissions: [
-        %Record{
-          id: "perm-1",
-          kind: :permission,
-          name: "Raw Email User",
-          raw: %{"email_address" => "raw-email@example.com", "role" => "commenter"}
-        }
-      ]
-    }
-
-    assert :ok = ExternalPermissions.apply(record, [doc])
-
-    [permission] = permissions_for(doc)
-    assert permission.access_rights == ["read"]
-    assert permission.person.email == "raw-email@example.com"
-  end
-
-  test "imports direct person and team permission snapshots" do
-    doc = create_document()
-
-    {:ok, team} =
-      %Team{}
-      |> Team.changeset(%{name: "Storage Team #{System.unique_integer([:positive])}"})
-      |> Repo.insert()
-
-    record = %Record{
-      id: "storage-entry-1",
-      kind: :file,
-      attributes: %{"provider" => "disk", "config_id" => "archives"},
-      permissions: [
-        %Record{
-          id: "team-perm",
-          kind: :permission,
-          raw: %{
-            "type" => "team",
-            "target_id" => to_string(team.id),
-            "access_rights" => ["read", "write"]
-          }
-        }
-      ]
-    }
-
-    assert :ok = ExternalPermissions.apply(record, [doc])
-
-    [permission] = permissions_for(doc)
-    assert permission.team_id == team.id
-    assert permission.access_rights == ["read", "write"]
-  end
-
-  test "skips a direct team target with explicit empty rights" do
-    doc = create_document()
-    record_id = "no-rights-entry-#{System.unique_integer([:positive])}"
-
-    {:ok, team} =
-      %Team{}
-      |> Team.changeset(%{name: "No Rights Team #{System.unique_integer([:positive])}"})
-      |> Repo.insert()
-
-    record = %Record{
-      id: record_id,
-      kind: :file,
-      permissions: [
-        %Record{
-          id: "no-rights-team-perm",
-          kind: :permission,
-          raw: %{
-            "type" => "team",
-            "target_id" => to_string(team.id),
-            "access_rights" => [],
-            "role" => "reader"
-          }
-        }
-      ]
-    }
-
-    log =
-      capture_log(fn ->
-        assert :ok = ExternalPermissions.apply(record, [doc])
-      end)
-
-    assert log =~ "Skipped external permission principal"
-    assert log =~ "record #{inspect(record_id)}"
-    assert log =~ ":no_rights"
-    assert log =~ ~s(role="reader")
-    assert permissions_for(doc) == []
-  end
-
-  test "imports public permissions as Everyone grants without trusting the supplied target" do
-    doc = create_document()
-    {:ok, person} = People.create_person(%{full_name: "Public Reader"})
-    everyone_id = Permissions.everyone_team_id()
-
-    refute Permissions.can?(person, :read, doc)
-
-    for target_id <- [nil, "", "not-the-everyone-team"] do
-      record = %Record{
-        id: "public-storage-entry",
-        kind: :file,
-        permissions: [
-          %Record{
-            id: "public-permission",
-            kind: :permission,
-            attributes: %{
-              "type" => "public",
-              "target_id" => target_id,
-              "access_rights" => ["read"]
-            }
-          }
-        ]
-      }
-
-      assert :ok = ExternalPermissions.apply(record, [doc])
-      [permission] = permissions_for(doc)
-      assert permission.team_id == everyone_id
-      assert permission.person_id == nil
-      assert permission.access_rights == ["read"]
-      assert Permissions.can?(person, :read, doc)
-      refute Permissions.can?(person, :write, doc)
-    end
-
-    assert :ok =
-             ExternalPermissions.apply(
-               %Record{id: "public-storage-entry", kind: :file, permissions: []},
-               [doc]
-             )
-
-    assert permissions_for(doc) == []
-    refute Permissions.can?(person, :read, doc)
-  end
-
-  test "does not grant public access for explicit empty rights" do
-    doc = create_document()
-
-    record = %Record{
-      id: "public-no-rights",
-      kind: :file,
-      permissions: [%{"type" => "public", "access_rights" => []}]
-    }
-
-    log = capture_log(fn -> assert :ok = ExternalPermissions.apply(record, [doc]) end)
-
-    assert log =~ ":no_rights"
-    assert permissions_for(doc) == []
-  end
-
-  property "skips unsupported direct target types" do
+  property "public grants always target Everyone", %{document: document} do
     check all(
-            type <- string(:alphanumeric, min_length: 1),
-            type not in ["person", "team", "public"]
+            target_id <-
+              StreamData.one_of([StreamData.constant(nil), StreamData.string(:alphanumeric)]),
+            max_runs: 20
           ) do
-      doc = create_document()
-      record_id = "unsupported-target-#{System.unique_integer([:positive])}"
+      grant =
+        permission(%{"type" => "public", "target_id" => target_id, "access_rights" => ["read"]})
 
-      record = %Record{
-        id: record_id,
-        kind: :file,
-        permissions: [
-          %Record{
-            id: "unsupported-target-perm",
-            kind: :permission,
-            raw: %{
-              "type" => type,
-              "target_id" => "direct-target",
-              "access_rights" => ["read"],
-              "role" => "reader"
-            }
-          }
-        ]
-      }
-
-      log =
-        capture_log(fn ->
-          assert :ok = ExternalPermissions.apply(record, [doc])
-        end)
-
-      assert log =~ ":unsupported_target_type"
-      assert log =~ "record #{inspect(record_id)}"
-      assert log =~ ~s(role="reader")
-      assert permissions_for(doc) == []
+      assert {:ok, _} = ExternalPermissions.replace_from_source(document, "disk", "file", [grant])
+      assert [entry] = Permissions.list_direct(document)
+      assert entry.team_id == Permissions.everyone_team_id()
+      assert is_nil(entry.person_id)
+      assert entry.access_rights == ["read"]
+      assert Permissions.can?(nil, :read, document)
+      refute Permissions.can?(nil, :write, document)
     end
   end
 
-  test "prunes stale document grants when record carries a complete permission snapshot" do
-    doc = create_document()
+  test "empty rights never grant public or direct team access", %{document: document} do
+    {:ok, team} = People.create_team(%{name: "Team with no rights"})
 
-    {:ok, stale_team} =
-      %Team{}
-      |> Team.changeset(%{name: "Stale Team #{System.unique_integer([:positive])}"})
-      |> Repo.insert()
+    grants = [
+      permission(%{"type" => "public", "access_rights" => []}),
+      disk_grant("team", team.id, [])
+    ]
 
-    {:ok, keep_team} =
-      %Team{}
-      |> Team.changeset(%{name: "Keep Team #{System.unique_integer([:positive])}"})
-      |> Repo.insert()
+    log =
+      capture_log(fn ->
+        assert {:ok, []} =
+                 ExternalPermissions.replace_from_source(document, "disk", "file", grants)
+      end)
 
-    {:ok, _} = Ingestion.set_document_permission(doc.id, :team, stale_team.id, ["read"])
+    assert log =~ ":no_rights"
+    assert Permissions.list_direct(document) == []
+    refute Permissions.can?(nil, :read, document)
+  end
 
-    record = %Record{
-      id: "storage-entry-2",
-      kind: :file,
-      permissions: [
-        %Record{
-          id: "keep-team-perm",
-          kind: :permission,
-          raw: %{
-            "type" => "team",
-            "target_id" => to_string(keep_team.id),
-            "access_rights" => ["read"]
-          }
-        }
-      ]
-    }
+  test "does not grant access or create a channel for an unresolvable provider principal",
+       %{document: document} do
+    grant = permission(%{"type" => "user", "access_rights" => ["read"]}, "unknown-provider-user")
 
-    assert :ok = ExternalPermissions.apply(record, [doc])
+    log =
+      capture_log(fn ->
+        assert {:ok, []} =
+                 ExternalPermissions.replace_from_source(document, "google_drive", "file", [grant])
+      end)
 
-    permissions = permissions_for(doc)
-    refute Enum.any?(permissions, &(&1.team_id == stale_team.id))
-    assert Enum.any?(permissions, &(&1.team_id == keep_team.id))
+    assert log =~ "Skipped external permission principal"
+
+    refute Repo.exists?(
+             from channel in PersonChannel,
+               where: channel.channel_identifier == "unknown-provider-user"
+           )
+
+    assert Permissions.list_direct(document) == []
+  end
+
+  test "ignores a Disk projection with an unsupported direct target", %{document: document} do
+    grant = disk_grant("group", "unknown-group", ["read"])
+
+    log =
+      capture_log(fn ->
+        assert {:ok, []} =
+                 ExternalPermissions.replace_from_source(document, "disk", "file", [grant])
+      end)
+
+    assert log =~ ":unsupported_target_type"
+    assert Permissions.list_direct(document) == []
+  end
+
+  defp disk_grant(type, target, rights) do
+    permission(%{"type" => type, "target_id" => to_string(target), "access_rights" => rights})
+  end
+
+  defp permission(attributes, id \\ "grant") do
+    %Record{id: id, kind: :permission, attributes: attributes}
   end
 end

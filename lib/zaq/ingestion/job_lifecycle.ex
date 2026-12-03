@@ -158,6 +158,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
     job
   end
 
-  @doc "Re-broadcasts a job after its document summary has been committed."
+  @doc "Re-broadcasts a job after its enclosing transaction commits."
   def notify(%IngestJob{} = job), do: broadcast_update(job)
 end

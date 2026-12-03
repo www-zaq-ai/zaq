@@ -2075,6 +2075,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   defp enrich_provider_records(records, socket) do
     documents_by_source = provider_documents_by_source(records)
     permission_counts = provider_document_permission_counts(documents_by_source)
+    summaries = ingestion_summaries(Map.keys(documents_by_source), socket)
     inherited_watch = provider_inherited_watch(socket)
     latest_jobs_by_source = latest_jobs_by_source(socket.assigns.jobs)
 
@@ -2085,10 +2086,26 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       status =
         record
         |> provider_record_status(doc, permission_counts, inherited_watch, socket)
+        |> Map.put(:ingestion_summary, Map.get(summaries, source))
         |> overlay_latest_job_status(source, latest_jobs_by_source)
 
       {record, Map.put(acc, record.name, status)}
     end)
+  end
+
+  defp ingestion_summaries([], _socket), do: %{}
+
+  defp ingestion_summaries(sources, socket) do
+    %{sources: sources}
+    |> Event.new(:ingestion,
+      actor: BOActor.build(socket.assigns.current_user),
+      opts: [action: :ingestion_summaries]
+    )
+    |> NodeRouter.dispatch()
+    |> case do
+      %Event{response: summaries} when is_map(summaries) -> summaries
+      _ -> %{}
+    end
   end
 
   defp latest_jobs_by_source(jobs) do
@@ -2232,7 +2249,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     })
     |> Map.merge(%{
       ingested_at: if(ingested?, do: doc.updated_at),
-      ingestion_summary: get_in(doc.metadata || %{}, ["ingestion"]),
       stale?: stale? || false,
       watch_status: watch_state.watch_status,
       watch_error: watch_state.watch_error,

@@ -4,8 +4,10 @@ defmodule Zaq.IngestionTest do
   use ExUnitProperties
 
   import Mox
+  import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
   alias Zaq.Accounts.People
+  alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
@@ -15,6 +17,7 @@ defmodule Zaq.IngestionTest do
 
   alias Zaq.Ingestion.{
     Chunk,
+    ChunkRefresh,
     Document,
     DocumentAccess,
     DocumentChunker,
@@ -28,6 +31,45 @@ defmodule Zaq.IngestionTest do
   alias Zaq.SystemConfigFixtures
 
   defmodule ExternalDataSourceBridgeStub do
+    def get_file(provider, params, context) do
+      if Process.get(:private_source) == params["file_id"] and is_nil(context.actor) and
+           not context.skip_permissions do
+        {:error, :unauthorized}
+      else
+        source_record(provider, params)
+      end
+    end
+
+    defp source_record(provider, params) do
+      id = params["file_id"]
+      attrs = %{"provider" => provider, "config_id" => params["config_id"]}
+
+      record =
+        if id == "pdf-123" do
+          %Record{
+            id: id,
+            kind: :file,
+            name: "External Deck.pdf",
+            mime_type: "application/pdf",
+            url: "https://drive.example/pdf-123",
+            attributes: attrs
+          }
+        else
+          %Record{
+            id: id,
+            kind: :file,
+            name: "External Doc",
+            url: "https://drive.example/file-123",
+            mime_type: "application/vnd.google-apps.document",
+            parent_id: "folder-123",
+            parent_ids: ["folder-123"],
+            attributes: attrs
+          }
+        end
+
+      {:ok, %{record: record}}
+    end
+
     def download_document(provider, params, _context) do
       send(self(), {:download_document, provider, params})
 
@@ -180,6 +222,48 @@ defmodule Zaq.IngestionTest do
   test "process_data_source_changes rejects invalid requests" do
     assert {:error, :invalid_request} = Ingestion.process_data_source_changes(nil)
     assert {:error, :invalid_request} = Ingestion.process_data_source_changes([])
+  end
+
+  test "permission sync does not replace a projection until every page is complete" do
+    assert {:ok, document} =
+             Document.create(%{source: "data_source/disk/42/grants", content: "unchanged"})
+
+    everyone = Permissions.everyone_team_id()
+
+    assert {:ok, _} =
+             Permissions.replace(document, [%{team_id: everyone, access_rights: ["read"]}])
+
+    page = %Zaq.Contracts.RecordPage{
+      resource_type: :permission,
+      records: [],
+      pagination: %{has_more?: true, cursor: "next"}
+    }
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.opts[:action] == :data_source_list_permissions
+      assert event.request.params == %{"config_id" => 42, "file_id" => "grants"}
+      %{event | response: {:ok, page}}
+    end)
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.request.params["page_token"] == "next"
+      %{event | response: {:error, :upstream_unavailable}}
+    end)
+
+    context = %{node_router: Zaq.NodeRouterMock}
+
+    assert {:error, {:document_sync_failed, "grants", :upstream_unavailable}} =
+             Ingestion.sync_data_source_permission_projection("disk", 42, ["grants"], context)
+
+    assert Permissions.public?(document)
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      %{event | response: {:ok, %{page | pagination: %{has_more?: false}}}}
+    end)
+
+    assert :ok = Ingestion.sync_data_source_permission_projection("disk", 42, ["grants"], context)
+    refute Permissions.public?(document)
+    assert Repo.get!(Document, document.id) == document
   end
 
   test "watch helpers return neutral values for invalid inputs" do
@@ -389,7 +473,7 @@ defmodule Zaq.IngestionTest do
       {:ok, tmp_dir: tmp_dir}
     end
 
-    test "stores converted content on the canonical source and imports permissions" do
+    test "stores converted content on the canonical source and syncs grants independently" do
       record =
         %Record{
           id: "file-123",
@@ -466,12 +550,126 @@ defmodule Zaq.IngestionTest do
       stored_record = Repo.get!(IngestJob, job.id).source_record
       refute Map.has_key?(stored_record, "content")
       refute Map.has_key?(stored_record, "raw")
+      assert Ingestion.list_document_permissions(source_doc.id) == []
+
+      grants =
+        Enum.map(
+          [
+            {"owner", "owner@example.com", ["read", "write"]},
+            {"reader", "reader@example.com", ["read"]},
+            {"writer", "writer@example.com", ["read", "write"]}
+          ],
+          fn {id, email, rights} ->
+            %Record{
+              id: id,
+              kind: :permission,
+              attributes: %{"principal_key" => email, "access_rights" => rights}
+            }
+          end
+        )
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+        assert event.opts[:action] == :data_source_list_permissions
+        %{event | response: {:ok, %{records: grants}}}
+      end)
+
+      assert :ok =
+               Ingestion.sync_data_source_permission_projection(
+                 "google_drive",
+                 42,
+                 ["file-123"],
+                 %{
+                   node_router: Zaq.NodeRouterMock
+                 }
+               )
 
       source_perms = Ingestion.list_document_permissions(source_doc.id)
 
       assert permission_rights(source_perms, "owner@example.com") == ["read", "write"]
       assert permission_rights(source_perms, "reader@example.com") == ["read"]
       assert permission_rights(source_perms, "writer@example.com") == ["read", "write"]
+    end
+
+    test "a later Action reservation preserves the index when a queued job starts" do
+      source = "data_source/google_drive/42/file-123"
+      document = create_document_with_chunks(source, 1)
+      original_chunks = list_chunks_by_document(document.id)
+      assert {:ok, _} = Permissions.grant_public(document)
+
+      user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+      actor = %{user_id: user.id}
+
+      record =
+        signed_record(%Record{
+          id: "file-123",
+          kind: :file,
+          name: "Original",
+          attributes: %{"provider" => "google_drive", "config_id" => "42"}
+        })
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:ok, [job]} = Ingestion.ingest_records([record], %{actor: actor, mode: :async})
+        assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), record, %{actor: actor})
+
+        assert {:cancel, :stale_refresh} =
+                 IngestWorker.perform(%Oban.Job{
+                   args: %{"job_id" => job.id},
+                   attempt: 1,
+                   max_attempts: 3
+                 })
+
+        refute Repo.exists?(from c in IngestChunkJob, where: c.ingest_job_id == ^job.id)
+      end)
+
+      assert Repo.get!(Document, document.id) == document
+      assert list_chunks_by_document(document.id) == original_chunks
+      assert Permissions.public?(document)
+    end
+
+    test "contextless private watch jobs preserve the index and a fresh authenticated job recovers" do
+      source = "data_source/google_drive/42/file-123"
+      document = create_document_with_chunks(source, 1)
+      original_chunks = list_chunks_by_document(document.id)
+      Process.put(:private_source, "file-123")
+
+      record =
+        signed_record(%Record{
+          id: "file-123",
+          kind: :file,
+          name: "Private document",
+          attributes: %{"provider" => "google_drive", "config_id" => "42"}
+        })
+
+      job = create_job(%{file_path: source, source_record: RecordSource.to_storage_map(record)})
+      args = %{"job_id" => job.id}
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:cancel, :unauthorized} =
+                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+
+        assert {:ok, retry} = Ingestion.retry_job(job.id)
+        assert retry.id == job.id and retry.source_record == job.source_record
+
+        assert {:cancel, :unauthorized} =
+                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+      end)
+
+      refute_received {:download_document, "google_drive", _params}
+      assert Repo.get!(Document, document.id) == document
+      assert list_chunks_by_document(document.id) == original_chunks
+
+      user = AccountsFixtures.admin_fixture(%{must_change_password: false})
+
+      Oban.Testing.with_testing_mode(:inline, fn ->
+        assert {:ok, [fresh]} =
+                 Ingestion.ingest_records([record], %{actor: %{user_id: user.id}, mode: :inline})
+
+        assert fresh.id != job.id and fresh.status == "completed"
+        assert fresh.document_id == document.id
+      end)
+
+      assert_received {:download_document, "google_drive", %{"file_id" => "file-123"}}
+      assert Repo.get!(Document, document.id).content =~ "Generated markdown"
     end
 
     test "base64 external originals use job-scoped temporary artifacts" do
@@ -541,6 +739,48 @@ defmodule Zaq.IngestionTest do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, %{jobs: jobs, removed: 0}} = Ingestion.process_data_source_changes(request)
         assert Enum.map(jobs, & &1.source_record["id"]) |> Enum.sort() == ["child-1", "direct-1"]
+      end)
+    end
+
+    test "permission-only deltas queue grant retries for direct and inherited watches without indexing" do
+      {:ok, _folder} =
+        Document.create(%{source: "data_source/google_drive/42/folder", watch_status: "watched"})
+
+      {:ok, direct} =
+        Document.create(%{
+          source: "data_source/google_drive/42/direct",
+          watch_status: "watched",
+          content: "original"
+        })
+
+      {:ok, child} =
+        Document.create(%{
+          source: "data_source/google_drive/42/child",
+          metadata: %{"provider_parent_ids" => ["folder"]},
+          content: "original"
+        })
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert {:ok, %{jobs: [], removed: 0}} =
+                 Ingestion.process_data_source_changes(%{
+                   provider: "google_drive",
+                   config_id: 42,
+                   signals: [
+                     %{provider_record_id: "direct", change_type: :permissions_changed},
+                     %{provider_record_id: "child", change_type: "permission_changed"}
+                   ]
+                 })
+
+        for document <- [direct, child] do
+          assert [_] =
+                   Oban.Testing.all_enqueued(
+                     repo: Repo,
+                     worker: Zaq.Ingestion.SyncSourcePermissionsWorker,
+                     args: %{"source" => document.source}
+                   )
+
+          assert Repo.get!(Document, document.id) == document
+        end
       end)
     end
 
@@ -661,7 +901,8 @@ defmodule Zaq.IngestionTest do
     def store_chunk_with_metadata(
           %DocumentChunker.Chunk{} = chunk,
           document_id,
-          chunk_index
+          chunk_index,
+          _requested_at
         ) do
       Chunk.create(%{
         document_id: document_id,
@@ -867,8 +1108,18 @@ defmodule Zaq.IngestionTest do
       job = create_job(%{status: "failed", error: "something broke"})
       Ingestion.subscribe()
 
-      expect(Zaq.DocumentProcessorMock, :process_single_file, fn _path, _opts ->
-        {:ok, %{id: nil, chunks_count: 1, document_id: nil}}
+      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
+        {:ok, document} =
+          Document.upsert(%{source: path, content: "Retried text"}, opts[:refresh_requested_at])
+
+        {:ok, document, [{%{"content" => "Retried text"}, 1}]}
+      end)
+
+      expect(Zaq.DocumentProcessorMock, :store_chunk_with_metadata, fn chunk,
+                                                                       document_id,
+                                                                       index,
+                                                                       _ ->
+        Chunk.create(%{document_id: document_id, content: chunk.content, chunk_index: index})
       end)
 
       assert {:ok, retried} =

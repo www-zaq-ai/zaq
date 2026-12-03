@@ -4,6 +4,7 @@ defmodule Zaq.Ingestion.ExternalSource do
   """
 
   alias Zaq.Contracts.Record
+  alias Zaq.Events.{Helper, TrustedContext}
 
   @prefix "data_source"
 
@@ -35,6 +36,57 @@ defmodule Zaq.Ingestion.ExternalSource do
     Enum.join([@prefix, provider(record), config_id(record), file_id(record)], "/")
   end
 
+  @doc "Parses a canonical source path into the coordinates used by Channels."
+  @spec coordinates(String.t()) :: {:ok, {String.t(), String.t(), String.t()}} | :error
+  def coordinates(source) when is_binary(source) do
+    case String.split(source, "/", parts: 4) do
+      [@prefix, provider, config_id, id] when provider != "" and config_id != "" and id != "" ->
+        {:ok, {provider, config_id, id}}
+
+      _ ->
+        :error
+    end
+  end
+
+  def coordinates(_source), do: :error
+
+  @doc "Gets a fresh file Record through the source's read-authorization boundary."
+  @spec fetch_record(String.t(), map()) :: {:ok, Record.t()} | {:error, term()}
+  def fetch_record(source, context) do
+    case coordinates(source) do
+      {:ok, coordinates} -> fetch_file(coordinates, source, context)
+      :error -> {:error, :not_found}
+    end
+  end
+
+  defp fetch_file({provider, config_id, id}, source, context) do
+    params =
+      context
+      |> Map.take([:required_record_fields])
+      |> Map.new(fn {key, value} -> {Atom.to_string(key), value} end)
+      |> Map.merge(%{"config_id" => config_id, "file_id" => id})
+
+    request = %{provider: provider, params: params}
+
+    :channels
+    |> Helper.build_and_dispatch_invoke_event(
+      request,
+      :data_source_get_file,
+      TrustedContext.event_builder_opts(context)
+    )
+    |> Map.fetch!(:response)
+    |> case do
+      {:ok, %{record: %Record{kind: :file, id: ^id} = record}} ->
+        if source(record) == source, do: {:ok, record}, else: {:error, :not_found}
+
+      {:error, _reason} = error ->
+        error
+
+      _ ->
+        {:error, :not_found}
+    end
+  end
+
   @spec metadata(Record.t()) :: map()
   def metadata(%Record{} = record) do
     %{
@@ -45,8 +97,7 @@ defmodule Zaq.Ingestion.ExternalSource do
       "provider_parent_ids" => record.parent_ids || [],
       "provider_url" => record.url,
       "provider_mime_type" => record.mime_type,
-      "provider_name" => record.name,
-      "materialization_handle" => record.materialization_handle
+      "provider_name" => record.name
     }
     |> Enum.reject(fn {_key, value} -> is_nil(value) or value in ["", []] end)
     |> Map.new()
