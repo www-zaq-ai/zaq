@@ -115,7 +115,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
         source: "data_source/drive/cfg/file-1",
         title: "ignored title",
         metadata: %{
-          "materialization_handle" => handle,
+          "materialization_handle" => "obsolete-handle",
           "provider" => "drive",
           "provider_config_id" => "cfg",
           "provider_file_id" => "file-1",
@@ -125,7 +125,15 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
         }
       })
 
-    doc = Repo.update!(Ecto.Changeset.change(doc, updated_at: updated_at))
+    fresh = %Record{
+      id: "file-1",
+      kind: :file,
+      name: "Quarterly.txt",
+      size: 13,
+      modified_at: updated_at,
+      materialization_handle: handle,
+      attributes: %{"provider" => "drive", "config_id" => "cfg"}
+    }
 
     requested = %Record{
       id: "file-1",
@@ -135,7 +143,14 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
       attributes: %{"encoding" => "base64"}
     }
 
-    expect_materialization(handle, requested)
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.opts[:action] == :data_source_get_file
+      assert event.request.params["file_id"] == fresh.id
+      assert event.actor.user_id == user.id
+      %{event | response: {:ok, %{record: fresh}}}
+    end)
+
+    expect_materialization(requested)
 
     assert {:ok, preview} =
              FilePreviewData.load(doc.source, user, node_router: Zaq.NodeRouterMock)
@@ -155,6 +170,12 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
       %Record{id: "provider-id", kind: :file, content: "x", attributes: attrs}
     end
 
+    expect(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert event.opts[:action] == :data_source_get_file
+      assert event.request.params["file_id"] == "f"
+      %{event | response: {:error, :not_found}}
+    end)
+
     assert {:ok, one} =
              FilePreviewData.load(
                external.(%{
@@ -162,11 +183,13 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
                  "config_id" => "c",
                  "provider_record_id" => "f"
                }),
-               user
+               user,
+               node_router: Zaq.NodeRouterMock
              )
 
     assert one.relative_path == "data_source/drive/c/f"
-    assert one.filename == "provider-id"
+    assert one.filename == "f"
+    assert one.kind == :not_found
     assert one.raw_url == nil
 
     assert {:ok, two} =
@@ -287,6 +310,41 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
            )
   end
 
+  test "looks up source access again even when an old Record carries a handle", %{user: user} do
+    source = "data_source/drive/42/file-1"
+
+    {:ok, _doc} =
+      Document.create(%{source: source, metadata: %{"materialization_handle" => "discarded"}})
+
+    stale = %Record{
+      id: "file-1",
+      kind: :file,
+      name: "stale.txt",
+      materialization_handle: "discarded",
+      attributes: %{"provider" => "drive", "config_id" => "42"}
+    }
+
+    fresh = %{stale | materialization_handle: nil, name: "fresh.txt", content: "latest"}
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event ->
+      assert event.opts[:action] == :data_source_get_file
+      assert event.actor.user_id == user.id
+      %{event | response: {:ok, %{record: fresh}}}
+    end)
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event ->
+      assert event.opts[:action] == :data_source_get_file
+      %{event | response: {:error, :unauthorized}}
+    end)
+
+    opts = [node_router: Zaq.NodeRouterMock]
+
+    assert {:ok, %{filename: "fresh.txt", content: "latest"}} =
+             FilePreviewData.load(stale, user, opts)
+
+    assert {:error, :unauthorized} = FilePreviewData.load(source, user, opts)
+  end
+
   defp unavailable(preview, source, extension) do
     preview == %{
       relative_path: source,
@@ -301,7 +359,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
     }
   end
 
-  defp expect_materialization(handle, requested) do
+  defp expect_materialization(requested) do
     expect(Zaq.NodeRouterMock, :dispatch, fn %Event{
                                                request: %{provider: "drive", params: params},
                                                next_hop: %{destination: :channels},
@@ -311,8 +369,6 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
       assert opts[:action] == :data_source_download_document
       %{event | response: {:ok, %{record: requested}}}
     end)
-
-    _ = handle
   end
 
   defp install_converter(scripts, name) do

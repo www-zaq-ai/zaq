@@ -124,7 +124,7 @@ defmodule Zaq.MixProject do
       {:hammer, "~> 7.5.0"},
       {:pgvector, "~> 0.3.1"},
       {:oban, "~> 2.20.3"},
-      {:mdex, "~> 0.13.5"},
+      {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
       {:lingua, "~> 0.3.6"},
@@ -132,9 +132,9 @@ defmodule Zaq.MixProject do
       {:sage, "~> 0.6.3"},
 
       # Jido Ecosystem
-      # {:llm_db, "~> 2026.5", runtime: false, override: true},
+      {:llm_db, "~> 2026.5", runtime: false, override: true},
       # https://github.com/agentjido/llmdb/pull/389
-      {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
+      # {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
       {:jido, "~> 2.4"},
       {:jido_action, github: "agentjido/jido_action", branch: "main", override: true},
       {:lua, "~> 1.0.2"},

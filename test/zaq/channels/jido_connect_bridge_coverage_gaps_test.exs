@@ -25,6 +25,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
   alias Jido.Connect.Spec
   alias StubIntegration, as: BridgeStubIntegration
   alias Zaq.Channels.JidoConnectBridge
+  alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
@@ -220,6 +221,10 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
        }}
     end
 
+    def invoke(_integration, "stub.permissions.list", %{file_id: "missing-permission-id"}, _opts) do
+      {:ok, %{permissions: [%{"role" => "writer"}, %{"id" => "valid-id", "role" => "reader"}]}}
+    end
+
     def invoke(_integration, "stub.permissions.list", %{file_id: _file_id}, _opts) do
       {:ok,
        %{
@@ -397,25 +402,26 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
        %{
          checkpoint: "checkpoint-2",
          has_more?: false,
-         signals: [
-           %{
-             provider_record_id: "changed-file-1",
-             change_type: :updated,
-             removed?: false,
-             record: %{
-               id: "changed-file-1",
-               name: "Changed file",
-               mime_type: "application/pdf",
-               parents: List.wrap(Map.get(params, :collection_id)),
-               web_url: "https://drive.example/changed-file-1"
+         signals:
+           Process.get(:stub_collection_signals, [
+             %{
+               provider_record_id: "changed-file-1",
+               change_type: :updated,
+               removed?: false,
+               record: %{
+                 id: "changed-file-1",
+                 name: "Changed file",
+                 mime_type: "application/pdf",
+                 parents: List.wrap(Map.get(params, :collection_id)),
+                 web_url: "https://drive.example/changed-file-1"
+               }
+             },
+             %{
+               provider_record_id: "removed-file-1",
+               change_type: :deleted,
+               removed?: true
              }
-           },
-           %{
-             provider_record_id: "removed-file-1",
-             change_type: :deleted,
-             removed?: true
-           }
-         ]
+           ])
        }}
     end
 
@@ -693,6 +699,13 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
     assert stats.folders_count == 2
     assert stats.principals_count == 1
     assert stats.root_folders == ["Empty Parent"]
+
+    assert {:ok, %{records: [%{id: "p1"}], metadata: %{incomplete_permission_projection?: true}}} =
+             JidoConnectBridge.list_permissions(config, %{file_id: "mixed-principals"})
+
+    assert {:ok,
+            %{records: [%{id: "valid-id"}], metadata: %{incomplete_permission_projection?: true}}} =
+             JidoConnectBridge.list_permissions(config, %{file_id: "missing-permission-id"})
   end
 
   test "list_files sanitizes atom and tuple provider errors" do
@@ -1105,6 +1118,67 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       assert claims["provider"] == "google_drive"
       assert claims["config_id"] == config.id
     end)
+  end
+
+  test "collection webhook preserves a Drive folder update as a canonical folder change" do
+    previous_channels = Application.get_env(:zaq, :channels)
+    previous_jido_connect = Application.get_env(:zaq, :jido_connect_bridge_jido_connect_module)
+    previous_node_router = Application.get_env(:zaq, :jido_connect_bridge_node_router_module)
+
+    Application.put_env(:zaq, :channels, %{
+      google_drive: %{bridge: JidoConnectBridge, integration: BridgeStubIntegration}
+    })
+
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubJidoConnectWatchItem)
+    Application.put_env(:zaq, :jido_connect_bridge_node_router_module, StubWebhookNodeRouter)
+
+    on_exit(fn ->
+      restore_webhook_env(previous_channels, previous_jido_connect, previous_node_router)
+    end)
+
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    Process.put(:stub_runtime_grant, create_active_grant!(credential, to_string(config.id)))
+    Process.put(:stub_runtime_credential, credential)
+
+    Process.put(:stub_collection_signals, [
+      %{
+        provider_record_id: "folder-1",
+        change_type: "updated",
+        removed?: false,
+        record: %{
+          id: "folder-1",
+          name: "Watched folder",
+          mime_type: "application/vnd.google-apps.folder",
+          parents: ["parent-folder"]
+        }
+      }
+    ])
+
+    assert :ok =
+             JidoConnectBridge.process_verified_webhook_job(%{
+               "config_id" => config.id,
+               "provider" => "google_drive",
+               "trigger_id" => "google.drive.collection.changes.push",
+               "payload" => %{"headers" => %{}},
+               "delivery" => %{
+                 "normalized_signal" => %{
+                   "channel_id" => "collection-channel-1",
+                   "resource_id" => "collection-resource-1"
+                 }
+               }
+             })
+
+    assert_received {:process_data_source_watch_changes,
+                     %{signals: [%{record: %Record{} = folder}]}}
+
+    assert %Record{
+             id: "folder-1",
+             kind: :folder,
+             lifecycle_state: :active,
+             change_type: :updated,
+             parent_ids: ["parent-folder"]
+           } = folder
   end
 
   test "global changes webhook omits nil collection_id when listing changes" do

@@ -1,52 +1,76 @@
 defmodule Zaq.Ingestion.IngestChunkWorkerTest do
   use Zaq.DataCase, async: false
 
-  alias Zaq.Ingestion.{Document, IngestChunkJob, IngestChunkWorker, IngestJob}
+  alias Zaq.Ingestion.{
+    Chunk,
+    ChunkRefresh,
+    Document,
+    IngestChunkJob,
+    IngestChunkWorker,
+    IngestJob
+  }
+
   alias Zaq.Repo
 
   defmodule RateLimitProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, {:rate_limited, 42, %{status: 429}}}
     end
   end
 
   defmodule SuccessProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:ok, %{id: 1}}
     end
   end
 
   defmodule FailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, :boom}
     end
   end
 
   defmodule BinaryFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, "provider unavailable"}
     end
   end
 
   defmodule MapFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %{reason: :invalid_payload}}
     end
   end
 
   defmodule DBConnectionFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %DBConnection.ConnectionError{message: "connection down"}}
     end
   end
 
   defmodule PostgrexFailingProcessor do
-    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+    def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
       {:error, %Postgrex.Error{}}
     end
   end
 
+  defmodule SupersedingProcessor do
+    def store_chunk_with_metadata(_chunk, document_id, _index, requested_at) do
+      send(self(), :embedding_started)
+      document = Zaq.Repo.get!(Document, document_id)
+      newer = DateTime.add(requested_at, 1, :second)
+      {:ok, _} = Document.upsert(%{source: document.source, content: "Replacement"}, newer)
+
+      ChunkRefresh.pipeline_write(
+        document_id,
+        fn -> send(self(), :stale_insert) end,
+        requested_at
+      )
+    end
+  end
+
   setup do
+    :ok = Chunk.create_table(1536)
     original_processor = Application.get_env(:zaq, :document_processor)
 
     on_exit(fn ->
@@ -69,12 +93,17 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
   end
 
   defp create_chunk_job(job, attrs) do
+    document_id = Map.fetch!(attrs, :document_id)
+
+    if is_nil(job.document_id) do
+      job |> IngestJob.changeset(%{document_id: document_id}) |> Repo.update!()
+    end
+
     %IngestChunkJob{}
     |> IngestChunkJob.changeset(
       Map.merge(
         %{
           ingest_job_id: job.id,
-          document_id: 123,
           chunk_index: 1,
           chunk_payload: %{"content" => "chunk content", "metadata" => %{}},
           status: "pending"
@@ -94,6 +123,72 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     %Document{}
     |> Document.changeset(Map.merge(default, attrs))
     |> Repo.insert!()
+  end
+
+  test "cancels a superseded chunk without entering the processor" do
+    Application.put_env(:zaq, :document_processor, SupersedingProcessor)
+    doc = create_document()
+    job = create_job(%{document_id: doc.id})
+    chunk_job = create_chunk_job(job, %{document_id: doc.id})
+    newer = DateTime.add(job.inserted_at, 1, :second)
+    assert {:ok, _} = Document.upsert(%{source: doc.source, content: "Replacement"}, newer)
+
+    assert {:cancel, :stale_refresh} = perform_once(job, chunk_job)
+    refute_received :embedding_started
+    assert Repo.get!(IngestJob, job.id).status == "failed"
+  end
+
+  test "a refresh that wins during embedding still fences the write" do
+    Application.put_env(:zaq, :document_processor, SupersedingProcessor)
+    doc = create_document()
+    job = create_job(%{document_id: doc.id})
+    chunk_job = create_chunk_job(job, %{document_id: doc.id})
+
+    assert {:cancel, :stale_refresh} = perform_once(job, chunk_job)
+    assert_received :embedding_started
+    refute_received :stale_insert
+  end
+
+  @tag :tmp_dir
+  test "loads a cold processor before choosing its generation-aware arity", %{tmp_dir: dir} do
+    [{module, binary}] =
+      Code.compile_string("""
+      defmodule Zaq.Ingestion.ColdChunkProcessorFixture do
+        def store_chunk_with_metadata(_, _, _, requested_at) do
+          send(self(), {:generation, requested_at})
+          {:ok, %{}}
+        end
+      end
+      """)
+
+    :code.delete(module)
+    :code.purge(module)
+    File.write!(Path.join(dir, "#{module}.beam"), binary)
+    true = Code.prepend_path(dir)
+
+    on_exit(fn ->
+      Code.delete_path(dir)
+      :code.delete(module)
+      :code.purge(module)
+    end)
+
+    refute :code.is_loaded(module)
+    Application.put_env(:zaq, :document_processor, module)
+    doc = create_document()
+    job = create_job(%{document_id: doc.id})
+    chunk_job = create_chunk_job(job, %{document_id: doc.id})
+
+    assert :ok = perform_once(job, chunk_job)
+    assert_received {:generation, requested_at}
+    assert requested_at == job.inserted_at
+  end
+
+  defp perform_once(job, chunk_job) do
+    IngestChunkWorker.perform(%Oban.Job{
+      args: %{"chunk_job_id" => chunk_job.id, "job_id" => job.id},
+      attempt: 1,
+      max_attempts: 5
+    })
   end
 
   test "snoozes using rate_limited delay and keeps chunk pending" do
@@ -150,7 +245,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "rebuilds source locators from the chunk payload" do
     defmodule LocatorCapturingProcessor do
-      def store_chunk_with_metadata(chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(chunk, _document_id, _chunk_index, _requested_at) do
         send(self(), {:captured_chunk, chunk})
         {:ok, %{id: 1}}
       end
@@ -190,7 +285,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "leaves locators nil for payloads enqueued before locators existed" do
     defmodule LegacyPayloadCapturingProcessor do
-      def store_chunk_with_metadata(chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(chunk, _document_id, _chunk_index, _requested_at) do
         send(self(), {:captured_chunk, chunk})
         {:ok, %{id: 1}}
       end
@@ -251,7 +346,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "aborts parent job and cancels remaining chunks on fatal error" do
     defmodule DimensionMismatchProcessor do
-      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
         {:error, :dimension_mismatch}
       end
     end
@@ -488,7 +583,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
   test "abort_job is idempotent when two chunks fail with fatal error simultaneously" do
     defmodule FatalProcessor do
-      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index) do
+      def store_chunk_with_metadata(_chunk, _document_id, _chunk_index, _requested_at) do
         {:error, :dimension_mismatch}
       end
     end

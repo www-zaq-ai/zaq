@@ -1,6 +1,6 @@
 defmodule ZaqWeb.PreviewReference do
   @moduledoc """
-  Signed BO preview references for materialized file content.
+  Viewer-bound BO preview references. The source is looked up again at redemption.
   """
 
   alias Zaq.Contracts.Record
@@ -11,29 +11,32 @@ defmodule ZaqWeb.PreviewReference do
   @max_age_seconds 15 * 60
 
   @spec sign_record(Record.t(), map()) :: String.t() | nil
-  def sign_record(%Record{materialization_handle: handle} = record, current_user)
-      when is_binary(handle) do
-    Phoenix.Token.sign(Endpoint, @salt, %{
-      "v" => 1,
-      "type" => "record",
-      "user_id" => user_id(current_user),
-      "source" => source(record),
-      "handle" => handle,
-      "filename" => filename(record),
-      "mime_type" => record.mime_type,
-      "size" => record.size,
-      "modified_at" => encode_datetime(record.modified_at)
-    })
+  def sign_record(%Record{} = record, current_user) do
+    with true <- ExternalSource.external?(record) or is_binary(record.materialization_handle),
+         id when not is_nil(id) <- user_id(current_user),
+         source when is_binary(source) and source != "" <- source(record) do
+      Phoenix.Token.sign(Endpoint, @salt, %{
+        "v" => 2,
+        "type" => "record",
+        "user_id" => id,
+        "source" => source
+      })
+    else
+      _ -> nil
+    end
   end
 
   def sign_record(_record, _current_user), do: nil
 
   @spec verify(String.t(), map()) :: {:ok, map()} | {:error, term()}
   def verify(token, current_user) when is_binary(token) do
-    with {:ok, %{"user_id" => token_user_id} = payload} <-
+    with {:ok, %{"user_id" => token_user_id} = payload} when not is_nil(token_user_id) <-
            Phoenix.Token.verify(Endpoint, @salt, token, max_age: @max_age_seconds),
          true <- token_user_id == user_id(current_user) || {:error, :invalid_preview_reference} do
       {:ok, payload}
+    else
+      {:error, _reason} = error -> error
+      _ -> {:error, :invalid_preview_reference}
     end
   end
 
@@ -47,22 +50,10 @@ defmodule ZaqWeb.PreviewReference do
     end
   end
 
-  defp filename(%Record{name: name}) when is_binary(name) and name != "",
-    do: name
-
-  defp filename(%Record{} = record) do
-    value = record.path || record.id
-
-    if is_binary(value), do: Path.basename(value), else: "file"
-  end
-
   defp attr(%Record{attributes: attrs}, key) when is_map(attrs), do: Map.get(attrs, key)
   defp attr(_record, _key), do: nil
 
   defp user_id(%{id: id}), do: id
   defp user_id(%{"id" => id}), do: id
   defp user_id(_user), do: nil
-
-  defp encode_datetime(%DateTime{} = datetime), do: DateTime.to_iso8601(datetime)
-  defp encode_datetime(_datetime), do: nil
 end

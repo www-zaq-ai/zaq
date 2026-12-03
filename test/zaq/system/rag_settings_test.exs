@@ -75,14 +75,14 @@ defmodule Zaq.System.RAGSettingsTest do
     credential = Zaq.SystemConfigFixtures.ai_credential_fixture(%{provider: "openrouter"})
     custom = Zaq.SystemConfigFixtures.ai_credential_fixture()
 
-    for {kind, model} <- [reranking: "cohere/rerank-v3.5", decision: "liquid/d1"] do
+    for {kind, model} <- [reranking: "cohere/rerank-v3.5", decision: "liquid/d1.2"] do
       assert {:ok, saved} =
                System.save_rag_model_config(kind, %{credential_id: credential.id, model: model})
 
       for attrs <- [
             %{model: "openai/gpt-4o"},
             %{model: "missing"},
-            %{model: if(kind == :reranking, do: "liquid/d1", else: "cohere/rerank-v3.5")},
+            %{model: if(kind == :reranking, do: "liquid/d1.2", else: "cohere/rerank-v3.5")},
             %{credential_id: custom.id},
             %{credential_id: -1},
             %{credential_id: 2_000_000_000}

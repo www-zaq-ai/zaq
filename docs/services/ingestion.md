@@ -105,6 +105,65 @@ failing result and all `not_attempted` results carry `retry_after_seconds`.
 Filter those positions and retry them after the delay. Workflow history may
 retain input text and vectors; limit run access to authorized readers.
 
+## Store embedded chunks
+
+`StoreEmbeddedChunks` writes to the shared index. The workflow must carry a
+trusted actor for a current Back Office super admin. A signed source Record
+identifies the document; a read handle or an actorless workflow does not grant
+indexing access.
+
+For indexing, set `include_indexing_metadata: true` in the trusted
+`DownloadDocument` Action context and pass its Record to conversion and storage.
+The source name, URL, MIME type, and parent IDs travel with the content when
+available. Permission synchronization reads grants separately.
+Start storage with a new UUID as `attempt_id`, that `record`, converted
+`markdown`, and up to 16 `items`. Each item pairs a `chunk` from `ChunkContent`
+with its successful `embedding` result. Set `embedding.chunk_index` to the
+original chunk index after mapping the embedding result's batch `index` back
+to the submitted chunk. Keep the model, dimension, and vector in the embedding.
+
+Setup verifies `provenance_ref` and uses the signed source identity and metadata
+without contacting the source again. Changing the Record's display fields does
+not change what is indexed as source metadata. The snapshot does not sign or
+validate the generated Markdown, chunks, or vectors.
+
+Indexing existing documents leaves their grants alone. Creating a source-backed
+document schedules a separate permission sync. Until that succeeds, the new
+document has no grants for ordinary readers. Permission changes and watch
+notifications reconcile grants through the same sync without waiting for
+embedding. A complete empty projection revokes grants; a failed or incomplete
+read leaves the current projection intact.
+
+Send later batches or retry failed indices with the same `attempt_id` and
+`items` alone. A committed index returns `already_stored` on replay. Errors on
+one item do not undo other writes, and a newer refresh fences the previous
+attempt. The configured model and dimension must still match the attempt;
+start a new refresh after changing either. The Action does not call the
+embedding provider.
+
+#### When to reserve a refresh
+
+Reserve early when a chain is known to end in an index write. Call
+`ChunkRefresh.reserve/3` on the Ingestion role as soon as you have the signed
+source identity, before downloading, converting, or embedding. A slower chain
+then cannot replace the index after a newer chain for the same source has
+reserved its place. Pass the returned `reservation_id` and the same `attempt_id`
+to storage. A stale, unknown, or mismatched reservation fails; storage never
+substitutes a fresh attempt. Retry remaining items with the same attempt ID.
+
+Reservation leaves existing content, chunks, and grants readable. They are
+replaced only when the accepted refresh first starts storing. If the newer
+chain stops before storage, the existing index remains readable and the older
+attempt stays superseded.
+
+For independent downloads, conversions, or embeddings whose results might
+never be indexed, skip reservation. Storage then orders refreshes when they
+first store, even if their source snapshots were downloaded in another order.
+The ordinary ingestion queue uses the original enqueue time so the same
+request ordering applies across both entry points. A newer reservation fences
+queued setup and chunk writes even before storage starts. Ingestion replaces
+the document content and clears its old chunks in the same guarded transaction.
+
 ## Modules
 
 ### Public API (`Zaq.Ingestion`)
@@ -118,9 +177,8 @@ returning content; an absent actor never grants access.
 - `ingest_records/2` — the entry point; takes `%Zaq.Contracts.Record{}` values from any data-source bridge and a `%{mode: :async | :inline}` map, and answers `{:ok, jobs}` or `{:error, {:partial_failure, jobs, errors}}`
 - `ingest_record/2` — one record; a file record becomes a job, a folder record is expanded through `RecordSource.list_children/1` and fanned back into `ingest_records/2`
 
-Persisted source-record `materialization_context` contains only the actor. The `node_router`
-module is a runtime dependency and is never serialized into new job data. Router injection
-remains available for immediate operations such as folder expansion and materialization.
+Persisted source-record `materialization_context` carries the actor or trusted
+watch-delivery intent. Router selection is a runtime dependency.
 
 **Job queries**
 - `list_jobs/1` — paginated job list with optional status filter
@@ -134,8 +192,8 @@ remains available for immediate operations such as folder expansion and material
 - Disk is treated like any other data source: `Zaq.Channels.DiskBridge` returns stable
   provider records and Storage-owned materialization handles.
 - Ingestion identifies indexed records by the generic source convention
-  `data_source/<provider>/<config>/<record-id>` and imports canonical record permissions
-  into ordinary document permissions during ingestion.
+  `data_source/<provider>/<config>/<record-id>` and refreshes effective provider
+  grants independently of indexing.
 - Mounted volumes, file paths, bytes, rename/delete, and live file metadata are Storage
   concerns, not Ingestion concerns.
 
@@ -149,18 +207,23 @@ remains available for immediate operations such as folder expansion and material
 - `count_watched_provider_documents/2` — counts watched provider documents for a data-source config.
 - `data_source_inherited_watch/3`, `data_source_record_watch_state/2`, `data_source_record_watch_active?/1` — shared BO/processing helpers for direct and inherited folder watch state.
 
-Watch changes carrying canonical Record maps are reconstructed with `Record.from_map/1`,
-preserving verified provenance, permission projections, handles, and canonical metadata
-before job persistence. Invalid canonical projections are not scheduled. Sparse removal
-signals retain their existing deletion and watch-filtering behavior.
+Watched-folder changes reconcile indexed descendants within the same provider
+configuration, including through folders that have no indexed document. Each
+file's effective permissions come from the provider. Explicit permission-only
+changes do not queue content ingestion; ordinary updates can carry both content
+and permission changes.
 
-Previously failed jobs whose stored `source_record` lacks valid provenance are not repaired
-by retrying: retry reuses the same snapshot. After deploying the watch fix, manually ingest
-the affected files again through the data-source browser to obtain fresh trusted Records,
-or let a new provider change create a fresh job. Do not add signatures to old job payloads
-or disable verification. Provider checkpoints may already have advanced, so do not assume
-the failed changes will automatically replay. Metadata-read fallback records remain unsigned;
-if those continue failing, investigate provider access and metadata-fetch errors first.
+Watch jobs fetch the current file Record and check its direct watch or current
+parent IDs before downloading. An inherited watch does not follow a file moved
+outside the watched folder.
+
+Pre-upgrade watch jobs without a stored actor or trusted watch-delivery marker
+can fail authorization before writing to the index. Retry reuses the same job
+and context. To recover, start a new authenticated ingestion in Back Office or
+process a new trusted watch delivery. Provider checkpoints may already have
+advanced, so the original delivery may not replay. Indexing can remain stale
+or missing until recovery. The same recovery applies to jobs with invalid
+source provenance.
 
 **Access control**
 - `sync_data_source_permission_projection/4` — refreshes indexed-document permission projections for source ids supplied by Channels after a provider bridge has completed a permission mutation. It never mutates source permissions. Disk ACL writes remain owned by Storage; the Ingestion UI and agent Action both enter through Channels. Projection failures return `{:document_sync_failed, file_id, reason}` rather than reporting full success.
@@ -187,7 +250,9 @@ if those continue failing, investigate provider access and metadata-fetch errors
 - Job lifecycle: `pending → processing → completed | completed_with_errors | failed`
 - Preparation that produces no searchable chunks fails immediately with image-to-text credential guidance instead of waiting for child jobs that were never scheduled. This includes scanned documents whose converted Markdown contains only page markers.
 - Broadcasts `{:job_updated, job}` on every state transition via PubSub
-- `DocumentProcessor` is injectable: `Application.get_env(:zaq, :document_processor)`
+- `DocumentProcessor` implements the preparation and generation-aware chunk storage
+  callbacks in `Zaq.DocumentProcessorBehaviour`. Both inline and asynchronous
+  ingestion finish through child jobs.
 
 ### Oban Worker (`Zaq.Ingestion.IngestChunkWorker`)
 - Queue: `:ingestion_chunks`, max 5 attempts, unique per `{job_id, chunk_job_id}` args window
@@ -258,11 +323,13 @@ if those continue failing, investigate provider access and metadata-fetch errors
   persisted chunks. Chunk writes invalidate it across nodes via PubSub; the
   30-second expiry repairs missed invalidations and direct database deletions.
 
-- Async ingestion keeps the current run's detected/indexed/simple-indexed
-  counts, language lists and final chunk errors in `documents.metadata.ingestion`.
-  These metrics are derived from child-job and persisted-chunk state rather than
-  incremented by concurrent workers. The BO status views render accessible
-  language chips and a three-part progress bar from that metadata.
+- The Back Office reads progress from the `IngestJob` whose request time matches
+  the document's current generation, including jobs started in inline mode.
+  Its child jobs supply detected languages and errors even for failed chunks;
+  matching indexed chunks supply the language-neutral count. Progress callbacks
+  update jobs, not documents. Older documents can still display their historical
+  metadata summary. Direct `DocumentProcessor` calls return an in-memory report
+  and do not create progress records.
 - Uses `LanguageDetector` to persist each chunk's detected language. Native
   `content_tsv` uses the installed PostgreSQL configuration of that name or
   `simple` when unavailable; the generated column and one shared GIN index are
@@ -270,7 +337,8 @@ if those continue failing, investigate provider access and metadata-fetch errors
   See [language indexing operations](../operations/language-indexing.md) for
   optional extension installation and rebuild precautions.
 - Current limitation: `prepare_file_chunks/1` materializes all chunk payloads in memory before persistence/scheduling
-- External data-source records persist their signed `materialization_handle` when available.
+- Queued source ingestion persists source identity and requests a fresh Record
+  at execution time.
   `RecordSource.materialize/1` redeems handles through `Zaq.Materialization`; records without
   handles are reissued from trusted provider/config/file attributes before download.
 - Binary staging in `RecordSource` follows the downloaded representation: a safe,
@@ -397,10 +465,6 @@ or version-independent citation guarantee is implied.
 - Config: `endpoint`, `api_key`, `model`, `dimension`
 - Default model: `bge-multilingual-gemma2`, default dimension: `3584`
 - Mockable in tests via `req_options: [plug: {Req.Test, Zaq.Embedding.Client}]`
-
-### Document Processor Behaviour (`Zaq.DocumentProcessorBehaviour`)
-- Single callback: `process_single_file/1`
-- Allows swapping processor implementations without touching `IngestWorker`
 
 ---
 

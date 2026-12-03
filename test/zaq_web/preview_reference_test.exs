@@ -10,7 +10,7 @@ defmodule ZaqWeb.PreviewReferenceTest do
     assert PreviewReference.sign_record(record, %{id: "user-1"}) == nil
   end
 
-  test "derives filename from path and accepts string-keyed user identity" do
+  test "binds the source to a string-keyed user without carrying a handle" do
     record = %Record{
       id: "record-1",
       kind: :file,
@@ -22,15 +22,16 @@ defmodule ZaqWeb.PreviewReferenceTest do
     token = PreviewReference.sign_record(record, %{"id" => "user-1"})
     assert {:ok, payload} = PreviewReference.verify(token, %{"id" => "user-1"})
 
-    assert payload["filename"] == "report.pdf"
     assert payload["source"] == "/archive/quarterly/report.pdf"
-    assert payload["handle"] == "handle-1"
+    refute Map.has_key?(payload, "handle")
+    refute Map.has_key?(payload, "filename")
     assert payload["user_id"] == "user-1"
-    assert payload["v"] == 1
+    assert payload["v"] == 2
     assert payload["type"] == "record"
+    assert {:error, :invalid_preview_reference} = PreviewReference.verify(token, %{id: "user-2"})
   end
 
-  test "uses record id for filename when path is absent" do
+  test "uses the record id as the source when path is absent" do
     record = %Record{
       id: "generated.txt",
       kind: :file,
@@ -40,11 +41,10 @@ defmodule ZaqWeb.PreviewReferenceTest do
     token = PreviewReference.sign_record(record, %{id: "user-1"})
     assert {:ok, payload} = PreviewReference.verify(token, %{id: "user-1"})
 
-    assert payload["filename"] == "generated.txt"
     assert payload["source"] == "generated.txt"
   end
 
-  test "uses generic filename and nil identity for unsupported user shape" do
+  test "does not mint references without source or viewer identity" do
     record = %Record{
       id: nil,
       kind: :file,
@@ -54,12 +54,11 @@ defmodule ZaqWeb.PreviewReferenceTest do
       materialization_handle: "handle-1"
     }
 
-    token = PreviewReference.sign_record(record, %{username: "anonymous"})
-    assert {:ok, payload} = PreviewReference.verify(token, %{username: "anonymous"})
+    assert is_nil(PreviewReference.sign_record(record, %{id: "user-1"}))
 
-    assert payload["filename"] == "file"
-    assert payload["source"] == nil
-    assert payload["user_id"] == nil
+    assert is_nil(
+             PreviewReference.sign_record(%{record | id: "file-1"}, %{username: "anonymous"})
+           )
   end
 
   test "verify/2 rejects non-binary token" do
