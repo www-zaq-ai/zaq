@@ -9,6 +9,7 @@ defmodule Zaq.System.HttpCredentialProvider do
 
   use Ecto.Schema
   import Ecto.Changeset
+  alias Zaq.System.HttpAuthorizationSchemes
 
   @auth_kinds ~w(bearer basic api_key custom)
   @placements ~w(authorization header query)
@@ -18,6 +19,8 @@ defmodule Zaq.System.HttpCredentialProvider do
     field :auth_kind, :string
     field :placement, :string
     field :parameter_name, :string
+    field :authorization_scheme, :string
+    field :access_scope, :string, default: "shared"
     field :host_patterns, {:array, :string}, default: []
     field :enabled, :boolean, default: true
     field :metadata, :map, default: %{}
@@ -36,6 +39,7 @@ defmodule Zaq.System.HttpCredentialProvider do
       :auth_kind,
       :placement,
       :parameter_name,
+      :authorization_scheme,
       :host_patterns,
       :enabled,
       :metadata
@@ -47,8 +51,27 @@ defmodule Zaq.System.HttpCredentialProvider do
     |> normalize_parameter_name()
     |> normalize_host_patterns()
     |> validate_parameter_name()
+    |> validate_authorization_scheme()
     |> validate_host_patterns()
+    |> validate_required(:host_patterns)
     |> unique_constraint(:name)
+  end
+
+  defp validate_authorization_scheme(changeset) do
+    scheme = get_field(changeset, :authorization_scheme)
+
+    case {get_field(changeset, :auth_kind), get_field(changeset, :placement)} do
+      {"custom", "authorization"} ->
+        if HttpAuthorizationSchemes.valid_name?(scheme),
+          do: changeset,
+          else: add_error(changeset, :authorization_scheme, "must be a valid custom scheme name")
+
+      _ ->
+        if is_nil(scheme),
+          do: changeset,
+          else:
+            add_error(changeset, :authorization_scheme, "requires custom Authorization placement")
+    end
   end
 
   defp normalize_parameter_name(changeset) do

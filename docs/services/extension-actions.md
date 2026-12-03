@@ -92,6 +92,50 @@ a write uncertain, Gateway reads the current value and reconciles with the
 stored winner. Never replay a write automatically. See
 [settings custody and backups](system-config.md#gateway-settings-custody).
 
+## Outbound HTTP management
+
+These Actions also use `actions.v1`. The authenticated gateway for this ZAQ
+database may manage HTTP providers and credentials it creates. This scope
+survives reconnects and changes to stream certificates. Existing BO-created
+records do not enter the scope, and callers cannot assign the scope in Action
+arguments. The Actions are outside the configured Agent tool registry.
+
+| Action | Arguments and success result |
+| --- | --- |
+| `system.read_public_config` | `{"key":"custom_authorization_schemes"}` returns `{"value":[...]}`. |
+| `system.replace_http_authorization_schemes` | `{"schemes":["GatewayEnrollment"]}` returns the saved `{"schemes":[...]}`. An empty list disables all custom schemes. |
+| `http.list_providers` | `{}` lists scoped providers. Use `id` for a single lookup or `after_id` for the next page. |
+| `http.save_provider` | Takes `name`, `authorization_scheme`, `host_patterns`, `enabled`, and optional `id`. Returns the saved provider metadata. |
+| `http.delete_provider` | Takes `id`. Returns `{"deleted":true}` if removed. Delete referencing credentials first. |
+| `http.list_credentials` | Takes `provider_id` plus optional `id` or `after_id`. Returns only credential IDs, names, and provider IDs. |
+| `http.save_credential` | Takes `provider_id`, `name`, `token`, and optional `id`. Returns `id`, `name`, and `provider_id`. For replacement, supply the existing `id`. |
+| `http.delete_credential` | Takes `provider_id` and `id`. Returns `{"deleted":true}` and invalidates the reference for later dispatches. |
+
+List results have `items` and, when there is another page, `next_after_id`.
+Pages contain at most 50 records. An `id` filter takes precedence over
+`after_id`; a missing or unauthorized ID returns an empty list. A credential
+list for an unavailable provider returns `{"error":"not_found"}`.
+
+Schema violations use the existing `INVALID_ARGUMENT` failure. Domain errors
+use a result object with an `error` field. The operation's output schema
+enumerates its error values, including `not_found`, `name_taken`,
+`provider_in_use`, `invalid_configuration`, and storage or encryption failures.
+
+The global scheme update replaces only the allowlist. It is atomic and
+last-write-wins between the gateway and BO. Providers and their allowed hosts
+are managed separately; all outbound HTTP policy still applies.
+
+Send plaintext tokens only as `token` arguments to `http.save_credential` on
+the authenticated stream. ZAQ encrypts them in Connect storage and never
+returns them in management results. Use the returned ID as `credential_id`
+in `general.http_request`; literal Authorization headers remain invalid.
+Credentials survive restarts and are not deleted when a request is sent.
+The gateway decides when to retire them and whether an enrollment attempt
+should be repeated. After a disconnect or timeout, read back the current
+policy or scoped metadata before deciding how to reconcile. Metadata cannot
+confirm which token is stored; if needed, explicitly replace the token on the
+confirmed ID. ZAQ does not automatically replay writes or HTTP requests.
+
 ## Negotiation
 
 Both peers must select `actions.v1` during the existing Hello exchange. ZAQ offers

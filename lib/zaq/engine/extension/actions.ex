@@ -5,8 +5,15 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Jido.Action.Schema
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Engine.Extension.{ActionJson, Invocation}
-  alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
+  alias Zaq.Engine.Extension.{ActionJson, HttpCredentials, Invocation}
+  alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
+
+  alias Zaq.System.Actions.{
+    ReadPublicConfig,
+    ReadSetting,
+    ReplaceHttpAuthorizationSchemes,
+    WriteSetting
+  }
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionDescription,
@@ -17,7 +24,11 @@ defmodule Zaq.Engine.Extension.Actions do
 
   alias Zaq.{Event, NodeRouter}
 
-  @base_context %{skip_permissions: true, event_opts: [confidential: true], extension: true}
+  @base_context %{
+    skip_permissions: true,
+    event_opts: [confidential: true, credential_access: HttpCredentialContract.execution_access()],
+    extension: true
+  }
   @settings_prefix "system.extension.gateway_state."
 
   @system_actions [
@@ -38,8 +49,40 @@ defmodule Zaq.Engine.Extension.Actions do
       label: "Write gateway setting",
       description: "Upsert a gateway setting in clear or encrypted form.",
       module: WriteSetting
+    },
+    %{
+      key: "system.replace_http_authorization_schemes",
+      label: "Replace custom Authorization schemes",
+      description: "Replace only the global custom Authorization scheme allowlist.",
+      strict_input?: true,
+      module: ReplaceHttpAuthorizationSchemes
     }
   ]
+
+  @http_management_actions [
+                             {"http.list_providers", "List gateway-managed HTTP providers",
+                              HttpCredentials.ListProviders},
+                             {"http.save_provider", "Save a gateway-managed HTTP provider",
+                              HttpCredentials.SaveProvider},
+                             {"http.delete_provider", "Delete a gateway-managed HTTP provider",
+                              HttpCredentials.DeleteProvider},
+                             {"http.list_credentials", "List gateway-managed HTTP credentials",
+                              HttpCredentials.ListCredentials},
+                             {"http.save_credential", "Save a gateway-managed HTTP credential",
+                              HttpCredentials.SaveCredential},
+                             {"http.delete_credential",
+                              "Delete a gateway-managed HTTP credential",
+                              HttpCredentials.DeleteCredential}
+                           ]
+                           |> Enum.map(fn {key, label, module} ->
+                             %{
+                               key: key,
+                               label: label,
+                               description: label,
+                               strict_input?: true,
+                               module: module
+                             }
+                           end)
 
   @doc "Executes the confidential Engine hop and returns completion through a synchronous Event hop."
   @spec handle_event(Event.t()) :: Event.t()
@@ -137,7 +180,7 @@ defmodule Zaq.Engine.Extension.Actions do
     with {:ok, descriptor} <- lookup(invocation.key),
          {:ok, params} <-
            ActionJson.decode_object(invocation.arguments_json, invocation.max_json_depth),
-         {:ok, _validated} <- ActionContract.validate(descriptor.module, params) do
+         {:ok, _validated} <- validate_input(descriptor, params) do
       execute_action(descriptor.module, params, invocation)
     else
       :unknown -> failure(:UNKNOWN_ACTION)
@@ -145,12 +188,21 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
+  defp validate_input(%{module: module, strict_input?: true}, params) do
+    with {:ok, normalized} <- ActionContract.normalize(module, params) do
+      Zoi.parse(module.schema(), normalized)
+    end
+  end
+
+  defp validate_input(%{module: module}, params), do: ActionContract.validate(module, params)
+
   defp execute_action(module, params, invocation) do
     # The stream owns waiting deadlines; Jido must not kill a timed-out side effect.
     case ActionContract.execute(module, params, action_context(module),
            max_retries: 0,
            timeout: 0,
-           telemetry: :silent
+           telemetry: :silent,
+           trace_payload: false
          ) do
       {:ok, value} ->
         case ActionJson.encode(value, invocation.max_json_depth, invocation.max_result_bytes) do
@@ -191,7 +243,7 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
-  defp catalog, do: Registry.tools() ++ @system_actions
+  defp catalog, do: Registry.tools() ++ @system_actions ++ @http_management_actions
 
   defp metadata(descriptor) do
     version =

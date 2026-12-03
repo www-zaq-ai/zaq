@@ -639,7 +639,7 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :prepare_http_request, _context) do
     case event.request do
       %Zaq.HttpRequest{} = request ->
-        %{event | response: OutboundHttp.prepare(request)}
+        %{event | response: OutboundHttp.prepare(request, event_opts: event.opts)}
 
       other ->
         %{event | response: {:error, {:invalid_request, other}}}

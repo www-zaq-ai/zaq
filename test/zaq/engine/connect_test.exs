@@ -251,6 +251,58 @@ defmodule Zaq.Engine.ConnectTest do
       assert credential.provider == provider_ref
     end
 
+    test "trusted filters constrain credential management without exposing secrets in lists" do
+      assert {:ok, provider} =
+               Zaq.System.create_http_credential_provider(
+                 %{
+                   name: "Scoped provider",
+                   auth_kind: "bearer",
+                   placement: "authorization",
+                   host_patterns: ["api.example.com"]
+                 },
+                 access_scope: "integration"
+               )
+
+      assert {:ok, provider_ref} = HttpCredentialProviderRef.format(provider.id)
+
+      opts = [filters: [access_scope: "integration", provider: provider_ref]]
+      other_opts = [filters: [access_scope: "integration", provider: "http:999999"]]
+
+      attrs = %{
+        name: "Scoped credential",
+        provider: provider_ref,
+        auth_kind: "api_key",
+        request_format: "raw",
+        api_key: "enc:plaintext-fixture"
+      }
+
+      assert {:ok, %{id: id}} =
+               Connect.create_credential(attrs,
+                 access_scope: "integration",
+                 provider_filters: [access_scope: "integration"],
+                 plaintext_secrets: true
+               )
+
+      assert {:ok, %{id: unmanaged_id}} =
+               Connect.create_credential(%{
+                 attrs
+                 | name: "Ordinary credential",
+                   api_key: "fixture"
+               })
+
+      assert Connect.list_credentials(opts) == [%{id: id, name: "Scoped credential"}]
+      assert {:error, :not_found} = Connect.update_credential(unmanaged_id, attrs, opts)
+      assert {:error, :not_found} = Connect.delete_credential(unmanaged_id, opts)
+      assert {:error, :not_found} = Connect.update_credential(id, attrs, other_opts)
+      assert {:error, :not_found} = Connect.delete_credential(id, other_opts)
+
+      assert {:error, :not_found} =
+               Connect.fetch_credential(id, access_scopes: ["shared"])
+
+      assert {:ok, %{id: ^id, api_key: "enc:plaintext-fixture"}} =
+               Connect.fetch_credential(id, access_scopes: ["shared", "integration"])
+    end
+
     test "rejects dynamic HTTP provider references when malformed or missing" do
       assert {:error, changeset} =
                Connect.create_credential(%{

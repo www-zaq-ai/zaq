@@ -627,6 +627,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
            :outbound_http_policy_form,
            to_form(Map.put(changeset, :action, :validate), as: :outbound_http_policy)
          )}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Unable to save outbound HTTP policy.")}
     end
   end
 
@@ -2819,7 +2822,16 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     |> Map.put("blacklisted_hosts", split_text(params["blacklisted_hosts_text"]))
     |> Map.put("blacklisted_ips", split_text(params["blacklisted_ips_text"]))
     |> Map.put("blacklisted_cidrs", split_text(params["blacklisted_cidrs_text"]))
+    |> put_custom_authorization_schemes()
   end
+
+  defp put_custom_authorization_schemes(%{"custom_authorization_schemes_text" => text} = params)
+       when is_binary(text) do
+    names = if text == "", do: [], else: String.split(text, ["\r\n", "\n"], parts: 33)
+    Map.put(params, "custom_authorization_schemes", names)
+  end
+
+  defp put_custom_authorization_schemes(params), do: params
 
   defp normalize_http_credential_provider_params(params) do
     params
