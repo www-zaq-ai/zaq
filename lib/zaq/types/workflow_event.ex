@@ -14,6 +14,7 @@ defmodule Zaq.Types.WorkflowEvent do
 
   use Ecto.Type
 
+  alias Zaq.Contracts.Record
   alias Zaq.Event
 
   @impl true
@@ -73,6 +74,12 @@ defmodule Zaq.Types.WorkflowEvent do
 
   @doc "Converts a workflow event payload into plain data for JSONB persistence."
   @spec dump_payload(term()) :: term()
+  def dump_payload(%Record{} = record), do: record |> Record.to_public_map() |> dump_payload()
+  def dump_payload(%DateTime{} = value), do: DateTime.to_iso8601(value)
+  def dump_payload(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
+  def dump_payload(%Date{} = value), do: Date.to_iso8601(value)
+  def dump_payload(%Time{} = value), do: Time.to_iso8601(value)
+
   def dump_payload(%_struct{} = value) do
     value
     |> Map.from_struct()

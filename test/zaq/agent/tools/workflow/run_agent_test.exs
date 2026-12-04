@@ -136,6 +136,25 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
   # ── Tests ──────────────────────────────────────────────────────────────────────
 
   describe "attachments" do
+    property "ignores extra Record values regardless of their parameter name" do
+      check all(suffix <- string(:alphanumeric, min_length: 1)) do
+        record = %Record{id: "document", kind: :file, content: "Attachment contents"}
+
+        params = %{
+          "agent_id" => 42,
+          "input" => "Read {{title}}: {{content}}",
+          "row" => %{"title" => "report"},
+          "record_#{suffix}" => record,
+          "attachments" => record
+        }
+
+        assert {:ok, _response} = ActionContract.execute(RunAgent, params, ok_ctx(), timeout: 0)
+
+        assert_received {:dispatched,
+                         %{request: %{content: "Read report: ", attachments: [^record]}}}
+      end
+    end
+
     test "defaults to an empty list and keeps the text input required" do
       assert {:ok, _response} =
                ActionContract.execute(RunAgent, %{agent_id: 42, input: "say hi"}, ok_ctx(),

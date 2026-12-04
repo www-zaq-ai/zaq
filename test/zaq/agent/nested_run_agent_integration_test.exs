@@ -727,6 +727,29 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
 
     assert MultiAgentOpenAIStub.latest_user_message(child_request) =~ "ask Y"
 
+    assert [%{"name" => "run_agent", "arguments" => %{"attachments" => traced_attachments}}] =
+             outgoing.metadata.tool_calls
+
+    assert [
+             %{
+               "id" => "second.pdf",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             },
+             %{
+               "id" => "first.pdf",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }
+           ] = traced_attachments
+
+    trace = Jason.encode!(outgoing.metadata.trace)
+
+    for attachment <- attachments do
+      refute trace =~ attachment.materialization_handle
+      refute trace =~ attachment.provenance_ref
+    end
+
     for attachment <- attachments, request <- requests do
       refute request =~ attachment.materialization_handle
       refute request =~ attachment.provenance_ref

@@ -396,7 +396,7 @@ defmodule Zaq.Agent.StreamEvents do
   defp normalize_tool_arguments(%{"arguments" => nil} = call), do: Map.delete(call, "arguments")
 
   defp normalize_tool_arguments(%{"arguments" => arguments} = call),
-    do: Map.put(call, "arguments", json_safe(arguments))
+    do: Map.put(call, "arguments", arguments |> TraceEvidence.metadata() |> json_safe())
 
   defp handle_tool_completed(event, state) do
     data = data(event)

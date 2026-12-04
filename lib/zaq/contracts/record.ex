@@ -238,12 +238,19 @@ defmodule Zaq.Contracts.Record do
     end
   end
 
+  @doc "Returns the fields included in a Record's JSON projection, without encoding their values."
+  @spec to_public_map(t()) :: map()
+  def to_public_map(%__MODULE__{} = record) do
+    record
+    |> Map.from_struct()
+    |> Map.take(@public_fields)
+  end
+
   @doc "Returns the JSON-safe public metadata for a Record without materialized content."
   @spec metadata(t()) :: map()
   def metadata(%__MODULE__{} = record) do
     record
-    |> Map.from_struct()
-    |> Map.take(@public_fields)
+    |> to_public_map()
     |> Map.delete(:content)
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new(fn {key, value} -> {Atom.to_string(key), metadata_value(value)} end)

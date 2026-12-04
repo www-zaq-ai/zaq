@@ -478,6 +478,9 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     nested_vars =
       dropped
       |> Enum.flat_map(fn
+        {_k, %Record{}} ->
+          []
+
         {_k, v} when is_map(v) ->
           v
           |> Map.drop([:attachments, "attachments"])

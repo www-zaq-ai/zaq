@@ -30,6 +30,14 @@ defmodule Zaq.Contracts.RecordTest do
     )
   end
 
+  test "public map uses the same fields as the JSON projection" do
+    record = record()
+    public = Record.to_public_map(record)
+
+    assert public == Map.drop(Map.from_struct(record), @private_fields)
+    assert Jason.encode!(public) |> Jason.decode!() == Jason.encode!(record) |> Jason.decode!()
+  end
+
   describe "Jason encoding" do
     test "encodes every struct field except the private ones" do
       # A field added to the struct but not to `@public_fields` fails here — which is the

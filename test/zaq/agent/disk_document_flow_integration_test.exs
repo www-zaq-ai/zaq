@@ -135,7 +135,15 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     refute_received {:openai_request, _, _, _, _}
   end
 
-  test "GetDocument supplies a lazy Record that the workflow agent downloads", context do
+  for record_source <- ["record", "get_document.record"] do
+    @tag record_source: record_source
+    test "GetDocument supplies a lazy Record via #{record_source} that the workflow agent downloads",
+         context do
+      assert_lazy_workflow_download(context)
+    end
+  end
+
+  defp assert_lazy_workflow_download(context) do
     router = Application.fetch_env!(:zaq, :node_router)
     Application.put_env(:zaq, :node_router, Zaq.NodeRouter)
     on_exit(fn -> Application.put_env(:zaq, :node_router, router) end)
@@ -199,7 +207,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
           }
         ],
         edges: [
-          %{"from" => "get_document", "to" => "read", "mapping" => %{"attachments" => "record"}}
+          %{
+            "from" => "get_document",
+            "to" => "read",
+            "mapping" => %{"attachments" => context.record_source}
+          }
         ]
       })
 

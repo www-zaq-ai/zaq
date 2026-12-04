@@ -1,7 +1,10 @@
 defmodule Zaq.Types.WorkflowEventTest do
   use Zaq.DataCase, async: true
 
+  alias Zaq.Contracts.Record
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Messages.Incoming.RoutingContext
+  alias Zaq.Engine.Workflows.EdgeCondition
   alias Zaq.Event
   alias Zaq.Types.WorkflowEvent
 
@@ -111,6 +114,56 @@ defmodule Zaq.Types.WorkflowEventTest do
     test "returns :error for nil" do
       assert :error = WorkflowEvent.dump(nil)
     end
+  end
+
+  test "projects nested Records and preserves datetime conditions across workflow persistence" do
+    sent_at = ~U[2026-12-01 09:00:00Z]
+
+    attachment = %Record{
+      id: "report",
+      kind: :file,
+      content: "report content",
+      raw: %{internal: "provider payload"},
+      materialization_handle: "signed-handle",
+      provenance_ref: "signed-provenance",
+      permissions: [%Record{id: "permission", kind: :permission, raw: %{internal: "ACL data"}}]
+    }
+
+    incoming = %Incoming{
+      content: "Review these files",
+      channel_id: "channel-1",
+      provider: :web,
+      routing_context: %RoutingContext{provider_sent_at: sent_at},
+      attachments: [attachment, %Record{id: "appendix", kind: :file}]
+    }
+
+    live = WorkflowEvent.dump_payload(incoming)
+    assert [report, %{id: "appendix"}] = live.attachments
+    assert report.content == attachment.content
+    assert report.materialization_handle == attachment.materialization_handle
+    assert report.provenance_ref == attachment.provenance_ref
+    refute Map.has_key?(report, :raw)
+    assert [permission] = report.permissions
+    refute Map.has_key?(permission, :raw)
+
+    event = %{sample_event() | assigns: %{input: incoming}}
+    assert {:ok, dumped} = WorkflowEvent.dump(event)
+    assert {:ok, reloaded} = dumped |> Jason.encode!() |> Jason.decode!() |> WorkflowEvent.load()
+    persisted = reloaded.assigns["input"]
+    assert persisted == Jason.decode!(Jason.encode!(live))
+
+    for timestamp <- [
+          sent_at,
+          live.routing_context.provider_sent_at,
+          persisted["routing_context"]["provider_sent_at"]
+        ] do
+      assert EdgeCondition.evaluate(:gt, timestamp, "2026-12-01T08:00:00Z", type: "datetime")
+    end
+  end
+
+  test "serializes other temporal structs as ISO 8601 values" do
+    assert WorkflowEvent.dump_payload([~N[2026-12-01 09:00:00], ~D[2026-12-01], ~T[09:00:00]]) ==
+             ["2026-12-01T09:00:00", "2026-12-01", "09:00:00"]
   end
 
   describe "load/1" do
