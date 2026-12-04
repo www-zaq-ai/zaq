@@ -27,6 +27,7 @@ message ZaqEnvelope {
     HandoverPair handover_cutover_ack = 31;
     HandoverPair handover_drained = 32;
     HandoverPair handover_close_ack = 33;
+    EnrollmentRequest enrollment_request = 40;
   }
 }
 
@@ -43,6 +44,7 @@ message GatewayEnvelope {
     HandoverPair handover_commit = 31;
     HandoverPair handover_drained = 32;
     HandoverPair handover_close = 33;
+    EnrollmentReply enrollment_reply = 40;
   }
 }
 
@@ -183,4 +185,72 @@ message ActionFailure {
   Code code = 1;
   string safe_message = 2;
   bool effects_may_have_occurred = 3;
+}
+
+// ZAQ sends these only on a stream with enrollment.v1 and actions.v1 selected.
+// The envelope ID correlates each call; operation_id survives across streams.
+message EnrollmentRequest {
+  oneof operation {
+    PrepareEnrollment prepare = 1;
+    StartEnrollment start = 2;
+    EnrollmentStatus status = 3;
+    ResumeEnrollment resume = 4;
+  }
+}
+message PrepareEnrollment {}
+message StartEnrollment {
+  string operation_id = 1;
+  string installation_id = 2;
+  string token = 3;
+}
+message EnrollmentStatus {}
+message ResumeEnrollment { string operation_id = 1; }
+
+message EnrollmentReply {
+  oneof outcome {
+    EnrollmentProgress progress = 1;
+    EnrollmentError error = 2;
+  }
+}
+message EnrollmentProgress {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    UNPREPARED = 1;
+    PREPARED = 2;
+    PENDING = 3;
+    OUTCOME_UNKNOWN = 4;
+    BINDING_WRITE_PENDING = 5;
+    ENROLLED = 6;
+    REJECTED = 7;
+  }
+  Phase phase = 1;
+  optional string operation_id = 2;
+  optional string installation_id = 3;
+  optional EnrollmentPublicIdentity identity = 4;
+  bool cleanup_pending = 5;
+  optional EnrollmentError failure = 6;
+}
+message EnrollmentPublicIdentity {
+  bytes public_key = 1;
+  string fingerprint = 2;
+}
+message EnrollmentError {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    INVALID_ARGUMENT = 1;
+    BUSY = 2;
+    CONFLICT = 3;
+    NOT_FOUND = 4;
+    UNAVAILABLE = 5;
+    CONFIGURATION = 6;
+    PORTAL_AUTHENTICATION = 7;
+    PORTAL_FORBIDDEN = 8;
+    PORTAL_CONFLICT = 9;
+    PORTAL_REJECTED = 10;
+    PORTAL_TEMPORARY = 11;
+    INVALID_BINDING = 12;
+    RETRY_WINDOW_ELAPSED = 13;
+  }
+  Code code = 1;
+  optional uint32 retry_after_seconds = 2;
 }
