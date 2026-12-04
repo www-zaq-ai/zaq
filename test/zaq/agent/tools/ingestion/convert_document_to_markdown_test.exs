@@ -86,9 +86,9 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
 
   test "rejects modes before reading converter input" do
     for {name, mode} <- [
-          {"letter.docx", "describe"},
+          {"letter.docx", "preserve"},
           {"deck.pptx", "preserve"},
-          {"book.xlsx", "describe"},
+          {"book.xlsx", "preserve"},
           {"report.pdf", "ignore"},
           {"report.csv", "ignore"}
         ] do

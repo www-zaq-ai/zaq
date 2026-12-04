@@ -7,6 +7,12 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
 
   @default_repo "www-zaq-ai/crawler-ingest"
 
+  test "bundles the shared Office image description dependencies" do
+    for filename <- ~w(office_images.py office_pipeline.py markdown_images.py) do
+      assert filename in Fetch.required_files()
+    end
+  end
+
   setup do
     original_http_client = Application.get_env(:zaq, :http_client)
 

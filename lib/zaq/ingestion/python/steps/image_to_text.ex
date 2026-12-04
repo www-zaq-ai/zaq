@@ -1,5 +1,10 @@
 defmodule Zaq.Ingestion.Python.Steps.ImageToText do
-  @moduledoc false
+  @moduledoc """
+  Runs Python image descriptions and shares vision arguments with document converters.
+
+  Conversion callers supply resolved credentials and prompts. `ping/0` tests the
+  Image-to-Text configuration stored in System settings.
+  """
 
   alias Zaq.Ingestion.Python.Runner
 
@@ -20,10 +25,10 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   end
 
   def run(images_folder, output_json, opts) when is_list(opts) do
-    Runner.run(
+    run_converter(
       "image_to_text.py",
-      ["--folder", images_folder, "--output", output_json] ++ build_args(opts),
-      Keyword.take(opts, [:on_progress])
+      ["--folder", images_folder, "--output", output_json],
+      opts
     )
   end
 
@@ -42,12 +47,36 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
     run_single(image_path, output_json, api_key: api_key)
   end
 
+  @doc "Runs an image-description converter with vision options and progress callbacks."
+  def run_converter(script, args, opts) do
+    Runner.run(script, args ++ build_args(opts), Keyword.take(opts, [:on_progress]))
+  end
+
   defp build_args(opts) do
     args = []
     args = if opts[:api_key], do: args ++ ["--api-key", opts[:api_key]], else: args
     args = if opts[:endpoint], do: args ++ ["--api-url", opts[:endpoint]], else: args
     args = if opts[:model], do: args ++ ["--model", opts[:model]], else: args
     args = if opts[:prompt], do: args ++ ["--prompt", opts[:prompt]], else: args
+
+    args =
+      args ++
+        (opts
+         |> Keyword.take([
+           :system_prompt,
+           :system_prompt_file,
+           :prompt_mode,
+           :request_timeout,
+           :images_dir,
+           :report,
+           :report_folder
+         ])
+         |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+         |> OptionParser.to_argv())
+
+    args = if opts[:describe_images] == true, do: args ++ ["--describe-images"], else: args
+    args = if opts[:clean] == false, do: args ++ ["--no-clean"], else: args
+    args = if opts[:quiet] == true, do: args ++ ["--quiet"], else: args
     args
   end
 end

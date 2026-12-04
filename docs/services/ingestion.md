@@ -49,7 +49,9 @@ or write to the knowledge base.
   to text-only output.
 - **DOCX, PPTX, XLSX:** `image_handling: "ignore"` drops embedded image references
   without calling a vision model. Captions, text, and tables remain. This is the
-  Office default.
+  Office default. Use `image_handling: "describe"` to include descriptions of
+  embedded raster images. Image-free documents need no vision credentials;
+  failed or partial descriptions return an error rather than incomplete Markdown.
 - **CSV and Markdown:** omit `image_handling`. Unsupported formats and explicit
   modes return errors; standalone images and image export are not supported.
 
@@ -65,6 +67,28 @@ Base64 is decoded internally with the standard alphabet, so raw binary bytes
 never become a workflow output. Standalone conversion accepts wrapped or
 unpadded Base64; existing ingestion still requires padding where applicable and
 rejects whitespace.
+
+Office ingestion describes embedded images when Image-to-Text is configured in
+System settings. It uses the configured credential, endpoint and model, plus the
+active `image_to_text` prompt template. Without vision configuration, ingestion
+retains text-only conversion. Standalone `ignore` mode does not call vision even
+when configured.
+
+The [DOCX](../../lib/zaq/ingestion/python/steps/docx_to_md.ex),
+[PPTX](../../lib/zaq/ingestion/python/steps/pptx_to_md.ex) and
+[XLSX](../../lib/zaq/ingestion/python/steps/xlsx_to_md.ex) converter wrappers
+accept description, extraction and report options for single-file and folder
+conversion. `describe_images: true` produces described Markdown and a
+`<output>.result.json` report; temporary images are removed. `images_dir` is a
+separate extraction mode that retains caller-owned assets. The modes are mutually
+exclusive. Options include API key, endpoint, model, custom/system prompts,
+request timeout, response cleaning and progress callbacks. Description failures
+preserve existing Markdown outputs; reports retain structured error details.
+
+The [Python fetch task](../../lib/mix/tasks/zaq.fetch_python.ex) bundles the shared
+Office helpers with the converters at the
+[committed revision](../../priv/python/crawler-ingest.revision). CI and Docker
+use this same fetched bundle.
 
 ---
 
