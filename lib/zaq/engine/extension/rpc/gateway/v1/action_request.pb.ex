@@ -8,6 +8,7 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ActionRequest do
 
   oneof(:operation, 0)
   field(:timeout_ms, 1, type: :uint32, json_name: "timeoutMs")
+  field(:interrupt_on_timeout, 2, type: :bool, json_name: "interruptOnTimeout")
   field(:list, 10, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ListActions, oneof: 0)
   field(:describe, 11, type: Zaq.Engine.Extension.Rpc.Gateway.V1.DescribeAction, oneof: 0)
   field(:execute, 12, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ExecuteAction, oneof: 0)

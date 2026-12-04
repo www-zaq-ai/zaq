@@ -16,7 +16,8 @@ defmodule Zaq.Engine.Extension.Protocol do
   @version 1
   @max_request_id_bytes 128
   @handover "tls-handover.v1"
-  @capabilities ["health.v1", "actions.v1", @handover]
+  @execution_timeout "actions.execution-timeout.v1"
+  @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover]
 
   @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
   @spec max_envelope_bytes() :: pos_integer()
@@ -57,6 +58,11 @@ defmodule Zaq.Engine.Extension.Protocol do
   end
 
   def negotiate(_frame, _id), do: {:error, :incompatible_protocol}
+
+  @doc "Checks whether the peer selected best-effort Action interruption."
+  def execution_timeout?(%GatewayHello{capabilities: capabilities}) do
+    "actions.v1" in capabilities and @execution_timeout in capabilities
+  end
 
   @doc "Validates the managed identity from the negotiated authenticated stream."
   def managed(%GatewayHello{managed_tls: managed, capabilities: capabilities}, replacement) do

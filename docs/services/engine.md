@@ -179,10 +179,10 @@ can satisfy Health without enabling Actions. The matching Rust gateway uses the
 same protobuf and permits long-lived Connect streams.
 
 Correlation and stream state are transient. Reconnection negotiates afresh and
-does not replay operations or deliver late frames to a replacement stream. No
-durability, cancellation, automatic business retries or exactly-once execution is
-provided; invocation timeouts may leave side effects unknown. Commercial
-authorization and result interpretation remain gateway responsibilities.
+does not replay operations or deliver late frames to a replacement stream.
+[Action deadlines](extension-actions.md#deadlines-and-disconnection) can opt into
+best-effort interruption; side effects may remain unknown. Commercial authorization
+and result interpretation remain gateway responsibilities.
 
 After editing a schema, install the compiler version in `priv/proto/protoc.version`
 and regenerate using the locked Elixir protobuf dependency; no global generator

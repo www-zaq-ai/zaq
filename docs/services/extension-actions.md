@@ -28,6 +28,12 @@ encoded message, includes decoding, dispatch and serialization, and is not
 renewed by RELAYED. A request whose deadline has already passed at admission does
 not start a worker.
 
+With `actions.execution-timeout.v1` selected alongside `actions.v1`, Execute
+requests may set `interrupt_on_timeout: true`. ZAQ gives Jido the remaining
+`timeout_ms` budget when it starts the Action. Other operations and peers that
+did not select the capability cannot set the flag; ZAQ rejects these requests
+before dispatch. Omission or `false` leaves `timeout_ms` waiting-only.
+
 ZAQ uses confidential Engine Events, preserves the invocation ID as `trace_id`,
 and resolves the key through the Extension catalog. `ActionContract.execute/4` normalizes
 arguments and invokes Jido with retries disabled. ZAQ creates trusted service
@@ -87,9 +93,12 @@ ZAQ databases for separate trust domains. Gateway must select the intended ZAQ
 stream when multiple installations are connected.
 
 An execution failure such as a crypto failure uses the existing `ACTION_FAILED`
-outcome. It does not mean the entry is absent. If a timeout or disconnect leaves
-a write uncertain, Gateway reads the current value and reconciles with the
-stored winner. Never replay a write automatically. See
+outcome. It does not mean the entry is absent. On an explicit enrollment retry
+after an uncertain write, read the persisted key first, use it if present, and
+generate a new one only on a successful absent read. A prior write can still race
+that read and the next write. Surface read failures or inconsistent state for
+operator reconciliation, starting with another read. Never replay a write
+automatically. See
 [settings custody and backups](system-config.md#gateway-settings-custody).
 
 ## Outbound HTTP management
@@ -230,9 +239,13 @@ runtime itself restarts.
 
 ## Deadlines and disconnection
 
-ZAQ emits one DEADLINE_EXCEEDED terminal reply when its waiting deadline expires;
-it does not cancel the Action. Execution capacity stays occupied until the actual
-worker exits. A late completion is discarded, never emitted as a second terminal.
+ZAQ emits one DEADLINE_EXCEEDED terminal reply when its waiting deadline expires.
+By default the Action can keep running. With `interrupt_on_timeout: true`, Jido
+also attempts to interrupt its Action runner. Interruption is best effort:
+a submitted database statement or an HTTP peer can still finish. This reply
+does not confirm rollback or that effects have stopped. Execution capacity
+stays occupied until the dispatch worker exits. A late completion is discarded,
+never emitted as a second terminal.
 
 Gateway local timeout may occur first. It stops delivering outcomes to the caller
 but retains bounded, generation-fenced bookkeeping for the ID until terminal reply
@@ -242,9 +255,9 @@ timing out cannot accumulate unlimited tombstones. After a terminal reply, no
 tombstone is needed because no second terminal is permitted. Unknown replies or
 outcomes from an old generation cannot resolve a new invocation.
 
-Disconnect makes unresolved outcomes unknown. Reconnection starts a fresh Hello,
-sequence and credit ledger. No automatic invocation replay, durable execution,
-cancellation or exactly-once execution is provided.
+Disconnect makes unresolved outcomes unknown and does not request interruption.
+Reconnection starts a fresh Hello, sequence and credit ledger. The transport
+provides no automatic invocation replay, durable execution or exactly-once execution.
 
 ## Verification and HTTP scope
 

@@ -2,7 +2,7 @@ defmodule Zaq.Engine.Extension.ActionProtocolTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Zaq.Engine.Extension.{ActionJson, ActionProtocol, Invocation}
+  alias Zaq.Engine.Extension.{ActionJson, ActionProtocol, Actions, Invocation, Protocol}
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayHello
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -74,6 +74,36 @@ defmodule Zaq.Engine.Extension.ActionProtocolTest do
 
     assert {:execute, %ExecuteAction{mode: :MODE_UNSPECIFIED}} = unspecified.operation
     assert {:error, :INVALID_ARGUMENT} = ActionProtocol.invocation(unspecified, offered)
+  end
+
+  test "advertises the execution timeout and rejects opt-in for non-execute requests" do
+    assert %{payload: {:hello, hello}} = Protocol.hello("hello")
+    assert "actions.execution-timeout.v1" in hello.capabilities
+
+    request =
+      %ActionRequest{
+        timeout_ms: 100,
+        interrupt_on_timeout: true,
+        operation: {:list, %ListActions{}}
+      }
+      |> ActionRequest.encode()
+      |> ActionRequest.decode()
+
+    assert {:error, :INVALID_ARGUMENT} =
+             ActionProtocol.invocation(request, ActionProtocol.offer(262_144), true)
+  end
+
+  test "an opted-in execution deadline already elapsed at the Engine hop prevents execution" do
+    invocation =
+      %Invocation{
+        operation: :execute,
+        key: "arithmetic.add",
+        arguments_json: ~s({"value":2.0,"amount":3.0}),
+        execution_deadline_ms: System.monotonic_time(:millisecond) - 1
+      }
+
+    assert {:failure, %{code: :DEADLINE_EXCEEDED, effects_may_have_occurred: false}} =
+             Actions.execute(invocation)
   end
 
   property "action request timeout bounds follow the negotiated maximum" do

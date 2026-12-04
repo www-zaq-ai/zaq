@@ -59,7 +59,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     ExtensionGateway.push(gateway, %GatewayEnvelope{
       request_id: Ecto.UUID.generate(),
       protocol_version: 1,
-      __unknown_fields__: [{40, 2, "future-operation"}]
+      __unknown_fields__: [{99, 2, "future-operation"}]
     })
 
     assert_receive {:gateway_rejection, ^gateway, %{code: :UNSUPPORTED_OPERATION}}, 2_000

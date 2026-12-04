@@ -162,7 +162,14 @@ defmodule Zaq.Engine.Extension do
          {:ok, managed} <- Protocol.managed(hello, Keyword.get(state.opts, :replacement)),
          {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit) do
       send(self(), {:probe, state.generation})
-      actions = ActionSession.configure(state.actions, action_limits, state.generation)
+
+      actions =
+        ActionSession.configure(
+          state.actions,
+          action_limits,
+          state.generation,
+          Protocol.execution_timeout?(hello)
+        )
 
       {:reply, {:continue, limit},
        %{state | phase: :ready, max_envelope_bytes: limit, actions: actions, managed: managed}}

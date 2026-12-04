@@ -480,6 +480,55 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     receipt(gateway, next_id, 4)
   end
 
+  @tag capabilities: ["health.v1", "actions.v1", "actions.execution-timeout.v1"]
+  test "opted-in timeout interrupts the Action runner while the HTTP peer is still working",
+       %{gateway: gateway, url: url, action_supervisor: supervisor} do
+    id = Ecto.UUID.generate()
+
+    push_invocation(gateway, id, "general.http_request", %{method: "GET", url: url}, :ASYNC, 800,
+      interrupt_on_timeout: true
+    )
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id, %{sequence: 1, outcome: {:relayed, _}}}
+    receipt(gateway, id, 1)
+    assert_receive {:http_waiting, http}, 2_000
+    on_exit(fn -> send(http, :release) end)
+    [worker] = Task.Supervisor.children(supervisor)
+    monitor = Process.monitor(worker)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: 2, outcome: {:failure, failure}}},
+                   2_000
+
+    assert failure.code == :DEADLINE_EXCEEDED
+    assert failure.effects_may_have_occurred
+    receipt(gateway, id, 2)
+
+    assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 2_000
+    assert Process.alive?(http)
+    send(http, :release)
+    refute_receive {:gateway_action_reply, ^gateway, ^id, _}
+  end
+
+  test "execution timeout without negotiation is rejected before Action dispatch",
+       %{gateway: gateway, url: url, action_supervisor: supervisor} do
+    id = Ecto.UUID.generate()
+
+    push_invocation(gateway, id, "general.http_request", %{method: "GET", url: url}, :ASYNC, 800,
+      interrupt_on_timeout: true
+    )
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: 1, outcome: {:failure, failure}}},
+                   2_000
+
+    assert failure.code == :INVALID_ARGUMENT
+    refute failure.effects_may_have_occurred
+    receipt(gateway, id, 1)
+    assert Task.Supervisor.children(supervisor) == []
+    refute_received {:http_waiting, _}
+  end
+
   @tag handover: true, max_concurrent: 2, max_unreceipted_replies: 2
   test "routes a lost Action worker to the draining stream and discards old work on close",
        %{
@@ -895,7 +944,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   defp http_management(gateway, action, params),
     do: setting_action(gateway, "http." <> action, params)
 
-  defp push_invocation(gateway, id, key, params, mode, timeout_ms) do
+  defp push_invocation(gateway, id, key, params, mode, timeout_ms, opts \\ []) do
     ExtensionGateway.push(gateway, %GatewayEnvelope{
       request_id: id,
       protocol_version: 1,
@@ -903,6 +952,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
         {:action_request,
          %ActionRequest{
            timeout_ms: timeout_ms,
+           interrupt_on_timeout: Keyword.get(opts, :interrupt_on_timeout, false),
            operation:
              {:execute,
               %ExecuteAction{key: key, arguments_json: Jason.encode!(params), mode: mode}}

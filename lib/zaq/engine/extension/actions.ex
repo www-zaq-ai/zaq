@@ -3,9 +3,11 @@ defmodule Zaq.Engine.Extension.Actions do
   Exposes Registry tools and private system Actions through the validated Action contract.
   """
 
+  alias Jido.Action.Error.TimeoutError
   alias Jido.Action.Schema
+  alias Jido.Exec.Propagation
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Engine.Extension.{ActionJson, HttpCredentials, Invocation}
+  alias Zaq.Engine.Extension.{ActionJson, ConfidentialLogLevel, HttpCredentials, Invocation}
   alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
@@ -119,8 +121,7 @@ defmodule Zaq.Engine.Extension.Actions do
   @doc "Executes an admitted operation with ZAQ-owned service permissions and safe failure messages."
   @spec execute(Invocation.t()) :: {atom(), term()}
   def execute(%Invocation{} = invocation) do
-    original_level = Logger.get_process_level(self())
-    Logger.put_process_level(self(), :none)
+    original_level = ConfidentialLogLevel.attach(:none)
 
     try do
       perform(invocation)
@@ -129,9 +130,7 @@ defmodule Zaq.Engine.Extension.Actions do
     catch
       _, _ -> failure(:INTERNAL, invocation.operation == :execute)
     after
-      if original_level,
-        do: Logger.put_process_level(self(), original_level),
-        else: Logger.delete_process_level(self())
+      ConfidentialLogLevel.detach(original_level)
     end
   end
 
@@ -180,10 +179,12 @@ defmodule Zaq.Engine.Extension.Actions do
     with {:ok, descriptor} <- lookup(invocation.key),
          {:ok, params} <-
            ActionJson.decode_object(invocation.arguments_json, invocation.max_json_depth),
-         {:ok, _validated} <- validate_input(descriptor, params) do
-      execute_action(descriptor.module, params, invocation)
+         {:ok, _validated} <- validate_input(descriptor, params),
+         {:ok, timeout} <- execution_timeout(invocation.execution_deadline_ms) do
+      execute_action(descriptor.module, params, invocation, timeout)
     else
       :unknown -> failure(:UNKNOWN_ACTION)
+      :execution_deadline_exceeded -> failure(:DEADLINE_EXCEEDED)
       _ -> failure(:INVALID_ARGUMENT)
     end
   end
@@ -196,20 +197,36 @@ defmodule Zaq.Engine.Extension.Actions do
 
   defp validate_input(%{module: module}, params), do: ActionContract.validate(module, params)
 
-  defp execute_action(module, params, invocation) do
-    # The stream owns waiting deadlines; Jido must not kill a timed-out side effect.
-    case ActionContract.execute(module, params, action_context(module),
-           max_retries: 0,
-           timeout: 0,
-           telemetry: :silent,
-           trace_payload: false
-         ) do
+  defp execution_timeout(nil), do: {:ok, 0}
+
+  defp execution_timeout(deadline_ms) do
+    # Extension and the local Engine Action handler share the same monotonic clock.
+    remaining = deadline_ms - System.monotonic_time(:millisecond)
+    if remaining > 0, do: {:ok, remaining}, else: :execution_deadline_exceeded
+  end
+
+  defp execute_action(module, params, invocation, timeout) do
+    opts = [max_retries: 0, timeout: timeout, telemetry: :silent, trace_payload: false]
+
+    opts =
+      if timeout > 0 do
+        Keyword.put(opts, :context_propagators, [
+          ConfidentialLogLevel | Propagation.context_propagators()
+        ])
+      else
+        opts
+      end
+
+    case ActionContract.execute(module, params, action_context(module), opts) do
       {:ok, value} ->
         case ActionJson.encode(value, invocation.max_json_depth, invocation.max_result_bytes) do
           {:ok, json} -> {:result_json, json}
           {:error, :too_large} -> failure(:RESULT_TOO_LARGE, true)
           :error -> failure(:RESULT_NOT_SERIALIZABLE, true)
         end
+
+      {:error, %TimeoutError{}} when timeout > 0 ->
+        failure(:DEADLINE_EXCEEDED, true)
 
       _ ->
         failure(:ACTION_FAILED, true)

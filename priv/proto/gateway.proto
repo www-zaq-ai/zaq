@@ -110,6 +110,9 @@ message ActionLimits {
 
 message ActionRequest {
   uint32 timeout_ms = 1;
+  // Requires actions.execution-timeout.v1. Applies only to Execute. Ask ZAQ
+  // to interrupt execution at the deadline; effects may still occur.
+  bool interrupt_on_timeout = 2;
   oneof operation {
     ListActions list = 10;
     DescribeAction describe = 11;
