@@ -4,9 +4,12 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
 
   import Zaq.SystemConfigFixtures
 
+  alias Jido.Action.Error.{ExecutionFailureError, InvalidInputError}
   alias Jido.AI.Context, as: AIContext
   alias Zaq.Agent
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Contracts.Record
 
   @ctx %{run_id: "test-run-1"}
 
@@ -131,6 +134,86 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
     do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
 
   # ── Tests ──────────────────────────────────────────────────────────────────────
+
+  describe "attachments" do
+    property "ignores extra Record values regardless of their parameter name" do
+      check all(suffix <- string(:alphanumeric, min_length: 1)) do
+        record = %Record{id: "document", kind: :file, content: "Attachment contents"}
+
+        params = %{
+          "agent_id" => 42,
+          "input" => "Read {{title}}: {{content}}",
+          "row" => %{"title" => "report"},
+          "record_#{suffix}" => record,
+          "attachments" => record
+        }
+
+        assert {:ok, _response} = ActionContract.execute(RunAgent, params, ok_ctx(), timeout: 0)
+
+        assert_received {:dispatched,
+                         %{request: %{content: "Read report: ", attachments: [^record]}}}
+      end
+    end
+
+    test "defaults to an empty list and keeps the text input required" do
+      assert {:ok, _response} =
+               ActionContract.execute(RunAgent, %{agent_id: 42, input: "say hi"}, ok_ctx(),
+                 timeout: 0
+               )
+
+      assert_received {:dispatched, %{request: %{content: "say hi", attachments: []}}}
+
+      assert {:error, _error} = ActionContract.validate(RunAgent, %{agent_id: 42})
+    end
+
+    property "forwards canonical Records in order without using them as template variables" do
+      check all(ids <- list_of(string(:alphanumeric, min_length: 1))) do
+        attachments = Enum.map(ids, &%Record{id: &1, kind: :file})
+
+        assert {:ok, _response} =
+                 ActionContract.execute(
+                   RunAgent,
+                   %{
+                     agent_id: 42,
+                     input: "Read this:{{attachments}}",
+                     attachments: attachments,
+                     row: %{"attachments" => attachments}
+                   },
+                   ok_ctx(),
+                   timeout: 0
+                 )
+
+        assert_received {:dispatched,
+                         %{request: %{content: "Read this:", attachments: ^attachments}}}
+
+        refute_received {:dispatched, _event}
+      end
+    end
+
+    test "rejects an invalid serialized Record without dispatching the agent" do
+      assert {:error, %InvalidInputError{}} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{
+                   "agent_id" => 42,
+                   "input" => "read",
+                   "attachments" => [%{"id" => "missing-kind"}]
+                 },
+                 ok_ctx()
+               )
+
+      refute_received {:dispatched, _event}
+    end
+
+    test "keeps the normal agent failure result when attachments are present" do
+      assert {:error, %ExecutionFailureError{message: "agent_failed:llm_timeout"}} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{agent_id: 42, input: "read", attachments: [%Record{id: "file", kind: :file}]},
+                 %{node_router: FailingRouter}
+               )
+    end
+  end
 
   describe "run/2 — dispatch shape" do
     test "dispatches a :run_pipeline event to the agent node" do

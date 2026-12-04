@@ -7,6 +7,8 @@ defmodule Zaq.Contracts.Record do
   `materialization_handle` that can be redeemed by `Zaq.Materialization`.
   """
 
+  alias Zaq.Materialization.Handle
+
   # What may leave the struct as JSON. `raw` is deliberately absent because it holds
   # provider internals. Signed handles/tokens are JSON-safe.
   @public_fields [
@@ -96,10 +98,15 @@ defmodule Zaq.Contracts.Record do
   The JSON Schema representation is intentionally permissive because records can
   carry arbitrary provider payloads, while runtime validation still requires the
   canonical `%#{inspect(__MODULE__)}{}` struct.
+
+  With `verify_provenance: false`, `allow_handle_only: true` also accepts a
+  serialized lazy file with a valid materialization handle and no provenance
+  reference. This verifies the handle, not the file metadata or read access.
   """
   @spec zoi_type(keyword()) :: Zoi.schema()
   def zoi_type(opts \\ []) do
     {verify_provenance?, opts} = Keyword.pop(opts, :verify_provenance, true)
+    {allow_handle_only?, opts} = Keyword.pop(opts, :allow_handle_only, false)
 
     validator =
       if verify_provenance?,
@@ -127,7 +134,9 @@ defmodule Zaq.Contracts.Record do
       end
 
     schema
-    |> Zoi.transform({__MODULE__, :zoi_record_from_map, []})
+    |> Zoi.transform(
+      {__MODULE__, :zoi_record_from_map, [not verify_provenance? and allow_handle_only?]}
+    )
     |> Zoi.refine({__MODULE__, validator, []})
   end
 
@@ -155,16 +164,29 @@ defmodule Zaq.Contracts.Record do
   end
 
   @doc "Zoi transform callback that rebuilds public Record maps into verified structs."
-  def zoi_record_from_map(%__MODULE__{} = record, _opts), do: {:ok, record}
+  def zoi_record_from_map(value, opts), do: zoi_record_from_map(value, false, opts)
 
-  def zoi_record_from_map(%{} = map, _opts) do
-    case from_map(map) do
+  @doc false
+  def zoi_record_from_map(%__MODULE__{} = record, _args, _opts), do: {:ok, record}
+
+  def zoi_record_from_map(%{} = map, allow_handle_only?, _opts) do
+    case restore_public_record(map, allow_handle_only?) do
       {:ok, record} -> {:ok, record}
       {:error, reason} -> {:error, "invalid Record provenance: #{inspect(reason)}"}
     end
   end
 
-  def zoi_record_from_map(value, _opts), do: {:ok, value}
+  def zoi_record_from_map(value, _args, _opts), do: {:ok, value}
+
+  defp verify_serialized_record(
+         %__MODULE__{kind: :file, content: nil, provenance_ref: nil} = record,
+         true
+       ) do
+    Handle.verify(record.materialization_handle)
+  end
+
+  defp verify_serialized_record(record, _allow_handle_only?),
+    do: __MODULE__.Provenance.verify(record)
 
   @doc "Returns the semantic schema marker used by agent-side Record processors."
   @spec semantic_type() :: :record
@@ -172,14 +194,15 @@ defmodule Zaq.Contracts.Record do
 
   @doc "Rebuilds and verifies a Record from its JSON-safe public projection."
   @spec from_map(map()) :: {:ok, t()} | {:error, term()}
-  def from_map(%{} = map) do
+  def from_map(%{} = map), do: restore_public_record(map, false)
+  def from_map(_map), do: {:error, :invalid_record}
+
+  defp restore_public_record(map, allow_handle_only?) do
     with {:ok, record} <- build_from_map(map),
-         {:ok, _claims} <- __MODULE__.Provenance.verify(record) do
+         {:ok, _} <- verify_serialized_record(record, allow_handle_only?) do
       {:ok, record}
     end
   end
-
-  def from_map(_map), do: {:error, :invalid_record}
 
   defp build_from_map(%{} = map) do
     with id when is_binary(id) <- public_value(map, "id"),
@@ -215,12 +238,19 @@ defmodule Zaq.Contracts.Record do
     end
   end
 
+  @doc "Returns the fields included in a Record's JSON projection, without encoding their values."
+  @spec to_public_map(t()) :: map()
+  def to_public_map(%__MODULE__{} = record) do
+    record
+    |> Map.from_struct()
+    |> Map.take(@public_fields)
+  end
+
   @doc "Returns the JSON-safe public metadata for a Record without materialized content."
   @spec metadata(t()) :: map()
   def metadata(%__MODULE__{} = record) do
     record
-    |> Map.from_struct()
-    |> Map.take(@public_fields)
+    |> to_public_map()
     |> Map.delete(:content)
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new(fn {key, value} -> {Atom.to_string(key), metadata_value(value)} end)

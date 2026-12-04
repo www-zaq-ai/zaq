@@ -234,7 +234,7 @@ defmodule Zaq.Agent.StreamEventsTest do
            ] = public_steps(result)
 
     refute Jason.encode!(public_steps(result)) =~ "private"
-    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "private"}))
+    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "[REDACTED]"}))
 
     assert ToolStep.project(result.trace) == public_steps(result)
     assert ToolStep.project(Jason.decode!(Jason.encode!(result.trace))) == public_steps(result)
@@ -760,6 +760,41 @@ defmodule Zaq.Agent.StreamEventsTest do
         assert trace["response"] == %{"result" => 2 + amount}
         assert result.measurements["tool_call_count"] == 1
       end
+    end
+  end
+
+  property "native tool traces redact signed capabilities even when start events repeat or arrive late" do
+    check all(handle <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      args = %{
+        "materialization_handle" => handle,
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "signed-provenance", "id" => "one"},
+          %{materialization_handle: handle, provenance_ref: "signed-provenance", id: "two"}
+        ]
+      }
+
+      started = event(:tool_started, 10, %{arguments: args}, tool_call_id: "download")
+      completed = event(:tool_completed, 20, %{result: "done"}, tool_call_id: "download")
+      events = [completed, started, started, event(:request_completed, 30, %{result: "done"})]
+
+      assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+      expected = %{
+        "materialization_handle" => "[REDACTED]",
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "[REDACTED]", "id" => "one"},
+          %{
+            "materialization_handle" => "[REDACTED]",
+            "provenance_ref" => "[REDACTED]",
+            "id" => "two"
+          }
+        ]
+      }
+
+      assert [%{"arguments" => ^expected, "status" => "completed"}] = result.tool_calls
+      assert Enum.any?(result.trace, &match?(%{"arguments" => ^expected}, &1))
     end
   end
 

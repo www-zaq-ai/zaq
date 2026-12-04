@@ -14,6 +14,7 @@ defmodule Zaq.Types.WorkflowEvent do
 
   use Ecto.Type
 
+  alias Zaq.Contracts.Record
   alias Zaq.Event
 
   @impl true
@@ -42,15 +43,15 @@ defmodule Zaq.Types.WorkflowEvent do
   @impl true
   def dump(%Event{} = event) do
     map = %{
-      "request" => dump_value(event.request),
-      "assigns" => dump_value(event.assigns),
-      "response" => dump_value(event.response),
+      "request" => dump_payload(event.request),
+      "assigns" => dump_payload(event.assigns),
+      "response" => dump_payload(event.response),
       "hops" => Enum.map(event.hops || [], &dump_hop/1),
       "next_hop" => dump_hop(event.next_hop),
       "trace_id" => event.trace_id,
-      "opts" => dump_value(event.opts),
+      "opts" => dump_payload(event.opts),
       "version" => event.version,
-      "actor" => dump_value(event.actor)
+      "actor" => dump_payload(event.actor)
     }
 
     {:ok, map}
@@ -71,31 +72,35 @@ defmodule Zaq.Types.WorkflowEvent do
 
   defp dump_hop(map) when is_map(map), do: map
 
-  defp dump_value(%_struct{} = value) do
+  @doc "Converts a workflow event payload into plain data for JSONB persistence."
+  @spec dump_payload(term()) :: term()
+  def dump_payload(%Record{} = record), do: record |> Record.to_public_map() |> dump_payload()
+  def dump_payload(%DateTime{} = value), do: DateTime.to_iso8601(value)
+  def dump_payload(%NaiveDateTime{} = value), do: NaiveDateTime.to_iso8601(value)
+  def dump_payload(%Date{} = value), do: Date.to_iso8601(value)
+  def dump_payload(%Time{} = value), do: Time.to_iso8601(value)
+
+  def dump_payload(%_struct{} = value) do
     value
     |> Map.from_struct()
-    |> dump_value()
+    |> dump_payload()
   end
 
-  defp dump_value(map) when is_map(map) do
-    Map.new(map, fn {key, value} -> {dump_key(key), dump_value(value)} end)
+  def dump_payload(map) when is_map(map) do
+    Map.new(map, fn {key, value} -> {key, dump_payload(value)} end)
   end
 
-  defp dump_value(list) when is_list(list) do
-    Enum.map(list, &dump_value/1)
+  def dump_payload(list) when is_list(list) do
+    Enum.map(list, &dump_payload/1)
   end
 
-  defp dump_value(tuple) when is_tuple(tuple) do
+  def dump_payload(tuple) when is_tuple(tuple) do
     tuple
     |> Tuple.to_list()
-    |> dump_value()
+    |> dump_payload()
   end
 
-  # defp dump_value(atom) when is_atom(atom), do: Atom.to_string(atom)
-  defp dump_value(value), do: value
-
-  # defp dump_key(key) when is_atom(key), do: Atom.to_string(key)
-  defp dump_key(key), do: key
+  def dump_payload(value), do: value
 
   @impl true
   def load(map) when is_map(map) do
