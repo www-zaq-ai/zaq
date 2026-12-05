@@ -16,14 +16,25 @@ defmodule Zaq.System.Actions.WriteSetting do
     output_schema: Zoi.object(%{}, unrecognized_keys: :error)
 
   alias Zaq.System, as: Settings
-  alias Zaq.System.SecretConfig
+  alias Zaq.System.{EnrollmentState, SecretConfig}
 
   @impl Jido.Action
   def run(%{key: key, value: value, encrypted: encrypted}, %{settings_prefix: prefix})
       when is_binary(prefix) do
+    key = prefix <> key
+    EnrollmentState.with_legacy_access(key, fn -> write(key, value, encrypted) end)
+  end
+
+  def run(params, context) when is_map(context) and not is_map_key(context, :settings_prefix) do
+    run(params, %{settings_prefix: ""})
+  end
+
+  def run(_params, _context), do: {:error, :permission_denied}
+
+  defp write(key, value, encrypted) do
     with {:ok, stored} <- stored_value(value, encrypted),
          {:ok, _} <-
-           Settings.set_config(prefix <> key, stored,
+           Settings.set_config(key, stored,
              empty_values: [],
              log: false,
              telemetry_event: nil
@@ -34,12 +45,6 @@ defmodule Zaq.System.Actions.WriteSetting do
       {:error, reason} -> {:error, reason}
     end
   end
-
-  def run(params, context) when is_map(context) and not is_map_key(context, :settings_prefix) do
-    run(params, %{settings_prefix: ""})
-  end
-
-  def run(_params, _context), do: {:error, :permission_denied}
 
   defp stored_value(value, true), do: SecretConfig.encrypt(value)
 

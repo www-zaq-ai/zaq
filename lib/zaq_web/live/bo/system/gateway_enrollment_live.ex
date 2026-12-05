@@ -7,6 +7,7 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
   alias ZaqWeb.Live.BO.AI.BOActor
 
   @resumable_phases [:PENDING, :OUTCOME_UNKNOWN, :BINDING_WRITE_PENDING]
+  @response_file_limit 16_384
 
   @impl true
   def mount(_params, _session, socket) do
@@ -18,6 +19,11 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
           error: nil,
           busy: nil,
           form_operation_id: Ecto.UUID.generate()
+        )
+        |> allow_upload(:enrollment_response,
+          accept: :any,
+          max_entries: 1,
+          max_file_size: @response_file_limit
         )
 
       {:ok, if(connected?(socket), do: request(socket, :status), else: socket)}
@@ -40,12 +46,32 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
 
   def handle_event(
         "start",
-        %{"operation_id" => id, "installation_id" => installation, "token" => token},
+        %{"operation_id" => id, "installation_id" => installation, "token" => token} = params,
         socket
       ) do
-    if id == socket.assigns.form_operation_id and can_start?(socket.assigns) do
+    predecessor = predecessor_id(socket.assigns.progress)
+    operation = if params["mode"] == "manual", do: :begin_manual, else: :start
+
+    if id == socket.assigns.form_operation_id and
+         (params["predecessor"] || "") == (predecessor || "") and
+         can_start?(socket.assigns) and start_mode_allowed?(operation, socket.assigns.progress) do
       {:noreply,
-       request(socket, :start, %{operation_id: id, installation_id: installation, token: token})}
+       request(socket, operation, %{
+         operation_id: id,
+         installation_id: installation,
+         token: token,
+         expected_previous_operation_id: predecessor
+       })}
+    else
+      {:noreply, socket}
+    end
+  end
+
+  def handle_event("validate_response", _params, socket), do: {:noreply, socket}
+
+  def handle_event("import_response", %{"operation_id" => id}, socket) do
+    if can_import?(socket.assigns.progress, id) do
+      {:noreply, import_response(socket, id)}
     else
       {:noreply, socket}
     end
@@ -63,10 +89,13 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
 
   @impl true
   def handle_async(:gateway_enrollment, {:ok, {:ok, progress}}, socket) do
+    socket = discard_old_upload(socket, progress.operation_id)
+
     socket =
-      if progress.phase == :REJECTED and progress.operation_id == socket.assigns.form_operation_id,
-        do: assign(socket, :form_operation_id, Ecto.UUID.generate()),
-        else: socket
+      if progress.phase in [:REJECTED, :CLOSED] and
+           progress.operation_id == socket.assigns.form_operation_id,
+         do: assign(socket, :form_operation_id, Ecto.UUID.generate()),
+         else: socket
 
     {:noreply, assign(socket, progress: progress, busy: nil, error: nil)}
   end
@@ -105,6 +134,40 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
     |> start_async(:gateway_enrollment, fn -> NodeRouter.dispatch(event).response end)
   end
 
+  defp import_response(socket, id) do
+    case uploaded_entries(socket, :enrollment_response) do
+      {[_], []} ->
+        case consume_uploaded_entries(socket, :enrollment_response, &read_response/2) do
+          [{:ok, artifact}] ->
+            request(socket, :import_enrollment_result, %{operation_id: id, artifact: artifact})
+
+          _ ->
+            show_error(socket, :invalid_response_file)
+        end
+
+      _ ->
+        show_error(socket, :invalid_response_file)
+    end
+  end
+
+  defp read_response(%{path: path}, _entry) do
+    case File.open(path, [:read, :binary], &IO.binread(&1, @response_file_limit + 1)) do
+      {:ok, bytes} when is_binary(bytes) and byte_size(bytes) in 1..@response_file_limit ->
+        {:ok, {:ok, bytes}}
+
+      _ ->
+        {:ok, :invalid}
+    end
+  end
+
+  defp discard_old_upload(%{assigns: %{progress: %{operation_id: id}}} = socket, id), do: socket
+
+  defp discard_old_upload(socket, _id) do
+    Enum.reduce(socket.assigns.uploads.enrollment_response.entries, socket, fn entry, acc ->
+      cancel_upload(acc, :enrollment_response, entry.ref)
+    end)
+  end
+
   defp can_prepare?(%{error: nil, progress: %{phase: :UNPREPARED}}), do: true
   defp can_prepare?(_), do: false
 
@@ -112,19 +175,48 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
          error: error,
          progress: %{phase: phase, portal_url: url, identity: identity} = progress
        })
-       when phase in [:PREPARED, :REJECTED] do
+       when phase in [:PREPARED, :REJECTED, :CLOSED] do
     is_binary(url) and not is_nil(identity) and not progress.cleanup_pending and
+      (start_mode_allowed?(:start, progress) or start_mode_allowed?(:begin_manual, progress)) and
       (is_nil(error) or error.correctable?)
   end
 
   defp can_start?(_), do: false
 
+  defp predecessor_id(%{protected_store: true, operation_id: id}), do: id
+  defp predecessor_id(_), do: nil
+
+  defp start_mode_allowed?(:begin_manual, progress), do: progress.manual_supported
+
+  defp start_mode_allowed?(:start, progress),
+    do: is_nil(predecessor_id(progress)) or progress.guarded_start
+
+  defp can_import?(%{phase: :MANUAL_REQUEST_READY, operation_id: id, manual_supported: true}, id),
+    do: true
+
+  defp can_import?(
+         %{phase: :OUTCOME_UNKNOWN, operation_id: id, mode: :AUTOMATIC, guarded_start: true},
+         id
+       ),
+       do: true
+
+  defp can_import?(_, _), do: false
+
+  defp can_download?(%{phase: :MANUAL_REQUEST_READY, operation_id: id, manual_supported: true}),
+    do: is_binary(id)
+
+  defp can_download?(_), do: false
+
   defp invalid_start?(:invalid_argument, :start), do: true
+  defp invalid_start?(:invalid_argument, :begin_manual), do: true
   defp invalid_start?(%{code: :INVALID_ARGUMENT}, :start), do: true
+  defp invalid_start?(%{code: :INVALID_ARGUMENT}, :begin_manual), do: true
   defp invalid_start?(_reason, _operation), do: false
 
   defp can_resume?(%{error: nil, progress: %{operation_id: id} = progress}) when is_binary(id),
-    do: progress.phase in @resumable_phases or progress.cleanup_pending
+    do:
+      progress.mode != :MANUAL and
+        (progress.phase in @resumable_phases or progress.cleanup_pending)
 
   defp can_resume?(_), do: false
 
@@ -139,6 +231,8 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
 
   defp status_text(%{phase: :ENROLLED}), do: "Enrolled"
   defp status_text(%{phase: :REJECTED}), do: "Enrollment rejected"
+  defp status_text(%{phase: :MANUAL_REQUEST_READY}), do: "Request ready"
+  defp status_text(%{phase: :CLOSED}), do: "Enrollment attempt closed"
 
   defp error_message(:outcome_unknown, :status),
     do: "Status could not be read. Check status again."
@@ -148,6 +242,13 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
 
   defp error_message(:unsupported, _), do: "Gateway enrollment is not enabled on this connection."
   defp error_message(:busy, _), do: "Gateway is busy. Check status again shortly."
+
+  defp error_message(:invalid_response_file, _),
+    do: "Select one Portal response file within the 16 KiB limit."
+
+  defp error_message(reason, :import_enrollment_result)
+       when reason in [:invalid_argument, :INVALID_ARGUMENT],
+       do: "The Portal response file is invalid. Download it again in Portal."
 
   defp error_message(reason, _) when reason in [:invalid_argument, :INVALID_ARGUMENT],
     do: "Check the installation ID and the one-time token format."

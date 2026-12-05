@@ -11,4 +11,22 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentRequest do
   field(:start, 2, type: Zaq.Engine.Extension.Rpc.Gateway.V1.StartEnrollment, oneof: 0)
   field(:status, 3, type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentStatus, oneof: 0)
   field(:resume, 4, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ResumeEnrollment, oneof: 0)
+
+  field(:begin_manual, 5,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.BeginManualEnrollment,
+    json_name: "beginManual",
+    oneof: 0
+  )
+
+  field(:download_manual_request, 6,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.DownloadManualRequest,
+    json_name: "downloadManualRequest",
+    oneof: 0
+  )
+
+  field(:import_enrollment_result, 7,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ImportEnrollmentResult,
+    json_name: "importEnrollmentResult",
+    oneof: 0
+  )
 end

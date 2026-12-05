@@ -101,6 +101,26 @@ operator reconciliation, starting with another read. Never replay a write
 automatically. See
 [settings custody and backups](system-config.md#gateway-settings-custody).
 
+## Protected Gateway enrollment state
+
+Streams selecting `enrollment.state.cas.v1` can access the dedicated encrypted
+enrollment record. The Actions take no key and cannot access ordinary settings:
+
+- `system.read_enrollment_state` takes `{}`. It returns `{"found":false}` only
+  for an explicitly initialized empty profile. A populated profile returns
+  `{"found":true,"revision":"1","state":"…"}`.
+- `system.compare_and_write_enrollment_state` takes `expected_revision` (a
+  canonical positive signed-64-bit decimal string or `null` for initialization)
+  and `state` (at most 48 KiB of opaque UTF-8 bytes). Success returns the new
+  `revision`; a failed comparison returns `{"error":"revision_conflict"}` and
+  leaves the state intact. Identical bytes still advance the revision.
+
+Negotiation requires a 65,536-byte Action reply and Extension envelope
+limit or larger; the encoded read JSON may use at most 65,024 bytes.
+A failed read cannot establish that the identity is missing. A lost
+write reply does not authorize replaying network or file operations; reread
+state and revision before deciding how to reconcile.
+
 ## Outbound HTTP management
 
 These Actions also use `actions.v1`. The authenticated gateway for this ZAQ

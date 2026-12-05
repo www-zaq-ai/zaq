@@ -111,6 +111,43 @@ again before retrying. The Gateway persists signed binding state through
 ZAQ's encrypted settings Actions. See the [Gateway enrollment runbook](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/blob/commercial-gw-022/portal-enrollment/docs/portal-enrollment.md#operator-runbook)
 for trust, deployment, recovery and backup instructions.
 
+With the protected store active and a Gateway selecting `enrollment.manual.v1`,
+the same page supports a two-file transfer. Choose the method selected in
+Portal, submit the existing installation ID and token, download the encrypted
+request, and upload the signed Portal response. The Gateway verifies and stores
+the binding or permanent closure. ZAQ does not contact Portal for these
+operations. **Check status** recovers the durable result after a lost reply.
+
+To prepare a local three-peer run:
+
+1. Use an isolated ZAQ database and apply its migrations. Stop all Gateways
+   and ZAQ processes that can use the database and drain outstanding requests.
+2. Set `ZAQ_GATEWAY_ENROLLMENT_STORE=protected` on the intended ZAQ deployment.
+   Run `mix zaq.enrollment_state.activate --drained fresh` on a verified fresh
+   database, or use `--drained migrate` to preserve an existing legacy
+   enrollment from that database. The old enrollment key is disabled after
+   activation. Start only compatible ZAQ and Gateway binaries.
+3. Configure the same HTTPS Portal origin at both peers. Start Gateway with
+   `GATEWAY_CONFIG=/absolute/gateway.toml cargo run --locked --bin commercial-gateway`.
+   Set `[portal_enrollment].binding_keys` and `[portal_enrollment.closure]`
+   `origin` and `keys` to the authorized Portal origin and public
+   verification keys. Start ZAQ with `ZAQ_EXTENSION_SHARED_ROOT`, the matching
+   Portal URL, and the protected store setting from step 2.
+4. Start Portal with `GATEWAY_BINDING_PORTAL_ID`, `GATEWAY_BINDING_SIGNING_KID`,
+   `GATEWAY_BINDING_MLDSA65_SIGNING_KEY`, `GATEWAY_ENROLLMENT_ENCRYPTION_ACTIVE_KEY_ID`,
+   and `GATEWAY_ENROLLMENT_ENCRYPTION_KEYS`. Enable automatic closure only if
+   both Gateway and Portal are configured for that opt-in.
+5. Block ZAQ and Gateway access to Portal while leaving it available to the
+   operator. Complete the BO file transfer, restart Gateway before
+   re-downloading or importing, and check that the cached request remains
+   byte-identical. Exercise closure and a guarded new attempt separately.
+
+Keep the protected-store requirement outside the database backup. Before a
+restore, stop and fence existing writers and set
+`ZAQ_GATEWAY_ENROLLMENT_STORE=blocked` until the restored marker and state are
+verified against independent evidence or reconciled by the operator. A valid
+ciphertext alone does not establish that the snapshot is current.
+
 No setting means **unconfigured**, with no probes. An invalid setting reports
 **error** without aborting startup. A configured root without a live publication
 is **unreachable** and retried automatically. Gateway restart publishes a new

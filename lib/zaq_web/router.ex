@@ -121,6 +121,7 @@ defmodule ZaqWeb.Router do
     get "/files/ref/:token", FileController, :show_ref
     get "/files/*path", FileController, :show
     get "/trace-artifacts/:id", MessageTraceArtifactController, :show
+    get "/gateway-enrollment/:operation_id/request", GatewayEnrollmentFileController, :show
 
     live_session :bo, on_mount: {ZaqWeb.Live.BO.AuthHook, :default} do
       live "/connect/status/:job_id", Live.BO.System.PortalConnectStatusLive

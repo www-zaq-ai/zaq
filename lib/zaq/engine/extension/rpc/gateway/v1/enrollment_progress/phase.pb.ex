@@ -15,4 +15,6 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentProgress.Phase do
   field(:BINDING_WRITE_PENDING, 5)
   field(:ENROLLED, 6)
   field(:REJECTED, 7)
+  field(:MANUAL_REQUEST_READY, 8)
+  field(:CLOSED, 9)
 end

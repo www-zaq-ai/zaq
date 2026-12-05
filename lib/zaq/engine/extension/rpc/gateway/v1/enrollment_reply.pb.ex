@@ -9,4 +9,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentReply do
   oneof(:outcome, 0)
   field(:progress, 1, type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentProgress, oneof: 0)
   field(:error, 2, type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentError, oneof: 0)
+
+  field(:manual_request_file, 3,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ManualRequestFile,
+    json_name: "manualRequestFile",
+    oneof: 0
+  )
 end

@@ -21,4 +21,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentProgress do
     proto3_optional: true,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentError
   )
+
+  field(:mode, 7,
+    proto3_optional: true,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentProgress.Mode,
+    enum: true
+  )
 end

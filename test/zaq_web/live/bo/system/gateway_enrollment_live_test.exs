@@ -8,26 +8,43 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
   alias Zaq.Engine.Extension.ActionProtocol
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    ActionReceipt,
+    ActionRequest,
     EnrollmentError,
     EnrollmentProgress,
     EnrollmentPublicIdentity,
     EnrollmentReply,
+    ExecuteAction,
     GatewayEnvelope,
-    GatewayHello
+    GatewayHello,
+    ManualRequestFile
   }
 
   alias Zaq.{Event, ExtensionGateway, NodeRouter}
+  alias Zaq.System.EnrollmentState
 
   @fingerprint String.duplicate("ab", 48)
   @portal_url "https://portal.example.test"
 
-  setup do
+  setup context do
     directory = Path.join(System.tmp_dir!(), "ze-#{System.unique_integer([:positive])}")
     settings = ExtensionGateway.certificates!(directory)
+    capabilities = ~w(health.v1 actions.v1 actions.execution-timeout.v1 enrollment.v1)
+
+    capabilities =
+      if context[:manual] do
+        assert :ok = EnrollmentState.activate(:fresh, :protected)
+        put_config(:gateway_enrollment_store_mode, :protected)
+
+        capabilities ++
+          ~w(enrollment.state.cas.v1 enrollment.manual.v1 enrollment.closure.auto.v1)
+      else
+        capabilities
+      end
 
     hello = %GatewayHello{
       selected_version: 1,
-      capabilities: ~w(health.v1 actions.v1 actions.execution-timeout.v1 enrollment.v1),
+      capabilities: capabilities,
       max_envelope_bytes: 65_536,
       action_limits: ActionProtocol.offer(65_536)
     }
@@ -44,6 +61,110 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
     assert_receive {:gateway_request, ^gateway, _, _}, 2_000
     %{gateway: gateway}
+  end
+
+  @tag :manual
+  test "transfers exact Portal fixture bytes and starts a guarded attempt after closure",
+       %{conn: conn, gateway: gateway} do
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id})
+
+    assert %{"found" => false} = action(gateway, "system.read_enrollment_state", %{})
+
+    assert %{"revision" => "1"} =
+             action(gateway, "system.compare_and_write_enrollment_state", %{
+               expected_revision: nil,
+               state: "{}"
+             })
+
+    fixture =
+      "test/fixtures/gateway_enrollment/manual-v1.json"
+      |> File.read!()
+      |> Jason.decode!()
+
+    installation = fixture["installation_id"]
+    token = fixture["token"]
+    artifact = Base.url_decode64!(fixture["request_artifact"], padding: false)
+    closure = fixture["closure"]
+
+    {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
+    reply(gateway, id, :PREPARED, identity: identity())
+    assert render_async(view) =~ "Manual (two files)"
+
+    view
+    |> form("#gateway-enrollment-start", %{
+      "mode" => "manual",
+      "installation_id" => installation,
+      "token" => token
+    })
+    |> render_submit()
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:begin_manual, request}}
+    operation = request.operation_id
+    assert request.token == token
+    assert is_nil(request.expected_previous_operation_id)
+
+    progress = [
+      operation_id: operation,
+      identity: identity(),
+      installation_id: installation,
+      mode: :MANUAL
+    ]
+
+    reply(gateway, id, :MANUAL_REQUEST_READY, progress)
+    assert render_async(view) =~ "Request ready"
+    refute render(view) =~ token
+    refute has_element?(view, "#gateway-enrollment-resume")
+
+    download = Task.async(fn -> get(conn, "/bo/gateway-enrollment/#{operation}/request") end)
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id,
+                    {:download_manual_request, %{operation_id: ^operation}}}
+
+    reply_outcome(
+      gateway,
+      id,
+      {:manual_request_file, %ManualRequestFile{operation_id: operation, artifact: artifact}}
+    )
+
+    downloaded = Task.await(download)
+    assert response(downloaded, 200) == artifact
+    assert get_resp_header(downloaded, "cache-control") == ["private, no-store"]
+
+    upload =
+      file_input(view, "#gateway-enrollment-import", :enrollment_response, [
+        %{
+          name: "gateway-enrollment-response.zaq",
+          content: closure,
+          type: "application/octet-stream"
+        }
+      ])
+
+    assert render_upload(upload, "gateway-enrollment-response.zaq") =~ "Import Portal response"
+    view |> form("#gateway-enrollment-import") |> render_submit()
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id,
+                    {:import_enrollment_result, result}}
+
+    assert result.operation_id == operation
+    assert result.artifact == closure
+    reply(gateway, id, :CLOSED, progress)
+    assert render_async(view) =~ "Enrollment attempt closed"
+
+    view
+    |> form("#gateway-enrollment-start", %{
+      "mode" => "automatic",
+      "installation_id" => installation,
+      "token" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    })
+    |> render_submit()
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:start, guarded}}
+    assert guarded.expected_previous_operation_id == operation
+    refute guarded.operation_id == operation
+    reply(gateway, id, :PENDING, operation_id: guarded.operation_id)
+    assert render_async(view) =~ "Enrollment accepted"
   end
 
   test "an administrator prepares, submits once, and resumes the saved attempt", context do
@@ -230,12 +351,44 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
   defp reply(gateway, request_id, phase, fields \\ []) do
     progress = struct!(EnrollmentProgress, [{:phase, phase} | fields])
+    reply_outcome(gateway, request_id, {:progress, progress})
+  end
 
+  defp reply_outcome(gateway, request_id, outcome) do
     ExtensionGateway.push(gateway, %GatewayEnvelope{
       request_id: request_id,
       protocol_version: 1,
-      payload: {:enrollment_reply, %EnrollmentReply{outcome: {:progress, progress}}}
+      payload: {:enrollment_reply, %EnrollmentReply{outcome: outcome}}
     })
+  end
+
+  defp action(gateway, key, params) do
+    id = Ecto.UUID.generate()
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload:
+        {:action_request,
+         %ActionRequest{
+           timeout_ms: 5_000,
+           operation:
+             {:execute,
+              %ExecuteAction{key: key, arguments_json: Jason.encode!(params), mode: :SYNC}}
+         }}
+    })
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: sequence, outcome: {:result_json, json}}},
+                   2_000
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload: {:action_receipt, %ActionReceipt{sequence: sequence}}
+    })
+
+    Jason.decode!(json)
   end
 
   defp put_config(key, value) do

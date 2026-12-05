@@ -4,18 +4,23 @@ defmodule Zaq.Engine.Extension.Enrollment do
   alias Zaq.Engine.Extension.ActionProtocol
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    BeginManualEnrollment,
+    DownloadManualRequest,
     EnrollmentError,
     EnrollmentProgress,
     EnrollmentPublicIdentity,
     EnrollmentReply,
     EnrollmentRequest,
     EnrollmentStatus,
+    ImportEnrollmentResult,
+    ManualRequestFile,
     PrepareEnrollment,
     ResumeEnrollment,
     StartEnrollment
   }
 
-  @phases ~w(UNPREPARED PREPARED PENDING OUTCOME_UNKNOWN BINDING_WRITE_PENDING ENROLLED REJECTED)a
+  @phases ~w(UNPREPARED PREPARED PENDING OUTCOME_UNKNOWN BINDING_WRITE_PENDING ENROLLED REJECTED
+             MANUAL_REQUEST_READY CLOSED)a
   @errors ~w(INVALID_ARGUMENT BUSY CONFLICT NOT_FOUND UNAVAILABLE CONFIGURATION
              PORTAL_AUTHENTICATION PORTAL_FORBIDDEN PORTAL_CONFLICT PORTAL_REJECTED
              PORTAL_TEMPORARY INVALID_BINDING RETRY_WINDOW_ELAPSED)a
@@ -23,13 +28,25 @@ defmodule Zaq.Engine.Extension.Enrollment do
   def request(:prepare, %{}), do: wrap(:prepare, %PrepareEnrollment{})
   def request(:status, %{}), do: wrap(:status, %EnrollmentStatus{})
 
-  def request(:start, %{operation_id: id, installation_id: installation, token: token}) do
-    if ActionProtocol.valid_id?(id) and ActionProtocol.valid_id?(installation) and
-         valid_token?(token) do
-      wrap(:start, %StartEnrollment{operation_id: id, installation_id: installation, token: token})
-    else
-      {:error, :invalid_argument}
-    end
+  def request(:start, params), do: start_request(:start, StartEnrollment, params)
+
+  def request(:begin_manual, params),
+    do: start_request(:begin_manual, BeginManualEnrollment, params)
+
+  def request(:download_manual_request, %{operation_id: id}) do
+    if ActionProtocol.valid_id?(id),
+      do: wrap(:download_manual_request, %DownloadManualRequest{operation_id: id}),
+      else: {:error, :invalid_argument}
+  end
+
+  def request(:import_enrollment_result, %{operation_id: id, artifact: artifact}) do
+    if ActionProtocol.valid_id?(id) and compact_result?(artifact),
+      do:
+        wrap(:import_enrollment_result, %ImportEnrollmentResult{
+          operation_id: id,
+          artifact: artifact
+        }),
+      else: {:error, :invalid_argument}
   end
 
   def request(:resume, %{operation_id: id}) do
@@ -40,6 +57,77 @@ defmodule Zaq.Engine.Extension.Enrollment do
 
   def request(_, _), do: {:error, :invalid_argument}
 
+  defp start_request(
+         kind,
+         message,
+         %{operation_id: id, installation_id: installation, token: token} = params
+       ) do
+    predecessor = Map.get(params, :expected_previous_operation_id)
+
+    if ActionProtocol.valid_id?(id) and ActionProtocol.valid_id?(installation) and
+         valid_token?(token) and valid_optional_id?(predecessor) do
+      wrap(
+        kind,
+        struct!(message,
+          operation_id: id,
+          installation_id: installation,
+          token: token,
+          expected_previous_operation_id: predecessor
+        )
+      )
+    else
+      {:error, :invalid_argument}
+    end
+  end
+
+  defp start_request(_, _, _), do: {:error, :invalid_argument}
+
+  def allowed?(%EnrollmentRequest{operation: {kind, _}}, features)
+      when kind in [:begin_manual, :download_manual_request, :import_enrollment_result],
+      do: :manual in features
+
+  def allowed?(
+        %EnrollmentRequest{operation: {:start, %{expected_previous_operation_id: id}}},
+        features
+      )
+      when not is_nil(id),
+      do: :closure_auto in features
+
+  def allowed?(_, _), do: true
+
+  def reply(%EnrollmentReply{outcome: {:error, _}} = reply, _operation, _features),
+    do: result(reply)
+
+  def reply(
+        %EnrollmentReply{
+          outcome:
+            {:manual_request_file,
+             %ManualRequestFile{operation_id: id, artifact: <<"ZAQENR01", _::binary>> = artifact}}
+        },
+        {:download_manual_request, %{operation_id: id}},
+        features
+      )
+      when byte_size(artifact) in 53..16_436 do
+    if :manual in features, do: {:ok, artifact}, else: {:error, :invalid_reply}
+  end
+
+  def reply(%EnrollmentReply{outcome: {:progress, _}} = reply, {kind, _}, features)
+      when kind != :download_manual_request do
+    with {:ok, progress} <- result(reply),
+         true <- protected_progress?(progress, features) do
+      {:ok,
+       Map.merge(progress, %{
+         manual_supported: :manual in features,
+         guarded_start: :closure_auto in features,
+         protected_store: :cas in features
+       })}
+    else
+      _ -> {:error, :invalid_reply}
+    end
+  end
+
+  def reply(_, _, _), do: {:error, :invalid_reply}
+
   def result(%EnrollmentReply{outcome: {:progress, %EnrollmentProgress{phase: phase} = progress}})
       when phase in @phases do
     with true <- valid_optional_id?(progress.operation_id),
@@ -49,6 +137,7 @@ defmodule Zaq.Engine.Extension.Enrollment do
       {:ok,
        %{
          phase: phase,
+         mode: progress.mode,
          operation_id: progress.operation_id,
          installation_id: progress.installation_id,
          identity: identity,
@@ -69,6 +158,19 @@ defmodule Zaq.Engine.Extension.Enrollment do
   end
 
   def result(_), do: {:error, :invalid_reply}
+
+  defp protected_progress?(%{phase: :MANUAL_REQUEST_READY, mode: :MANUAL}, features),
+    do: :manual in features
+
+  defp protected_progress?(%{phase: :MANUAL_REQUEST_READY}, _), do: false
+  defp protected_progress?(%{phase: :CLOSED}, features), do: :manual in features
+  defp protected_progress?(%{mode: :MANUAL}, features), do: :manual in features
+  defp protected_progress?(%{mode: mode}, _), do: mode in [nil, :MODE_UNSPECIFIED, :AUTOMATIC]
+
+  defp compact_result?(artifact) when is_binary(artifact) and byte_size(artifact) in 1..12_288,
+    do: Regex.match?(~r/\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/, artifact)
+
+  defp compact_result?(_), do: false
 
   defp wrap(kind, operation), do: {:ok, %EnrollmentRequest{operation: {kind, operation}}}
 

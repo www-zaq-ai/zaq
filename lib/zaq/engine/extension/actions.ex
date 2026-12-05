@@ -12,6 +12,8 @@ defmodule Zaq.Engine.Extension.Actions do
   alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
+    CompareAndWriteEnrollmentState,
+    ReadEnrollmentState,
     ReadHttpAllowedMethods,
     ReadPublicConfig,
     ReadSetting,
@@ -81,6 +83,20 @@ defmodule Zaq.Engine.Extension.Actions do
       description: "Replace only the global outbound HTTP method allowlist.",
       strict_input?: true,
       module: ReplaceHttpAllowedMethods
+    },
+    %{
+      key: "system.read_enrollment_state",
+      label: "Read protected enrollment state",
+      description: "Read the protected Gateway enrollment state and its revision.",
+      strict_input?: true,
+      module: ReadEnrollmentState
+    },
+    %{
+      key: "system.compare_and_write_enrollment_state",
+      label: "Write protected enrollment state",
+      description: "Write protected Gateway enrollment state only at the expected revision.",
+      strict_input?: true,
+      module: CompareAndWriteEnrollmentState
     }
   ]
 
@@ -240,7 +256,10 @@ defmodule Zaq.Engine.Extension.Actions do
         opts
       end
 
-    case ActionContract.execute(module, params, action_context(module), opts) do
+    context =
+      Map.put(action_context(module), :enrollment_state_cas, invocation.enrollment_state_cas)
+
+    case ActionContract.execute(module, params, context, opts) do
       {:ok, value} ->
         case ActionJson.encode(value, invocation.max_json_depth, invocation.max_result_bytes) do
           {:ok, json} -> {:result_json, json}

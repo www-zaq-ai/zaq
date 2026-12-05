@@ -28,6 +28,16 @@ extension_settings =
 
 config :zaq, Zaq.Engine.Extension.Client, extension_settings
 
+gateway_enrollment_store_mode =
+  case System.get_env("ZAQ_GATEWAY_ENROLLMENT_STORE", "legacy") do
+    "legacy" -> :legacy
+    "protected" -> :protected
+    "blocked" -> :blocked
+    _ -> raise "ZAQ_GATEWAY_ENROLLMENT_STORE must be legacy, protected or blocked"
+  end
+
+config :zaq, :gateway_enrollment_store_mode, gateway_enrollment_store_mode
+
 llm_pool_size =
   System.get_env("REQ_LLM_POOL_SIZE") || System.get_env("REQ_LLM_POOL_COUNT") || "50"
 
