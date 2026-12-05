@@ -555,6 +555,8 @@ defmodule Zaq.Agent.HttpRequestRawIntegrationTest do
 
         assert error.message == "confidential_http_request_failed"
         assert error.details.retry == false
+        assert error.details.dispatch == :not_dispatched
+        assert error.details.reason == :configuration_rejected
         refute inspect(error) =~ sentinel
       end)
 
@@ -596,9 +598,14 @@ defmodule Zaq.Agent.HttpRequestRawIntegrationTest do
           assert error.message == "confidential_http_request_failed"
           assert error.details.retry == false
 
-          if failure == :validation,
-            do: assert(error.details.phase == :validation),
-            else: assert(error.details.reason == failure)
+          if failure == :validation do
+            assert error.details.phase == :validation
+            assert error.details.dispatch == :not_dispatched
+            assert error.details.reason == :invalid_request
+          else
+            assert error.details.reason == failure
+            refute Map.has_key?(error.details, :dispatch)
+          end
 
           refute inspect(error) =~ sentinel
         end)

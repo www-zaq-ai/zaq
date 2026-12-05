@@ -17,6 +17,24 @@ defmodule Zaq.System.OutboundHttpPolicyTest do
     end
   end
 
+  property "method replacement and the full policy validate and normalize methods alike" do
+    methods = member_of(OutboundHttpPolicy.supported_methods())
+
+    check all(allowed_methods <- list_of(methods, min_length: 1, max_length: 12)) do
+      submitted_methods = Enum.map(allowed_methods, &" #{String.downcase(&1)} ")
+      expected = Enum.uniq(allowed_methods)
+
+      assert {:ok, %{allowed_methods: ^expected}} =
+               OutboundHttpPolicy.allowed_methods_changeset(submitted_methods)
+               |> Ecto.Changeset.apply_action(:update)
+
+      assert {:ok, %{allowed_methods: ^expected}} =
+               %OutboundHttpPolicy{}
+               |> OutboundHttpPolicy.changeset(%{allowed_methods: submitted_methods})
+               |> Ecto.Changeset.apply_action(:update)
+    end
+  end
+
   test "an allowlist replacement changes only that setting and the last write wins" do
     assert {:ok, _} = System.set_config("outbound_http.allowed_methods", ~s(["GET","POST"]))
     assert {:ok, ["SchemeOne"]} = System.replace_http_authorization_schemes(["SchemeOne"])

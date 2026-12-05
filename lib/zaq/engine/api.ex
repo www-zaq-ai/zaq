@@ -61,6 +61,24 @@ defmodule Zaq.Engine.Api do
     %{event | response: response}
   end
 
+  def handle_event(%Event{} = event, :extension_enrollment, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(event.actor) do
+        case event.request do
+          %{operation: operation} = request ->
+            Extension.enrollment(operation, request, event.opts)
+
+          _ ->
+            {:error, :invalid_argument}
+        end
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | request: nil, response: response}
+  end
+
   def handle_event(%Event{} = event, :manage_live_update_settings, _context) do
     response =
       with true <- Keyword.get(event.opts, :confidential) == true,

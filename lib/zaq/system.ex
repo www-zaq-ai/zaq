@@ -492,6 +492,17 @@ defmodule Zaq.System do
   def save_outbound_http_policy(%Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
 
+  @doc "Atomically replaces only the global outbound HTTP method allowlist."
+  @spec replace_http_allowed_methods([String.t()]) :: {:ok, [String.t()]} | {:error, term()}
+  def replace_http_allowed_methods(methods) do
+    changeset = OutboundHttpPolicy.allowed_methods_changeset(methods)
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <- persist_config_fields(["allowed_methods"], "outbound_http", policy) do
+      {:ok, policy.allowed_methods}
+    end
+  end
+
   @doc "Atomically replaces only the global custom Authorization scheme allowlist."
   def replace_http_authorization_schemes(schemes) do
     changeset = OutboundHttpPolicy.scheme_changeset(schemes)

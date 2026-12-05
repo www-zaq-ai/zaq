@@ -203,7 +203,6 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
         %{request: request}
         |> Event.new(:channels, opts: opts)
         |> node_router.dispatch()
-        |> Map.fetch!(:response)
         |> format_response(confidential?)
 
       error ->
@@ -225,34 +224,46 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
       end
   end
 
-  defp format_response({:ok, response}, _confidential?) when is_map(response), do: {:ok, response}
-  defp format_response(error, true), do: confidential_failure(error, :request)
+  defp format_response(%{response: {:ok, response}}, _confidential?) when is_map(response),
+    do: {:ok, response}
 
-  defp format_response(response, false),
+  defp format_response(%{assigns: %{http_not_dispatched_reason: reason}}, true),
+    do: confidential_failure({:http_not_dispatched, reason}, :request)
+
+  defp format_response(%{response: error}, true), do: confidential_failure(error, :request)
+
+  defp format_response(%{response: response}, false),
     do: DataSourceTool.format_response(response, "HTTP request failed", &{:ok, &1})
 
   # Jido logs returned errors; remove payload-bearing reasons before that boundary.
   defp confidential_failure(error, phase) do
-    reason =
-      case error do
-        {:error, reason} when reason in [:response_too_large, :invalid_response_headers] -> reason
-        {:error, {:transport_error, _}} -> :transport_error
-        _ -> :request_failed
-      end
-
+    classification = confidential_classification(error, phase)
     exception_type = if is_exception(error), do: error.__struct__, else: :unknown
 
     Logger.warning(
-      "[HttpRequest] confidential request failed phase=#{phase} reason=#{reason} " <>
+      "[HttpRequest] confidential request failed phase=#{phase} reason=#{classification.reason} " <>
         "exception_type=#{inspect(exception_type)}"
     )
 
-    {:error,
-     Error.execution_error("confidential_http_request_failed", %{
-       phase: phase,
-       reason: reason,
-       exception_type: exception_type,
-       retry: false
-     })}
+    details =
+      Map.merge(classification, %{phase: phase, exception_type: exception_type, retry: false})
+
+    {:error, Error.execution_error("confidential_http_request_failed", details)}
   end
+
+  defp confidential_classification({:error, _}, :validation),
+    do: %{reason: :invalid_request, dispatch: :not_dispatched}
+
+  defp confidential_classification({:http_not_dispatched, reason}, :request)
+       when reason in [:method_not_allowed, :configuration_rejected, :dns_failed],
+       do: %{reason: reason, dispatch: :not_dispatched}
+
+  defp confidential_classification({:error, reason}, :request)
+       when reason in [:response_too_large, :invalid_response_headers],
+       do: %{reason: reason}
+
+  defp confidential_classification({:error, {:transport_error, _}}, :request),
+    do: %{reason: :transport_error}
+
+  defp confidential_classification(_error, _phase), do: %{reason: :request_failed}
 end
