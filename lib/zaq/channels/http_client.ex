@@ -76,27 +76,40 @@ defmodule Zaq.Channels.HttpClient do
   @doc """
   Sends `request`.
 
-  Only a `%Zaq.HttpRequest.Prepared{}` is accepted.
+  Only a `%Zaq.HttpRequest.Prepared{}` is accepted. With `confidential: true`,
+  destination validation failures carry a safe classification and confirm
+  that the HTTP request was not sent.
   """
-  @spec request(Prepared.t() | term()) :: {:ok, response()} | {:error, term()}
-  def request(request)
+  @spec request(Prepared.t() | term(), keyword()) ::
+          {:ok, response()} | {:error, term()} | {:error, atom(), String.t()}
+  def request(request, opts \\ [])
 
-  def request(%Prepared{} = prepared), do: perform(prepared)
+  def request(%Prepared{} = prepared, opts), do: perform(prepared, opts[:confidential] == true)
 
-  def request(_request),
+  def request(_request, _opts),
     do: {:error, :unprepared_request, "request was not prepared by Engine"}
 
   # -- Execution --------------------------------------------------------------
 
-  defp perform(%Prepared{policy: policy} = request) do
-    with :ok <- validate_destination_addresses(request.uri.host, policy) do
-      max_bytes = policy.max_response_bytes || @default_max_response_bytes
+  defp perform(%Prepared{policy: policy} = request, confidential?) do
+    case validate_destination_addresses(request.uri.host, policy) do
+      :ok ->
+        max_bytes = policy.max_response_bytes || @default_max_response_bytes
 
-      request
-      |> request_options()
-      |> response_options(request.response_format, max_bytes)
-      |> Req.request()
-      |> handle_response(request, max_bytes)
+        request
+        |> request_options()
+        |> response_options(request.response_format, max_bytes)
+        |> Req.request()
+        |> handle_response(request, max_bytes)
+
+      {:error, :dns_failed, _message} = error when confidential? ->
+        {:error, {:http_not_dispatched, :dns_failed, error}}
+
+      {:error, _reason, _message} = error when confidential? ->
+        {:error, {:http_not_dispatched, :configuration_rejected, error}}
+
+      error ->
+        error
     end
   end
 

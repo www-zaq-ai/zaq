@@ -74,6 +74,11 @@ defmodule Zaq.ExtensionGateway.Server do
     notify_base(notify, {:gateway_action_reply, stream.local, id, reply})
   end
 
+  defp handle_frame(%ZaqEnvelope{request_id: id, payload: {:enrollment_request, request}}, stream) do
+    {_, notify} = GenServer.call(stream.local, :response)
+    notify_base(notify, {:gateway_enrollment_request, stream.local, id, request.operation})
+  end
+
   defp handle_frame(%ZaqEnvelope{request_id: id, payload: {:error, error}}, stream) do
     {_, notify} = GenServer.call(stream.local, :response)
     notify_base(notify, {:gateway_rejection, stream.local, error})

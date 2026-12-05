@@ -113,6 +113,8 @@ arguments. The Actions are outside the configured Agent tool registry.
 | --- | --- |
 | `system.read_public_config` | `{"key":"custom_authorization_schemes"}` returns `{"value":[...]}`. |
 | `system.replace_http_authorization_schemes` | `{"schemes":["GatewayEnrollment"]}` returns the saved `{"schemes":[...]}`. An empty list disables all custom schemes. |
+| `system.read_http_allowed_methods` | `{}` returns the effective `{"methods":[...]}`, including defaults when unset. |
+| `system.replace_http_allowed_methods` | `{"methods":["GET","HEAD","OPTIONS","POST"]}` returns the saved `{"methods":[...]}`. The Extension-only write requires a nonempty list of supported methods. |
 | `http.list_providers` | `{}` lists scoped providers. Use `id` for a single lookup or `after_id` for the next page. |
 | `http.save_provider` | Takes `name`, `authorization_scheme`, `host_patterns`, `enabled`, and optional `id`. Returns the saved provider metadata. |
 | `http.delete_provider` | Takes `id`. Returns `{"deleted":true}` if removed. Delete referencing credentials first. |
@@ -130,9 +132,10 @@ use a result object with an `error` field. The operation's output schema
 enumerates its error values, including `not_found`, `name_taken`,
 `provider_in_use`, `invalid_configuration`, and storage or encryption failures.
 
-The global scheme update replaces only the allowlist. It is atomic and
-last-write-wins between the gateway and BO. Providers and their allowed hosts
-are managed separately; all outbound HTTP policy still applies.
+The global scheme and method updates each replace only their own allowlist.
+Each replacement is atomic and last-write-wins between the gateway and BO.
+Providers and their allowed hosts are managed separately; all outbound HTTP
+policy still applies.
 
 Send plaintext tokens only as `token` arguments to `http.save_credential` on
 the authenticated stream. ZAQ encrypts them in Connect storage and never
@@ -194,6 +197,22 @@ started. An Action error, serialization failure, oversized result or deadline
 after dispatch must not be interpreted as proof that no side effects occurred.
 No failure code grants permission to retry automatically. Safe messages exclude
 arguments, credentials, raw Action errors, stack traces and transport internals.
+
+For `general.http_request`, `ActionFailure.http_not_dispatched_reason` can
+provide a narrower guarantee: ZAQ rejected this invocation before sending any
+outbound HTTP request. The failure still uses `ACTION_FAILED` and
+`effects_may_have_occurred: true` because the Action itself started. No
+capability change is required; older peers can ignore the optional field.
+
+- `HTTP_INVALID_REQUEST`: local HTTP request validation failed.
+- `HTTP_METHOD_NOT_ALLOWED`: the outbound HTTP method allowlist blocked it.
+- `HTTP_CONFIGURATION_REJECTED`: local policy or credential preparation rejected it.
+- `HTTP_DNS_FAILED`: the explicit destination lookup before HTTP dispatch failed.
+
+An absent, unspecified or unknown reason provides no no-dispatch evidence.
+Transport errors, deadlines, lost replies and response validation failures do
+not set the field. This guarantee applies only to the correlated invocation,
+not any earlier attempt.
 
 ## Credits and receipts
 

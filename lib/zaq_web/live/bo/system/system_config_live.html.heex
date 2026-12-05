@@ -39,6 +39,15 @@
             active={@active_tab == tab}
             class="w-full justify-start"
           >{label}</ZaqWeb.Components.DesignSystem.Button.button>
+          <ZaqWeb.Components.DesignSystem.Button.button
+            :if={BOActor.super_admin?(@current_user)}
+            id="gateway-enrollment-link"
+            variant={:tertiary}
+            navigate={~p"/bo/gateway-enrollment"}
+            class="w-full justify-start"
+          >
+            Gateway enrollment
+          </ZaqWeb.Components.DesignSystem.Button.button>
         </nav>
       </div>
     </div>

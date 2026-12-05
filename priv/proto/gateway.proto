@@ -185,9 +185,18 @@ message ActionFailure {
     UNAVAILABLE = 9;
     INTERNAL = 10;
   }
+  enum HttpNotDispatchedReason {
+    HTTP_NOT_DISPATCHED_REASON_UNSPECIFIED = 0;
+    HTTP_INVALID_REQUEST = 1;
+    HTTP_METHOD_NOT_ALLOWED = 2;
+    HTTP_CONFIGURATION_REJECTED = 3;
+    HTTP_DNS_FAILED = 4;
+  }
   Code code = 1;
   string safe_message = 2;
   bool effects_may_have_occurred = 3;
+  // Set only for general.http_request failures that prove no HTTP request was sent.
+  optional HttpNotDispatchedReason http_not_dispatched_reason = 4;
 }
 
 // ZAQ sends these only on a stream with enrollment.v1 and actions.v1 selected.

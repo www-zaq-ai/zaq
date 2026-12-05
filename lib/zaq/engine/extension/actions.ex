@@ -3,16 +3,19 @@ defmodule Zaq.Engine.Extension.Actions do
   Exposes Registry tools and private system Actions through the validated Action contract.
   """
 
-  alias Jido.Action.Error.TimeoutError
+  alias Jido.Action.Error.{ExecutionFailureError, TimeoutError}
   alias Jido.Action.Schema
   alias Jido.Exec.Propagation
   alias Zaq.Agent.Tools.{ActionContract, Registry}
+  alias Zaq.Agent.Tools.General.HttpRequest
   alias Zaq.Engine.Extension.{ActionJson, ConfidentialLogLevel, HttpCredentials, Invocation}
   alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
+    ReadHttpAllowedMethods,
     ReadPublicConfig,
     ReadSetting,
+    ReplaceHttpAllowedMethods,
     ReplaceHttpAuthorizationSchemes,
     WriteSetting
   }
@@ -32,6 +35,12 @@ defmodule Zaq.Engine.Extension.Actions do
     extension: true
   }
   @settings_prefix "system.extension.gateway_state."
+  @http_not_dispatched_reasons %{
+    invalid_request: :HTTP_INVALID_REQUEST,
+    method_not_allowed: :HTTP_METHOD_NOT_ALLOWED,
+    configuration_rejected: :HTTP_CONFIGURATION_REJECTED,
+    dns_failed: :HTTP_DNS_FAILED
+  }
 
   @system_actions [
     %{
@@ -58,6 +67,20 @@ defmodule Zaq.Engine.Extension.Actions do
       description: "Replace only the global custom Authorization scheme allowlist.",
       strict_input?: true,
       module: ReplaceHttpAuthorizationSchemes
+    },
+    %{
+      key: "system.read_http_allowed_methods",
+      label: "Read outbound HTTP methods",
+      description: "Read the effective global outbound HTTP method allowlist.",
+      strict_input?: true,
+      module: ReadHttpAllowedMethods
+    },
+    %{
+      key: "system.replace_http_allowed_methods",
+      label: "Replace outbound HTTP methods",
+      description: "Replace only the global outbound HTTP method allowlist.",
+      strict_input?: true,
+      module: ReplaceHttpAllowedMethods
     }
   ]
 
@@ -228,10 +251,25 @@ defmodule Zaq.Engine.Extension.Actions do
       {:error, %TimeoutError{}} when timeout > 0 ->
         failure(:DEADLINE_EXCEEDED, true)
 
-      _ ->
-        failure(:ACTION_FAILED, true)
+      error ->
+        execution_failure(module, error)
     end
   end
+
+  defp execution_failure(
+         HttpRequest,
+         {:error, %ExecutionFailureError{details: %{dispatch: :not_dispatched, reason: reason}}}
+       )
+       when is_map_key(@http_not_dispatched_reasons, reason) do
+    {:failure,
+     %ActionFailure{
+       code: :ACTION_FAILED,
+       effects_may_have_occurred: true,
+       http_not_dispatched_reason: Map.fetch!(@http_not_dispatched_reasons, reason)
+     }}
+  end
+
+  defp execution_failure(_module, _error), do: failure(:ACTION_FAILED, true)
 
   defp action_context(module) when module in [ReadSetting, WriteSetting],
     do: Map.put(@base_context, :settings_prefix, @settings_prefix)

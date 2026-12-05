@@ -21,7 +21,13 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   alias Zaq.ExtensionGateway.Certificates
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.System, as: SystemConfig
-  alias Zaq.System.Actions.{ReadPublicConfig, ReadSetting, WriteSetting}
+
+  alias Zaq.System.Actions.{
+    ReadPublicConfig,
+    ReadSetting,
+    ReplaceHttpAllowedMethods,
+    WriteSetting
+  }
 
   test "private settings are not Agent tools and parameters cannot grant Extension access" do
     refute Registry.valid_tool_key?("system.read_setting")
@@ -344,6 +350,48 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              http_management(gateway, "delete_provider", %{id: provider_id})
   end
 
+  test "allows only the Extension to replace the outbound HTTP method list", %{gateway: gateway} do
+    assert {:ok, _} = SystemConfig.set_config("outbound_http.allowed_methods", ~s(["GET","HEAD"]))
+
+    assert {:ok, _} =
+             SystemConfig.set_config("outbound_http.blacklisted_hosts", ~s(["blocked.test"]))
+
+    original_policy = SystemConfig.get_outbound_http_policy()
+
+    assert {:result_json, %{"methods" => ["GET", "HEAD"]}} =
+             config_action(gateway, "read_http_allowed_methods", %{})
+
+    assert {:error, _} = Jido.Exec.run(ReplaceHttpAllowedMethods, %{methods: ["POST"]}, %{})
+    refute Registry.valid_tool_key?("system.read_http_allowed_methods")
+    refute Registry.valid_tool_key?("system.replace_http_allowed_methods")
+
+    for methods <- [[], ["TRACE"]] do
+      assert {:result_json, %{"error" => "invalid_configuration"}} =
+               config_action(gateway, "replace_http_allowed_methods", %{methods: methods})
+    end
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             config_action(gateway, "replace_http_allowed_methods", %{
+               methods: ["POST"],
+               enabled: false
+             })
+
+    assert SystemConfig.get_outbound_http_policy() == original_policy
+
+    assert {:result_json, %{"methods" => ["GET", "POST"]}} =
+             config_action(gateway, "replace_http_allowed_methods", %{
+               methods: ["get", " POST ", "GET"]
+             })
+
+    assert SystemConfig.get_outbound_http_policy() == %{
+             original_policy
+             | allowed_methods: ~w(GET POST)
+           }
+
+    assert {:result_json, %{"methods" => ["GET", "POST"]}} =
+             config_action(gateway, "read_http_allowed_methods", %{})
+  end
+
   test "rejects invalid schemes and secret-bearing header input", %{gateway: gateway, url: url} do
     for schemes <- [
           ["GatewayEnrollment", "gatewayenrollment"],
@@ -377,6 +425,79 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
                url: url,
                headers: %{"Authorization" => "literal-secret"}
              })
+  end
+
+  test "a policy-blocked POST returns a typed no-dispatch failure without sending HTTP", %{
+    gateway: gateway,
+    url: url
+  } do
+    assert {:ok, _} = SystemConfig.set_config("outbound_http.allowed_methods", ~s(["GET"]))
+    proof = "private-portal-proof"
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        id =
+          invoke(
+            gateway,
+            "general.http_request",
+            %{method: "POST", url: url, body: %{proof: proof}, response_format: "raw"},
+            :ASYNC
+          )
+
+        assert_receive {:gateway_action_reply, ^gateway, ^id,
+                        %{sequence: relayed, outcome: {:relayed, _}}}
+
+        receipt(gateway, id, relayed)
+
+        assert_receive {:gateway_action_reply, ^gateway, ^id,
+                        %{sequence: terminal, outcome: {:failure, failure}}}
+
+        assert %{
+                 code: :ACTION_FAILED,
+                 effects_may_have_occurred: true,
+                 safe_message: "",
+                 http_not_dispatched_reason: :HTTP_METHOD_NOT_ALLOWED
+               } = failure
+
+        receipt(gateway, id, terminal)
+        refute inspect(failure) =~ proof
+      end)
+
+    refute log =~ proof
+    refute_receive {:http_waiting, _}
+    refute_received {:node_router_event, %Zaq.Event{request: %{request: %Zaq.HttpRequest{}}}}
+    refute_received {:node_router_event, %Zaq.Event{request: %Zaq.HttpRequest{}}}
+  end
+
+  test "a POST with an oversized reply retains an uncertain outcome after dispatch", %{
+    gateway: gateway,
+    url: url
+  } do
+    assert {:ok, ["POST"]} = SystemConfig.replace_http_allowed_methods(["POST"])
+    assert {:ok, _} = SystemConfig.set_config("outbound_http.max_response_bytes", "1")
+
+    id =
+      invoke(
+        gateway,
+        "general.http_request",
+        %{method: "POST", url: url, body: %{proof: "proof"}, response_format: "raw"},
+        :SYNC
+      )
+
+    assert_receive {:http_waiting, http}, 2_000
+    send(http, :release)
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: terminal, outcome: {:failure, failure}}}
+
+    assert %{
+             code: :ACTION_FAILED,
+             effects_may_have_occurred: true,
+             http_not_dispatched_reason: nil
+           } = failure
+
+    receipt(gateway, id, terminal)
+    refute inspect(failure) =~ "response-marker"
   end
 
   @tag capabilities: ["health.v1"]

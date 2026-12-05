@@ -96,6 +96,21 @@ creates and renews the credentials; no certificate files need to be provisioned
 by the operator. Mount the shared directory read-only in ZAQ. Mount points may
 differ between containers.
 
+#### Back Office Gateway enrollment
+
+In **System Configuration → Gateway enrollment**, a super admin can prepare the
+installation fingerprint, submit the installation ID and token from authenticated
+Portal setup, and check or resume a saved attempt. The page reads status on
+opening; use **Check status** for subsequent results and **Resume enrollment**
+to retry the original request. After a definitive rejection and credential
+cleanup, enter a fresh token and correct the installation ID if needed. The
+prepared fingerprint is retained. Engine checks the current operator on each
+confidential request and sends it on the existing authenticated Extension
+stream. A transport timeout does not determine the Portal result; read status
+again before retrying. The Gateway persists signed binding state through
+ZAQ's encrypted settings Actions. See the [Gateway enrollment runbook](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/blob/commercial-gw-022/portal-enrollment/docs/portal-enrollment.md#operator-runbook)
+for trust, deployment, recovery and backup instructions.
+
 No setting means **unconfigured**, with no probes. An invalid setting reports
 **error** without aborting startup. A configured root without a live publication
 is **unreachable** and retried automatically. Gateway restart publishes a new

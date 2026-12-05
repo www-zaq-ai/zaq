@@ -15,6 +15,7 @@ defmodule Zaq.Engine.Extension do
     ActionSession,
     Client,
     Credentials,
+    Enrollment,
     Health,
     Protocol,
     Reader,
@@ -30,6 +31,7 @@ defmodule Zaq.Engine.Extension do
 
   @handover_setup_ms 10_000
   @drain_ms 120_000
+  @enrollment_timeout_ms 30_000
 
   @doc "Starts the node-local stream runtime without waiting for the gateway."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -40,14 +42,32 @@ defmodule Zaq.Engine.Extension do
   @doc "Reads cached health. A missing or unresponsive Engine runtime is unreachable."
   @spec snapshot(keyword()) :: Health.t()
   def snapshot(opts \\ []) do
-    server =
-      Keyword.get_lazy(opts, :server, fn ->
-        Zaq.Config.get(:zaq, :extension_runtime, __MODULE__, opts)
-      end)
-
-    GenServer.call(server, :snapshot, 500)
+    GenServer.call(runtime(opts), :snapshot, 500)
   catch
     :exit, _ -> %Health{status: :unreachable, reason: :runtime_unavailable}
+  end
+
+  @doc "Sends one typed enrollment control request for a caller authorized by the Engine API."
+  @spec enrollment(atom(), map(), keyword()) :: {:ok, map()} | {:error, atom() | map()}
+  def enrollment(operation, params, opts \\ []) do
+    with {:ok, request} <- Enrollment.request(operation, params) do
+      deadline = System.monotonic_time(:millisecond) + @enrollment_timeout_ms
+
+      GenServer.call(
+        runtime(opts),
+        {:enrollment, deadline, request},
+        @enrollment_timeout_ms + 1_000
+      )
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> {:error, :outcome_unknown}
+  end
+
+  defp runtime(opts) do
+    Keyword.get_lazy(opts, :server, fn ->
+      Zaq.Config.get(:zaq, :extension_runtime, __MODULE__, opts)
+    end)
   end
 
   @impl true
@@ -70,6 +90,8 @@ defmodule Zaq.Engine.Extension do
       reader: nil,
       writer: nil,
       writing: false,
+      enrollment: nil,
+      enrollment_supported: false,
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
       probe_due: false,
@@ -123,6 +145,31 @@ defmodule Zaq.Engine.Extension do
     {:reply, health, state}
   end
 
+  def handle_call({:enrollment, deadline, request}, from, state) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      state.phase != :ready or state.role != :active or remaining <= 0 ->
+        {:reply, {:error, :unavailable}, state}
+
+      not state.enrollment_supported ->
+        {:reply, {:error, :unsupported}, state}
+
+      state.writing or not is_nil(state.enrollment) or match?(%{enrollment: %{}}, state.alternate) ->
+        {:reply, {:error, :busy}, state}
+
+      true ->
+        id = Ecto.UUID.generate()
+
+        timeout =
+          min(remaining, Keyword.get(state.opts, :enrollment_timeout_ms, @enrollment_timeout_ms))
+
+        timer = Process.send_after(self(), {:enrollment_deadline, state.generation, id}, timeout)
+        send(state.writer.pid, {:write, Protocol.enrollment_request(id, request)})
+        {:noreply, %{state | enrollment: %{id: id, from: from, timer: timer}, writing: true}}
+    end
+  end
+
   def handle_call({:extension_frame, generation, frame, _received_at} = message, _from, state) do
     case stream_location(state, generation) do
       nil ->
@@ -153,6 +200,21 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.replace_lazy(:message, &redact_enrollment/1)
+    |> Map.replace_lazy(:log, &Enum.map(&1, fn entry -> redact_enrollment(entry) end))
+  end
+
+  defp redact_enrollment({:enrollment, deadline, _request}),
+    do: {:enrollment, deadline, :redacted}
+
+  defp redact_enrollment({:in, {:"$gen_call", from, message}}),
+    do: {:in, {:"$gen_call", from, redact_enrollment(message)}}
+
+  defp redact_enrollment(message), do: message
+
   defp stream_call(
          {:extension_frame, _generation, frame, _received_at},
          %{phase: :negotiating} = state
@@ -172,7 +234,14 @@ defmodule Zaq.Engine.Extension do
         )
 
       {:reply, {:continue, limit},
-       %{state | phase: :ready, max_envelope_bytes: limit, actions: actions, managed: managed}}
+       %{
+         state
+         | phase: :ready,
+           max_envelope_bytes: limit,
+           actions: actions,
+           managed: managed,
+           enrollment_supported: Protocol.enrollment?(hello)
+       }}
     else
       {:error, reason} ->
         reject_frame(state, reason)
@@ -311,6 +380,9 @@ defmodule Zaq.Engine.Extension do
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
+  defp stream_info({:enrollment_deadline, _generation, id}, %{enrollment: %{id: id}} = state),
+    do: {:noreply, finish_enrollment(state, {:error, :outcome_unknown})}
+
   defp stream_info(
          {:action_receipt_deadline, generation, sequence},
          %{generation: generation} = state
@@ -390,7 +462,12 @@ defmodule Zaq.Engine.Extension do
   end
 
   defp event_stream(state, {kind, generation, _})
-       when kind in [:extension_stream, :action_deadline, :action_receipt_deadline],
+       when kind in [
+              :extension_stream,
+              :action_deadline,
+              :action_receipt_deadline,
+              :enrollment_deadline
+            ],
        do: stream_location(state, generation)
 
   defp event_stream(state, {kind, generation}) when kind in [:extension_sent, :probe],
@@ -534,6 +611,8 @@ defmodule Zaq.Engine.Extension do
         writer: nil,
         cleanup: nil,
         writing: false,
+        enrollment: nil,
+        enrollment_supported: false,
         control: nil,
         probe_due: false,
         pending: nil,
@@ -636,8 +715,14 @@ defmodule Zaq.Engine.Extension do
 
   defp advance_handover(state), do: state
 
-  defp settled?(%{phase: :ready, writing: false, control: nil, actions: actions}),
-    do: ActionSession.settled?(actions)
+  defp settled?(%{
+         phase: :ready,
+         writing: false,
+         control: nil,
+         enrollment: nil,
+         actions: actions
+       }),
+       do: ActionSession.settled?(actions)
 
   defp settled?(_), do: false
 
@@ -745,6 +830,20 @@ defmodule Zaq.Engine.Extension do
   defp receive_frame(%GatewayEnvelope{payload: {:health_response, _}}, _received_at, state),
     do: {:reply, :continue, state}
 
+  defp receive_frame(
+         %GatewayEnvelope{request_id: id, payload: {:enrollment_reply, reply}},
+         _received_at,
+         %{enrollment: %{id: id}} = state
+       ),
+       do: {:reply, :continue, finish_enrollment(state, Enrollment.result(reply))}
+
+  defp receive_frame(
+         %GatewayEnvelope{payload: {:enrollment_reply, _}},
+         _received_at,
+         %{enrollment_supported: true} = state
+       ),
+       do: {:reply, :continue, state}
+
   defp receive_frame(%GatewayEnvelope{payload: {:error, _}}, _received_at, state),
     do: reject_frame(state, :rpc_error)
 
@@ -815,6 +914,7 @@ defmodule Zaq.Engine.Extension do
     cleanup = Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn -> Client.disconnect(name) end)
 
     state
+    |> finish_enrollment({:error, :outcome_unknown})
     |> cancel_deadline()
     |> put_health({:error, reason})
     |> Map.merge(%{
@@ -823,6 +923,7 @@ defmodule Zaq.Engine.Extension do
       writing: false,
       probe_due: false,
       actions: ActionSession.configure(state.actions, nil, nil),
+      enrollment_supported: false,
       cleanup: cleanup,
       generation: nil,
       managed: nil,
@@ -831,6 +932,14 @@ defmodule Zaq.Engine.Extension do
       phase: :cleanup,
       scheduled: nil
     })
+  end
+
+  defp finish_enrollment(%{enrollment: nil} = state, _result), do: state
+
+  defp finish_enrollment(%{enrollment: enrollment} = state, result) do
+    Process.cancel_timer(enrollment.timer)
+    GenServer.reply(enrollment.from, result)
+    %{state | enrollment: nil}
   end
 
   defp schedule_reconnect(%{role: role} = state) when role in [:candidate, :draining],

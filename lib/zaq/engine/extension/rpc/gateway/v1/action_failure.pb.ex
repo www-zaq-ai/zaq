@@ -9,4 +9,11 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ActionFailure do
   field(:code, 1, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionFailure.Code, enum: true)
   field(:safe_message, 2, type: :string, json_name: "safeMessage")
   field(:effects_may_have_occurred, 3, type: :bool, json_name: "effectsMayHaveOccurred")
+
+  field(:http_not_dispatched_reason, 4,
+    proto3_optional: true,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionFailure.HttpNotDispatchedReason,
+    json_name: "httpNotDispatchedReason",
+    enum: true
+  )
 end

@@ -3,9 +3,12 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
 
   alias GRPC.Client.Connection
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.Protocol
+  alias Zaq.Engine.Extension.{ActionProtocol, Protocol}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    EnrollmentProgress,
+    EnrollmentReply,
+    EnrollmentStatus,
     GatewayEnvelope,
     GatewayHello,
     HealthResponse,
@@ -48,6 +51,57 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     assert is_integer(elapsed) and elapsed >= 0
     refute_receive {:gateway_connected, ^gateway, _other}, 100
     refute_receive {:gateway_unary_health, ^gateway}, 50
+  end
+
+  @tag hello:
+         {:hello,
+          %GatewayHello{
+            selected_version: 1,
+            capabilities: ~w(health.v1 actions.v1 actions.execution-timeout.v1 enrollment.v1),
+            max_envelope_bytes: 65_536,
+            action_limits: ActionProtocol.offer(65_536)
+          }}
+  test "enrollment correlates one request while health continues and does not replay on timeout",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context, enrollment_timeout_ms: 1_500, poll_interval_ms: 100)
+    assert_receive {:gateway_request, ^gateway, _, _}, 2_000
+    await_health(runtime, :healthy)
+
+    assert_receive {:gateway_hello, ^gateway, %{capabilities: capabilities}}
+    assert "enrollment.v1" in capabilities
+
+    pending = Task.async(fn -> request_enrollment_status(runtime) end)
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, %EnrollmentStatus{}}},
+                   1_000
+
+    assert {:error, :busy} = Extension.enrollment(:prepare, %{}, server: runtime)
+
+    ExtensionGateway.push(gateway, enrollment_reply(Ecto.UUID.generate()))
+    assert_receive {:gateway_request, ^gateway, _, _}, 1_000
+    assert Task.yield(pending, 0) == nil
+
+    ExtensionGateway.push(gateway, enrollment_reply(id))
+    assert {:ok, %{phase: :UNPREPARED}} = Task.await(pending)
+
+    expiring = Task.async(fn -> request_enrollment_status(runtime) end)
+    assert_receive {:gateway_enrollment_request, ^gateway, expired, {:status, _}}, 1_000
+    assert {:error, :outcome_unknown} = Task.await(expiring)
+    ExtensionGateway.push(gateway, enrollment_reply(expired))
+
+    next = Task.async(fn -> request_enrollment_status(runtime) end)
+    assert_receive {:gateway_enrollment_request, ^gateway, next_id, {:status, _}}, 1_000
+    assert next_id != expired
+    ExtensionGateway.push(gateway, enrollment_reply(next_id))
+    assert {:ok, %{phase: :UNPREPARED}} = Task.await(next)
+  end
+
+  test "a legacy gateway never receives an enrollment request", %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+
+    assert {:error, :unsupported} = Extension.enrollment(:status, %{}, server: runtime)
+    refute_receive {:gateway_enrollment_request, ^gateway, _, _}
   end
 
   test "gateway can send an unsupported future operation while no probe is outstanding",
@@ -515,6 +569,31 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
 
   defp start_runtime(context, opts \\ []) do
     start_supervised!({Extension, [name: nil, settings: context.settings] ++ opts})
+  end
+
+  defp request_enrollment_status(runtime, attempts \\ 40)
+  defp request_enrollment_status(_runtime, 0), do: {:error, :busy}
+
+  defp request_enrollment_status(runtime, attempts) do
+    case Extension.enrollment(:status, %{}, server: runtime) do
+      {:error, :busy} ->
+        # A concurrent health probe can occupy the writer before Status is admitted.
+        Process.sleep(10)
+        request_enrollment_status(runtime, attempts - 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp enrollment_reply(id) do
+    %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload:
+        {:enrollment_reply,
+         %EnrollmentReply{outcome: {:progress, %EnrollmentProgress{phase: :UNPREPARED}}}}
+    }
   end
 
   defp maybe_health_version_response(opts) do

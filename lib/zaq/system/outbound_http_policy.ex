@@ -71,9 +71,7 @@ defmodule Zaq.System.OutboundHttpPolicy do
       :follow_redirects
     ])
     |> cast(attrs, [:custom_authorization_schemes], empty_values: [])
-    |> normalize_allowed_methods()
-    |> validate_subset(:allowed_methods, @supported_methods)
-    |> validate_length(:allowed_methods, min: 1)
+    |> validate_allowed_methods()
     |> validate_number(:max_timeout_ms, greater_than: 0, less_than_or_equal_to: 120_000)
     |> validate_number(:max_response_bytes, greater_than: 0, less_than_or_equal_to: 10_000_000)
     |> validate_allowed_ports()
@@ -94,6 +92,15 @@ defmodule Zaq.System.OutboundHttpPolicy do
     |> validate_custom_authorization_schemes()
   end
 
+  @doc "Validates a replacement for the method allowlist without changing other policy fields."
+  @spec allowed_methods_changeset([String.t()]) :: Ecto.Changeset.t()
+  def allowed_methods_changeset(methods) do
+    %__MODULE__{}
+    |> cast(%{allowed_methods: methods}, [:allowed_methods])
+    |> validate_required(:allowed_methods)
+    |> validate_allowed_methods()
+  end
+
   defp validate_custom_authorization_schemes(changeset) do
     case HttpAuthorizationSchemes.validate(get_field(changeset, :custom_authorization_schemes)) do
       {:ok, _schemes} ->
@@ -108,14 +115,17 @@ defmodule Zaq.System.OutboundHttpPolicy do
     end
   end
 
-  defp normalize_allowed_methods(changeset) do
-    update_change(changeset, :allowed_methods, fn methods ->
+  defp validate_allowed_methods(changeset) do
+    changeset
+    |> update_change(:allowed_methods, fn methods ->
       methods
       |> List.wrap()
       |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.upcase()))
       |> Enum.reject(&(&1 == ""))
       |> Enum.uniq()
     end)
+    |> validate_subset(:allowed_methods, @supported_methods)
+    |> validate_length(:allowed_methods, min: 1)
   end
 
   defp validate_allowed_ports(changeset) do
