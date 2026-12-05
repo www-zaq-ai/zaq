@@ -8,13 +8,15 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   return the exact previous/new revision pair so it can retain unsaved fields.
   Grouped connector edits validate ordinary fields and policy inside one transaction;
   widgets compose policy saves inside their existing configuration transaction.
+  Disabling only the enabled flag retains settings and policy without requiring
+  usable file capabilities; authorization and lifecycle checks still apply.
   Runtime resolution is a read-only projection of trusted incoming routing, not
   an authorization grant. Status updates are outside this policy.
   """
 
   import Ecto.Query
 
-  alias Zaq.ConnectorConfig.LiveUpdates
+  alias Zaq.ConnectorConfig.{FileSettings, LiveUpdates}
   alias Zaq.Engine.{ChannelConfig, ConnectorLifecycle}
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Repo
@@ -69,28 +71,40 @@ defmodule Zaq.Engine.LiveUpdateSettings do
          :ok <- generic_connector(config),
          {:ok, descriptor} <- ConnectorLifecycle.context(id, config.provider, config.kind),
          :ok <- validate_revision(revision, descriptor.revision),
-         {:ok, saved} <- update_configuration(config, params) do
+         {:ok, saved} <- update_configuration(config, params, policy) do
       if LiveUpdates.from_settings(config.settings) == {:ok, policy},
         do: snapshot(saved),
-        else: save_locked(id, policy, nil)
+        else: save_locked(id, policy, nil) |> configuration_result()
     end
   end
 
   defp generic_connector(%{provider: "web_widget"}), do: {:error, :invalid_request}
   defp generic_connector(_config), do: :ok
 
-  defp update_configuration(config, params) do
-    attrs = Map.take(params, ~w(name url token enabled settings))
+  defp update_configuration(config, params, policy) do
+    policy_changed? = LiveUpdates.from_settings(config.settings) != {:ok, policy}
 
-    case config |> ChannelConfig.changeset(attrs) |> Repo.update() do
-      {:ok, saved} ->
-        {:ok, saved}
+    changeset =
+      if params in [%{"enabled" => false}, %{"enabled" => "false"}] and not policy_changed? do
+        Ecto.Changeset.change(config, enabled: false)
+      else
+        attrs = Map.take(params, ~w(name url token enabled settings))
+        ChannelConfig.changeset(config, attrs, defer_file_validation: policy_changed?)
+      end
 
-      {:error, changeset} ->
-        errors = Ecto.Changeset.traverse_errors(changeset, fn {message, _} -> message end)
-        {:error, {:configuration, errors}}
-    end
+    changeset |> Repo.update() |> configuration_result()
   end
+
+  defp configuration_result({:error, %Ecto.Changeset{} = changeset}) do
+    errors =
+      changeset
+      |> Ecto.Changeset.traverse_errors(fn {message, _} -> message end)
+      |> FileSettings.enrich_errors(changeset)
+
+    {:error, {:configuration, errors}}
+  end
+
+  defp configuration_result(result), do: result
 
   @doc "Projects only the policy for already-admitted trusted incoming routing."
   def resolve(%Incoming{provider: provider, routing_context: context}) do
@@ -137,9 +151,19 @@ defmodule Zaq.Engine.LiveUpdateSettings do
   end
 
   defp persist(config, policy) do
-    config
-    |> Ecto.Changeset.change(settings: Map.put(config.settings, "live_updates", policy))
-    |> Repo.update()
+    changeset =
+      ChannelConfig.changeset(
+        config,
+        %{settings: Map.put(config.settings, "live_updates", policy)},
+        preserve_live_update_policy: false
+      )
+
+    changeset =
+      Enum.reduce(Map.keys(changeset.changes) -- [:settings], changeset, fn field, changeset ->
+        Ecto.Changeset.delete_change(changeset, field)
+      end)
+
+    Repo.update(changeset)
   end
 
   defp snapshot(config) do

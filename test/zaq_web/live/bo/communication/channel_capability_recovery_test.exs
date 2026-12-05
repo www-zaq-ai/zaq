@@ -54,7 +54,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
       socket = %Phoenix.LiveView.Socket{
         assigns: %{
           __changed__: %{},
+          provider: "mattermost",
+          modal: nil,
           capabilities_snapshot: snapshot,
+          capabilities_scope: {:provider, "mattermost"},
           capabilities_error: false,
           capability_modal_open: false,
           selected_config_id: selected_id,
