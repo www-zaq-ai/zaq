@@ -320,14 +320,6 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
   defp error_message(:unsupported, _), do: "Gateway enrollment is not enabled on this connection."
   defp error_message(:busy, _), do: "Gateway is busy. Check status again shortly."
 
-  defp response_error(:wrong_extension), do: "Choose a Portal response file ending in .zaq."
-  defp response_error(:empty_file), do: "The response file is empty. Download it again in Portal."
-  defp response_error(:too_many_files), do: "Choose one Portal response file."
-  defp response_error(:too_large), do: "The selected file exceeds the 16 KiB limit."
-
-  defp response_error(_),
-    do: "The upload did not finish. Choose the response file again and retry."
-
   defp error_message(reason, _)
        when reason in [:wrong_extension, :empty_file, :response_upload_incomplete],
        do: response_error(reason)
@@ -362,4 +354,12 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
     do: "The Portal retry window has elapsed. Confirm the installation state in Portal."
 
   defp error_message(_, _), do: "Gateway is unavailable. Check status again."
+
+  defp response_error(:wrong_extension), do: "Choose a Portal response file ending in .zaq."
+  defp response_error(:empty_file), do: "The response file is empty. Download it again in Portal."
+  defp response_error(:too_many_files), do: "Choose one Portal response file."
+  defp response_error(:too_large), do: "The selected file exceeds the 16 KiB limit."
+
+  defp response_error(_),
+    do: "The upload did not finish. Choose the response file again and retry."
 end
