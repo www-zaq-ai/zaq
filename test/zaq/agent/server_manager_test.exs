@@ -2539,14 +2539,19 @@ defmodule Zaq.Agent.ServerManagerTest do
       })
 
     server_id = "configured_agent_#{configured_agent.id}:drain_timeout"
+    config = Zaq.TestSupport.ColdAgentConfig
+    :code.delete(config)
+    assert :code.soft_purge(config)
+    refute :code.is_loaded(config)
 
     assert {:ok, server_ref} =
              ServerManager.ensure_server(configured_agent, server_id, nil,
                actor: @execution_actor,
-               config: Zaq.TestSupport.AgentConfig,
+               config: config,
                test_drain_timeout_ms: 200
              )
 
+    assert :sys.get_state(ServerManager).drain_timeouts[server_id] == 200
     assert {:via, Registry, {registry, ^server_id}} = server_ref
 
     pid_before = Jido.AgentServer.whereis(registry, server_id)

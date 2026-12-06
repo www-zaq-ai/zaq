@@ -44,6 +44,32 @@ defmodule Zaq.Engine.Workflows.ScopedConfigTest do
     :ok
   end
 
+  test "start reuses the DAG when create_run already prepared it with the same provider" do
+    workflow = create_workflow([probe_node()])
+
+    assert {:ok, run} =
+             Workflows.create_run(workflow, source_event(), %{}, config: FirstConfig)
+
+    assert run.prepared_dag_config == FirstConfig
+
+    assert {:ok, %{status: "completed"}} =
+             Workflows.start_run(%{run | steps_snapshot: %{}}, config: FirstConfig)
+
+    assert [%{results: %{"value" => "first"}}] = Workflows.list_step_runs(run.id)
+  end
+
+  test "start rebuilds a DAG prepared for a different provider or the default" do
+    workflow = create_workflow([probe_node()])
+
+    for {opts, expected} <- [{[config: SecondConfig], "second"}, {[], "default"}] do
+      assert {:ok, run} =
+               Workflows.create_run(workflow, source_event(), %{}, config: FirstConfig)
+
+      assert {:ok, %{status: "completed"}} = Workflows.start_run(run, opts)
+      assert [%{results: %{"value" => ^expected}}] = Workflows.list_step_runs(run.id)
+    end
+  end
+
   test "concurrent runs of the same workflow keep separate providers and retain the default" do
     workflow = create_workflow([probe_node()])
 

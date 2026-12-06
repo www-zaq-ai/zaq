@@ -29,7 +29,12 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Identity.ExecutionActor
   alias Zaq.System, as: ZaqSystem
-  alias Zaq.TestSupport.{CredentialMutationJob, MultiAgentOpenAIStub, OpenAIStub}
+  alias Zaq.TestSupport.{AgentConfig, CredentialMutationJob, MultiAgentOpenAIStub, OpenAIStub}
+
+  defmodule SlowDrainConfig do
+    def get(:zaq, :agent_server_drain_timeout_ms, _default), do: 200
+    def get(app, key, default), do: Zaq.Config.get(app, key, default)
+  end
 
   setup do
     # Workflow lifecycle events (T1) dispatch through Zaq.NodeRouterMock in test;
@@ -574,7 +579,12 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
       })
 
     actor = %{person: %{id: person.id}}
-    assert {:ok, run} = Workflows.create_and_start_run(workflow_b, source_event(actor))
+
+    assert {:ok, run} =
+             Workflows.create_and_start_run(workflow_b, source_event(actor), %{},
+               config: AgentConfig
+             )
+
     assert run.status == "completed"
 
     [step] = Workflows.list_step_runs(run.id)
@@ -598,6 +608,26 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     assert x_server != y_server
     assert_server_actor(x_server, actor)
     assert_server_actor(y_server, actor)
+
+    for {opts, timeout} <- [{[config: SlowDrainConfig], {:ok, 200}}, {[], :error}] do
+      existing_children = server_ids_for(agent_y.name)
+
+      assert {:ok, %{status: "completed", id: other_run_id}} =
+               Workflows.create_and_start_run(workflow_b, source_event(actor), %{}, opts)
+
+      other_parent = "#{agent_x.name}:workflow:run:#{other_run_id}:step:0"
+      assert [other_child] = server_ids_for(agent_y.name) -- existing_children
+      assert_server_actor(other_parent, actor)
+      assert_server_actor(other_child, actor)
+
+      timeouts = :sys.get_state(ServerManager).drain_timeouts
+      assert Map.fetch(timeouts, other_parent) == timeout
+      assert Map.fetch(timeouts, other_child) == timeout
+    end
+
+    timeouts = :sys.get_state(ServerManager).drain_timeouts
+    assert timeouts[x_server] == 20
+    assert timeouts[y_server] == 20
   end
 
   test "T2: channel message → agent(X) → tool call run_agent(Y)" do
@@ -614,7 +644,8 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
       person: %{id: person.id}
     }
 
-    outgoing = Executor.run(incoming, agent_id: to_string(agent_x.id))
+    outgoing =
+      Executor.run(incoming, agent_id: to_string(agent_x.id), config: SlowDrainConfig)
 
     assert outgoing.metadata.error == false
     assert outgoing.body =~ "X_FINAL_OK"
@@ -631,6 +662,32 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     assert x_server != y_server
     assert_server_actor(x_server, %{provider: :web, person: %{id: person.id}})
     assert_server_actor(y_server, %{provider: :web, person: %{id: person.id}})
+
+    for {opts, timeout} <- [{[config: AgentConfig], {:ok, 20}}, {[], :error}] do
+      other_person =
+        Repo.insert!(Person.changeset(%Person{}, %{full_name: "Other Channel Actor"}))
+
+      existing_children = server_ids_for(agent_y.name)
+
+      assert %{metadata: %{error: false}, body: body} =
+               Executor.run(
+                 %{incoming | person: %{id: other_person.id}},
+                 Keyword.put(opts, :agent_id, to_string(agent_x.id))
+               )
+
+      assert body =~ "X_FINAL_OK"
+      other_parent = "#{agent_x.name}:scope:bo:person:#{other_person.id}"
+      assert [other_child] = server_ids_for(agent_y.name) -- existing_children
+      assert is_pid(server_pid(other_parent))
+
+      timeouts = :sys.get_state(ServerManager).drain_timeouts
+      assert Map.fetch(timeouts, other_parent) == timeout
+      assert Map.fetch(timeouts, other_child) == timeout
+    end
+
+    timeouts = :sys.get_state(ServerManager).drain_timeouts
+    assert timeouts[x_server] == 200
+    assert timeouts[y_server] == 200
   end
 
   # Carrier through the agent-tool-call seam (Issue 1): when Agent X's LLM calls
