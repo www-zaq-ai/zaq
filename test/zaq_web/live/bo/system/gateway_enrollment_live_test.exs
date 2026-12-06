@@ -21,7 +21,6 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
   }
 
   alias Zaq.{Event, ExtensionGateway, NodeRouter}
-  alias Zaq.System.EnrollmentState
 
   @fingerprint String.duplicate("ab", 48)
   @portal_url "https://portal.example.test"
@@ -33,11 +32,14 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
     capabilities =
       if context[:manual] do
-        assert :ok = EnrollmentState.activate(:fresh, :protected)
-        put_config(:gateway_enrollment_store_mode, :protected)
+        capabilities ++ ["enrollment.manual.v1"]
+      else
+        capabilities
+      end
 
-        capabilities ++
-          ~w(enrollment.state.cas.v1 enrollment.manual.v1 enrollment.closure.auto.v1)
+    capabilities =
+      if context[:manual] && Map.get(context, :automatic_closure, true) do
+        capabilities ++ ["enrollment.closure.auto.v1"]
       else
         capabilities
       end
@@ -64,18 +66,30 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
   end
 
   @tag :manual
-  test "transfers exact Portal fixture bytes and starts a guarded attempt after closure",
+  test "transfers exact Portal fixture bytes and replaces a closed attempt in Manual mode",
        %{conn: conn, gateway: gateway} do
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(conn, %{user_id: user.id})
 
-    assert %{"found" => false} = action(gateway, "system.read_enrollment_state", %{})
+    setting = %{key: "portal_enrollment_v1", decrypt: true}
+    state = "gateway-owned opaque state"
+    assert %{"found" => false} = action(gateway, "system.read_setting", setting)
 
-    assert %{"revision" => "1"} =
-             action(gateway, "system.compare_and_write_enrollment_state", %{
-               expected_revision: nil,
-               state: "{}"
+    assert %{} ==
+             action(gateway, "system.write_setting", %{
+               key: setting.key,
+               value: state,
+               encrypted: true
              })
+
+    assert %{"found" => true, "value" => ^state} =
+             action(gateway, "system.read_setting", setting)
+
+    assert %{"found" => true, "value" => ciphertext} =
+             action(gateway, "system.read_setting", %{setting | decrypt: false})
+
+    assert String.starts_with?(ciphertext, "enc:")
+    refute ciphertext =~ state
 
     fixture =
       "test/fixtures/gateway_enrollment/manual-v1.json"
@@ -151,20 +165,182 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     assert result.artifact == closure
     reply(gateway, id, :CLOSED, progress)
     assert render_async(view) =~ "Enrollment attempt closed"
+    assert has_element?(view, "dd", "Manual (two files)")
+    refute has_element?(view, "input[name=mode]")
 
     view
     |> form("#gateway-enrollment-start", %{
-      "mode" => "automatic",
       "installation_id" => installation,
       "token" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
     })
     |> render_submit()
 
-    assert_receive {:gateway_enrollment_request, ^gateway, id, {:start, guarded}}
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:begin_manual, guarded}}
     assert guarded.expected_previous_operation_id == operation
     refute guarded.operation_id == operation
-    reply(gateway, id, :PENDING, operation_id: guarded.operation_id)
-    assert render_async(view) =~ "Enrollment accepted"
+
+    reply(
+      gateway,
+      id,
+      :MANUAL_REQUEST_READY,
+      Keyword.put(progress, :operation_id, guarded.operation_id)
+    )
+
+    assert render_async(view) =~ "Request ready"
+  end
+
+  @tag manual: true, automatic_closure: false
+  test "a saved closed attempt can be replaced manually without automatic closure",
+       %{conn: conn, gateway: gateway} do
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id})
+    operation = Ecto.UUID.generate()
+    installation = Ecto.UUID.generate()
+    {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
+
+    reply(gateway, id, :CLOSED,
+      operation_id: operation,
+      installation_id: installation,
+      mode: :MANUAL,
+      identity: identity()
+    )
+
+    assert render_async(view) =~ "Enrollment attempt closed"
+    refute has_element?(view, "input[name=mode]")
+
+    view
+    |> form("#gateway-enrollment-start", %{
+      "installation_id" => installation,
+      "token" => Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+    })
+    |> render_submit()
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:begin_manual, request}}
+    assert request.expected_previous_operation_id == operation
+    refute request.operation_id == operation
+
+    reply(gateway, id, :MANUAL_REQUEST_READY,
+      operation_id: request.operation_id,
+      installation_id: installation,
+      mode: :MANUAL,
+      identity: identity()
+    )
+
+    assert render_async(view) =~ "Request ready"
+    assert has_element?(view, "#gateway-enrollment-import")
+  end
+
+  @tag manual: true, automatic_closure: false
+  test "a rejected automatic attempt explains the guard requirement without offering Manual",
+       %{conn: conn, gateway: gateway} do
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id})
+    {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
+
+    reply(gateway, id, :REJECTED,
+      operation_id: Ecto.UUID.generate(),
+      installation_id: Ecto.UUID.generate(),
+      mode: :AUTOMATIC,
+      identity: identity()
+    )
+
+    assert render_async(view) =~ "has not enabled guarded automatic retries"
+    assert has_element?(view, "dd", "Automatic")
+    assert has_element?(view, "#gateway-enrollment-status")
+    refute has_element?(view, "#gateway-enrollment-start")
+    refute has_element?(view, "input[name=mode]")
+  end
+
+  @tag :manual
+  test "selects a .zaq response and displays Enrolled only after Gateway confirms import",
+       %{conn: conn, gateway: gateway} do
+    {view, progress} = open_manual_attempt(conn, gateway)
+    assert has_element?(view, "#gateway-enrollment-import input[type=file][accept='.zaq']")
+    assert has_element?(view, "#gateway-enrollment-import button", "Choose response file")
+    assert has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+
+    # The Extension test peer stands in for Gateway's signature verification.
+    artifact = "header.binding.signature"
+    name = "gateway-enrollment-response.ZAQ"
+    upload = response_file(view, name, artifact)
+    assert render_upload(upload, name) =~ name
+    refute has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+
+    view |> element("button[aria-label='Remove #{name}']") |> render_click()
+    refute render(view) =~ name
+    assert has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+    assert render_click(view, "remove_response", %{ref: "stale"}) =~ "Request ready"
+
+    upload = response_file(view, name, artifact)
+    assert render_upload(upload, name) =~ name
+    view |> form("#gateway-enrollment-import") |> render_submit()
+
+    operation = progress[:operation_id]
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id,
+                    {:import_enrollment_result, %{operation_id: ^operation, artifact: ^artifact}}}
+
+    refute has_element?(view, "#gateway-enrollment-progress p", "Enrolled")
+    reply_outcome(gateway, id, {:error, %EnrollmentError{code: :INVALID_BINDING}})
+    assert render_async(view) =~ "Gateway could not verify the Portal binding."
+    assert has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+
+    upload = response_file(view, name, artifact)
+    assert render_upload(upload, name) =~ name
+    view |> form("#gateway-enrollment-import") |> render_submit()
+
+    assert_receive {:gateway_enrollment_request, ^gateway, id,
+                    {:import_enrollment_result, %{operation_id: ^operation, artifact: ^artifact}}}
+
+    reply(gateway, id, :ENROLLED, progress)
+    assert render_async(view) =~ "Enrolled"
+    refute has_element?(view, "#gateway-enrollment-import")
+  end
+
+  @tag :manual
+  test "rejects invalid response file selections and incomplete uploads without forwarding",
+       %{conn: conn, gateway: gateway} do
+    {view, progress} = open_manual_attempt(conn, gateway)
+
+    for {name, bytes, error} <- [
+          {"response.txt", "header.binding.signature", "ending in .zaq"},
+          {"empty.zaq", "", "response file is empty"},
+          {"large.zaq", String.duplicate("x", 16_385), "exceeds the 16 KiB limit"}
+        ] do
+      upload = response_file(view, name, bytes)
+      assert {:error, _} = render_upload(upload, name)
+      assert render(view) =~ error
+      assert has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+      view |> element("button[aria-label='Remove #{name}']") |> render_click()
+    end
+
+    upload = response_file(view, "partial.zaq", "header.binding.signature")
+    assert render_upload(upload, "partial.zaq", 50) =~ "partial.zaq"
+
+    assert render_submit(view, "import_response", %{operation_id: progress[:operation_id]}) =~
+             "The upload did not finish"
+
+    refute_received {:gateway_enrollment_request, ^gateway, _, {:import_enrollment_result, _}}
+  end
+
+  @tag :manual
+  test "rejects multiple response files even if both have the correct extension",
+       %{conn: conn, gateway: gateway} do
+    {view, _progress} = open_manual_attempt(conn, gateway)
+
+    upload =
+      file_input(view, "#gateway-enrollment-import", :enrollment_response, [
+        %{name: "one.zaq", content: "header.one.signature", type: "application/octet-stream"},
+        %{name: "two.zaq", content: "header.two.signature", type: "application/octet-stream"}
+      ])
+
+    assert {:error, _} = render_upload(upload, "one.zaq")
+    assert has_element?(view, "#gateway-enrollment-import .zaq-field-error", "Choose one")
+    assert has_element?(view, "#gateway-enrollment-import button[type=submit][disabled]")
+    refute_received {:gateway_enrollment_request, ^gateway, _, {:import_enrollment_result, _}}
   end
 
   test "an administrator prepares, submits once, and resumes the saved attempt", context do
@@ -276,7 +452,9 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     assert has_element?(view, "#gateway-enrollment-resume")
   end
 
-  test "a rejected attempt accepts corrected details with the same prepared identity", context do
+  @tag :manual
+  test "a rejected Automatic attempt accepts guarded corrected details with the same identity",
+       context do
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(context.conn, %{user_id: user.id})
     gateway = context.gateway
@@ -290,10 +468,13 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
       identity: identity(),
       operation_id: previous_operation,
       installation_id: previous_installation,
+      mode: :AUTOMATIC,
       failure: %EnrollmentError{code: :PORTAL_AUTHENTICATION}
     )
 
     assert render_async(view) =~ @fingerprint
+    assert has_element?(view, "dd", "Automatic")
+    refute has_element?(view, "input[name=mode]")
 
     assert has_element?(
              view,
@@ -307,6 +488,16 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
     corrected_installation = Ecto.UUID.generate()
     fresh_token = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    view
+    |> form("#gateway-enrollment-start")
+    |> render_submit(%{
+      "mode" => "manual",
+      "installation_id" => previous_installation,
+      "token" => fresh_token
+    })
+
+    refute_received {:gateway_enrollment_request, ^gateway, _, {:begin_manual, _}}
 
     view
     |> form("#gateway-enrollment-start", %{
@@ -330,6 +521,7 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     assert request.operation_id != previous_operation
     assert request.installation_id == corrected_installation
     assert request.token == fresh_token
+    assert request.expected_previous_operation_id == previous_operation
     refute render(view) =~ fresh_token
 
     reply(gateway, id, :OUTCOME_UNKNOWN,
@@ -347,6 +539,30 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
   defp identity do
     %EnrollmentPublicIdentity{public_key: :binary.copy(<<0>>, 1_952), fingerprint: @fingerprint}
+  end
+
+  defp open_manual_attempt(conn, gateway) do
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id})
+    {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
+
+    progress = [
+      operation_id: Ecto.UUID.generate(),
+      installation_id: Ecto.UUID.generate(),
+      mode: :MANUAL,
+      identity: identity()
+    ]
+
+    reply(gateway, id, :MANUAL_REQUEST_READY, progress)
+    assert render_async(view) =~ "Request ready"
+    {view, progress}
+  end
+
+  defp response_file(view, name, bytes) do
+    file_input(view, "#gateway-enrollment-import", :enrollment_response, [
+      %{name: name, content: bytes, type: "application/octet-stream"}
+    ])
   end
 
   defp reply(gateway, request_id, phase, fields \\ []) do

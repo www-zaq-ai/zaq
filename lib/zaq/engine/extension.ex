@@ -29,8 +29,6 @@ defmodule Zaq.Engine.Extension do
     ReplacementHello
   }
 
-  alias Zaq.System.EnrollmentState
-
   @handover_setup_ms 10_000
   @drain_ms 120_000
   @enrollment_timeout_ms 30_000
@@ -222,7 +220,6 @@ defmodule Zaq.Engine.Extension do
 
   defp enrollment_allowed?(request, state) do
     state.enrollment_supported and
-      (:cas in state.enrollment_features or EnrollmentState.legacy_allowed?()) and
       Enrollment.allowed?(request, state.enrollment_features)
   end
 
@@ -261,8 +258,7 @@ defmodule Zaq.Engine.Extension do
           state.actions,
           action_limits,
           state.generation,
-          Protocol.execution_timeout?(hello),
-          :cas in enrollment_features
+          Protocol.execution_timeout?(hello)
         )
 
       {:reply, {:continue, limit},

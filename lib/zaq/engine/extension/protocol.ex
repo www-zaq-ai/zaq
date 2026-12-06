@@ -11,7 +11,6 @@ defmodule Zaq.Engine.Extension.Protocol do
   }
 
   alias Zaq.Engine.Extension.{ActionProtocol, Credentials}
-  alias Zaq.System.EnrollmentState
   alias Zaq.System.GrpcConfig
 
   @version 1
@@ -19,7 +18,6 @@ defmodule Zaq.Engine.Extension.Protocol do
   @handover "tls-handover.v1"
   @execution_timeout "actions.execution-timeout.v1"
   @enrollment "enrollment.v1"
-  @cas "enrollment.state.cas.v1"
   @manual "enrollment.manual.v1"
   @closure_auto "enrollment.closure.auto.v1"
   @enrollment_envelope_floor 65_536
@@ -74,14 +72,13 @@ defmodule Zaq.Engine.Extension.Protocol do
   def enrollment?(%GatewayHello{capabilities: capabilities} = hello),
     do: @enrollment in capabilities and execution_timeout?(hello)
 
-  @doc "Selects protected enrollment features only when both peers can carry the state."
+  @doc "Selects manual enrollment features within the negotiated transport limits."
   def enrollment_features(hello, %{max_reply_envelope_bytes: reply_limit}, limit)
       when reply_limit >= @enrollment_envelope_floor and limit >= @enrollment_envelope_floor do
     caps = hello.capabilities
 
-    if enrollment?(hello) and @cas in caps and EnrollmentState.available?() do
-      [:cas] ++
-        if(@manual in caps, do: [:manual], else: []) ++
+    if enrollment?(hello) do
+      if(@manual in caps, do: [:manual], else: []) ++
         if(@manual in caps and @closure_auto in caps, do: [:closure_auto], else: [])
     else
       []
@@ -91,8 +88,8 @@ defmodule Zaq.Engine.Extension.Protocol do
   def enrollment_features(_, _, _), do: []
 
   defp offered_capabilities do
-    if max_envelope_bytes() >= @enrollment_envelope_floor and EnrollmentState.available?(),
-      do: @capabilities ++ [@cas, @manual, @closure_auto],
+    if max_envelope_bytes() >= @enrollment_envelope_floor,
+      do: @capabilities ++ [@manual, @closure_auto],
       else: @capabilities
   end
 

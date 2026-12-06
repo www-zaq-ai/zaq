@@ -28,7 +28,7 @@ defmodule Zaq.Engine.Extension.EnrollmentTest do
 
     assert {:ok, request} = Enrollment.request(:import_enrollment_result, params)
     assert Enrollment.allowed?(request, [:manual])
-    refute Enrollment.allowed?(request, [:cas])
+    refute Enrollment.allowed?(request, [])
 
     for rejected <- [artifact <> "a", "a.a.a\n", <<255, 0>>] do
       assert {:error, :invalid_argument} =

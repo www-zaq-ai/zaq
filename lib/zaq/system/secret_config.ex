@@ -48,14 +48,7 @@ defmodule Zaq.System.SecretConfig do
       nonce = :crypto.strong_rand_bytes(@nonce_size)
 
       {ciphertext, tag} =
-        :crypto.crypto_one_time_aead(
-          @algo,
-          key,
-          nonce,
-          value,
-          Keyword.get(opts, :aad, @aad),
-          true
-        )
+        :crypto.crypto_one_time_aead(@algo, key, nonce, value, @aad, true)
 
       {:ok,
        Enum.join(
@@ -104,25 +97,17 @@ defmodule Zaq.System.SecretConfig do
   def encrypted?(value) when is_binary(value), do: String.starts_with?(value, "#{@prefix}:")
 
   @doc "Decrypts a value known to be encrypted, rejecting plaintext and malformed ciphertext."
-  @spec decrypt_strict(binary(), keyword()) :: {:ok, binary()} | {:error, atom() | tuple()}
-  def decrypt_strict(value, opts \\ []) when is_binary(value) do
+  @spec decrypt_strict(binary()) :: {:ok, binary()} | {:error, atom() | tuple()}
+  def decrypt_strict(value) when is_binary(value) do
     with [@prefix, key_id, nonce_b64, tag_b64, ciphertext_b64] <- String.split(value, ":"),
-         {:ok, key, configured_key_id} <- fetch_key_material(opts),
+         {:ok, key, configured_key_id} <- fetch_key_material([]),
          :ok <- ensure_key_id(key_id, configured_key_id),
          {:ok, nonce} <- Base.decode64(nonce_b64, padding: false),
          {:ok, tag} <- Base.decode64(tag_b64, padding: false),
          true <- byte_size(nonce) == @nonce_size and byte_size(tag) == 16,
          {:ok, ciphertext} <- Base.decode64(ciphertext_b64, padding: false),
          plaintext <-
-           :crypto.crypto_one_time_aead(
-             @algo,
-             key,
-             nonce,
-             ciphertext,
-             Keyword.get(opts, :aad, @aad),
-             tag,
-             false
-           ),
+           :crypto.crypto_one_time_aead(@algo, key, nonce, ciphertext, @aad, tag, false),
          true <- is_binary(plaintext) do
       {:ok, plaintext}
     else

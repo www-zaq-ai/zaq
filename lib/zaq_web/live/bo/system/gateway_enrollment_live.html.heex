@@ -62,7 +62,15 @@
             <dt class="zaq-text-caption">Enrollment operation ID</dt>
             <dd class="zaq-text-body break-all">{@progress.operation_id}</dd>
           </div>
+          <div :if={method_label(@progress)}>
+            <dt class="zaq-text-caption">Enrollment method</dt>
+            <dd class="zaq-text-body">{method_label(@progress)}</dd>
+          </div>
         </dl>
+
+        <p :if={retry_message(@progress)} class="zaq-text-body" role="status">
+          {retry_message(@progress)}
+        </p>
 
         <p :if={can_download?(@progress)} class="zaq-text-body">
           Download the encrypted request, upload it in Portal, then import the signed Portal response.
@@ -117,21 +125,48 @@
           class="space-y-3"
         >
           <input type="hidden" name="operation_id" value={@progress.operation_id} />
-          <label for={@uploads.enrollment_response.ref} class="zaq-text-body">
-            Signed Portal response file
-          </label>
-          <.live_file_input upload={@uploads.enrollment_response} />
-          <p :for={_error <- upload_errors(@uploads.enrollment_response)} class="zaq-text-body-sm">
-            Select one Portal response file within the 16 KiB limit.
-          </p>
-          <p
-            :for={entry <- @uploads.enrollment_response.entries}
-            :if={upload_errors(@uploads.enrollment_response, entry) != []}
-            class="zaq-text-body-sm"
+          <.live_file_input upload={@uploads.enrollment_response} accept=".zaq" class="hidden" />
+          <Button.button
+            variant={:secondary}
+            phx-click={JS.dispatch("click", to: "##{@uploads.enrollment_response.ref}")}
+            disabled={not is_nil(@busy)}
+            aria-describedby="gateway-enrollment-response-hint"
           >
-            The selected file exceeds the 16 KiB limit.
+            Choose response file
+          </Button.button>
+          <p id="gateway-enrollment-response-hint" class="zaq-text-body-sm">
+            Signed Portal response (.zaq, up to 16 KiB)
           </p>
-          <Button.button type="submit" disabled={not is_nil(@busy)}>
+          <p :for={error <- upload_errors(@uploads.enrollment_response)} class="zaq-field-error">
+            {response_error(error)}
+          </p>
+          <div
+            :for={entry <- @uploads.enrollment_response.entries}
+            class="space-y-1"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="zaq-text-body-sm break-all" aria-live="polite">{entry.client_name}</span>
+              <Button.button
+                variant={:ghost}
+                phx-click="remove_response"
+                phx-value-ref={entry.ref}
+                disabled={not is_nil(@busy)}
+                aria-label={"Remove #{entry.client_name}"}
+              >
+                Remove
+              </Button.button>
+            </div>
+            <p
+              :for={error <- upload_errors(@uploads.enrollment_response, entry)}
+              class="zaq-field-error"
+            >
+              {response_error(error)}
+            </p>
+          </div>
+          <Button.button
+            type="submit"
+            disabled={not is_nil(@busy) or not response_selected?(@uploads.enrollment_response)}
+          >
             Import Portal response
           </Button.button>
         </form>
@@ -155,18 +190,16 @@
           </p>
           <input type="hidden" name="operation_id" value={@form_operation_id} />
           <input type="hidden" name="predecessor" value={predecessor_id(@progress)} />
-          <fieldset :if={@progress.manual_supported} class="space-y-2">
+          <fieldset
+            :if={@progress.phase == :PREPARED and @progress.manual_supported}
+            class="space-y-2"
+          >
             <legend class="zaq-text-body">Enrollment method selected in Portal</legend>
-            <label :if={start_mode_allowed?(:start, @progress)} class="zaq-text-body mr-3">
+            <label class="zaq-text-body mr-3">
               <input type="radio" name="mode" value="automatic" checked /> Automatic
             </label>
             <label class="zaq-text-body">
-              <input
-                type="radio"
-                name="mode"
-                value="manual"
-                checked={not start_mode_allowed?(:start, @progress)}
-              /> Manual (two files)
+              <input type="radio" name="mode" value="manual" /> Manual (two files)
             </label>
           </fieldset>
           <Input.input

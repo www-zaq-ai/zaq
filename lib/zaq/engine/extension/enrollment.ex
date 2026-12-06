@@ -114,12 +114,11 @@ defmodule Zaq.Engine.Extension.Enrollment do
   def reply(%EnrollmentReply{outcome: {:progress, _}} = reply, {kind, _}, features)
       when kind != :download_manual_request do
     with {:ok, progress} <- result(reply),
-         true <- protected_progress?(progress, features) do
+         true <- supported_progress?(progress, features) do
       {:ok,
        Map.merge(progress, %{
          manual_supported: :manual in features,
-         guarded_start: :closure_auto in features,
-         protected_store: :cas in features
+         guarded_start: :closure_auto in features
        })}
     else
       _ -> {:error, :invalid_reply}
@@ -159,13 +158,13 @@ defmodule Zaq.Engine.Extension.Enrollment do
 
   def result(_), do: {:error, :invalid_reply}
 
-  defp protected_progress?(%{phase: :MANUAL_REQUEST_READY, mode: :MANUAL}, features),
+  defp supported_progress?(%{phase: :MANUAL_REQUEST_READY, mode: :MANUAL}, features),
     do: :manual in features
 
-  defp protected_progress?(%{phase: :MANUAL_REQUEST_READY}, _), do: false
-  defp protected_progress?(%{phase: :CLOSED}, features), do: :manual in features
-  defp protected_progress?(%{mode: :MANUAL}, features), do: :manual in features
-  defp protected_progress?(%{mode: mode}, _), do: mode in [nil, :MODE_UNSPECIFIED, :AUTOMATIC]
+  defp supported_progress?(%{phase: :MANUAL_REQUEST_READY}, _), do: false
+  defp supported_progress?(%{phase: :CLOSED}, features), do: :manual in features
+  defp supported_progress?(%{mode: :MANUAL}, features), do: :manual in features
+  defp supported_progress?(%{mode: mode}, _), do: mode in [nil, :MODE_UNSPECIFIED, :AUTOMATIC]
 
   defp compact_result?(artifact) when is_binary(artifact) and byte_size(artifact) in 1..12_288,
     do: Regex.match?(~r/\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/, artifact)

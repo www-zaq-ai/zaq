@@ -19,18 +19,14 @@ defmodule Zaq.System.Actions.ReadSetting do
       )
 
   alias Zaq.System, as: Settings
-  alias Zaq.System.{EnrollmentState, SecretConfig}
+  alias Zaq.System.SecretConfig
 
   @impl Jido.Action
   def run(%{key: key, decrypt: decrypt}, %{settings_prefix: prefix}) when is_binary(prefix) do
-    key = prefix <> key
-
-    EnrollmentState.with_legacy_access(key, fn ->
-      case Settings.get_config(key, log: false, telemetry_event: nil) do
-        nil -> {:ok, %{found: false}}
-        value -> setting_result(value, decrypt)
-      end
-    end)
+    case Settings.get_config(prefix <> key, log: false, telemetry_event: nil) do
+      nil -> {:ok, %{found: false}}
+      value -> setting_result(value, decrypt)
+    end
   end
 
   def run(params, context) when is_map(context) and not is_map_key(context, :settings_prefix) do

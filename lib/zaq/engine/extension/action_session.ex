@@ -16,7 +16,6 @@ defmodule Zaq.Engine.Extension.ActionSession do
   defstruct limits: nil,
             generation: nil,
             execution_timeout?: false,
-            enrollment_state_cas?: false,
             action_supervisor: nil,
             requests: %{},
             workers: %{},
@@ -44,14 +43,7 @@ defmodule Zaq.Engine.Extension.ActionSession do
 
   @doc "Starts a fresh transport generation while retaining live worker monitors."
   @spec configure(t(), term(), reference() | nil, boolean()) :: t()
-  @spec configure(t(), term(), reference() | nil, boolean(), boolean()) :: t()
-  def configure(
-        session,
-        limits,
-        generation,
-        execution_timeout? \\ false,
-        enrollment_state_cas? \\ false
-      ) do
+  def configure(session, limits, generation, execution_timeout? \\ false) do
     Enum.each(session.requests, fn {_id, request} -> cancel(request.timer) end)
     Enum.each(session.replies, fn {_seq, reply} -> cancel(reply.timer) end)
 
@@ -60,7 +52,6 @@ defmodule Zaq.Engine.Extension.ActionSession do
       | limits: limits,
         generation: generation,
         execution_timeout?: execution_timeout?,
-        enrollment_state_cas?: enrollment_state_cas?,
         workers: session.workers
     }
   end
@@ -95,7 +86,6 @@ defmodule Zaq.Engine.Extension.ActionSession do
             do: %{invocation | execution_deadline_ms: expires_at},
             else: invocation
 
-        invocation = %{invocation | enrollment_state_cas: session.enrollment_state_cas?}
         admit_invocation(session, id, invocation, mode, expires_at)
 
       {:error, :unsupported_operation} ->
