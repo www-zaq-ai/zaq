@@ -1,7 +1,30 @@
 defmodule Zaq.Channels.ProviderCatalogTest do
   use ExUnit.Case, async: true
 
+  alias Jido.Connect.Catalog
   alias Zaq.Channels.ProviderCatalog
+
+  test "formatting selects the spreadsheet batch operation rather than the values operation" do
+    assert ProviderCatalog.connector_provider_for_capability("google_drive", :sheet_format_range) ==
+             :google_sheets
+
+    assert ProviderCatalog.capability_action_suffixes(:sheet_format_range) == [
+             "google.sheets.batch_update"
+           ]
+
+    tools = Catalog.tools(provider: :google_sheets, type: :action)
+    assert Enum.any?(tools, &(&1.id == "google.sheets.batch_update"))
+    assert Enum.any?(tools, &(&1.id == "google.sheets.values.batch_update"))
+
+    assert Enum.filter(
+             tools,
+             &String.ends_with?(
+               &1.id,
+               hd(ProviderCatalog.capability_action_suffixes(:sheet_format_range))
+             )
+           )
+           |> Enum.map(& &1.id) == ["google.sheets.batch_update"]
+  end
 
   test "routes google_drive file and sheet capabilities to expected connector providers" do
     assert ProviderCatalog.connector_provider_for_capability("google_drive", :update_item) ==

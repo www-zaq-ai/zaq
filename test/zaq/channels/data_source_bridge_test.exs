@@ -189,6 +189,11 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
       {:ok, %{updated_cells: 1}}
     end
 
+    def sheet_format_range(config, params) do
+      send(self(), {:sheet_format_range, config.id, params})
+      {:ok, %{status: "formatted", record: %Zaq.Contracts.Record{id: "s1", kind: :spreadsheet}}}
+    end
+
     def sheet_append_values(config, params) do
       send(self(), {:sheet_append_values, config.id, params})
       {:ok, %{appended_rows: 1}}
@@ -1359,6 +1364,7 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
              :sheet_create,
              :sheet_add_tab,
              :sheet_update_values,
+             :sheet_format_range,
              :sheet_append_values,
              :sheet_clear_values,
              :sheet_delete_tab,
@@ -1986,6 +1992,64 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
 
       assert callbacks -- optional == []
     end
+  end
+
+  test "formatting delegates the scoped config and seals the spreadsheet record" do
+    config = insert_data_source_config(:google_drive)
+
+    params = %{
+      "config_id" => to_string(config.id),
+      "spreadsheet_id" => "s1",
+      "range" => "Sheet1!B4",
+      "format" => %{"bold" => false}
+    }
+
+    assert {:ok, %{status: "formatted", record: %Record{kind: :spreadsheet} = record}} =
+             DataSourceBridge.sheet_format_range(:google_drive, params)
+
+    assert is_binary(record.provenance_ref)
+    assert_received {:sheet_format_range, id, ^params}
+    assert id == config.id
+    assert {:error, _} = DataSourceBridge.sheet_format_range(:sharepoint, params)
+    config |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+
+    assert {:error, {:channel_disabled, _}} =
+             DataSourceBridge.sheet_format_range(:google_drive, params)
+  end
+
+  test "format copying retains configuration scoping and unsupported-provider errors" do
+    config = insert_data_source_config(:google_drive)
+
+    params = %{
+      "config_id" => to_string(config.id),
+      "spreadsheet_id" => "s1",
+      "source_range" => "Sheet1!A1:G1",
+      "range" => "'sheet 1 copied'!A1:G1"
+    }
+
+    assert {:ok, %{status: "formatted", record: %Record{kind: :spreadsheet} = record}} =
+             DataSourceBridge.sheet_format_range(:google_drive, params)
+
+    assert is_binary(record.provenance_ref)
+    assert_received {:sheet_format_range, id, ^params}
+    assert id == config.id
+    assert {:error, _} = DataSourceBridge.sheet_format_range(:sharepoint, params)
+    config |> Ecto.Changeset.change(enabled: false) |> Repo.update!()
+
+    assert {:error, {:channel_disabled, _}} =
+             DataSourceBridge.sheet_format_range(:google_drive, params)
+  end
+
+  test "formatting returns unsupported for a bridge without the optional callback" do
+    original = Application.get_env(:zaq, :channels)
+
+    configure_channels(%{
+      google_drive: %{bridge: StubNoDataSourceCallbacks, adapter: __MODULE__.StubAdapter}
+    })
+
+    on_exit(fn -> Application.put_env(:zaq, :channels, original) end)
+    insert_data_source_config(:google_drive)
+    assert {:error, :unsupported} = DataSourceBridge.sheet_format_range(:google_drive, %{})
   end
 
   describe "a bridge implementing only a subset" do
