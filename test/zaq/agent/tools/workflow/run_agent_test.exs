@@ -10,6 +10,7 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Workflow.RunAgent
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
 
   @ctx %{run_id: "test-run-1"}
 
@@ -153,6 +154,39 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
         assert_received {:dispatched,
                          %{request: %{content: "Read report: ", attachments: [^record]}}}
       end
+    end
+
+    test "traces serialized attachment metadata without changing execution arguments" do
+      {:ok, record} =
+        Provenance.seal(%Record{id: "document", kind: :file, content: "private body"})
+
+      attachment = record |> Jason.encode!() |> Jason.decode!()
+      call_id = "parent"
+      notify = fn event -> send(self(), {:tool_event, event}) end
+      context = ok_ctx(%{tool_call_id: call_id, on_tool_event: notify})
+
+      assert {:ok, _response} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{"agent_id" => 42, "input" => "review", "attachments" => attachment},
+                 context,
+                 timeout: 0
+               )
+
+      assert_received {:tool_event,
+                       %{
+                         kind: :tool_started,
+                         data: %{arguments: %{"attachments" => trace_attachment}}
+                       }}
+
+      assert trace_attachment == %{
+               "id" => "document",
+               "kind" => "file",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }
+
+      assert_received {:dispatched, %{request: %{attachments: [^record]}}}
     end
 
     test "defaults to an empty list and keeps the text input required" do

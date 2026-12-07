@@ -261,8 +261,7 @@ defmodule Zaq.Contracts.RecordTest do
     end
   end
 
-  test "zoi record transform passes scalar values through but the schema rejects them" do
-    assert Record.zoi_record_from_map("not-a-record", []) == {:ok, "not-a-record"}
+  test "the Zoi Record schema rejects scalar values" do
     assert {:error, _errors} = Zoi.parse(Record.zoi_type(), "not-a-record")
   end
 

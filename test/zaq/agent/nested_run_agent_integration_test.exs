@@ -23,6 +23,7 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
   alias Zaq.Agent
   alias Zaq.Agent.Executor
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.Tools.DataSource.GetDocument
   alias Zaq.Agent.Tools.Workflow.RunAgent
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
@@ -602,6 +603,71 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     assert incoming.metadata.run_id == run.id
     assert ExecutionActor.identity(event.actor) == ExecutionActor.identity(actor)
     assert event.opts[:pipeline_opts][:skip_permissions] == false
+  end
+
+  test "a resumed qualified mapping forwards the Record without making its fields template variables" do
+    capture_workflow_agent_dispatch()
+    [record | _] = lazy_records()
+    record = %{record | content: "body kept with the attachment"}
+    prompt = "Read {{title}}: {{content}}{{materialization_handle}}"
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Resume with an attachment",
+        status: "active",
+        nodes: [
+          %{name: "get_document", type: "action", module: inspect(GetDocument), index: 0},
+          %{
+            name: "read",
+            type: "action",
+            module: inspect(RunAgent),
+            index: 1,
+            params: %{
+              "agent_id" => 4242,
+              "input" => prompt,
+              "context" => [%{"role" => "user", "content" => prompt}]
+            }
+          }
+        ],
+        edges: [
+          %{
+            "from" => "get_document",
+            "to" => "read",
+            "mapping" => %{
+              "attachments" => "get_document.record"
+            }
+          }
+        ]
+      })
+
+    {:ok, run} = Workflows.create_run(workflow, source_event())
+
+    {:ok, step} =
+      Workflows.create_step_run(run, %{
+        step_name: "get_document",
+        step_index: 0,
+        status: "running"
+      })
+
+    results = %{record: record, row: %{id: "row", kind: "report", title: "the report"}}
+
+    assert {:ok, _} =
+             Workflows.complete_step_run(
+               step,
+               Map.put(results, :__cascade__, %{get_document: results})
+             )
+
+    assert {:ok, %{status: "completed"}} = Workflows.start_run(Workflows.get_run!(run.id))
+    assert_received {:captured_incoming, %Incoming{} = incoming, event}
+    assert [attachment] = incoming.attachments
+
+    assert Jason.encode!(attachment) |> Jason.decode!() ==
+             Jason.encode!(record) |> Jason.decode!()
+
+    assert incoming.content == "Read the report: "
+
+    assert [%{content: "Read the report: "}] =
+             AIContext.to_messages(event.opts[:pipeline_opts][:context])
   end
 
   test "T1: workflow → agent(X) → tool call run_agent(Y)" do

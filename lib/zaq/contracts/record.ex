@@ -163,9 +163,6 @@ defmodule Zaq.Contracts.Record do
     }
   end
 
-  @doc "Zoi transform callback that rebuilds public Record maps into verified structs."
-  def zoi_record_from_map(value, opts), do: zoi_record_from_map(value, false, opts)
-
   @doc false
   def zoi_record_from_map(%__MODULE__{} = record, _args, _opts), do: {:ok, record}
 

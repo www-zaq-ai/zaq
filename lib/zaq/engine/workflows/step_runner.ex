@@ -60,11 +60,13 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   use Jido.Action, name: "workflow_step_runner", schema: []
 
   alias Jido.Action.Error.ExecutionFailureError
+  alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.WorkflowRun
+  alias Zaq.Types.WorkflowEvent
 
   @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
 
@@ -478,6 +480,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   defp json_safe(%NaiveDateTime{} = ndt), do: NaiveDateTime.to_iso8601(ndt)
   defp json_safe(%Date{} = d), do: Date.to_iso8601(d)
   defp json_safe(%Time{} = t), do: Time.to_iso8601(t)
+
+  defp json_safe(%Record{} = record), do: WorkflowEvent.dump_payload(record)
 
   defp json_safe(%_{} = struct) do
     struct |> Map.from_struct() |> json_safe()

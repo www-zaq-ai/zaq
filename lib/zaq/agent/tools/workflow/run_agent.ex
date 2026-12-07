@@ -482,9 +482,11 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
           []
 
         {_k, v} when is_map(v) ->
-          v
-          |> Map.drop([:attachments, "attachments"])
-          |> Enum.map(fn {nk, nv} -> {to_string(nk), to_string_safe(nv)} end)
+          if record_projection?(v) do
+            []
+          else
+            v |> Map.drop([:attachments, "attachments"]) |> template_entries()
+          end
 
         _ ->
           []
@@ -494,9 +496,36 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     flat_vars =
       dropped
       |> Enum.reject(fn {_k, v} -> is_map(v) end)
-      |> Map.new(fn {k, v} -> {to_string(k), to_string_safe(v)} end)
+      |> template_entries()
+      |> Map.new()
 
     Map.merge(nested_vars, flat_vars)
+  end
+
+  defp template_entries(values) do
+    for {key, value} <- values, not contains_record?(value) do
+      {to_string(key), to_string_safe(value)}
+    end
+  end
+
+  defp contains_record?(%Record{}), do: true
+  defp contains_record?(%_{}), do: false
+
+  defp contains_record?(map) when is_map(map),
+    do: record_projection?(map) or Enum.any?(map, fn {_key, value} -> contains_record?(value) end)
+
+  defp contains_record?(list) when is_list(list), do: Enum.any?(list, &contains_record?/1)
+  defp contains_record?(_value), do: false
+
+  # Qualified edge mappings can leave the same Record in an upstream fact.
+  # After a JSONB reload, its public shape is the only type information left.
+  defp record_projection?(map) do
+    is_binary(fetch_param(map, :id)) and not is_nil(fetch_param(map, :kind)) and
+      (is_binary(fetch_param(map, :materialization_handle)) or
+         is_binary(fetch_param(map, :provenance_ref)) or
+         Enum.all?([:content, :materialization_handle, :provenance_ref], fn key ->
+           Map.has_key?(map, key) or Map.has_key?(map, Atom.to_string(key))
+         end))
   end
 
   defp substitute(template, vars) when is_binary(template) do

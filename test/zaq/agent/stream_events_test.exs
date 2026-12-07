@@ -798,6 +798,70 @@ defmodule Zaq.Agent.StreamEventsTest do
     end
   end
 
+  property "run_agent traces keep attachment metadata without recording the attachment body" do
+    check all(body <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      first = %{
+        "id" => "report",
+        "content" => "attachment-body-#{body}",
+        "attributes" => %{"materialization_source" => %{"reference" => "private-source"}},
+        "raw" => %{"private" => "provider-payload"},
+        "materialization_handle" => "signed-handle",
+        "provenance_ref" => "signed-provenance"
+      }
+
+      second = %{id: "appendix", content: "attachment-body-#{body}"}
+
+      for {attachments, expected} <- [
+            {first,
+             %{
+               "id" => "report",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }},
+            {[second, first],
+             [
+               %{"id" => "appendix"},
+               %{
+                 "id" => "report",
+                 "materialization_handle" => "[REDACTED]",
+                 "provenance_ref" => "[REDACTED]"
+               }
+             ]}
+          ] do
+        args = %{"attachments" => attachments, "input" => "review files"}
+        start = event(:tool_started, 10, %{arguments: args}, tool_call_id: "delegate")
+
+        complete =
+          event(:tool_completed, 20, %{tool_name: "run_agent", result: "done"},
+            tool_call_id: "delegate"
+          )
+
+        unrelated =
+          event(:tool_started, 40, %{tool_name: "write", arguments: %{content: "keep me"}},
+            tool_call_id: "write"
+          )
+
+        events = [
+          complete,
+          start,
+          start,
+          unrelated,
+          event(:request_completed, 50, %{result: "done"})
+        ]
+
+        assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+        for entries <- [result.tool_calls, result.trace] do
+          assert %{"arguments" => %{"attachments" => ^expected, "input" => "review files"}} =
+                   Enum.find(entries, &(&1["id"] == "delegate"))
+
+          assert %{"arguments" => %{"content" => "keep me"}} =
+                   Enum.find(entries, &(&1["id"] == "write"))
+        end
+      end
+    end
+  end
+
   test "a blank repeated tool start never replaces the real arguments with a nil string" do
     events = [
       event(:tool_started, 10, %{tool_name: "add", arguments: %{value: 2, amount: 3}},
