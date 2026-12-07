@@ -7,8 +7,9 @@ a health-only streaming peer remains supported without Action access.
 
 ## Discovery and execution
 
-`ListActions` returns only Registry metadata: stable `key`, human-readable `name`,
-description and optional Action version. Entries are sorted by key. `page_size`
+`ListActions` returns metadata for Registry tools and private Extension Actions:
+stable `key`, human-readable `name`, description and optional Action version.
+Entries are sorted by key. `page_size`
 zero selects 50; 1–100 is accepted. `page_token` is the previous page's final
 key, used as an exclusive cursor, with a maximum of 256 UTF-8 bytes. An empty
 `next_page_token` ends enumeration. The catalog is not a durable snapshot.
@@ -28,7 +29,7 @@ renewed by RELAYED. A request whose deadline has already passed at admission doe
 not start a worker.
 
 ZAQ uses confidential Engine Events, preserves the invocation ID as `trace_id`,
-and resolves the key through Registry. `ActionContract.execute/4` normalizes
+and resolves the key through the Extension catalog. `ActionContract.execute/4` normalizes
 arguments and invokes Jido with retries disabled. ZAQ creates trusted service
 context with explicit permission opt-ins; no actor, permission flags, module,
 callback, destination node or execution options are accepted from wire context.
@@ -45,6 +46,51 @@ must not be stringified, atomized from input, or truncated into successful resul
 Binary bodies require an Action-defined Base64 representation. HTTP statuses,
 including non-2xx, belong to the HTTP Action result, not the transport error code.
 Schema export is descriptive; it does not promise semantic version compatibility.
+
+## Gateway configuration and settings
+
+These Actions use the existing `actions.v1` capability. Discover them by key or
+describe their schemas before use. They are outside the configured Agent tool registry.
+
+- `system.read_public_config` accepts `{"key":"user_portal_base_url"}` and returns
+  `{"value":"https://portal.example"}`. This is the effective boot configuration from
+  `USER_PORTAL_BASE_URL`. Updating the environment requires restarting ZAQ.
+  The Action checks the key against its allowlist and returns the configured
+  value unchanged. Gateway validates the URL before using it.
+  The value identifies the portal; it does not identify a ZAQ installation or
+  convey trust in any signing key. Gateway appends contract-defined endpoint
+  paths such as `/api/gateway/v1/bindings/enroll` to the configured base.
+- `system.read_setting` accepts `{"key":"installation_state","decrypt":true}`.
+  Both fields are required. Absent entries return `{"found":false}`; present
+  entries return `{"found":true,"value":"..."}`. With `decrypt: false`, the
+  result is the stored string, including ciphertext if the value was encrypted.
+  With `decrypt: true`, plaintext, invalid ciphertext and unavailable keys all
+  fail the read of a present value.
+- `system.write_setting` takes `key`, `value` (string) and `encrypted` (boolean);
+  all are required. `encrypted: true` encrypts before storage. Successful writes
+  return `{}` after an ordinary atomic upsert. If writes overlap, the last write
+  to the row wins. ZAQ does not store a separate encryption-mode field.
+
+Keys are 1–128 lowercase ASCII letters, digits, underscores, dots or hyphens
+and start with a letter or digit. The negotiated complete-envelope bounds
+apply to requests and replies. Gateway owns any Base64 encoding needed to carry
+binary data as a string. PostgreSQL text cannot store a literal NUL; encode
+values containing it before using clear storage. Empty strings are stored as
+values, distinct from absence.
+
+State belongs to the ZAQ database and its configured authenticated gateway
+deployment. The settings Actions use keys as supplied unless trusted caller
+context provides a prefix. Extension supplies `system.extension.gateway_state.`.
+Reconnects and credential handover retain this namespace; request arguments
+cannot select a different prefix or access other ZAQ settings. Use separate
+ZAQ databases for separate trust domains. Gateway must select the intended ZAQ
+stream when multiple installations are connected.
+
+An execution failure such as a crypto failure uses the existing `ACTION_FAILED`
+outcome. It does not mean the entry is absent. If a timeout or disconnect leaves
+a write uncertain, Gateway reads the current value and reconciles with the
+stored winner. Never replay a write automatically. See
+[settings custody and backups](system-config.md#gateway-settings-custody).
 
 ## Negotiation
 
@@ -171,6 +217,11 @@ Rust gateway, including byte-preserved JSON numbers above 2^53. The opt-in
 `GATEWAY_BINARY` and `GATEWAY_ACTION_PROBE_BINARY` to built binaries and run with
 `--include commercial_gateway`. The probe deliberately executes benign
 `arithmetic.add` twice, once in each mode.
+
+With a matching Gateway revision, the same Rust interoperability suite runs
+`action_probe --system-settings` against an isolated ZAQ database transaction.
+It checks Action discovery, the portal URL, clear and encrypted state, explicit
+decryption, overwrite and Health over the authenticated local stream.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

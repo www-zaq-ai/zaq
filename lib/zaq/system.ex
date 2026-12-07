@@ -76,25 +76,32 @@ defmodule Zaq.System do
   @web_browsing_fields ~w(allowed_domains provider config_id scope_id folder_id folder_path)a
   # ── Generic key/value ─────────────────────────────────────────────────
 
-  @doc "Returns the stored value for `key`, or `nil`."
-  def get_config(key) do
-    case Repo.get_by(Config, key: key) do
+  @doc "Returns the stored value for `key`, or `nil`. Options are passed to the Repo."
+  def get_config(key, opts \\ []) do
+    case Repo.get_by(Config, [key: key], opts) do
       nil -> nil
       row -> row.value
     end
   end
 
-  @doc "Upserts a single config entry."
-  def set_config(key, value) do
-    string_value = to_string(value)
+  @doc """
+  Upserts a single config entry.
 
+  Use `empty_values: []` to preserve an empty string on insert. Other options
+  are passed to the Repo.
+  """
+  def set_config(key, value, opts \\ []) do
+    string_value = to_string(value)
+    {cast_opts, repo_opts} = Keyword.split(opts, [:empty_values])
     now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
 
     %Config{}
-    |> Config.changeset(%{key: key, value: string_value})
+    |> Config.changeset(%{key: key, value: string_value}, cast_opts)
     |> Repo.insert(
-      on_conflict: [set: [value: string_value, updated_at: now]],
-      conflict_target: :key
+      Keyword.merge(repo_opts,
+        on_conflict: [set: [value: string_value, updated_at: now]],
+        conflict_target: :key
+      )
     )
   end
 

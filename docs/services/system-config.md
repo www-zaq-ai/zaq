@@ -438,6 +438,28 @@ growth in long-lived nodes.
 
 ## Secret Persistence Standard (Strict, Global)
 
+### Gateway settings custody
+
+The [gateway settings Actions](extension-actions.md#gateway-configuration-and-settings)
+store state in ordinary `system_configs` rows under a prefix selected by
+Extension. Trusted server code can read or write these rows using the same
+configuration functions as other settings. Keep the values out of logs, traces,
+settings displays and ordinary configuration exports. Use encrypted writes for
+sensitive data, including installation private keys and outstanding enrollment
+proofs. ZAQ rejects encrypted writes without a valid encryption key. When the
+caller requests decryption, invalid or undecryptable ciphertext fails the read.
+
+Encryption protects storage at rest. ZAQ can return the original value over the
+authenticated local stream, and administrators with the database and encryption
+key can recover it. The gateway generates and uses its installation signing key;
+ZAQ persists it as opaque state.
+
+To restore encrypted gateway state, restore the ZAQ PostgreSQL backup and retain
+the matching `SYSTEM_CONFIG_ENCRYPTION_KEY` and `SYSTEM_CONFIG_ENCRYPTION_KEY_ID`
+from secret storage. A normal configuration export is not a state backup. Losing
+the matching key can make the saved gateway identity unrecoverable. Do not treat
+decryption failure as a missing identity.
+
 ### Connect configuration versus grant secrets
 
 Connect credentials retain legacy configuration-owned API keys and JWT keys.
