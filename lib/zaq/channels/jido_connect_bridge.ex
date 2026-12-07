@@ -65,6 +65,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   alias Zaq.Contracts.Sheets.{
     CellMatrix,
     CellRange,
+    Range,
     SheetMutationResult,
     SheetTabRef,
     SpreadsheetRef
@@ -269,6 +270,73 @@ defmodule Zaq.Channels.JidoConnectBridge do
         )
 
       {:ok, %{status: "updated", record: record}}
+    end
+  end
+
+  @doc "Formats a finite qualified range using metadata tab resolution and connector batchUpdate."
+  @spec sheet_format_range(map(), map()) :: {:ok, map()} | {:error, term()}
+  @impl true
+  def sheet_format_range(config, params) when is_map(config) and is_map(params) do
+    with {:ok, bounds} <- Range.parse_a1(param_get(params, :range)),
+         {:ok, _validated} <- FieldNormalization.format_sheet_request(params, 0, 0),
+         {:ok, metadata} <-
+           invoke_intent(config, :sheet_inspect, %{
+             "spreadsheet_id" => param_get(params, :spreadsheet_id)
+           }),
+         {:ok, sheet_id} <- formatting_sheet_id(metadata, bounds.sheet_title),
+         {:ok, source_sheet_id} <- formatting_source_sheet_id(metadata, params),
+         {:ok, connector_params} <-
+           FieldNormalization.format_sheet_request(params, sheet_id, source_sheet_id),
+         {:ok, payload} <- invoke_intent(config, :sheet_format_range, connector_params) do
+      record =
+        build_spreadsheet_record(payload, connector_params,
+          content: nil,
+          extra_attributes: formatting_attributes(params)
+        )
+
+      {:ok, %{status: "formatted", record: record}}
+    end
+  end
+
+  defp formatting_source_sheet_id(metadata, params) do
+    case param_get(params, :source_range) do
+      nil ->
+        {:ok, nil}
+
+      source_range ->
+        with {:ok, bounds} <- Range.parse_a1(source_range) do
+          formatting_sheet_id(metadata, bounds.sheet_title)
+        end
+    end
+  end
+
+  defp formatting_attributes(params) do
+    attributes = %{"subtype" => "spreadsheet", "range" => param_get(params, :range)}
+
+    case param_get(params, :source_range) do
+      nil ->
+        fields =
+          params |> param_get(:format) |> Map.keys() |> Enum.map(&to_string/1) |> Enum.sort()
+
+        Map.put(attributes, "applied_fields", fields)
+
+      source_range ->
+        Map.merge(attributes, %{"source_range" => source_range, "applied_fields" => ["format"]})
+    end
+  end
+
+  defp formatting_sheet_id(metadata, title) do
+    case metadata |> map_sheet_tabs() |> Enum.filter(&(&1.title == title)) do
+      [%SheetTabRef{sheet_id: sheet_id}] ->
+        if Regex.match?(~r/\A(?:0|[1-9][0-9]*)\z/, sheet_id),
+          do: {:ok, String.to_integer(sheet_id)},
+          else: {:error, :invalid_sheet_id}
+
+      [] ->
+        {:error, :sheet_not_found}
+
+      _ ->
+        {:error, :ambiguous_sheet_title}
     end
   end
 
@@ -3062,6 +3130,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp resolve_action_spec(tools, :sheet_append_values, provider),
     do: resolve_action_by_candidates(tools, provider, :sheet_append_values)
+
+  defp resolve_action_spec(tools, :sheet_format_range, provider),
+    do: resolve_action_by_candidates(tools, provider, :sheet_format_range)
 
   defp resolve_action_spec(tools, :sheet_clear_values, provider),
     do: resolve_action_by_candidates(tools, provider, :sheet_clear_values)

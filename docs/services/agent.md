@@ -495,6 +495,38 @@ After a successful bridge write, Channels notifies Ingestion to refresh indexed-
 permission projections. Inherited and unmentioned direct grants are preserved; provider bridges
 without safe permission mutation support return `:unsupported`.
 
+`Zaq.Agent.Tools.Sheets.FormatSheetRange` applies or copies cell formatting through Channels.
+Its key `data_source.format_sheet_range` must be selected explicitly; registry
+membership does not enable it for existing agents.
+It requires `provider`, `spreadsheet_id`, a finite sheet-qualified destination `range`,
+and exactly one of `format` or `source_range`. Optional `config_id` selects a
+datasource configuration. To highlight a cell, use `range: "Sheet1!B4"` with
+`format: %{background_color: "#FFFF00"}`. To match headers, use
+`range: "'sheet 1 copied'!A1:G1"` with `source_range: "Sheet1!A1:G1"`.
+Source and destination must be in the same spreadsheet with matching row and
+column counts. These constraints appear in the exported schema descriptions and
+are enforced at runtime; the typed Zoi schema retains a top-level object.
+
+Explicit `format` must be nonempty. Colors use `#RRGGBB`; supported styles include text,
+alignment, wrapping, number format and named border edges. Omitted properties
+remain unchanged, and explicit `false` removes bold or italic. Values and formulas
+are preserved. Success requires `status: "formatted"` and a spreadsheet Record
+with nil content, destination range and applied field summary. A copy also includes
+`source_range` and reports `applied_fields: ["format"]`, without claiming inspected styles.
+
+Qualify a follow-up cell such as `B4` with a known tab or use `inspect_sheet`;
+never assume the first tab. Creation, value writes and formatting are separate
+operations. If formatting fails after earlier writes succeed, report partial
+success. For matching existing styles, provide `source_range` rather than inventing
+formatting. The server-side `PASTE_FORMAT` operation excludes data validation and
+does not copy column widths. It preserves values and formulas but replaces the
+destination cell formatting. The Action does not inspect source styles, restore
+previous formatting, duplicate sheets, copy between spreadsheets, apply conditional
+formatting, or change spreadsheet structure. It also satisfies the workflow
+Action contract without a custom Step or workflow registry. The existing Sheets
+authorization and connector confirmation behavior is documented in
+[Channels](channels.md#data-source-api-actions).
+
 ### Built-in Agent Tools (`Zaq.Agent.Tools.SearchKnowledgeBase`, `Zaq.Agent.Tools.GetKnowledgeBaseChunks`)
 - Tool implementations exposed to configured agents through `Tools.Registry`
 - Availability remains controlled by enabled tool keys and provider capabilities
