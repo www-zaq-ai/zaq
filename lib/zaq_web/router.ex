@@ -138,6 +138,7 @@ defmodule ZaqWeb.Router do
       live "/roles/:id/edit", Live.BO.Accounts.RoleFormLive, :edit
       live "/addons", Live.BO.System.AddonsLive
       live "/system-config", Live.BO.System.SystemConfigLive
+      live "/gateway-enrollment", Live.BO.System.GatewayEnrollmentLive
       live "/ai-diagnostics", Live.BO.AI.AIDiagnosticsLive
       live "/prompt-templates", Live.BO.AI.PromptTemplatesLive
       live "/agents", Live.BO.AI.AgentsLive

@@ -982,6 +982,7 @@ defmodule Zaq.Channels.Api do
         _context
       ) do
     preparation_opts = Keyword.put(event.opts, :action, :prepare_http_request)
+    confidential? = event.opts[:confidential] == true
 
     response =
       request
@@ -989,13 +990,36 @@ defmodule Zaq.Channels.Api do
       |> NodeRouter.dispatch()
       |> Map.fetch!(:response)
       |> case do
-        {:ok, prepared} -> HttpClient.request(prepared)
-        {:error, _reason, _message} = error -> error
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:invalid_preparation_response, other}}
+        {:ok, prepared} ->
+          HttpClient.request(prepared, confidential: confidential?)
+
+        {:error, :method_not_allowed, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :method_not_allowed, error}}
+
+        {:error, _reason, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :configuration_rejected, error}}
+
+        {:error, _reason, _message} = error ->
+          error
+
+        {:error, reason} ->
+          {:error, reason}
+
+        other ->
+          {:error, {:invalid_preparation_response, other}}
       end
 
-    %{event | response: response}
+    case response do
+      {:error, {:http_not_dispatched, reason, error}} ->
+        %{
+          event
+          | response: error,
+            assigns: Map.put(event.assigns, :http_not_dispatched_reason, reason)
+        }
+
+      other ->
+        %{event | response: other}
+    end
   end
 
   # A plain map never reaches the executor: only `Zaq.HttpRequest`

@@ -1,0 +1,125 @@
+<ZaqWeb.Components.BOLayout.bo_layout
+  current_user={@current_user}
+  current_path={@current_path}
+  page_title="Gateway enrollment"
+  flash={@flash}
+>
+  <div class="space-y-4 max-w-3xl">
+    <Button.button variant={:tertiary} icon="hero-arrow-left" navigate={~p"/bo/system-config"}>
+      System configuration
+    </Button.button>
+
+    <CardShell.card_shell id="gateway-enrollment-card">
+      <div class="space-y-4">
+        <div>
+          <h2 class="zaq-text-h2">Portal installation</h2>
+          <p class="zaq-text-body">
+            Enroll this Gateway with Portal using the installation fingerprint and a one-time token.
+          </p>
+        </div>
+
+        <div id="gateway-enrollment-progress" class="space-y-2" role="status" aria-live="polite">
+          <p class="zaq-text-h3">
+            {if @busy == :status and is_nil(@progress),
+              do: "Checking status…",
+              else: status_text(@progress)}
+          </p>
+          <p :if={@busy && @progress} class="zaq-text-body-sm">Working…</p>
+          <p :if={@error && @progress} class="zaq-text-body-sm">
+            Showing the last reported status.
+          </p>
+          <p :if={@error} class="zaq-text-body-sm">{@error.message}</p>
+          <p :if={@progress && @progress.failure && !@error} class="zaq-text-body-sm">
+            {error_message(@progress.failure, :status)}
+          </p>
+          <p :if={@progress && @progress.cleanup_pending} class="zaq-text-body-sm">
+            Temporary credential cleanup is pending.
+          </p>
+          <p :if={@progress && @progress.phase == :PENDING && !@error} class="zaq-text-body-sm">
+            Select Check status to see the result.
+          </p>
+        </div>
+
+        <dl :if={@progress} class="space-y-3">
+          <div>
+            <dt class="zaq-text-caption">Configured Portal</dt>
+            <dd class="zaq-text-body break-all">
+              {@progress.portal_url || "HTTPS Portal URL unavailable"}
+            </dd>
+          </div>
+          <div :if={@progress.identity}>
+            <dt class="zaq-text-caption">Installation fingerprint</dt>
+            <dd class="zaq-text-body break-all" id="gateway-enrollment-fingerprint">
+              {@progress.identity.fingerprint}
+            </dd>
+          </div>
+          <div :if={@progress.installation_id}>
+            <dt class="zaq-text-caption">Installation ID</dt>
+            <dd class="zaq-text-body break-all">{@progress.installation_id}</dd>
+          </div>
+          <div :if={@progress.operation_id}>
+            <dt class="zaq-text-caption">Enrollment operation ID</dt>
+            <dd class="zaq-text-body break-all">{@progress.operation_id}</dd>
+          </div>
+        </dl>
+
+        <div class="flex flex-wrap gap-2">
+          <Button.button
+            :if={can_prepare?(assigns)}
+            id="gateway-enrollment-prepare"
+            phx-click="prepare"
+            disabled={not is_nil(@busy)}
+          >
+            Prepare identity
+          </Button.button>
+          <Button.button
+            :if={can_resume?(assigns)}
+            id="gateway-enrollment-resume"
+            phx-click="resume"
+            disabled={not is_nil(@busy)}
+          >
+            {if @progress.cleanup_pending, do: "Retry cleanup", else: "Resume enrollment"}
+          </Button.button>
+          <Button.button
+            id="gateway-enrollment-status"
+            variant={:secondary}
+            phx-click="status"
+            disabled={not is_nil(@busy)}
+          >
+            Check status
+          </Button.button>
+        </div>
+
+        <form
+          :if={is_nil(@busy) and can_start?(assigns)}
+          id="gateway-enrollment-start"
+          phx-submit="start"
+          autocomplete="off"
+          class="space-y-3"
+        >
+          <p :if={@progress.phase == :PREPARED} class="zaq-text-body">
+            Confirm the fingerprint in Portal, then paste the installation ID and one-time token.
+          </p>
+          <p :if={@progress.phase == :REJECTED} class="zaq-text-body">
+            Get a new one-time token in Portal using the same fingerprint. Correct the installation
+            ID if needed and submit the new token.
+          </p>
+          <input type="hidden" name="operation_id" value={@form_operation_id} />
+          <Input.input
+            name="installation_id"
+            label="Installation ID"
+            value={@progress.installation_id}
+            maxlength="36"
+            required
+          />
+          <SecretInput.secret_input name="token" label="One-time token" maxlength="43" required />
+          <Button.button type="submit">
+            {if @progress.phase == :REJECTED,
+              do: "Update enrollment details",
+              else: "Start enrollment"}
+          </Button.button>
+        </form>
+      </div>
+    </CardShell.card_shell>
+  </div>
+</ZaqWeb.Components.BOLayout.bo_layout>
