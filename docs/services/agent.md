@@ -506,6 +506,9 @@ datasource configuration. To highlight a cell, use `range: "Sheet1!B4"` with
 Source and destination must be in the same spreadsheet with matching row and
 column counts. These constraints appear in the exported schema descriptions and
 are enforced at runtime; the typed Zoi schema retains a top-level object.
+The Action embeds the connector's shared style schema and validates styles and mode
+selection before dispatch. The connector validates range syntax and dimensions
+before making any provider request.
 
 Explicit `format` must be nonempty. Colors use `#RRGGBB`; supported styles include text,
 alignment, wrapping, number format and named border edges. Omitted properties

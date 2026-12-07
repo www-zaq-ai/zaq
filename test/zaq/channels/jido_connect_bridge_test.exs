@@ -13,6 +13,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   defmodule StubIntegration do
   end
 
+  defmodule FormattingCatalog do
+    defdelegate tools(opts), to: Catalog
+    defdelegate describe_tool(ref, opts), to: Catalog
+
+    def call_tool(ref, params, opts) do
+      send(self(), {:format_catalog_call, ref, params})
+      Catalog.call_tool(ref, params, opts)
+    end
+  end
+
   defmodule StubPermission do
     defstruct [:permission_id, :display_name, :email_address, :role, :type]
   end
@@ -1248,6 +1258,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       config: config
     } do
       owner = self()
+      Application.put_env(:zaq, :jido_connect_bridge_catalog_module, FormattingCatalog)
 
       Req.Test.stub(__MODULE__, fn conn ->
         send(owner, {:format_http, conn.method, conn.request_path})
@@ -1282,6 +1293,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                 status: "formatted",
                 record: %Record{id: "s1", kind: :spreadsheet, content: nil} = record
               }} = JidoConnectBridge.sheet_format_range(config, params)
+
+      assert_received {:format_catalog_call, {:google_sheets, "google.sheets.range.format"},
+                       %{
+                         "spreadsheet_id" => "s1",
+                         "range" => "'Q!''s'!B4",
+                         "format" => %{bold: false, background_color: "#FF0000"}
+                       } = forwarded}
+
+      assert Enum.sort(Map.keys(forwarded)) == ["format", "range", "spreadsheet_id"]
+      refute_received {:format_catalog_call, _, _}
 
       assert record.attributes["range"] == "'Q!''s'!B4"
       assert record.attributes["applied_fields"] == ["background_color", "bold"]

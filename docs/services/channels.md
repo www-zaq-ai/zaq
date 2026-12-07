@@ -743,9 +743,11 @@ Channels action after locator and actor validation.
 `:data_source_sheet_format_range` accepts `%{provider: provider, params: params}`
 with a spreadsheet ID, finite sheet-qualified destination A1 `range`, optional
 `config_id`, and exactly one of explicit `format` properties or `source_range`.
-Channels resolves the enabled matching configuration,
-reads tab metadata to select the exact sheet IDs, and invokes the existing
-`google.sheets.batch_update` connector operation. Explicit-format field masks preserve values,
+Channels resolves the enabled matching configuration and invokes
+`google.sheets.range.format` through the connector catalog. The connector owns
+the shared style schema, range preparation, tab resolution and request compilation.
+It parses each supplied range once, reads metadata once and performs one batch write.
+Explicit-format field masks preserve values,
 formulas and omitted styles; borders change only on explicitly named edges.
 Copying validates equal source/destination dimensions before provider access and
 uses `copyPaste` with `PASTE_FORMAT` in the same spreadsheet. This replaces destination
@@ -758,7 +760,7 @@ counts. Copy responses also include `source_range` and `applied_fields: ["format
 
 Sheets callbacks use the configured Connect grant, profile and scopes. They retain
 the existing two-argument callback policy, without establishing person-scoped source
-authorization. The batch connector declares destructive effect and always-confirmation
+authorization. The typed formatting operation declares write effect and required-for-AI confirmation
 metadata; its default runtime checks grants and scopes but does not enforce that
 confirmation metadata. Formatting does not supply confirmation or permission bypasses.
 

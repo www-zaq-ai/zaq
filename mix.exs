@@ -193,8 +193,8 @@ defmodule Zaq.MixProject do
         override: true
       },
       {:jido_connect_google_sheets,
-       github: "agentjido/jido_connect",
-       branch: "main",
+       github: "jat10/jido_connect",
+       branch: "feature/sheets-range-format",
        sparse: "apps/jido_connect_google_sheets",
        override: true},
 

@@ -123,7 +123,7 @@ defmodule Zaq.Channels.ProviderCatalog do
     do: ["values.update", "values.batch_update"]
 
   def capability_action_suffixes(:sheet_append_values), do: ["values.append"]
-  def capability_action_suffixes(:sheet_format_range), do: ["google.sheets.batch_update"]
+  def capability_action_suffixes(:sheet_format_range), do: ["google.sheets.range.format"]
   def capability_action_suffixes(:sheet_clear_values), do: ["values.clear", "values.batch_clear"]
   def capability_action_suffixes(:sheet_delete_tab), do: ["sheet.delete"]
   def capability_action_suffixes(_capability), do: []
