@@ -425,14 +425,32 @@ defmodule Zaq.Agent.Executor do
         server_manager_module
       )
 
-    Logger.error("Configured agent execution failed: #{inspect(reason)}")
+    configured_agent = maybe_configured_agent(selected_agent_result)
+    log_execution_error(reason, configured_agent, partial)
     record_execution_error(dims, reason)
     stop_failed_runtime(server_manager_module, selected_agent_result, opts, partial, reason)
 
     Outgoing.from_pipeline_result(
       incoming,
-      error_result(reason, maybe_configured_agent(selected_agent_result), partial)
+      error_result(reason, configured_agent, partial)
     )
+  end
+
+  defp log_execution_error(reason, agent, partial) do
+    if ErrorMessage.error_type_for(reason) == :output_limit_reached do
+      details = %{
+        model: Map.get(partial || %{}, :model) || Map.get(agent || %{}, :model),
+        generation_max_tokens: Map.get(agent || %{}, :generation_max_tokens),
+        finish_reason: :length,
+        run_usage:
+          (get_in(partial || %{}, [:usage]) || %{})
+          |> Map.take([:input_tokens, :output_tokens, :total_tokens, :reasoning_tokens])
+      }
+
+      Logger.error("Configured agent reached its model output limit: #{inspect(details)}")
+    else
+      Logger.error("Configured agent execution failed: #{inspect(reason)}")
+    end
   end
 
   defp enrich_provider_authentication_error(

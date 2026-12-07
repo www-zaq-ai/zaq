@@ -4,7 +4,17 @@ defmodule Zaq.Agent do
   import Ecto.Query
 
   alias Ecto.Changeset
-  alias Zaq.Agent.{ConfiguredAgent, MCP, ProviderSpec, QueryFilters, ServerManager}
+
+  alias Zaq.Agent.{
+    ConfiguredAgent,
+    MCP,
+    ProviderModels,
+    ProviderSpec,
+    QueryFilters,
+    ServerManager,
+    TokenBudget
+  }
+
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
@@ -271,28 +281,30 @@ defmodule Zaq.Agent do
     end
   end
 
-  defp validate_runtime_provider(%Changeset{} = changeset, credential) do
-    case credential do
-      nil ->
-        changeset
+  defp validate_runtime_provider(%Changeset{} = changeset, nil), do: changeset
 
-      %AIProviderCredential{} ->
-        configured_agent =
-          changeset
-          |> Changeset.apply_changes()
-          |> Map.put(:credential, credential)
+  defp validate_runtime_provider(%Changeset{} = changeset, %AIProviderCredential{} = credential) do
+    configured_agent =
+      changeset
+      |> Changeset.apply_changes()
+      |> Map.put(:credential, credential)
 
-        case ProviderSpec.build(configured_agent) do
-          {:ok, _spec} ->
-            changeset
+    case ProviderSpec.build(configured_agent) do
+      {:ok, %{provider: provider}} ->
+        model = ProviderModels.model(credential.provider, configured_agent.model)
 
-          {:error, reason} ->
-            Changeset.add_error(
-              changeset,
-              :credential_id,
-              "selected provider cannot be used at runtime (#{reason})"
-            )
-        end
+        configured_agent
+        |> TokenBudget.errors(model, provider)
+        |> Enum.reduce(changeset, fn {field, message}, changeset ->
+          Changeset.add_error(changeset, field, message)
+        end)
+
+      {:error, reason} ->
+        Changeset.add_error(
+          changeset,
+          :credential_id,
+          "selected provider cannot be used at runtime (#{reason})"
+        )
     end
   end
 

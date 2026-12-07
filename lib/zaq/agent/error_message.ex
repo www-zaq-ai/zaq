@@ -110,6 +110,10 @@ defmodule Zaq.Agent.ErrorMessage do
   def from_reason({:failed, :error, inner}, fallback),
     do: from_reason(inner, fallback)
 
+  def from_reason({:incomplete_response, :length}, _fallback),
+    do:
+      "The model reached its output limit before producing an answer. Try a simpler request, or ask an administrator to increase the agent’s generation budget."
+
   def from_reason({:incomplete_response, _finish_reason}, _fallback),
     do: "The AI service is temporarily unavailable."
 
@@ -138,6 +142,7 @@ defmodule Zaq.Agent.ErrorMessage do
   def error_type_for({:failed, :error, inner}), do: error_type_for(inner)
   def error_type_for({:request_transformer, inner}), do: error_type_for(inner)
   def error_type_for({:context_window_exceeded, _reason}), do: :context_window_exceeded
+  def error_type_for({:incomplete_response, :length}), do: :output_limit_reached
   def error_type_for(%{reason: reason}) when reason in @credential_reasons, do: reason
   def error_type_for(_), do: nil
 
@@ -242,6 +247,7 @@ defmodule Zaq.Agent.ErrorMessage do
   def public_reason_for({:failed, :error, inner}), do: public_reason_for(inner)
   def public_reason_for({:request_transformer, inner}), do: public_reason_for(inner)
   def public_reason_for({:context_window_exceeded, _reason}), do: :context_window_exceeded
+  def public_reason_for({:incomplete_response, :length}), do: :output_limit_reached
   def public_reason_for({:persist_failed, _reason}), do: :persist_failed
   def public_reason_for({:timeout, _duration}), do: :timeout
   def public_reason_for(reason) when is_atom(reason), do: reason

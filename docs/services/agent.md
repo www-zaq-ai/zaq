@@ -1036,6 +1036,7 @@ for model ownership and migration.
 - `RequestEstimator` estimates a full outbound request from messages, tools, schemas, options, model metadata, and structured-output config using the runtime fixed character/token coefficient.
 - Binary content-part data (including skill PDFs and images) is counted using its base64 representation, matching ReqLLM's JSON encoding without modifying model-bound bytes. This is a textual size heuristic, not a provider-specific media token count.
 - `RequestTransformer` is registered as the Jido ReAct `request_transformer` and runs before every model turn.
+- Configured agents have a generation limit per model call. Existing and new agents start at 4,096 tokens; reasoning uses the provider default unless explicitly configured. The dedicated fields override equivalent advanced JSON options. The transformer reserves the outgoing generation limit, then applies the 5% safety margin and any known separate input limit.
 - Enforcement is non-destructive: it may omit older history from a provider request, but it does not truncate Jido's retained context/state.
 - Eviction removes oldest eligible logical history units without reordering retained
   messages. A leading system prompt stays leading; multiple or interleaved system
@@ -1043,6 +1044,7 @@ for model ownership and migration.
   kept or removed together, including when a unit intersects the active boundary.
 - Mandatory request material is preserved: system messages, the latest user turn, active ReAct/tool interaction, tools, and output schema. If mandatory material cannot fit after reserving output tokens and safety margin, the transformer returns `context_window_exceeded` instead of sending an invalid provider request.
 - `Zaq.Agent.ErrorMessage` maps `context_window_exceeded` failures to safe, actionable user-facing messages and metadata `error_type: :context_window_exceeded`.
+- A provider response that reaches its output limit without an answer or tool call is surfaced as `error_type: :output_limit_reached`.
 
 ### Prompt Security (`Zaq.Agent.PromptGuard`)
 - `validate/1` — blocks prompt injection and persona hijacking at entry point

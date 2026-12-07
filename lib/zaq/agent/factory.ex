@@ -52,10 +52,12 @@ defmodule Zaq.Agent.Factory do
     InputPrompt,
     MediaResultTransformer,
     OpaqueAliases,
+    ProviderModels,
     ProviderSpec,
     RecordResultTransformer,
     Skills,
-    Skills.Limits
+    Skills.Limits,
+    TokenBudget
   }
 
   alias Zaq.Agent.Tools.Registry
@@ -180,6 +182,7 @@ defmodule Zaq.Agent.Factory do
 
   defp build_runtime_config(%ConfiguredAgent{} = configured_agent, llm_opts) do
     skills = Skills.enabled_for_agent(configured_agent)
+    model = budget_model(configured_agent)
 
     with {:ok, skill_integration} <- skill_runtime_integration(skills),
          {:ok, tools} <-
@@ -187,13 +190,32 @@ defmodule Zaq.Agent.Factory do
       {:ok,
        %{
          tools: Enum.uniq(tools ++ skill_integration.tools),
-         llm_opts: llm_opts,
+         llm_opts:
+           ProviderSpec.with_agent_token_budget(
+             llm_opts,
+             configured_agent,
+             budget_provider(configured_agent)
+           ),
          system_prompt: runtime_system_prompt(configured_agent, skill_integration),
          tool_context: skill_integration.tool_context,
-         context_window: context_window_config(configured_agent)
+         context_window: context_window_config(configured_agent, TokenBudget.limits(model))
        }}
     end
   end
+
+  defp budget_model(%ConfiguredAgent{credential: %{provider: provider}, model: model}),
+    do: ProviderModels.model(provider, model)
+
+  defp budget_model(_configured_agent), do: nil
+
+  defp budget_provider(%ConfiguredAgent{credential: %{provider: _}} = configured_agent) do
+    case ProviderSpec.build(configured_agent) do
+      {:ok, %{provider: provider}} -> provider
+      {:error, _} -> nil
+    end
+  end
+
+  defp budget_provider(_configured_agent), do: nil
 
   @doc """
   Builds lifecycle runtime configuration with an explicit, validated execution actor.
@@ -377,12 +399,14 @@ defmodule Zaq.Agent.Factory do
     opts |> Keyword.put(:extra_refs, refs) |> Keyword.put(:tool_context, context)
   end
 
-  defp context_window_config(%ConfiguredAgent{} = configured_agent) do
-    %{
+  defp context_window_config(%ConfiguredAgent{} = configured_agent, limits) do
+    window = %{
       max_context_tokens: configured_agent.model_max_context_tokens || 5_000,
       tokens_per_character: 0.5,
-      safety_margin: 0.05
+      safety_margin: TokenBudget.safety_margin()
     }
+
+    if limits.input, do: Map.put(window, :max_input_tokens, limits.input), else: window
   end
 
   @doc """

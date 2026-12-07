@@ -18,16 +18,15 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformer do
   alias Zaq.Agent.ContextWindow.RequestEstimator
   alias Zaq.Agent.HistoryLoader
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.TokenBudget
   alias Zaq.Event
-
-  @default_safety_margin 0.05
 
   @impl true
   def transform_request(request, state, %Config{} = config, runtime_context) do
     window = Map.get(runtime_context || %{}, :context_window, %{})
 
     with {:ok, request, context} <- refresh_history(request, state, runtime_context || %{}),
-         {:ok, budget} <- input_budget(window, config),
+         {:ok, budget} <- input_budget(window, request, config),
          {:ok, messages} <-
            fit_messages(
              request,
@@ -87,16 +86,21 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformer do
     {:ok, %{request | messages: AIContext.to_messages(context)}, context}
   end
 
-  defp input_budget(window, %Config{} = config) do
+  defp input_budget(window, request, %Config{} = config) do
     max_context_tokens = positive_int(Map.get(window, :max_context_tokens))
-    reserved_output_tokens = positive_int(get_in(config.llm, [:max_tokens])) || 0
+    input_limit = positive_int(Map.get(window, :max_input_tokens))
 
-    with tokens when is_integer(tokens) <- max_context_tokens,
-         raw_budget when raw_budget > 0 <- tokens - reserved_output_tokens do
-      margin = safety_margin(window)
-      {:ok, max(1, floor(raw_budget * (1.0 - margin)))}
-    else
-      _ -> {:error, {:context_window_exceeded, :no_input_budget}}
+    reserved_output_tokens =
+      Keyword.get(Map.get(request, :llm_opts, []), :max_tokens) || config.llm.max_tokens
+
+    case TokenBudget.input_capacity(
+           max_context_tokens,
+           reserved_output_tokens,
+           input_limit,
+           safety_margin(window)
+         ) do
+      {:ok, _} = result -> result
+      {:error, reason} -> {:error, {:context_window_exceeded, reason}}
     end
   end
 
@@ -216,9 +220,9 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformer do
   defp positive_int(_value), do: nil
 
   defp safety_margin(window) do
-    case Map.get(window, :safety_margin, @default_safety_margin) do
+    case Map.get(window, :safety_margin) do
       value when is_number(value) and value >= 0 and value < 1 -> value
-      _ -> @default_safety_margin
+      _ -> TokenBudget.safety_margin()
     end
   end
 end

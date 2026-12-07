@@ -11,12 +11,19 @@ defmodule Zaq.Agent.ProviderSpec do
   """
 
   alias ReqLLM.Provider.Adapter
+  alias ReqLLM.Provider.Reasoning
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.ProviderSpec.Registry
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.System
   alias Zaq.Utils.Map, as: MapUtils
   require Logger
+
+  @budget_option_keys ~w(max_tokens max_new_tokens max_completion_tokens max_output_tokens maxOutputTokens maxTokens
+                         reasoning_effort reasoning_token_budget reasoning_budget_tokens reasoning thinking thinking_config
+                         thinkingConfig thinking_budget thinking_level google_thinking_budget google_thinking_level
+                         effort)
+  @nested_option_keys ~w(provider_options generation_config generationConfig additional_model_request_fields output_config)
 
   @doc """
   Returns whether a provider is catalogued or has a registered runtime adapter.
@@ -347,6 +354,48 @@ defmodule Zaq.Agent.ProviderSpec do
         {:error, {:unsupported_ai_authentication, unsupported}}
     end
   end
+
+  @doc "Applies the configured agent’s dedicated generation and reasoning options."
+  def with_agent_token_budget(opts, %ConfiguredAgent{} = agent, provider) do
+    opts
+    |> drop_budget_overrides()
+    |> Keyword.put(:max_tokens, agent.generation_max_tokens)
+    |> Keyword.merge(reasoning_options(agent, provider))
+  end
+
+  defp reasoning_options(%{reasoning_budget_tokens: budget}, :anthropic) when is_integer(budget),
+    do: [reasoning_effort: :low, reasoning_token_budget: budget]
+
+  defp reasoning_options(%{reasoning_budget_tokens: budget}, :google) when is_integer(budget),
+    do: [reasoning_token_budget: budget]
+
+  defp reasoning_options(%{reasoning_effort: effort}, _provider) when is_binary(effort),
+    do: [reasoning_effort: Reasoning.normalize_effort(effort)]
+
+  defp reasoning_options(_agent, _provider), do: []
+
+  defp drop_budget_overrides(%{} = opts), do: Map.new(drop_budget_overrides(Map.to_list(opts)))
+
+  defp drop_budget_overrides(opts) when is_list(opts) do
+    Enum.flat_map(opts, &keep_budget_independent_option/1)
+  end
+
+  defp keep_budget_independent_option({key, value}) when is_atom(key) or is_binary(key) do
+    name = to_string(key)
+
+    cond do
+      name in @budget_option_keys ->
+        []
+
+      name in @nested_option_keys and (is_map(value) or is_list(value)) ->
+        [{key, drop_budget_overrides(value)}]
+
+      true ->
+        [{key, value}]
+    end
+  end
+
+  defp keep_budget_independent_option(other), do: [other]
 
   @doc """
   Builds ReqLLM keyword opts from one AI provider credential.

@@ -2,6 +2,7 @@ defmodule Zaq.Agent.ConfiguredAgent do
   @moduledoc "Schema for BO-managed custom agents."
 
   use Ecto.Schema
+  alias Zaq.Agent.TokenBudget
 
   import Ecto.Changeset
 
@@ -29,13 +30,18 @@ defmodule Zaq.Agent.ConfiguredAgent do
     field :idle_time_seconds, :integer
     field :model_max_context_tokens, :integer, default: 5_000
 
+    field :generation_max_tokens, :integer, default: TokenBudget.default_generation_tokens()
+
+    field :reasoning_effort, :string
+    field :reasoning_budget_tokens, :integer
+
     belongs_to :credential, AIProviderCredential
 
     timestamps(type: :utc_datetime)
   end
 
-  @required_fields ~w(name job model credential_id strategy model_max_context_tokens temperature top_p)a
-  @optional_fields ~w(description enabled_tool_keys enabled_mcp_endpoint_ids enabled_skill_ids conversation_enabled advanced_options active max_iterations idle_time_seconds)a
+  @required_fields ~w(name job model credential_id strategy model_max_context_tokens generation_max_tokens temperature top_p)a
+  @optional_fields ~w(description enabled_tool_keys enabled_mcp_endpoint_ids enabled_skill_ids conversation_enabled advanced_options active max_iterations idle_time_seconds reasoning_effort reasoning_budget_tokens)a
 
   def changeset(configured_agent, attrs) do
     configured_agent
@@ -51,6 +57,8 @@ defmodule Zaq.Agent.ConfiguredAgent do
     |> validate_number(:max_iterations, greater_than: 0)
     |> validate_number(:idle_time_seconds, greater_than: 0)
     |> validate_number(:model_max_context_tokens, greater_than: 0)
+    |> validate_number(:generation_max_tokens, greater_than: 0)
+    |> validate_number(:reasoning_budget_tokens, greater_than: 0)
     |> unique_constraint(:name)
     |> foreign_key_constraint(:credential_id)
   end

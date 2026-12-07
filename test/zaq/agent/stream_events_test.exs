@@ -395,6 +395,30 @@ defmodule Zaq.Agent.StreamEventsTest do
     refute_received {:broadcast, :execution_started, _, _}
   end
 
+  test "keeps token usage from an empty response that reached the output limit" do
+    reason = {:incomplete_response, :length}
+
+    events = [
+      event(:request_failed, 1, %{
+        error: reason,
+        usage: %{
+          "prompt_tokens" => 79_420,
+          "completion_tokens" => 4_096,
+          "completion_tokens_details" => %{"reasoning_tokens" => 4_096}
+        }
+      })
+    ]
+
+    assert {:error, ^reason, result} =
+             StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+    assert %{
+             input_tokens: 79_420,
+             output_tokens: 4_096,
+             reasoning_tokens: 4_096
+           } = result.usage
+  end
+
   test "coalesces small deltas into the final result without a forced terminal update" do
     incoming = incoming()
 

@@ -32,6 +32,7 @@ defmodule Zaq.Agent.StreamEvents do
   """
 
   alias ReqLLM.ToolResult
+  alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.Status
   alias Zaq.Agent.TraceEvidence
   alias Zaq.ConnectorConfig.LiveUpdates
@@ -505,8 +506,20 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp handle_request_failed(state, event) do
     data = data(event)
+    reason = data_get(data, :error) || data_get(data, :reason) || :request_failed
 
-    %{state | error: data_get(data, :error) || data_get(data, :reason) || :request_failed}
+    usage =
+      if ErrorMessage.error_type_for(reason) == :output_limit_reached do
+        usage = normalize_usage(data_get(data, :usage))
+        details = data_get(usage, :completion_tokens_details)
+        sources = usage_sources(usage) ++ Enum.filter(List.wrap(details), &is_map/1)
+        reasoning = first_token_value(sources, [:reasoning_tokens, :reasoning])
+        maybe_put_token_count(usage, :reasoning_tokens, reasoning)
+      else
+        state.usage
+      end
+
+    %{state | error: reason, usage: usage}
   end
 
   defp maybe_flush(state, event) do
