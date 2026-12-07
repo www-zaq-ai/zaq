@@ -9,6 +9,7 @@ defmodule Zaq.System.OutboundHttpPolicy do
 
   use Ecto.Schema
   import Ecto.Changeset
+  alias Zaq.System.HttpAuthorizationSchemes
 
   @safe_methods ~w(GET HEAD OPTIONS)
   @supported_methods ~w(GET HEAD OPTIONS POST PUT PATCH DELETE QUERY)
@@ -31,6 +32,7 @@ defmodule Zaq.System.OutboundHttpPolicy do
     field :blacklisted_cidrs, {:array, :string}, default: []
     field :allowed_methods, {:array, :string}, default: @safe_methods
     field :allowed_ports, {:array, :integer}, default: []
+    field :custom_authorization_schemes, {:array, :string}, default: []
     field :max_timeout_ms, :integer, default: 30_000
     field :max_response_bytes, :integer, default: 100_000
     field :follow_redirects, :boolean, default: false
@@ -68,17 +70,42 @@ defmodule Zaq.System.OutboundHttpPolicy do
       :max_response_bytes,
       :follow_redirects
     ])
+    |> cast(attrs, [:custom_authorization_schemes], empty_values: [])
     |> normalize_allowed_methods()
     |> validate_subset(:allowed_methods, @supported_methods)
     |> validate_length(:allowed_methods, min: 1)
     |> validate_number(:max_timeout_ms, greater_than: 0, less_than_or_equal_to: 120_000)
     |> validate_number(:max_response_bytes, greater_than: 0, less_than_or_equal_to: 10_000_000)
     |> validate_allowed_ports()
+    |> validate_custom_authorization_schemes()
     # Redirect targets must repeat the full destination validation before this can be configurable.
     |> put_change(:follow_redirects, false)
     |> normalize_string_list(:blacklisted_hosts)
     |> normalize_string_list(:blacklisted_ips)
     |> normalize_string_list(:blacklisted_cidrs)
+  end
+
+  @doc "Validates a replacement for the scheme allowlist without changing other policy fields."
+  def scheme_changeset(schemes) do
+    %__MODULE__{}
+    |> cast(%{custom_authorization_schemes: schemes}, [:custom_authorization_schemes],
+      empty_values: []
+    )
+    |> validate_custom_authorization_schemes()
+  end
+
+  defp validate_custom_authorization_schemes(changeset) do
+    case HttpAuthorizationSchemes.validate(get_field(changeset, :custom_authorization_schemes)) do
+      {:ok, _schemes} ->
+        changeset
+
+      :error ->
+        add_error(
+          changeset,
+          :custom_authorization_schemes,
+          "must contain up to 32 unique custom HTTP scheme names"
+        )
+    end
   end
 
   defp normalize_allowed_methods(changeset) do

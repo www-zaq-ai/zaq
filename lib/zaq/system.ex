@@ -22,6 +22,7 @@ defmodule Zaq.System do
   alias Zaq.System.Config
   alias Zaq.System.EmbeddingConfig
   alias Zaq.System.GrpcConfig
+  alias Zaq.System.HttpAuthorizationSchemes
   alias Zaq.System.HttpCredentialProvider
   alias Zaq.System.HttpCredentialProviderRef
   alias Zaq.System.ImageToTextConfig
@@ -70,6 +71,7 @@ defmodule Zaq.System do
     max_response_bytes
     follow_redirects
   )
+  @custom_authorization_schemes_field "custom_authorization_schemes"
 
   @skill_resource_prefix "system.agent_skills.resources"
   @web_browsing_prefix "system.web_browsing"
@@ -439,7 +441,8 @@ defmodule Zaq.System do
 
   @doc "Loads the global outbound HTTP security policy."
   def get_outbound_http_policy do
-    keys = Enum.map(@outbound_http_policy_fields, &"outbound_http.#{&1}")
+    fields = [@custom_authorization_schemes_field | @outbound_http_policy_fields]
+    keys = Enum.map(fields, &"outbound_http.#{&1}")
     rows = Repo.all(from c in Config, where: c.key in ^keys)
 
     raw =
@@ -464,6 +467,8 @@ defmodule Zaq.System do
       allowed_methods:
         parse_string_list(raw["allowed_methods"], OutboundHttpPolicy.safe_methods()),
       allowed_ports: parse_integer_list(raw["allowed_ports"]),
+      custom_authorization_schemes:
+        HttpAuthorizationSchemes.decode(raw[@custom_authorization_schemes_field]),
       max_timeout_ms: ParseUtils.parse_int(raw["max_timeout_ms"], 30_000),
       max_response_bytes: ParseUtils.parse_int(raw["max_response_bytes"], 100_000),
       follow_redirects: ParseUtils.parse_bool(raw["follow_redirects"], false)
@@ -473,12 +478,30 @@ defmodule Zaq.System do
   @doc "Persists a validated global outbound HTTP security policy."
   def save_outbound_http_policy(%Ecto.Changeset{valid?: true} = changeset) do
     policy = Ecto.Changeset.apply_changes(changeset)
-    persist_config_values(@outbound_http_policy_fields, "outbound_http", policy)
-    {:ok, get_outbound_http_policy()}
+
+    fields =
+      if Map.has_key?(changeset.params || %{}, @custom_authorization_schemes_field),
+        do: [@custom_authorization_schemes_field | @outbound_http_policy_fields],
+        else: @outbound_http_policy_fields
+
+    with {:ok, _} <- persist_config_fields(fields, "outbound_http", policy) do
+      {:ok, get_outbound_http_policy()}
+    end
   end
 
   def save_outbound_http_policy(%Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
+
+  @doc "Atomically replaces only the global custom Authorization scheme allowlist."
+  def replace_http_authorization_schemes(schemes) do
+    changeset = OutboundHttpPolicy.scheme_changeset(schemes)
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <-
+           persist_config_fields([@custom_authorization_schemes_field], "outbound_http", policy) do
+      {:ok, policy.custom_authorization_schemes}
+    end
+  end
 
   # ── HTTP Credential Providers ────────────────────────────────────────
 
@@ -489,8 +512,20 @@ defmodule Zaq.System do
     |> Repo.all()
   end
 
+  @doc "Lists a bounded page of HTTP providers selected by trusted management options."
+  def list_http_credential_providers(opts) do
+    opts
+    |> http_credential_providers()
+    |> select([p], map(p, [:id, :name, :authorization_scheme, :host_patterns, :enabled]))
+    |> Repo.all_by_id(opts)
+  end
+
   @doc "Gets a BO-managed dynamic HTTP credential provider by id."
-  def get_http_credential_provider(id), do: Repo.get(HttpCredentialProvider, id)
+  def get_http_credential_provider(id, opts \\ []),
+    do: Repo.get(http_credential_providers(opts), id)
+
+  defp http_credential_providers(opts),
+    do: where(HttpCredentialProvider, ^Keyword.get(opts, :filters, []))
 
   @doc "Gets a BO-managed dynamic HTTP credential provider by id, raising when absent."
   def get_http_credential_provider!(id), do: Repo.get!(HttpCredentialProvider, id)
@@ -501,21 +536,77 @@ defmodule Zaq.System do
   end
 
   @doc "Creates a BO-managed dynamic HTTP credential provider."
-  def create_http_credential_provider(attrs \\ %{}) do
-    %HttpCredentialProvider{}
-    |> HttpCredentialProvider.changeset(attrs)
+  def create_http_credential_provider(attrs \\ %{}, opts \\ []) do
+    %HttpCredentialProvider{access_scope: Keyword.get(opts, :access_scope, "shared")}
+    |> change_http_credential_provider(attrs)
+    |> validate_http_provider_scheme()
     |> Repo.insert()
   end
 
   @doc "Updates a BO-managed dynamic HTTP credential provider."
   def update_http_credential_provider(%HttpCredentialProvider{} = provider, attrs) do
+    persist_http_credential_provider(provider, attrs, [])
+  end
+
+  @doc "Updates an HTTP provider selected by ID and trusted management options."
+  def update_http_credential_provider(id, attrs, opts) do
+    case get_http_credential_provider(id, opts) do
+      nil -> {:error, :not_found}
+      provider -> persist_http_credential_provider(provider, attrs, stale_error_field: :id)
+    end
+  end
+
+  defp persist_http_credential_provider(provider, attrs, opts) do
     provider
-    |> HttpCredentialProvider.changeset(attrs)
-    |> Repo.update()
+    |> change_http_credential_provider(attrs)
+    |> validate_http_provider_scheme()
+    |> Repo.update(opts)
+  end
+
+  defp validate_http_provider_scheme(changeset) do
+    scheme = Ecto.Changeset.get_field(changeset, :authorization_scheme)
+
+    selecting_scheme? =
+      Ecto.Changeset.changed?(changeset, :authorization_scheme) or
+        Ecto.Changeset.get_field(changeset, :enabled) == true
+
+    if changeset.valid? and is_binary(scheme) and selecting_scheme? and
+         is_nil(
+           HttpAuthorizationSchemes.resolve(
+             get_outbound_http_policy().custom_authorization_schemes,
+             scheme
+           )
+         ) do
+      Ecto.Changeset.add_error(
+        changeset,
+        :authorization_scheme,
+        "is not in the outbound HTTP allowlist"
+      )
+    else
+      changeset
+    end
   end
 
   @doc "Deletes a BO-managed dynamic HTTP credential provider."
-  def delete_http_credential_provider(%HttpCredentialProvider{} = provider) do
+  def delete_http_credential_provider(%HttpCredentialProvider{id: id}),
+    do: delete_http_credential_provider(id, [])
+
+  @doc "Deletes an unused provider selected by ID and trusted management options."
+  def delete_http_credential_provider(id, opts) do
+    query = http_credential_providers(opts)
+
+    Repo.transaction(fn ->
+      locked = Repo.one(from p in query, where: p.id == ^id, lock: "FOR UPDATE")
+
+      case locked && delete_unused_http_provider(locked) do
+        {:ok, deleted} -> deleted
+        {:error, reason} -> Repo.rollback(reason)
+        nil -> Repo.rollback(:not_found)
+      end
+    end)
+  end
+
+  defp delete_unused_http_provider(provider) do
     {:ok, provider_ref} = HttpCredentialProviderRef.format(provider.id)
 
     usage_count =
@@ -1192,7 +1283,8 @@ defmodule Zaq.System do
               "blacklisted_ips",
               "blacklisted_cidrs",
               "allowed_methods",
-              "allowed_ports"
+              "allowed_ports",
+              @custom_authorization_schemes_field
             ] do
     config
     |> Map.get(String.to_existing_atom(field))
