@@ -58,14 +58,41 @@ Schema export is descriptive; it does not promise semantic version compatibility
 These Actions use the existing `actions.v1` capability. Discover them by key or
 describe their schemas before use. They are outside the configured Agent tool registry.
 
-- `system.read_public_config` accepts `{"key":"user_portal_base_url"}` and returns
-  `{"value":"https://portal.example"}`. This is the effective boot configuration from
-  `USER_PORTAL_BASE_URL`. Updating the environment requires restarting ZAQ.
-  The Action checks the key against its allowlist and returns the configured
-  value unchanged. Gateway validates the URL before using it.
-  The value identifies the portal; it does not identify a ZAQ installation or
-  convey trust in any signing key. Gateway appends contract-defined endpoint
-  paths such as `/api/gateway/v1/bindings/enroll` to the configured base.
+### Public configuration
+
+`system.read_public_config` accepts `{"key":"…"}`. The Extension-only
+`system.write_public_config` accepts `{"key":"…","value":…}`. Both return
+`{"value":…}` on success, including `false` for a disabled policy.
+
+| Key | Access | Value |
+| --- | --- | --- |
+| `user_portal_base_url` | Read | Boot URL from `USER_PORTAL_BASE_URL`; restart ZAQ to change it. |
+| `custom_authorization_schemes` | Read/write | List of custom schemes. An empty list disables all custom schemes. |
+| `outbound_http_allowed_methods` | Read/write | Nonempty list of supported HTTP methods. Reads include the safe defaults when unset. |
+| `outbound_http_enabled` | Read/write | Boolean. Defaults to `false` when unset. |
+
+ZAQ returns the configured Portal URL unchanged. Gateway validates it and
+appends contract-defined endpoint paths. The URL does not identify a ZAQ
+installation or establish trust in a signing key.
+
+Each write atomically replaces only the selected field and returns the saved
+value after validation and normalization. Writes to that field are
+last-write-wins between Gateway and the Back Office. Other HTTP restrictions
+and provider host rules still apply. Read the effective setting again when
+reconciling a write whose result is unknown.
+
+Result errors use `{"error":"…"}`: `unknown_config_key` for an unlisted key,
+`read_only` for a write to the boot URL, `configuration_unavailable` for a
+missing boot URL, and `invalid_configuration` or `persistence_failed` for
+rejected values or failed writes. Invalid argument shapes use the
+`INVALID_ARGUMENT` failure envelope.
+
+Gateway callers use the public read for the effective method list and the public
+write to replace the method or scheme list. Coordinate the peer upgrade with
+the ZAQ catalog change.
+
+### Gateway-owned settings
+
 - `system.read_setting` accepts `{"key":"installation_state","decrypt":true}`.
   Both fields are required. Absent entries return `{"found":false}`; present
   entries return `{"found":true,"value":"..."}`. With `decrypt: false`, the
@@ -111,10 +138,6 @@ arguments. The Actions are outside the configured Agent tool registry.
 
 | Action | Arguments and success result |
 | --- | --- |
-| `system.read_public_config` | `{"key":"custom_authorization_schemes"}` returns `{"value":[...]}`. |
-| `system.replace_http_authorization_schemes` | `{"schemes":["GatewayEnrollment"]}` returns the saved `{"schemes":[...]}`. An empty list disables all custom schemes. |
-| `system.read_http_allowed_methods` | `{}` returns the effective `{"methods":[...]}`, including defaults when unset. |
-| `system.replace_http_allowed_methods` | `{"methods":["GET","HEAD","OPTIONS","POST"]}` returns the saved `{"methods":[...]}`. The Extension-only write requires a nonempty list of supported methods. |
 | `http.list_providers` | `{}` lists scoped providers. Use `id` for a single lookup or `after_id` for the next page. |
 | `http.save_provider` | Takes `name`, `authorization_scheme`, `host_patterns`, `enabled`, and optional `id`. Returns the saved provider metadata. |
 | `http.delete_provider` | Takes `id`. Returns `{"deleted":true}` if removed. Delete referencing credentials first. |
@@ -131,11 +154,6 @@ Schema violations use the existing `INVALID_ARGUMENT` failure. Domain errors
 use a result object with an `error` field. The operation's output schema
 enumerates its error values, including `not_found`, `name_taken`,
 `provider_in_use`, `invalid_configuration`, and storage or encryption failures.
-
-The global scheme and method updates each replace only their own allowlist.
-Each replacement is atomic and last-write-wins between the gateway and BO.
-Providers and their allowed hosts are managed separately; all outbound HTTP
-policy still applies.
 
 Send plaintext tokens only as `token` arguments to `http.save_credential` on
 the authenticated stream. ZAQ encrypts them in Connect storage and never

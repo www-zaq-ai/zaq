@@ -12,11 +12,9 @@ defmodule Zaq.Engine.Extension.Actions do
   alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
-    ReadHttpAllowedMethods,
     ReadPublicConfig,
     ReadSetting,
-    ReplaceHttpAllowedMethods,
-    ReplaceHttpAuthorizationSchemes,
+    WritePublicConfig,
     WriteSetting
   }
 
@@ -47,7 +45,15 @@ defmodule Zaq.Engine.Extension.Actions do
       key: "system.read_public_config",
       label: "Read public configuration",
       description: "Read an allowlisted effective configuration value.",
+      strict_input?: true,
       module: ReadPublicConfig
+    },
+    %{
+      key: "system.write_public_config",
+      label: "Write public configuration",
+      description: "Replace one writable global configuration value.",
+      strict_input?: true,
+      module: WritePublicConfig
     },
     %{
       key: "system.read_setting",
@@ -60,27 +66,6 @@ defmodule Zaq.Engine.Extension.Actions do
       label: "Write gateway setting",
       description: "Upsert a gateway setting in clear or encrypted form.",
       module: WriteSetting
-    },
-    %{
-      key: "system.replace_http_authorization_schemes",
-      label: "Replace custom Authorization schemes",
-      description: "Replace only the global custom Authorization scheme allowlist.",
-      strict_input?: true,
-      module: ReplaceHttpAuthorizationSchemes
-    },
-    %{
-      key: "system.read_http_allowed_methods",
-      label: "Read outbound HTTP methods",
-      description: "Read the effective global outbound HTTP method allowlist.",
-      strict_input?: true,
-      module: ReadHttpAllowedMethods
-    },
-    %{
-      key: "system.replace_http_allowed_methods",
-      label: "Replace outbound HTTP methods",
-      description: "Replace only the global outbound HTTP method allowlist.",
-      strict_input?: true,
-      module: ReplaceHttpAllowedMethods
     }
   ]
 

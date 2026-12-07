@@ -1,5 +1,5 @@
 defmodule Zaq.System.Actions.ReadPublicConfig do
-  @moduledoc "Reads allowlisted application configuration as stored."
+  @moduledoc "Reads explicitly public boot configuration and effective outbound HTTP policy values."
 
   use Jido.Action,
     name: "read_public_config",
@@ -7,24 +7,35 @@ defmodule Zaq.System.Actions.ReadPublicConfig do
     schema: Zoi.object(%{key: Zoi.string()}, unrecognized_keys: :error),
     output_schema:
       Zoi.object(
-        %{value: Zoi.union([Zoi.string(), Zoi.list(Zoi.string())])},
+        %{
+          value:
+            Zoi.union([Zoi.string(), Zoi.list(Zoi.string()), Zoi.boolean()]) |> Zoi.optional(),
+          error: Zoi.enum([:unknown_config_key, :configuration_unavailable]) |> Zoi.optional()
+        },
         unrecognized_keys: :error
       )
 
   alias Zaq.Config
   alias Zaq.System, as: Settings
 
-  @public_keys %{"user_portal_base_url" => :user_portal_base_url}
+  @readable_policy_fields %{
+    "custom_authorization_schemes" => :custom_authorization_schemes,
+    "outbound_http_allowed_methods" => :allowed_methods,
+    "outbound_http_enabled" => :enabled
+  }
 
   @impl Jido.Action
-  def run(%{key: "custom_authorization_schemes"}, _context) do
-    {:ok, %{value: Settings.get_outbound_http_policy().custom_authorization_schemes}}
+  def run(%{key: "user_portal_base_url"}, _context) do
+    case Config.get(:zaq, :user_portal_base_url, nil) do
+      url when is_binary(url) -> {:ok, %{value: url}}
+      _ -> {:ok, %{error: :configuration_unavailable}}
+    end
   end
 
   def run(%{key: key}, _context) do
-    case Map.fetch(@public_keys, key) do
-      {:ok, config_key} -> {:ok, %{value: Config.get(:zaq, config_key, nil)}}
-      :error -> {:error, :unknown_config_key}
+    case Map.fetch(@readable_policy_fields, key) do
+      {:ok, field} -> {:ok, %{value: Map.fetch!(Settings.get_outbound_http_policy(), field)}}
+      :error -> {:ok, %{error: :unknown_config_key}}
     end
   end
 end

@@ -207,6 +207,9 @@ message EnrollmentRequest {
     StartEnrollment start = 2;
     EnrollmentStatus status = 3;
     ResumeEnrollment resume = 4;
+    BeginManualEnrollment begin_manual = 5;
+    DownloadManualRequest download_manual_request = 6;
+    ImportEnrollmentResult import_enrollment_result = 7;
   }
 }
 message PrepareEnrollment {}
@@ -214,15 +217,32 @@ message StartEnrollment {
   string operation_id = 1;
   string installation_id = 2;
   string token = 3;
+  optional string expected_previous_operation_id = 4;
 }
 message EnrollmentStatus {}
 message ResumeEnrollment { string operation_id = 1; }
+message BeginManualEnrollment {
+  string operation_id = 1;
+  string installation_id = 2;
+  string token = 3;
+  optional string expected_previous_operation_id = 4;
+}
+message DownloadManualRequest { string operation_id = 1; }
+message ImportEnrollmentResult {
+  string operation_id = 1;
+  bytes artifact = 2;
+}
 
 message EnrollmentReply {
   oneof outcome {
     EnrollmentProgress progress = 1;
     EnrollmentError error = 2;
+    ManualRequestFile manual_request_file = 3;
   }
+}
+message ManualRequestFile {
+  string operation_id = 1;
+  bytes artifact = 2;
 }
 message EnrollmentProgress {
   enum Phase {
@@ -234,6 +254,13 @@ message EnrollmentProgress {
     BINDING_WRITE_PENDING = 5;
     ENROLLED = 6;
     REJECTED = 7;
+    MANUAL_REQUEST_READY = 8;
+    CLOSED = 9;
+  }
+  enum Mode {
+    MODE_UNSPECIFIED = 0;
+    AUTOMATIC = 1;
+    MANUAL = 2;
   }
   Phase phase = 1;
   optional string operation_id = 2;
@@ -241,6 +268,7 @@ message EnrollmentProgress {
   optional EnrollmentPublicIdentity identity = 4;
   bool cleanup_pending = 5;
   optional EnrollmentError failure = 6;
+  optional Mode mode = 7;
 }
 message EnrollmentPublicIdentity {
   bytes public_key = 1;

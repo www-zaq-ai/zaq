@@ -9,4 +9,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.StartEnrollment do
   field(:operation_id, 1, type: :string, json_name: "operationId")
   field(:installation_id, 2, type: :string, json_name: "installationId")
   field(:token, 3, type: :string)
+
+  field(:expected_previous_operation_id, 4,
+    proto3_optional: true,
+    type: :string,
+    json_name: "expectedPreviousOperationId"
+  )
 end

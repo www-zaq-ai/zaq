@@ -109,7 +109,8 @@ defmodule Zaq.Engine.Connect do
 
   @spec list_credentials() :: [Credential.t()]
   def list_credentials do
-    Credential
+    [access_scopes: ["shared"]]
+    |> credential_query()
     |> order_by([c], asc: c.name)
     |> Repo.all()
   end
@@ -123,9 +124,10 @@ defmodule Zaq.Engine.Connect do
   end
 
   @spec get_credential!(integer() | String.t()) :: Credential.t()
-  def get_credential!(id), do: Repo.get!(Credential, id)
+  def get_credential!(id),
+    do: Repo.get!(credential_query(access_scopes: ["shared"]), id, @credential_query_opts)
 
-  @doc "Fetches a credential by ID, applying any trusted field and access-scope filters."
+  @doc "Fetches a shared credential by ID unless trusted options select other scopes."
   @spec fetch_credential(integer() | String.t() | nil, keyword()) ::
           {:ok, Credential.t()} | {:error, :not_found}
   def fetch_credential(id, opts \\ [])
@@ -133,6 +135,7 @@ defmodule Zaq.Engine.Connect do
 
   def fetch_credential(id, opts) do
     opts
+    |> Keyword.put_new(:access_scopes, ["shared"])
     |> credential_query()
     |> get_credential(id)
   end

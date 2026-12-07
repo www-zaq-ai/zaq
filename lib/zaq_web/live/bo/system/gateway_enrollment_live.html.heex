@@ -3,6 +3,7 @@
   current_path={@current_path}
   page_title="Gateway enrollment"
   flash={@flash}
+  portal_consent_live_enabled={false}
 >
   <div class="space-y-4 max-w-3xl">
     <Button.button variant={:tertiary} icon="hero-arrow-left" navigate={~p"/bo/system-config"}>
@@ -61,7 +62,26 @@
             <dt class="zaq-text-caption">Enrollment operation ID</dt>
             <dd class="zaq-text-body break-all">{@progress.operation_id}</dd>
           </div>
+          <div :if={method_label(@progress)}>
+            <dt class="zaq-text-caption">Enrollment method</dt>
+            <dd class="zaq-text-body">{method_label(@progress)}</dd>
+          </div>
         </dl>
+
+        <p :if={retry_message(@progress)} class="zaq-text-body" role="status">
+          {retry_message(@progress)}
+        </p>
+
+        <p :if={can_download?(@progress)} class="zaq-text-body">
+          Download the encrypted request, upload it in Portal, then import the signed Portal response.
+          You can download the same request again after checking status.
+        </p>
+        <p
+          :if={@progress && can_import?(@progress, @progress.operation_id)}
+          class="zaq-text-body-sm"
+        >
+          To abandon an unresolved attempt, resolve it in Portal and import its signed response.
+        </p>
 
         <div class="flex flex-wrap gap-2">
           <Button.button
@@ -88,7 +108,68 @@
           >
             Check status
           </Button.button>
+          <Button.button
+            :if={is_nil(@busy) and can_download?(@progress)}
+            href={~p"/bo/gateway-enrollment/#{@progress.operation_id}/request"}
+            variant={:secondary}
+          >
+            Download encrypted request
+          </Button.button>
         </div>
+
+        <form
+          :if={@progress && can_import?(@progress, @progress.operation_id)}
+          id="gateway-enrollment-import"
+          phx-change="validate_response"
+          phx-submit="import_response"
+          class="space-y-3"
+        >
+          <input type="hidden" name="operation_id" value={@progress.operation_id} />
+          <.live_file_input upload={@uploads.enrollment_response} accept=".zaq" class="hidden" />
+          <Button.button
+            variant={:secondary}
+            phx-click={JS.dispatch("click", to: "##{@uploads.enrollment_response.ref}")}
+            disabled={not is_nil(@busy)}
+            aria-describedby="gateway-enrollment-response-hint"
+          >
+            Choose response file
+          </Button.button>
+          <p id="gateway-enrollment-response-hint" class="zaq-text-body-sm">
+            Signed Portal response (.zaq). Upload limit: 16 KiB. Signed response limit: 12 KiB.
+          </p>
+          <p :for={error <- upload_errors(@uploads.enrollment_response)} class="zaq-field-error">
+            {response_error(error)}
+          </p>
+          <div
+            :for={entry <- @uploads.enrollment_response.entries}
+            class="space-y-1"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="zaq-text-body-sm break-all" aria-live="polite">{entry.client_name}</span>
+              <Button.button
+                variant={:ghost}
+                phx-click="remove_response"
+                phx-value-ref={entry.ref}
+                disabled={not is_nil(@busy)}
+                aria-label={"Remove #{entry.client_name}"}
+              >
+                Remove
+              </Button.button>
+            </div>
+            <p
+              :for={error <- upload_errors(@uploads.enrollment_response, entry)}
+              class="zaq-field-error"
+            >
+              {response_error(error)}
+            </p>
+          </div>
+          <Button.button
+            type="submit"
+            disabled={not is_nil(@busy) or not response_selected?(@uploads.enrollment_response)}
+          >
+            Import Portal response
+          </Button.button>
+        </form>
 
         <form
           :if={is_nil(@busy) and can_start?(assigns)}
@@ -104,7 +185,23 @@
             Get a new one-time token in Portal using the same fingerprint. Correct the installation
             ID if needed and submit the new token.
           </p>
+          <p :if={@progress.phase == :CLOSED} class="zaq-text-body">
+            Get a new token from Portal to start another enrollment using this fingerprint.
+          </p>
           <input type="hidden" name="operation_id" value={@form_operation_id} />
+          <input type="hidden" name="predecessor" value={predecessor_id(@progress)} />
+          <fieldset
+            :if={@progress.phase == :PREPARED and @progress.manual_supported}
+            class="space-y-2"
+          >
+            <legend class="zaq-text-body">Enrollment method selected in Portal</legend>
+            <label class="zaq-text-body mr-3">
+              <input type="radio" name="mode" value="automatic" checked /> Automatic
+            </label>
+            <label class="zaq-text-body">
+              <input type="radio" name="mode" value="manual" /> Manual (two files)
+            </label>
+          </fieldset>
           <Input.input
             name="installation_id"
             label="Installation ID"

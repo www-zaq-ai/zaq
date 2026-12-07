@@ -49,6 +49,24 @@ defmodule Zaq.Engine.Api do
   alias Zaq.System
 
   @impl true
+  def handle_event(
+        %Event{request: %{purpose: :portal_connect}} = event,
+        :extension_health,
+        _context
+      ) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           %{user_id: id} <- event.actor,
+           %{id: ^id, must_change_password: true, role: %{name: "super_admin"}} <-
+             Accounts.bootstrap_admin_pending_onboarding() do
+        {:ok, Extension.snapshot(event.opts)}
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{request: %{}} = event, :extension_health, _context) do
     response =
       with true <- Keyword.get(event.opts, :confidential) == true,

@@ -96,7 +96,8 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     assert {:ok, %{phase: :UNPREPARED}} = Task.await(next)
   end
 
-  test "a legacy gateway never receives an enrollment request", %{gateway: gateway} = context do
+  test "a gateway without enrollment support never receives an enrollment request",
+       %{gateway: gateway} = context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
 

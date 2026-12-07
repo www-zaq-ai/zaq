@@ -88,11 +88,14 @@ confirmation before calling the Portal. An existing administrator cannot be
 replaced using this route.
 
 The first `POST /connect` sends `Authorization: Bearer <portal_token>`. Its JSON
-body contains only `machine_signals` and `network`.
+body contains `machine_signals` and `network`. If Engine reports a healthy
+Gateway, ZAQ also sends `request_bind_token: true`. This pre-registration check
+reads only health for the pending bootstrap super admin.
 The Portal returns `user.email`, `user.litellm_api_key`, `confirmation_token`,
-`installation_url` and `deploy_on_own_cluster`. ZAQ never sends the password,
-email or plan in this request. If the exchange fails, the form shows an error
-without completing registration.
+`installation_url` and `deploy_on_own_cluster`. It returns `bind_token` only
+when requested. ZAQ does not send passwords, email, plan or a Gateway fingerprint
+in this request. If the exchange fails, the form shows an error without completing
+registration.
 
 ZAQ completes the seeded administrator, queues a job with only the installation
 URL and cluster flag, and records consent in one transaction. It runs the same
@@ -106,6 +109,21 @@ After the transaction commits, ZAQ sends a second `POST /connect` containing onl
 acknowledges queued setup, not job completion, with `200 {"status":"connected"}`.
 Any other response leaves the connection unconfirmed without blocking local setup.
 ZAQ does not persist the confirmation token.
+
+After successful confirmation, ZAQ uses the registered admin's permissions to
+recheck Gateway health and read its enrollment status. If eligible for a new
+attempt, ZAQ prepares the identity as needed and checks that Engine's configured
+HTTPS Portal origin matches the issuing Portal. ZAQ then sends the fingerprint
+to `POST /bind` with the one-use bind bearer (valid for 15 minutes from exchange).
+It hands the returned Gateway setup ID and enrollment token to Gateway and waits
+only for acknowledgement that Gateway saved the attempt. Gateway completes binding
+independently. Neither token is persisted by ZAQ onboarding or included in the
+installation job.
+
+Binding or handoff errors leave Portal connected. If a handoff result is uncertain,
+use **Check status** in **System Configuration → Gateway enrollment** before
+retrying. A lost `/bind` response requires Portal enrollment recovery. Connect
+does not replace existing Gateway attempts.
 
 The job sets Global URL and, for own-cluster installations, enables Disk with
 `Documents` as the default volume at relative path `.`. It creates `.web_browser`

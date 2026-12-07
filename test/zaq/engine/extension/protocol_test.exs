@@ -15,6 +15,58 @@ defmodule Zaq.Engine.Extension.ProtocolTest do
     ZaqEnvelope
   }
 
+  test "manual enrollment negotiation uses capabilities without a persistence prerequisite" do
+    capabilities =
+      ~w(actions.v1 actions.execution-timeout.v1 enrollment.v1 enrollment.manual.v1)
+
+    hello = %GatewayHello{capabilities: capabilities}
+    limits = %{max_reply_envelope_bytes: 65_536}
+
+    assert [:manual] = Protocol.enrollment_features(hello, limits, 65_536)
+
+    assert [:manual, :closure_auto] =
+             Protocol.enrollment_features(
+               %{hello | capabilities: capabilities ++ ["enrollment.closure.auto.v1"]},
+               limits,
+               65_536
+             )
+
+    for missing <- capabilities do
+      selected = List.delete(capabilities, missing) ++ ["enrollment.closure.auto.v1"]
+
+      assert [] =
+               Protocol.enrollment_features(%{hello | capabilities: selected}, limits, 65_536)
+    end
+
+    assert [] = Protocol.enrollment_features(hello, nil, 65_536)
+
+    assert %{payload: {:hello, offer}} = Protocol.hello(Ecto.UUID.generate())
+    assert "enrollment.manual.v1" in offer.capabilities
+    assert "enrollment.closure.auto.v1" in offer.capabilities
+  end
+
+  property "manual transfer requires both negotiated envelope limits to fit its payloads" do
+    check all(
+            reply_limit <- member_of([1_024, 65_535, 65_536, 65_537, 131_072]),
+            envelope_limit <- integer(65_534..65_538),
+            max_runs: 30
+          ) do
+      hello = %GatewayHello{
+        capabilities:
+          ~w(actions.v1 actions.execution-timeout.v1 enrollment.v1 enrollment.manual.v1)
+      }
+
+      features =
+        Protocol.enrollment_features(
+          hello,
+          %{max_reply_envelope_bytes: reply_limit},
+          envelope_limit
+        )
+
+      assert :manual in features == min(reply_limit, envelope_limit) >= 65_536
+    end
+  end
+
   test "managed identity requires a valid handover-capable gateway hello and matching replacement" do
     predecessor_id = "00000000-0000-4000-8000-000000000001"
     successor_id = "00000000-0000-4000-8000-000000000002"

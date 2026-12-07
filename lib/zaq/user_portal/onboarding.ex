@@ -31,6 +31,7 @@ defmodule Zaq.UserPortal.Onboarding do
   alias Zaq.Accounts.User
   alias Zaq.NodeRouter
   alias Zaq.Repo
+  alias Zaq.UserPortal.GatewayBinding
   alias Zaq.UserPortal.InstallationWorker
   alias Zaq.UserPortal.Provisioner
 
@@ -68,10 +69,16 @@ defmodule Zaq.UserPortal.Onboarding do
 
     with %User{id: ^id, must_change_password: true} = user <-
            Accounts.bootstrap_admin_pending_onboarding(),
-         {:ok, connection} <- client.connect(portal_token),
+         request_bind_token? = GatewayBinding.healthy_for_connect?(id),
+         {:ok, connection} <- exchange_connection(client, portal_token, request_bind_token?),
          true <- InstallationWorker.valid_url?(connection.installation_url),
          {:ok, {registered, job_id}} <- register_and_enqueue(user, connection, password) do
-      {:ok, registered, job_id, client.confirm_connection(connection.confirmation_token)}
+      confirmation = client.confirm_connection(connection.confirmation_token)
+
+      outcome =
+        complete_gateway_binding(request_bind_token?, confirmation, client, id, connection)
+
+      {:ok, registered, job_id, outcome}
     else
       {:error, %Ecto.Changeset{}} -> {:error, :registration_failed}
       {:error, reason} -> {:error, reason}
@@ -79,6 +86,18 @@ defmodule Zaq.UserPortal.Onboarding do
       _ -> {:error, :bootstrap_unavailable}
     end
   end
+
+  defp exchange_connection(client, portal_token, true), do: client.connect(portal_token, true)
+  defp exchange_connection(client, portal_token, false), do: client.connect(portal_token)
+
+  defp complete_gateway_binding(true, :ok, client, admin_id, connection) do
+    case GatewayBinding.enroll(client, admin_id, Map.get(connection, :bind_token)) do
+      :ok -> :ok
+      :incomplete -> {:ok, :gateway_enrollment_incomplete}
+    end
+  end
+
+  defp complete_gateway_binding(_, confirmation, _, _, _), do: confirmation
 
   defp register_and_enqueue(user, connection, password) do
     attrs = %{email: connection.email, password: password}
