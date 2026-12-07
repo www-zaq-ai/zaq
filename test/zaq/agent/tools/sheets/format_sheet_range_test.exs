@@ -5,6 +5,7 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRangeTest do
   alias __MODULE__.Router
   alias Jido.Action.Schema
   alias Jido.AI.ToolAdapter
+  alias Jido.Connect.Google.Sheets.Formatting
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Agent.Tools.Sheets.FormatSheetRange
   alias Zaq.Contracts.Record
@@ -43,13 +44,18 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRangeTest do
             {:error, %{reason: :denied, access_token: "secret-must-not-leak"}}
 
           _ ->
-            {:ok, record} =
-              Provenance.seal(%Record{id: "s1", kind: :spreadsheet}, %{
-                "provider" => "google_drive",
-                "config_id" => "27"
-              })
+            with {:ok, _prepared} <-
+                   Formatting.prepare(
+                     Map.take(params, ["spreadsheet_id", "range", "format", "source_range"])
+                   ) do
+              {:ok, record} =
+                Provenance.seal(%Record{id: "s1", kind: :spreadsheet}, %{
+                  "provider" => "google_drive",
+                  "config_id" => "27"
+                })
 
-            {:ok, %{status: "formatted", record: record}}
+              {:ok, %{status: "formatted", record: record}}
+            end
         end
 
       %{event | response: response}
@@ -99,10 +105,7 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRangeTest do
           Map.delete(@params, :format),
           Map.put(@params, :source_range, "Sheet1!A1"),
           Map.put(copy, :format, nil),
-          Map.put(copy, :source_range, nil),
-          Map.put(copy, :source_range, "A1"),
-          Map.put(copy, :source_range, "Sheet1!A1:B1"),
-          Map.put(copy, :source_range, "Sheet1!A1:A2")
+          Map.put(copy, :source_range, nil)
         ] do
       assert {:error, _} = FormatSheetRange.validate_params(params)
       assert {:error, _} = FormatSheetRange.run(params, %{node_router: NodeRouterMock})
@@ -202,14 +205,33 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRangeTest do
                })
     end
 
-    for range <- ["B4", "S!A0", "S!B2:A1", "S!A:A"] do
+    refute_received {:format_event, _}
+  end
+
+  test "range syntax and dimension failures are delegated after Channels dispatch" do
+    copy = @params |> Map.delete(:format) |> Map.put(:source_range, "Sheet1!A1")
+
+    params_list =
+      Enum.map(["B4", "S!A0", "S!B2:A1", "S!A:A"], &%{@params | range: &1}) ++
+        Enum.map(["A1", "Sheet1!A1:B1", "Sheet1!A1:A2"], &Map.put(copy, :source_range, &1))
+
+    for params <- params_list do
+      assert {:ok, _} = FormatSheetRange.validate_params(params)
+      assert {:error, _} = FormatSheetRange.run(params, %{node_router: NodeRouterMock})
+      assert_received {:format_event, _}
+
       assert {:error, _} =
-               Jido.Exec.run(FormatSheetRange, %{@params | range: range}, %{
+               Jido.Exec.run(FormatSheetRange, Jason.decode!(Jason.encode!(params)), %{
                  node_router: NodeRouterMock
                })
-    end
 
-    refute_received {:format_event, _}
+      assert_received {:format_event, _}
+    end
+  end
+
+  test "the host embeds the connector's authoritative style schema" do
+    assert Keyword.fetch!(FormatSheetRange.schema().fields, :format) ==
+             Zoi.optional(Formatting.format_schema())
   end
 
   test "non-object formats return validation errors before dispatch" do
