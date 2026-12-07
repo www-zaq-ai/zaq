@@ -324,6 +324,9 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
        when reason in [:wrong_extension, :empty_file, :response_upload_incomplete],
        do: response_error(reason)
 
+  defp error_message(:signed_response_too_large, :import_enrollment_result),
+    do: "Signed response exceeds the 12 KiB protocol limit."
+
   defp error_message(reason, :import_enrollment_result)
        when reason in [:invalid_argument, :INVALID_ARGUMENT],
        do: "The Portal response file is invalid. Download it again in Portal."

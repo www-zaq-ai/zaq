@@ -30,7 +30,10 @@ defmodule Zaq.Engine.Extension.EnrollmentTest do
     assert Enrollment.allowed?(request, [:manual])
     refute Enrollment.allowed?(request, [])
 
-    for rejected <- [artifact <> "a", "a.a.a\n", <<255, 0>>] do
+    assert {:error, :signed_response_too_large} =
+             Enrollment.request(:import_enrollment_result, %{params | artifact: artifact <> "a"})
+
+    for rejected <- ["a.a.a\n", <<255, 0>>] do
       assert {:error, :invalid_argument} =
                Enrollment.request(:import_enrollment_result, %{params | artifact: rejected})
     end

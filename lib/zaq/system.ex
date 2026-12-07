@@ -492,6 +492,19 @@ defmodule Zaq.System do
   def save_outbound_http_policy(%Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
 
+  @doc "Atomically replaces only the global outbound HTTP enabled flag."
+  @spec replace_http_enabled(boolean()) :: {:ok, boolean()} | {:error, term()}
+  def replace_http_enabled(enabled) when is_boolean(enabled) do
+    changeset = OutboundHttpPolicy.changeset(%OutboundHttpPolicy{}, %{enabled: enabled})
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <- persist_config_fields(["enabled"], "outbound_http", policy) do
+      {:ok, policy.enabled}
+    end
+  end
+
+  def replace_http_enabled(_), do: {:error, :invalid_configuration}
+
   @doc "Atomically replaces only the global outbound HTTP method allowlist."
   @spec replace_http_allowed_methods([String.t()]) :: {:ok, [String.t()]} | {:error, term()}
   def replace_http_allowed_methods(methods) do

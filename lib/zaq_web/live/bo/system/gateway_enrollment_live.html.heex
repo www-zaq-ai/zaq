@@ -135,7 +135,7 @@
             Choose response file
           </Button.button>
           <p id="gateway-enrollment-response-hint" class="zaq-text-body-sm">
-            Signed Portal response (.zaq, up to 16 KiB)
+            Signed Portal response (.zaq). Upload limit: 16 KiB. Signed response limit: 12 KiB.
           </p>
           <p :for={error <- upload_errors(@uploads.enrollment_response)} class="zaq-field-error">
             {response_error(error)}

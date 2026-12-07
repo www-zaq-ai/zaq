@@ -2175,8 +2175,11 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   defp ai_oauth_error(:not_found), do: "AI credential was not found."
   defp ai_oauth_error(reason), do: "OAuth2 grant flow could not start: #{inspect(reason)}"
 
-  defp dispatch_engine(action, request \\ %{}) do
-    Events.build_and_dispatch_invoke_event(request, action, node_router: node_router_module())
+  defp dispatch_engine(action, request \\ %{}, event_opts \\ []) do
+    Events.build_and_dispatch_invoke_event(request, action,
+      node_router: node_router_module(),
+      event_opts: event_opts
+    )
     |> Map.get(:response)
   end
 
@@ -2701,21 +2704,23 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     do: dispatch_engine(:connect_oauth_behaviours)
 
   defp engine_connect_fetch_credential(id),
-    do: dispatch_engine(:connect_fetch_credential, %{credential_id: id})
+    do: dispatch_engine(:connect_fetch_credential, %{credential_id: id}, confidential: true)
 
   defp engine_connect_change_credential(credential, attrs),
     do:
-      dispatch_engine(:system_config_connect_change_credential, %{
-        credential: credential,
-        attrs: attrs
-      })
+      dispatch_engine(
+        :system_config_connect_change_credential,
+        %{credential: credential, attrs: attrs},
+        confidential: true
+      )
 
   defp engine_connect_update_credential(credential, attrs),
     do:
-      dispatch_engine(:system_config_connect_update_credential, %{
-        credential: credential,
-        attrs: attrs
-      })
+      dispatch_engine(
+        :system_config_connect_update_credential,
+        %{credential: credential, attrs: attrs},
+        confidential: true
+      )
 
   defp engine_connect_list_grants(credential_id),
     do: dispatch_engine(:system_config_connect_list_grants, %{credential_id: credential_id})

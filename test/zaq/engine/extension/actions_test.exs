@@ -23,6 +23,21 @@ defmodule Zaq.Engine.Extension.ActionsTest do
     assert hd(next.actions).key > page.next_page_token
   end
 
+  test "publishes the consolidated public config pair only in the Extension catalog" do
+    assert {:listed, page} = Actions.execute(%Invocation{operation: :list, page_size: 100})
+    keys = Enum.map(page.actions, & &1.key)
+
+    for key <- ["system.read_public_config", "system.write_public_config"] do
+      assert key in keys
+      refute Registry.valid_tool_key?(key)
+
+      assert {:described, description} =
+               Actions.execute(%Invocation{operation: :describe, key: key})
+
+      assert "boolean" in json_schema_types(description.output_schema_json, "value")
+    end
+  end
+
   test "Action versions are consistent before and after describing an unloaded module" do
     code_path = Path.join(Path.dirname(Application.app_dir(:zaq)), "*/ebin")
 
@@ -387,6 +402,13 @@ defmodule Zaq.Engine.Extension.ActionsTest do
         do: Logger.put_process_level(self(), original_level),
         else: Logger.delete_process_level(self())
     end
+  end
+
+  defp json_schema_types(schema, property) do
+    schema
+    |> Jason.decode!()
+    |> get_in(["properties", property, "anyOf"])
+    |> Enum.map(& &1["type"])
   end
 
   defp check_confidential_event_entry(confidentiality) do

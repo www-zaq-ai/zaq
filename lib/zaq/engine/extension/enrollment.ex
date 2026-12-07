@@ -24,6 +24,7 @@ defmodule Zaq.Engine.Extension.Enrollment do
   @errors ~w(INVALID_ARGUMENT BUSY CONFLICT NOT_FOUND UNAVAILABLE CONFIGURATION
              PORTAL_AUTHENTICATION PORTAL_FORBIDDEN PORTAL_CONFLICT PORTAL_REJECTED
              PORTAL_TEMPORARY INVALID_BINDING RETRY_WINDOW_ELAPSED)a
+  @max_compact_result_bytes 12_288
 
   def request(:prepare, %{}), do: wrap(:prepare, %PrepareEnrollment{})
   def request(:status, %{}), do: wrap(:status, %EnrollmentStatus{})
@@ -40,13 +41,16 @@ defmodule Zaq.Engine.Extension.Enrollment do
   end
 
   def request(:import_enrollment_result, %{operation_id: id, artifact: artifact}) do
-    if ActionProtocol.valid_id?(id) and compact_result?(artifact),
-      do:
-        wrap(:import_enrollment_result, %ImportEnrollmentResult{
-          operation_id: id,
-          artifact: artifact
-        }),
-      else: {:error, :invalid_argument}
+    with true <- ActionProtocol.valid_id?(id),
+         :ok <- validate_compact_result(artifact) do
+      wrap(:import_enrollment_result, %ImportEnrollmentResult{
+        operation_id: id,
+        artifact: artifact
+      })
+    else
+      false -> {:error, :invalid_argument}
+      {:error, _} = error -> error
+    end
   end
 
   def request(:resume, %{operation_id: id}) do
@@ -166,10 +170,17 @@ defmodule Zaq.Engine.Extension.Enrollment do
   defp supported_progress?(%{mode: :MANUAL}, features), do: :manual in features
   defp supported_progress?(%{mode: mode}, _), do: mode in [nil, :MODE_UNSPECIFIED, :AUTOMATIC]
 
-  defp compact_result?(artifact) when is_binary(artifact) and byte_size(artifact) in 1..12_288,
-    do: Regex.match?(~r/\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/, artifact)
+  defp validate_compact_result(artifact)
+       when is_binary(artifact) and byte_size(artifact) > @max_compact_result_bytes,
+       do: {:error, :signed_response_too_large}
 
-  defp compact_result?(_), do: false
+  defp validate_compact_result(artifact) when is_binary(artifact) do
+    if Regex.match?(~r/\A[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\z/, artifact),
+      do: :ok,
+      else: {:error, :invalid_argument}
+  end
+
+  defp validate_compact_result(_), do: {:error, :invalid_argument}
 
   defp wrap(kind, operation), do: {:ok, %EnrollmentRequest{operation: {kind, operation}}}
 

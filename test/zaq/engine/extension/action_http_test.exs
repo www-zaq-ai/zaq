@@ -25,7 +25,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
   alias Zaq.System.Actions.{
     ReadPublicConfig,
     ReadSetting,
-    ReplaceHttpAllowedMethods,
+    WritePublicConfig,
     WriteSetting
   }
 
@@ -72,7 +72,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
                max_retries: 0
              )
 
-    assert {:error, _} =
+    assert {:ok, %{error: :unknown_config_key}} =
              ActionContract.execute(
                ReadPublicConfig,
                %{key: "encryption_key"},
@@ -97,7 +97,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
 
     assert url == Zaq.UserPortal.base_url()
 
-    assert {:failure, %{code: :ACTION_FAILED}} =
+    assert {:result_json, %{"error" => "unknown_config_key"}} =
              setting_action(gateway, "system.read_public_config", %{key: "encryption_key"})
 
     assert {:failure, %{code: :INVALID_ARGUMENT}} =
@@ -210,15 +210,17 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
 
   test "manages a scoped credential and injects, replaces and retires it through Channels",
        %{gateway: gateway, url: url} do
-    use_scheme = %{schemes: ["GatewayEnrollment"]}
-    owner = %{key: "custom_authorization_schemes"}
-    assert {:result_json, %{"value" => []}} = config_action(gateway, "read_public_config", owner)
+    schemes = %{key: "custom_authorization_schemes"}
+    use_scheme = Map.put(schemes, :value, ["GatewayEnrollment"])
 
-    assert {:result_json, %{"schemes" => ["GatewayEnrollment"]}} =
-             config_action(gateway, "replace_http_authorization_schemes", use_scheme)
+    assert {:result_json, %{"value" => []}} =
+             config_action(gateway, "read_public_config", schemes)
+
+    assert {:result_json, %{"value" => ["GatewayEnrollment"]}} =
+             config_action(gateway, "write_public_config", use_scheme)
 
     refute Registry.valid_tool_key?("http.save_credential")
-    refute Registry.valid_tool_key?("system.replace_http_authorization_schemes")
+    refute Registry.valid_tool_key?("system.write_public_config")
 
     provider = %{
       name: "Enrollment provider",
@@ -257,7 +259,8 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     assert {:result_json, %{"id" => id, "name" => name, "provider_id" => ^provider_id}} =
              http_management(gateway, "save_credential", credential)
 
-    assert {:ok, %{api_key: ^token}} = Connect.fetch_credential(id)
+    assert {:error, :not_found} = Connect.fetch_credential(id)
+    assert {:ok, %{api_key: ^token}} = Connect.fetch_credential(id, access_scopes: ["extension"])
 
     assert %{rows: [[ciphertext]]} =
              Zaq.Repo.query!("SELECT api_key FROM connect_credentials WHERE id = $1", [id])
@@ -326,17 +329,19 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     assert {:result_json, %{"id" => ^provider_id}} =
              http_management(gateway, "save_provider", provider_update)
 
-    assert {:result_json, %{"schemes" => []}} =
-             config_action(gateway, "replace_http_authorization_schemes", %{schemes: []})
+    assert {:result_json, %{"value" => []}} =
+             config_action(gateway, "write_public_config", Map.put(schemes, :value, []))
 
     assert {:failure, %{code: :ACTION_FAILED}} =
              setting_action(gateway, "general.http_request", request)
 
     refute_received {:http_authorization, _}
-    assert {:ok, %{api_key: ^replacement}} = Connect.fetch_credential(id)
 
-    assert {:result_json, %{"schemes" => ["GatewayEnrollment"]}} =
-             config_action(gateway, "replace_http_authorization_schemes", use_scheme)
+    assert {:ok, %{api_key: ^replacement}} =
+             Connect.fetch_credential(id, access_scopes: ["extension"])
+
+    assert {:result_json, %{"value" => ["GatewayEnrollment"]}} =
+             config_action(gateway, "write_public_config", use_scheme)
 
     assert {:result_json, %{"deleted" => true}} =
              http_management(gateway, "delete_credential", %{provider_id: provider_id, id: id})
@@ -350,6 +355,37 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              http_management(gateway, "delete_provider", %{id: provider_id})
   end
 
+  test "public config changes outbound HTTP enabled over the wire without widening policy", %{
+    gateway: gateway
+  } do
+    key = "outbound_http_enabled"
+    original = SystemConfig.get_outbound_http_policy()
+
+    assert {:result_json, %{"value" => original.enabled}} ==
+             config_action(gateway, "read_public_config", %{key: key})
+
+    assert {:result_json, %{"value" => false}} =
+             config_action(gateway, "write_public_config", %{key: key, value: false})
+
+    assert SystemConfig.get_outbound_http_policy() == %{original | enabled: false}
+
+    assert {:result_json, %{"error" => "read_only"}} =
+             config_action(gateway, "write_public_config", %{
+               key: "user_portal_base_url",
+               value: "https://different.example.test"
+             })
+
+    assert {:failure, %{code: :INVALID_ARGUMENT}} =
+             config_action(gateway, "write_public_config", %{
+               key: key,
+               value: true,
+               extension: true
+             })
+
+    assert {:result_json, %{"value" => false}} =
+             config_action(gateway, "read_public_config", %{key: key})
+  end
+
   test "allows only the Extension to replace the outbound HTTP method list", %{gateway: gateway} do
     assert {:ok, _} = SystemConfig.set_config("outbound_http.allowed_methods", ~s(["GET","HEAD"]))
 
@@ -357,30 +393,33 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              SystemConfig.set_config("outbound_http.blacklisted_hosts", ~s(["blocked.test"]))
 
     original_policy = SystemConfig.get_outbound_http_policy()
+    key = "outbound_http_allowed_methods"
 
-    assert {:result_json, %{"methods" => ["GET", "HEAD"]}} =
-             config_action(gateway, "read_http_allowed_methods", %{})
+    assert {:result_json, %{"value" => ["GET", "HEAD"]}} =
+             config_action(gateway, "read_public_config", %{key: key})
 
-    assert {:error, _} = Jido.Exec.run(ReplaceHttpAllowedMethods, %{methods: ["POST"]}, %{})
-    refute Registry.valid_tool_key?("system.read_http_allowed_methods")
-    refute Registry.valid_tool_key?("system.replace_http_allowed_methods")
+    assert {:error, _} = Jido.Exec.run(WritePublicConfig, %{key: key, value: ["POST"]}, %{})
+    refute Registry.valid_tool_key?("system.read_public_config")
+    refute Registry.valid_tool_key?("system.write_public_config")
 
     for methods <- [[], ["TRACE"]] do
       assert {:result_json, %{"error" => "invalid_configuration"}} =
-               config_action(gateway, "replace_http_allowed_methods", %{methods: methods})
+               config_action(gateway, "write_public_config", %{key: key, value: methods})
     end
 
     assert {:failure, %{code: :INVALID_ARGUMENT}} =
-             config_action(gateway, "replace_http_allowed_methods", %{
-               methods: ["POST"],
+             config_action(gateway, "write_public_config", %{
+               key: key,
+               value: ["POST"],
                enabled: false
              })
 
     assert SystemConfig.get_outbound_http_policy() == original_policy
 
-    assert {:result_json, %{"methods" => ["GET", "POST"]}} =
-             config_action(gateway, "replace_http_allowed_methods", %{
-               methods: ["get", " POST ", "GET"]
+    assert {:result_json, %{"value" => ["GET", "POST"]}} =
+             config_action(gateway, "write_public_config", %{
+               key: key,
+               value: ["get", " POST ", "GET"]
              })
 
     assert SystemConfig.get_outbound_http_policy() == %{
@@ -388,11 +427,13 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              | allowed_methods: ~w(GET POST)
            }
 
-    assert {:result_json, %{"methods" => ["GET", "POST"]}} =
-             config_action(gateway, "read_http_allowed_methods", %{})
+    assert {:result_json, %{"value" => ["GET", "POST"]}} =
+             config_action(gateway, "read_public_config", %{key: key})
   end
 
   test "rejects invalid schemes and secret-bearing header input", %{gateway: gateway, url: url} do
+    key = "custom_authorization_schemes"
+
     for schemes <- [
           ["GatewayEnrollment", "gatewayenrollment"],
           ["Bad\r\nScheme"],
@@ -400,7 +441,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
           ["Bearer"]
         ] do
       assert {:result_json, %{"error" => "invalid_configuration"}} =
-               config_action(gateway, "replace_http_authorization_schemes", %{schemes: schemes})
+               config_action(gateway, "write_public_config", %{key: key, value: schemes})
     end
 
     assert {:failure, %{code: :INVALID_ARGUMENT}} =
@@ -411,8 +452,9 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              })
 
     assert {:failure, %{code: :INVALID_ARGUMENT}} =
-             config_action(gateway, "replace_http_authorization_schemes", %{
-               schemes: ["GatewayEnrollment"],
+             config_action(gateway, "write_public_config", %{
+               key: key,
+               value: ["GatewayEnrollment"],
                enabled: true
              })
 

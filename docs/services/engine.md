@@ -114,7 +114,8 @@ for trust, deployment, recovery and backup instructions.
 With a Gateway selecting `enrollment.manual.v1`, the same page supports a
 two-file transfer. Choose the method selected in
 Portal, submit the existing installation ID and token, download the encrypted
-request, and choose one signed `.zaq` response file (up to 16 KiB) to import.
+request, and choose one signed `.zaq` response file to import. The Back Office
+accepts uploads up to 16 KiB; the compact JWS inside must not exceed 12 KiB.
 The Gateway verifies and stores the binding or permanent closure. ZAQ does
 not contact Portal for these operations. **Check status** recovers the
 durable result after a lost reply. Retries and replacements use the method

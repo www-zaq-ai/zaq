@@ -195,28 +195,30 @@ defmodule Zaq.Engine.Extension do
   end
 
   @impl true
-  def format_status(status) do
+  def format_status(%{state: state} = status) do
     status
-    |> Map.replace_lazy(:message, &redact_enrollment/1)
-    |> Map.replace_lazy(:log, &Enum.map(&1, fn entry -> redact_enrollment(entry) end))
+    |> Map.replace!(
+      :state,
+      Map.put(stream_status(state), :alternate, stream_status(state.alternate))
+    )
+    |> Map.replace(:message, :redacted)
+    |> Map.replace(:reason, :redacted)
+    |> Map.replace(:log, [])
   end
 
-  defp redact_enrollment({:enrollment, deadline, _request}),
-    do: {:enrollment, deadline, :redacted}
+  defp stream_status(nil), do: nil
 
-  defp redact_enrollment(
-         {:extension_frame, generation, %GatewayEnvelope{payload: {kind, _}}, received_at}
-       )
-       when kind in [:action_request, :enrollment_reply],
-       do: {:extension_frame, generation, kind, received_at}
-
-  defp redact_enrollment({:extension_action_completed, generation, id, _result}),
-    do: {:extension_action_completed, generation, id, :redacted}
-
-  defp redact_enrollment({:in, {:"$gen_call", from, message}}),
-    do: {:in, {:"$gen_call", from, redact_enrollment(message)}}
-
-  defp redact_enrollment(message), do: message
+  defp stream_status(stream) do
+    %{
+      phase: stream.phase,
+      role: stream.role,
+      health: stream.health.status,
+      enrollment_in_flight: not is_nil(stream.enrollment),
+      pending_actions: map_size(stream.actions.requests),
+      queued_replies:
+        Enum.count(stream.actions.replies, fn {_sequence, reply} -> reply.frame != nil end)
+    }
+  end
 
   defp enrollment_allowed?(request, state) do
     state.enrollment_supported and

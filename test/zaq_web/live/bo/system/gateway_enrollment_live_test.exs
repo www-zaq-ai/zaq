@@ -327,6 +327,20 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
   end
 
   @tag :manual
+  test "an upload at the file limit reports an oversized signature without forwarding",
+       %{conn: conn, gateway: gateway} do
+    {view, progress} = open_manual_attempt(conn, gateway)
+    artifact = String.duplicate("a", 16_380) <> ".a.a"
+    upload = response_file(view, "oversized.zaq", artifact)
+
+    assert render_upload(upload, "oversized.zaq") =~ "oversized.zaq"
+    render_submit(view, "import_response", %{operation_id: progress[:operation_id]})
+
+    assert render_async(view) =~ "Signed response exceeds the 12 KiB protocol limit."
+    refute_received {:gateway_enrollment_request, ^gateway, _, {:import_enrollment_result, _}}
+  end
+
+  @tag :manual
   test "rejects multiple response files even if both have the correct extension",
        %{conn: conn, gateway: gateway} do
     {view, _progress} = open_manual_attempt(conn, gateway)

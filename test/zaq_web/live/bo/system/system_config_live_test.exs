@@ -12,6 +12,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Agent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.DiskBridge
@@ -19,6 +20,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Extension.HttpCredentials.{SaveCredential, SaveProvider}
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
   alias Zaq.System
@@ -5512,6 +5514,58 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       updated = Repo.get!(Zaq.Engine.Connect.Credential, credential.id)
       assert updated.scopes == ["scope.read", "scope.write", "scope.admin"]
       assert updated.metadata["auth_profile"] == "openai_chatgpt_codex"
+    end
+
+    test "keeps Gateway credentials out of the editor and shared credential events confidential",
+         %{conn: conn} do
+      {:ok, _} = System.replace_http_authorization_schemes(["GatewayEnrollment"])
+      context = %{extension: true, event_opts: [confidential: true]}
+
+      {:ok, %{id: provider_id}} =
+        ActionContract.execute(
+          SaveProvider,
+          %{
+            name: "Gateway enrollment provider",
+            authorization_scheme: "GatewayEnrollment",
+            host_patterns: ["portal.example.test"],
+            enabled: true
+          },
+          context
+        )
+
+      {:ok, %{id: gateway_id}} =
+        ActionContract.execute(
+          SaveCredential,
+          %{
+            provider_id: provider_id,
+            name: "Private Gateway credential",
+            token: "gateway-secret"
+          },
+          context
+        )
+
+      {:ok, %{id: shared_id}} =
+        Connect.create_credential(%{
+          name: "Shared Google credential",
+          provider: "google_drive",
+          auth_kind: "oauth2",
+          request_format: "bearer",
+          client_id: "google-client",
+          client_secret: "shared-client-secret"
+        })
+
+      {:ok, view, html} = live(conn, ~p"/bo/system-config?tab=auth_credentials")
+      refute html =~ "Private Gateway credential"
+      assert :ok = Phoenix.PubSub.subscribe(Zaq.PubSub, "node_router:events")
+
+      denied = render_click(view, "edit_connect_credential", %{"id" => to_string(gateway_id)})
+      assert denied =~ "Credential not found."
+      refute denied =~ "gateway-secret"
+
+      render_click(view, "edit_connect_credential", %{"id" => to_string(shared_id)})
+      assert has_element?(view, "#edit-connect-credential-modal")
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^gateway_id}}}}
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^shared_id}}}}
     end
 
     test "shows expired status, allows erase, and queues manual refresh", %{conn: conn} do
