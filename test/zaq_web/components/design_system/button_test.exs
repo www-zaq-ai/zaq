@@ -221,7 +221,7 @@ defmodule ZaqWeb.Components.DesignSystem.ButtonTest do
     assert html =~ "zaq-btn__loading"
     assert html =~ "Running…"
     assert html =~ "hero-arrow-path"
-    assert html =~ "phx-click-loading_.zaq-btn__label"
+    assert html =~ ~S(phx-click-loading_.zaq-btn\_\_label)
   end
 
   test "button/1 loading on link button omits hook" do

@@ -164,7 +164,13 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   defp feature_icon_for(%{icon: "ontology"} = assigns) do
     ~H"""
     <svg
-      class={["w-[18px] h-[18px]", if(@active, do: "text-[#03b6d4]", else: "text-black/40")]}
+      class={[
+        "w-[18px] h-[18px]",
+        if(@active,
+          do: "text-[var(--zaq-text-color-body-accent)]",
+          else: "text-[var(--zaq-text-color-body-tertiary)]"
+        )
+      ]}
       fill="none"
       stroke="currentColor"
       stroke-width="1.8"
@@ -181,7 +187,13 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   defp feature_icon_for(%{icon: "knowledge_gap"} = assigns) do
     ~H"""
     <svg
-      class={["w-[18px] h-[18px]", if(@active, do: "text-[#03b6d4]", else: "text-black/40")]}
+      class={[
+        "w-[18px] h-[18px]",
+        if(@active,
+          do: "text-[var(--zaq-text-color-body-accent)]",
+          else: "text-[var(--zaq-text-color-body-tertiary)]"
+        )
+      ]}
       fill="none"
       stroke="currentColor"
       stroke-width="1.8"
@@ -205,7 +217,13 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   defp feature_icon_for(%{icon: "knowledge_update"} = assigns) do
     ~H"""
     <svg
-      class={["w-[18px] h-[18px]", if(@active, do: "text-[#03b6d4]", else: "text-black/40")]}
+      class={[
+        "w-[18px] h-[18px]",
+        if(@active,
+          do: "text-[var(--zaq-text-color-body-accent)]",
+          else: "text-[var(--zaq-text-color-body-tertiary)]"
+        )
+      ]}
       fill="none"
       stroke="currentColor"
       stroke-width="1.8"
@@ -224,7 +242,13 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   defp feature_icon_for(%{icon: "document_update"} = assigns) do
     ~H"""
     <svg
-      class={["w-[18px] h-[18px]", if(@active, do: "text-[#03b6d4]", else: "text-black/40")]}
+      class={[
+        "w-[18px] h-[18px]",
+        if(@active,
+          do: "text-[var(--zaq-text-color-body-accent)]",
+          else: "text-[var(--zaq-text-color-body-tertiary)]"
+        )
+      ]}
       fill="none"
       stroke="currentColor"
       stroke-width="1.8"
@@ -244,7 +268,10 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
     <svg
       class={[
         "w-[18px] h-[18px]",
-        if(Map.get(assigns, :active, false), do: "text-[#03b6d4]", else: "text-black/40")
+        if(Map.get(assigns, :active, false),
+          do: "text-[var(--zaq-text-color-body-accent)]",
+          else: "text-[var(--zaq-text-color-body-tertiary)]"
+        )
       ]}
       fill="none"
       stroke="currentColor"

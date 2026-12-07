@@ -37,7 +37,13 @@
             phx-value-tab={tab}
             aria-current={if @active_tab == tab, do: "page", else: "false"}
             active={@active_tab == tab}
-            class="w-full justify-start"
+            class="w-full justify-start zaq-focus-visible"
+            style={
+              if @active_tab == tab,
+                do:
+                  "background-color: var(--zaq-surface-color-accent); color: var(--zaq-text-color-body-accent); border-color: var(--zaq-border-color-accent);",
+                else: nil
+            }
           >{label}</ZaqWeb.Components.DesignSystem.Button.button>
         </nav>
       </div>
