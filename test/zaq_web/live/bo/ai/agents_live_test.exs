@@ -912,6 +912,45 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
     assert has_element?(view, "#reset-model-context-tokens[disabled]")
   end
 
+  test "previews and persists a generation reservation from the agent form", %{conn: conn} do
+    credential =
+      ai_credential_fixture(%{provider: "openai", endpoint: "https://api.openai.com/v1"})
+
+    {:ok, view, _html} = live(conn, ~p"/bo/agents")
+    render_click(element(view, "#new-agent-button"))
+
+    attrs = %{
+      "name" => "Token Budget Agent",
+      "job" => "You are a helper",
+      "model" => "gpt-4.1-mini",
+      "credential_id" => to_string(credential.id),
+      "model_max_context_tokens" => "128000",
+      "generation_max_tokens" => "6000",
+      "advanced_options_json" => "{}"
+    }
+
+    render_change(view, "validate", %{"configured_agent" => attrs})
+
+    assert has_element?(
+             view,
+             ~s(#agent-token-budget input[type="range"][value="6000"][max="32768"])
+           )
+
+    assert has_element?(view, "#agent-token-budget-capacity", "115,900 input capacity")
+
+    invalid_attrs = Map.put(attrs, "generation_max_tokens", "40000")
+    render_change(view, "validate", %{"configured_agent" => invalid_attrs})
+
+    assert has_element?(view, "#agent-token-budget", "must be at most 32768 tokens")
+    assert has_element?(view, ~s(#configured_agent_generation_max_tokens[value="40000"]))
+
+    render_submit(view, "save", %{"configured_agent" => attrs})
+
+    assert {:ok, agent} = Zaq.Agent.get_agent_by_name("Token Budget Agent")
+    assert agent.generation_max_tokens == 6_000
+    assert agent.model_max_context_tokens == 128_000
+  end
+
   test "preserves manually overridden context window during unrelated validation", %{conn: conn} do
     credential =
       ai_credential_fixture(%{provider: "openai", endpoint: "https://api.openai.com/v1"})

@@ -128,7 +128,6 @@ defmodule Zaq.Agent.TokenBudget do
       generation,
       generation_minimum(model, provider)
     )
-    |> check_generation_support(generation, provider)
     |> check_input_capacity(context, generation, limits.input)
     |> check_effort(agent, model, provider, controls.efforts)
     |> check_reasoning_tokens(agent, controls.tokens)
@@ -139,12 +138,6 @@ defmodule Zaq.Agent.TokenBudget do
        do: [{field, "must be at most #{maximum} tokens for this model"} | errors]
 
   defp check_max(errors, _field, _value, _maximum), do: errors
-
-  defp check_generation_support(errors, generation, provider) do
-    if generation_limit_supported?(provider) or generation == @default_generation_tokens,
-      do: errors,
-      else: [{:generation_max_tokens, "cannot be configured for this provider"} | errors]
-  end
 
   defp check_input_capacity(errors, context, generation, input_limit)
        when is_integer(context) and is_integer(generation) and context > 0 and generation > 0 do

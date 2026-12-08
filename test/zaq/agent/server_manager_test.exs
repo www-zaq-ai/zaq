@@ -1061,7 +1061,7 @@ defmodule Zaq.Agent.ServerManagerTest do
     pid_before = Jido.AgentServer.whereis(registry, key)
     assert is_pid(pid_before)
 
-    {:ok, updated_agent} = Agent.update_agent(configured_agent, %{model_max_context_tokens: 3000})
+    {:ok, updated_agent} = Agent.update_agent(configured_agent, %{model_max_context_tokens: 4500})
 
     assert {:ok, _server_ref} =
              ServerManager.ensure_server(

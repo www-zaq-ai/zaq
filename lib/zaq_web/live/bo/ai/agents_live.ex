@@ -11,14 +11,24 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Agent.Skills
+  alias Zaq.Agent.TokenBudget
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Config
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.System
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
+  alias ZaqWeb.Components.DesignSystem.TokenBudget, as: DSTokenBudget
   alias ZaqWeb.Components.Drawer
+
+  @budget_fields [
+    :model_max_context_tokens,
+    :generation_max_tokens,
+    :reasoning_effort,
+    :reasoning_budget_tokens
+  ]
 
   @impl true
   def mount(_params, _session, socket) do
@@ -311,9 +321,9 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   def handle_event("reset_model_context_tokens", _params, socket) do
     case socket.assigns.model_context_catalog_tokens do
       tokens when is_integer(tokens) and tokens > 0 ->
-        changeset =
-          socket.assigns.changeset
-          |> Changeset.put_change(:model_max_context_tokens, tokens)
+        params = socket.assigns.changeset.params || %{}
+        attrs = Map.put(params, "model_max_context_tokens", tokens)
+        changeset = Agent.change_agent(current_form_agent(socket), attrs)
 
         {:noreply, assign_changeset(socket, changeset)}
 
@@ -477,20 +487,33 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   end
 
   defp assign_changeset(socket, %Changeset{} = changeset) do
+    credential_id = Changeset.get_field(changeset, :credential_id)
+    model_id = Changeset.get_field(changeset, :model)
+    model = model_metadata(credential_id, model_id, socket)
+
     socket
     |> assign(:changeset, changeset)
-    |> assign(:model_context_catalog_tokens, model_context_catalog_tokens(changeset, socket))
+    |> assign(:model_context_catalog_tokens, TokenBudget.limits(model).context)
+    |> assign(:budget_model, model)
     |> assign(
-      :selected_model_modalities,
-      model_modalities(
-        Changeset.get_field(changeset, :credential_id),
-        Changeset.get_field(changeset, :model),
-        socket
-      )
+      :budget_provider,
+      budget_provider(get_in(socket.assigns, [:credentials_by_id, credential_id]))
     )
+    |> assign(:budget_errors, budget_errors(changeset))
+    |> assign(:selected_model_modalities, model && model.modalities)
     |> assign(:selected_model_tool_capability, selected_model_tool_capability(changeset, socket))
     |> assign(:mcp_notice, nil)
     |> assign(:form, to_form(changeset, as: :configured_agent))
+  end
+
+  defp budget_provider(%{provider: provider}), do: ProviderSpec.reqllm_provider(provider)
+  defp budget_provider(_credential), do: nil
+
+  defp budget_errors(%Changeset{} = changeset) do
+    errors =
+      if show_field_errors?(changeset) or changeset.params != nil, do: changeset.errors, else: []
+
+    Map.new(@budget_fields, &{&1, translate_errors(errors, &1)})
   end
 
   defp reset_form_after_delete(socket, deleted_id) do
@@ -660,27 +683,14 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     end
   end
 
-  defp model_context_catalog_tokens(%Changeset{} = changeset, socket) do
-    changeset
-    |> Changeset.get_field(:credential_id)
-    |> model_context_catalog_tokens(Changeset.get_field(changeset, :model), socket)
-  end
-
   defp model_context_catalog_tokens(credential_id, model_id, socket) do
-    with model when not is_nil(model) <- model_metadata(credential_id, model_id, socket),
-         limits when is_map(limits) <- Map.get(model, :limits),
-         tokens when is_integer(tokens) and tokens > 0 <- Map.get(limits, :context) do
-      tokens
-    else
-      _ -> nil
-    end
+    limits = credential_id |> model_metadata(model_id, socket) |> TokenBudget.limits()
+    limits.context
   end
 
   defp model_modalities(credential_id, model_id, socket) do
-    case model_metadata(credential_id, model_id, socket) do
-      nil -> nil
-      model -> model.modalities
-    end
+    model = model_metadata(credential_id, model_id, socket)
+    model && model.modalities
   end
 
   defp model_metadata(_credential_id, model_id, _socket) when model_id in [nil, ""], do: nil

@@ -408,7 +408,7 @@ defmodule Zaq.Agent.FactoryTest do
         assert {:ok, runtime} = Factory.runtime_config(agent, actor: @execution_actor)
         assert runtime.llm_opts[:temperature] == temperature
         assert runtime.llm_opts[:top_p] == top_p
-        assert runtime.llm_opts[:max_tokens] == 40
+        assert runtime.llm_opts[:max_tokens] == 4_096
         refute Keyword.has_key?(runtime.llm_opts, :api_key)
       end
     end
