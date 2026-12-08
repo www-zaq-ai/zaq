@@ -13,73 +13,92 @@ defmodule Zaq.Agent.Tools.People.NotifyPerson do
 
   use Zaq.Engine.Workflows.Action,
     name: "notify_person",
-    description: "Notify a person through the notification center.",
-    schema: [
-      person: [
-        type: :map,
-        required: true,
-        doc: "Person payload to notify, usually returned by EnsurePerson."
-      ],
-      subject: [type: :string, required: true, doc: "Notification subject / title."],
-      message: [type: :string, required: true, doc: "Notification body text."]
-    ],
-    output_schema: [
-      notified: [type: :boolean, required: true],
-      status: [type: :atom, required: true],
-      channel: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Final channel platform used for delivery."
-      ],
-      channel_identifier: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Final channel identifier used for delivery."
-      ],
-      provider: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Alias for the final delivery channel."
-      ],
-      channel_id: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Alias for the final channel identifier."
-      ],
-      author_id: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Alias for the final channel identifier."
-      ],
-      person: [type: :map, required: false, doc: "Person payload that was notified."],
-      person_id: [type: :integer, required: false, doc: "Person id that was notified."],
-      subject: [type: :string, required: false, doc: "Notification subject."],
-      message: [type: :string, required: false, doc: "Notification body text."],
-      content: [type: :string, required: false, doc: "Alias for the notification body text."],
-      notification_log_id: [
-        type: {:or, [:integer, {:in, [nil]}]},
-        required: false,
-        doc: "Notification audit log id."
-      ],
-      # Generic, cross-channel threading pointers — a chat post has both of these
-      # too. Deliberately NOT `references`: that chain is email-only and stays
-      # inside the opaque `thread_metadata`, which this action never interprets.
-      message_id: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "The sent message's own id on the provider (email Message-ID, chat post id)."
-      ],
-      thread_id: [
-        type: {:or, [:string, {:in, [nil]}]},
-        required: false,
-        doc: "Thread pointer the message belongs to (email thread root, chat root_id)."
-      ],
-      thread_metadata: [
-        type: {:map, :any, :any},
-        required: false,
-        doc: "Opaque channel-specific threading residue, forwarded verbatim to persistence."
-      ]
-    ]
+    description: """
+    Send a message to a person through the notification center, which selects a configured
+    delivery channel and supports email as well as chat. Pass a person object containing
+    their integer id, a subject, and the message body. Check the returned status and channel
+    to confirm whether and how the message was delivered.
+
+    To follow up in an existing email thread, use the same person and exactly the same
+    subject as the previous message. The notification center automatically reuses stored
+    threading information when available; otherwise it starts a new thread. Do not add
+    "Re:" or change the subject when continuing a thread. This tool does not accept an
+    explicit reply-to message id or attachments.
+    """,
+    schema:
+      Zoi.object(%{
+        person:
+          Zoi.map(
+            coerce: true,
+            description: "Person payload to notify, usually returned by EnsurePerson."
+          ),
+        subject:
+          Zoi.string(
+            description:
+              "Notification subject / title. Reuse the exact previous subject to continue an email thread."
+          ),
+        message: Zoi.string(description: "Notification body text.")
+      }),
+    output_schema:
+      Zoi.object(%{
+        notified: Zoi.boolean(),
+        status: Zoi.enum([:sent, :skipped]),
+        channel:
+          Zoi.string(description: "Final channel platform used for delivery.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        channel_identifier:
+          Zoi.string(description: "Final channel identifier used for delivery.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        provider:
+          Zoi.string(description: "Alias for the final delivery channel.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        channel_id:
+          Zoi.string(description: "Alias for the final channel identifier.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        author_id:
+          Zoi.string(description: "Alias for the final channel identifier.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        person:
+          Zoi.map(Zoi.atom(), Zoi.any(), description: "Person payload that was notified.")
+          |> Zoi.optional(),
+        person_id: Zoi.integer(description: "Person id that was notified.") |> Zoi.optional(),
+        subject: Zoi.string(description: "Notification subject.") |> Zoi.optional(),
+        message: Zoi.string(description: "Notification body text.") |> Zoi.optional(),
+        content:
+          Zoi.string(description: "Alias for the notification body text.") |> Zoi.optional(),
+        notification_log_id:
+          Zoi.integer(description: "Notification audit log id.")
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        # Generic, cross-channel threading pointers — a chat post has both of these
+        # too. Deliberately NOT `references`: that chain is email-only and stays
+        # inside the opaque `thread_metadata`, which this action never interprets.
+        message_id:
+          Zoi.string(
+            description:
+              "The sent message's own id on the provider (email Message-ID, chat post id)."
+          )
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        thread_id:
+          Zoi.string(
+            description:
+              "Thread pointer the message belongs to (email thread root, chat root_id)."
+          )
+          |> Zoi.nullable()
+          |> Zoi.optional(),
+        thread_metadata:
+          Zoi.map(
+            description:
+              "Opaque channel-specific threading residue, forwarded verbatim to persistence."
+          )
+          |> Zoi.optional()
+      })
 
   alias Jido.Action.Error
   alias Zaq.Accounts.Person

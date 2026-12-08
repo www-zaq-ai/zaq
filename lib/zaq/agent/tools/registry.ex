@@ -120,6 +120,13 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Tools.People.EnsurePerson
     },
     %{
+      key: "people.notify_person",
+      label: "Notify person",
+      description:
+        "Send a person a notification via email or chat; reuse the same person and exact subject to continue an existing email thread",
+      module: Zaq.Agent.Tools.People.NotifyPerson
+    },
+    %{
       key: "people.update_person",
       label: "Update person",
       description:
