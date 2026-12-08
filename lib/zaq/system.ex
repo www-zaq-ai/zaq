@@ -8,6 +8,7 @@ defmodule Zaq.System do
   import Ecto.Query
 
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.Credential
@@ -711,14 +712,15 @@ defmodule Zaq.System do
   end
 
   @doc "Whether a dedicated model selection has been saved, including an explicit empty selection."
-  @spec model_config_initialized?(:translation | :small | :reranking | :decision) :: boolean()
+  @spec model_config_initialized?(:translation | :small | :reranking | :decision | :transcription) ::
+          boolean()
   def model_config_initialized?(kind) when kind in [:translation, :small] do
     map_size(
       read_config_fields(operation_model_prefix(kind), ~w(credential_id model temperature top_p))
     ) > 0
   end
 
-  def model_config_initialized?(kind) when kind in [:reranking, :decision] do
+  def model_config_initialized?(kind) when kind in [:reranking, :decision, :transcription] do
     map_size(read_config_fields(specialized_model_prefix(kind), ~w(credential_id model))) > 0
   end
 
@@ -734,13 +736,19 @@ defmodule Zaq.System do
     # A custom endpoint cannot validate a model inherited from another credential.
     # Require the caller to explicitly select its model when changing credentials.
     allow_custom? =
-      not Map.has_key?(changeset.changes, :credential_id) or
-        Map.has_key?(attrs, :model) or Map.has_key?(attrs, "model")
+      kind != :transcription and
+        (not Map.has_key?(changeset.changes, :credential_id) or
+           Map.has_key?(attrs, :model) or Map.has_key?(attrs, "model"))
+
+    supports? =
+      if kind == :transcription,
+        do: &ProviderSpec.transcription_model_supported?/1,
+        else: &OperationModelConfig.supports?(&1, kind)
 
     changeset =
       validate_model_selection(
         changeset,
-        &OperationModelConfig.supports?(&1, kind),
+        supports?,
         allow_custom?
       )
 
@@ -769,8 +777,19 @@ defmodule Zaq.System do
           {:ok, OperationModelConfig.t()} | {:error, Ecto.Changeset.t()}
   def save_decision_model_config(attrs), do: save_specialized_model_config(:decision, attrs)
 
+  @doc "Returns the global transcription credential/model pair without resolving secrets."
+  @spec get_transcription_model_config() :: OperationModelConfig.t()
+  def get_transcription_model_config, do: get_specialized_model_config(:transcription)
+
+  @doc "Validates and atomically saves the global transcription selection."
+  @spec save_transcription_model_config(map()) ::
+          {:ok, OperationModelConfig.t()} | {:error, Ecto.Changeset.t()}
+  def save_transcription_model_config(attrs),
+    do: save_specialized_model_config(:transcription, attrs)
+
   defp specialized_model_prefix(:decision), do: "global.decision_model"
   defp specialized_model_prefix(:reranking), do: "rag.reranking"
+  defp specialized_model_prefix(:transcription), do: "global.transcription"
 
   @doc "Loads an independent translation or small-model selection, without resolving secrets."
   def get_operation_model_config(kind) when kind in [:translation, :small] do
@@ -1272,7 +1291,8 @@ defmodule Zaq.System do
       "rag.reranking.credential_id",
       "rag.translation.credential_id",
       "global.small_model.credential_id",
-      "global.decision_model.credential_id"
+      "global.decision_model.credential_id",
+      "global.transcription.credential_id"
     ]
     |> Enum.filter(fn key -> get_config(key) == id_value end)
   end

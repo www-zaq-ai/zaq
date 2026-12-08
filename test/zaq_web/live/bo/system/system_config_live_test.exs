@@ -7268,6 +7268,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp stub_response_for_action(:system_config_get_decision_model_config),
     do: %Zaq.System.OperationModelConfig{}
 
+  defp stub_response_for_action(:system_config_get_transcription_model_config),
+    do: %Zaq.System.OperationModelConfig{}
+
   defp stub_response_for_action(:system_config_embedding_ready), do: false
   defp stub_response_for_action(:system_config_get_global_default_agent_id), do: nil
   defp stub_response_for_action(:system_config_get_global_base_url), do: nil

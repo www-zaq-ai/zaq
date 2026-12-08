@@ -995,6 +995,26 @@ defmodule Zaq.Engine.Api do
     %{event | response: System.get_decision_model_config()}
   end
 
+  def handle_event(%Event{} = event, :system_config_get_transcription_model_config, _context) do
+    %{event | response: System.get_transcription_model_config()}
+  end
+
+  def handle_event(%Event{} = event, :system_config_save_transcription_model_config, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] <-
+             BOActor.current_user(event.actor) do
+        case event.request do
+          %{attrs: attrs} when is_map(attrs) -> System.save_transcription_model_config(attrs)
+          _ -> {:error, :invalid_request}
+        end
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{} = event, :system_config_save_decision_model_config, _context) do
     case event.request do
       %{attrs: attrs} when is_map(attrs) ->

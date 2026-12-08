@@ -112,8 +112,14 @@ defmodule Zaq.Engine.Conversations do
     end
   end
 
-  @doc "Authorizes one input for execution and records that decision independently of native acceptance."
-  def admit_execution(binding, actor, content) when is_map(binding) and is_binary(content) do
+  @doc """
+  Authorizes one input for execution and records that decision independently of native acceptance.
+  Missing attachment-only text compares as the persisted empty string; other content must match exactly.
+  """
+  def admit_execution(binding, actor, content)
+      when is_map(binding) and (is_binary(content) or is_nil(content)) do
+    content = content || ""
+
     case Ecto.UUID.cast(binding[:user_message_id]) do
       {:ok, input_id} ->
         Repo.transaction(fn -> admit_execution_locked(input_id, binding, actor, content) end)
@@ -1214,7 +1220,7 @@ defmodule Zaq.Engine.Conversations do
   defp attach_canonical_admission(_conv, _msg, nil), do: {:error, :source_conflict}
 
   defp matching_canonical_admission?(message, msg) do
-    message.content == msg.content and message.author_id == msg.author_id and
+    message.content == (msg.content || "") and message.author_id == msg.author_id and
       matching_canonical_placement?(message.id, msg)
   end
 

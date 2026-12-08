@@ -135,6 +135,10 @@ encodings, and returns a materialized file `Record`.
 ## Disk Documents
 
 `disk_document` is implemented by `Zaq.Storage.Materializers.DiskDocument`.
+Disk M4A Records use the bundled MIME mapping `audio/mp4`. Storage returns audio
+bytes as base64; Materialization preserves the encoding in Record attributes.
+Callers retain the original Record's filename and MIME type when combining that
+byte representation with its source metadata. No ingestion document is required.
 
 Locator fields:
 
