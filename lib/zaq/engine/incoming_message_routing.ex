@@ -14,12 +14,9 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   alias Ecto.Changeset
   alias Zaq.Agent
-  alias Zaq.Contracts.Record
-  alias Zaq.Engine.History.CommunicationPolicy
   alias Zaq.Engine.IncomingMessageRoutingRule
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.MapUtils
-  alias Zaq.Materialization.Handle
   alias Zaq.Repo
   alias Zaq.Utils.ParseUtils
 
@@ -301,56 +298,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         persisted_rule_resolution(incoming, agent_module)
     end
   end
-
-  @doc """
-  Checks automatic Agent eligibility after canonical channel capture.
-
-  Text follows the selected routing rule. Without text, canonical channel input
-  requires signed, consistent audio metadata; accompanying images are allowed.
-  Images, generic files and uncertain media remain capture-only. This check does
-  not authorize the sender, source or materialization, and does not affect legacy
-  inputs without a supported canonical history kind.
-  """
-  @spec agent_execution_eligible?(Incoming.t()) :: boolean()
-  def agent_execution_eligible?(%Incoming{content: content, attachments: [_ | _]} = incoming)
-      when content in [nil, ""] do
-    case CommunicationPolicy.kind(incoming) do
-      {:ok, _kind} ->
-        kinds = Enum.map(incoming.attachments, &trusted_media_kind/1)
-        :audio in kinds and Enum.all?(kinds, &(&1 in [:audio, :image]))
-
-      {:error, _} ->
-        true
-    end
-  end
-
-  def agent_execution_eligible?(%Incoming{}), do: true
-
-  defp trusted_media_kind(%Record{
-         id: id,
-         kind: :file,
-         attributes: attributes,
-         mime_type: mime_type,
-         materialization_handle: handle
-       })
-       when is_map(attributes) and is_binary(handle) do
-    kind = Map.get(attributes, "media_kind") || Map.get(attributes, :media_kind)
-
-    with {:ok, %{type: "communication_media", locator: locator}} <- Handle.verify(handle),
-         ^id <- locator["reference"],
-         ^kind <- locator["media_kind"],
-         ^mime_type <- locator["mime_type"] do
-      consistent_media_kind(kind, mime_type)
-    else
-      _ -> :unknown
-    end
-  end
-
-  defp trusted_media_kind(_record), do: :unknown
-
-  defp consistent_media_kind("audio", "audio/" <> _), do: :audio
-  defp consistent_media_kind("image", "image/" <> _), do: :image
-  defp consistent_media_kind(_kind, _mime_type), do: :unknown
 
   defp persisted_rule_resolution(%Incoming{} = incoming, agent_module) do
     incoming

@@ -557,12 +557,6 @@ mailbox. They must not resolve the destination agent or workflow; final routing 
 is resolved by Engine through `Zaq.Engine.IncomingMessageRouter` and
 `Zaq.Engine.IncomingMessageRoutingRule`.
 
-For attachment-only input, bridges preserve normalized media type and the signed
-communication-media locator. Engine owns [media execution eligibility](engine.md#conversations):
-audio can trigger the selected agent without text, while images alone remain
-captured for a later question. Generic files and uncertain media remain capture-only.
-An attachment's filename never grants automatic execution.
-
 BO routing writes for global defaults, provider defaults, retrieval-channel assignments,
 and IMAP mailbox rules dispatch to Engine action `:upsert_incoming_message_routing_rules`.
 The registered tool `message.upsert_incoming_routing_rules` uses the same Engine dispatch

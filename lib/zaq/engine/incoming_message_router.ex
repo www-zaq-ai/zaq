@@ -212,7 +212,6 @@ defmodule Zaq.Engine.IncomingMessageRouter do
     agent_hop_type = Keyword.get(event.opts, :agent_hop_type, :async)
 
     with {:ok, _actor} <- ExecutionActor.validate(event.actor),
-         true <- IncomingMessageRouting.agent_execution_eligible?(event.request),
          {:ok, binding} <- admit_incoming(event) do
       if binding.admitted? do
         event
@@ -232,14 +231,7 @@ defmodule Zaq.Engine.IncomingMessageRouter do
         |> put_routing_assign(resolution, person_resolved?)
       end
     else
-      false ->
-        event
-        |> Map.put(:response, {:ok, :captured_incoming})
-        |> Map.put(:next_hop, nil)
-        |> put_routing_assign(resolution, person_resolved?)
-
-      {:error, reason} ->
-        %{event | response: {:error, reason}, next_hop: nil}
+      {:error, reason} -> %{event | response: {:error, reason}, next_hop: nil}
     end
   end
 

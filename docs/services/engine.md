@@ -481,18 +481,7 @@ never automatically granted as fresh channel history. An agent admission can
 also adopt an earlier passive canonical
 message only when its source identity, content, author and transcript scope
 match, retaining that message UUID; replaying admission does not mint another
-finalization token. For attachment-only inputs, missing text and the persisted
-empty string are equivalent at canonical adoption and execution authorization.
-Nonempty content still matches exactly; actor, source and placement checks remain
-required. This normalization does not decide whether an agent should execute.
-`IncomingMessageRouting` separately admits textless audio through normal agent
-routing when canonical Record metadata agrees with its signed communication-media
-locator. Audio plus images is eligible; images alone, generic files, or missing,
-unknown or conflicting media metadata remain captured without immediate execution.
-Text and captioned media retain normal routing. Image-only capture remains available
-to a later text question. Filenames and `Record.kind` do not establish audio type;
-media eligibility never replaces actor or source authorization.
-For scoped provider IDs, capture and admission share a
+finalization token. For scoped provider IDs, capture and admission share a
 transaction-scoped source-key lock, so simultaneous first writes reuse one UUID.
 Canonical replay after adoption keeps the persisted user role; a conflicting
 author, body, room, strategy or thread fails closed rather than placing a reused
