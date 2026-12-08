@@ -101,6 +101,24 @@ defmodule Zaq.Embedding.ClientTest do
       assert {:error, "Unexpected response format:" <> _} = Client.embed("test")
     end
 
+    test "keeps the first-vector response contract while ordered batches reject ambiguity" do
+      vector = List.duplicate(0.1, Client.dimension())
+
+      Req.Test.stub(Client, fn conn ->
+        Req.Test.json(conn, %{
+          "data" => [
+            %{"index" => 0, "embedding" => vector},
+            %{"index" => 1, "embedding" => vector}
+          ]
+        })
+      end)
+
+      assert {:ok, ^vector} = Client.embed("text")
+
+      assert [%{index: 1, status: "error", error: "invalid_response"}] =
+               Client.embed_batch(["text"])
+    end
+
     test "returns error on non-200 status" do
       Req.Test.stub(Client, fn conn ->
         conn

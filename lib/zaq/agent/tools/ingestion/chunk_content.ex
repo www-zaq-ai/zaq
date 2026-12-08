@@ -55,9 +55,7 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
     layout = if format == "text", do: :text, else: :markdown
 
     content
-    |> DocumentChunker.parse_layout(format: layout)
-    |> DocumentChunker.chunk_sections()
-    |> Enum.with_index(1)
+    |> DocumentChunker.indexed_chunks(layout)
     |> Enum.map(fn {chunk, index} ->
       %{
         chunk_index: index,

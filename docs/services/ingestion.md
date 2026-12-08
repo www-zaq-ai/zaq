@@ -18,17 +18,16 @@ Canonical records (from any data-source bridge)
       → [Python.Pipeline.run/2]             ← optional: PDF → clean Markdown
       → [DocxToMd/PptxToMd/XlsxToMd]        ← optional: office docs → temporary Markdown
       → [CSV parsing / image-to-text]       ← optional: CSV/images → Markdown
-      → DocumentProcessor.prepare_file_chunks/1
-          → File.read/1                     ← read file content
-          → Document.upsert/1               ← upsert document record
-          → DocumentChunker.parse_layout/2  ← detect sections (headings, tables, figures)
-          → DocumentChunker.chunk_sections/1 ← split into token-bounded chunks
-          → persist ingest_chunk_jobs rows  ← one persisted child job per chunk
+      → DocumentProcessor.prepare_file_chunks/2
+          → DocumentConversion.read_file/2  ← read or convert the materialized file
+          → DocumentChunker.indexed_chunks/2 ← split into ordered, token-bounded chunks
+          → Document.upsert/3                ← upsert document and fence refresh
+      → persist ingest_chunk_jobs rows      ← one persisted child job per chunk
       → enqueue IngestChunkWorker jobs      ← queue: :ingestion_chunks
   → IngestChunkWorker.perform/1             ← chunk-level processor
-      → store_chunk_with_metadata/3         ← for each chunk:
+      → store_chunk_with_metadata/4         ← for each chunk:
           → EmbeddingClient.embed/1         ← embed embedding_input (section-path context + verbatim content)
-          → Chunk.changeset + Repo.insert   ← store to DB with PGVector halfvec
+          → insert_precomputed_chunk/6      ← store verbatim content and PGVector halfvec
       → updates parent IngestJob counters   ← ingested_chunks/total_chunks/failed_chunks
 ```
 
@@ -71,8 +70,9 @@ rejects whitespace.
 ## Chunk supplied content without indexing
 
 `ChunkContent` accepts UTF-8 `content` up to 5 MiB and a `format` of `markdown`
-(default) or `text`. It uses the configured ingestion chunk sizes. Pass the
-conversion Action's `content` directly as Markdown.
+(default) or `text`. It uses the same indexed chunk preparation and metadata
+builder as direct processing and queued ingestion. Pass the conversion Action's
+`content` directly as Markdown.
 
 The `chunks` list is in source order with one-based `chunk_index` values.
 Each chunk includes its searchable `content`, token count, section path and
@@ -104,6 +104,10 @@ Provider errors do not discard successful vectors. On a rate limit, the
 failing result and all `not_attempted` results carry `retry_after_seconds`.
 Filter those positions and retry them after the delay. Workflow history may
 retain input text and vectors; limit run access to authorized readers.
+
+Single-chunk ingestion uses the same provider response handling and retry delay.
+The worker snoozes the affected job on a rate limit; the Action reports the
+delay per input and leaves retry scheduling to its caller.
 
 ## Store embedded chunks
 
