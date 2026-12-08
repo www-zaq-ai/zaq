@@ -11,6 +11,7 @@ defmodule Zaq.Agent.ProviderSpec do
   """
 
   alias ReqLLM.Provider.Adapter
+  alias ReqLLM.Provider.Options
   alias ReqLLM.Provider.Reasoning
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.ProviderSpec.Registry
@@ -363,16 +364,63 @@ defmodule Zaq.Agent.ProviderSpec do
     |> Keyword.merge(reasoning_options(agent, provider))
   end
 
-  defp reasoning_options(%{reasoning_budget_tokens: budget}, :anthropic) when is_integer(budget),
-    do: [reasoning_effort: :low, reasoning_token_budget: budget]
+  defp reasoning_options(_agent, nil), do: []
 
-  defp reasoning_options(%{reasoning_budget_tokens: budget}, :google) when is_integer(budget),
+  defp reasoning_options(%{reasoning_budget_tokens: budget}, _provider) when is_integer(budget),
     do: [reasoning_token_budget: budget]
 
   defp reasoning_options(%{reasoning_effort: effort}, _provider) when is_binary(effort),
     do: [reasoning_effort: Reasoning.normalize_effort(effort)]
 
   defp reasoning_options(_agent, _provider), do: []
+
+  @doc "Checks whether the request adapter rejects or changes explicit reasoning settings."
+  @spec validate_request_token_budget(map()) :: :ok | {:error, atom()}
+  def validate_request_token_budget(%{model: model, llm_opts: opts}) do
+    reasoning = Keyword.take(opts, [:reasoning_effort, :reasoning_token_budget])
+
+    if reasoning == [] do
+      :ok
+    else
+      check_reasoning_translation(
+        model,
+        reasoning ++ Keyword.take(opts, [:max_tokens, :tool_choice])
+      )
+    end
+  end
+
+  def validate_request_token_budget(_request), do: :ok
+
+  defp check_reasoning_translation(model_spec, opts) do
+    with {:ok, model} <- ReqLLM.model(model_spec),
+         {:ok, adapter} <- ReqLLM.provider(model.provider) do
+      case Options.process(adapter, :chat, model, Keyword.put(opts, :on_unsupported, :ignore)) do
+        {:ok, translated} -> check_translated_budget(adapter, model, opts, translated)
+        {:error, _error} -> {:error, :invalid_reasoning_setting}
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp check_translated_budget(adapter, model, opts, translated) do
+    generation = opts[:max_tokens]
+
+    effective =
+      translated[:max_output_tokens] || translated[:max_completion_tokens] ||
+        translated[:max_tokens]
+
+    cond do
+      is_integer(effective) and is_integer(generation) and effective > generation ->
+        {:error, :reasoning_exceeds_generation_budget}
+
+      Enum.any?(Reasoning.advisories(adapter, model, opts, translated), &(&1.kind == :ignored)) ->
+        {:error, :invalid_reasoning_setting}
+
+      true ->
+        :ok
+    end
+  end
 
   defp drop_budget_overrides(%{} = opts), do: Map.new(drop_budget_overrides(Map.to_list(opts)))
 

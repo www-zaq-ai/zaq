@@ -13,7 +13,6 @@ defmodule Storybook.Components.Forms.TokenBudget do
         attributes: %{
           id: "effort-budget",
           form: form("effort"),
-          provider: :openai,
           model: %{
             limits: %{context: 128_000, output: 16_384, input: 110_000},
             capabilities: %{
@@ -27,7 +26,6 @@ defmodule Storybook.Components.Forms.TokenBudget do
         attributes: %{
           id: "numeric-budget",
           form: form("numeric"),
-          provider: :anthropic,
           model: %{
             limits: %{context: 128_000, output: 16_384},
             capabilities: %{reasoning: %{enabled: true, token_budget: %{min: 1_024, max: 8_192}}}

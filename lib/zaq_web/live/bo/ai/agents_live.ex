@@ -11,7 +11,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
-  alias Zaq.Agent.ProviderSpec
   alias Zaq.Agent.Skills
   alias Zaq.Agent.TokenBudget
   alias Zaq.Agent.Tools.Registry
@@ -468,10 +467,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     |> assign(:changeset, changeset)
     |> assign(:model_context_catalog_tokens, TokenBudget.limits(model).context)
     |> assign(:budget_model, model)
-    |> assign(
-      :budget_provider,
-      budget_provider(get_in(socket.assigns, [:credentials_by_id, credential_id]))
-    )
     |> assign(:budget_errors, budget_errors(changeset))
     |> assign(:selected_model_modalities, model && model.modalities)
     |> assign(
@@ -481,9 +476,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     |> assign(:mcp_notice, nil)
     |> assign(:form, to_form(changeset, as: :configured_agent))
   end
-
-  defp budget_provider(%{provider: provider}), do: ProviderSpec.reqllm_provider(provider)
-  defp budget_provider(_credential), do: nil
 
   defp budget_errors(%Changeset{} = changeset) do
     errors =
@@ -614,9 +606,9 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
       nil ->
         changeset
 
-      credential ->
+      _credential ->
         model = model_metadata(credential_id, model_id, socket)
-        ConfiguredAgent.validate_token_budget(changeset, model, budget_provider(credential))
+        ConfiguredAgent.validate_token_budget(changeset, model)
     end
   end
 

@@ -2363,6 +2363,47 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
              outgoing.metadata
   end
 
+  test "saves unverified generation limits and surfaces provider rejection safely" do
+    handler = fn _conn, _body ->
+      {400, %{error: %{message: "private provider data", param: "max_output_tokens"}}}
+    end
+
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "unverified-generation-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+
+    assert {:ok, agent} = Agent.update_agent(agent, %{generation_max_tokens: 15})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+    outgoing = run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert_receive {:openai_request, "POST", "/v1/responses", _, body}, 1_000
+    assert %{"max_output_tokens" => 15} = Jason.decode!(body)
+    assert outgoing.metadata.error
+    assert outgoing.body =~ "The AI provider rejected the request"
+    refute outgoing.body =~ "private provider data"
+  end
+
+  test "saves an effort with unknown capability and reports adapter rejection at runtime" do
+    handler = fn _conn, _body -> flunk("invalid reasoning effort reached the provider") end
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "unverified-effort-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+
+    assert {:ok, agent} =
+             Agent.update_agent(agent, %{model: "unknown-model", reasoning_effort: "future"})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+    outgoing = run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert outgoing.metadata.error_type == :invalid_reasoning_setting
+    assert outgoing.body =~ "could not apply the agent’s reasoning setting"
+    refute outgoing.body =~ "future"
+    refute_received {:openai_request, _, _, _, _}
+  end
+
   test "returns graceful error when provider call fails" do
     handler = fn _conn, _body ->
       {500, %{error: %{message: "upstream failure"}}}

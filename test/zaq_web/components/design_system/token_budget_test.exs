@@ -12,7 +12,6 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudgetTest do
       id: "agent-token-budget",
       form: form,
       model: %{capabilities: metadata},
-      provider: :anthropic,
       errors: errors
     )
     |> LazyHTML.from_fragment()
@@ -84,7 +83,7 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudgetTest do
              "is not supported for this model and provider"
   end
 
-  test "bounds the reasoning budget and hides the slider without usable capacity" do
+  test "bounds the reasoning budget only by advertised limits" do
     metadata = %{reasoning: %{enabled: true, token_budget: %{min: 2048, max: 8192}}}
 
     params = %{
@@ -102,10 +101,10 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudgetTest do
 
     assert attribute(html, number, "placeholder") == ["Provider default"]
     assert attribute(html, number, "min") == ["2048"]
-    assert attribute(html, number, "max") == ["5999"]
+    assert attribute(html, number, "max") == ["8192"]
     assert attribute(html, number, "value") == ["3000"]
     assert attribute(html, slider, "min") == ["2048"]
-    assert attribute(html, slider, "max") == ["5999"]
+    assert attribute(html, slider, "max") == ["8192"]
     assert attribute(html, slider, "value") == ["3000"]
     assert text(html, "#agent-token-budget") =~ "input capacity"
 
@@ -123,37 +122,38 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudgetTest do
     small_minimum =
       render_budget(%{reasoning: %{enabled: true, token_budget: 1}}, params)
 
-    assert attribute(small_minimum, number, "min") == ["1024"]
-    assert attribute(small_minimum, number, "max") == ["5999"]
+    assert attribute(small_minimum, number, "min") == ["1"]
+    assert attribute(small_minimum, number, "max") == []
 
-    blank = render_budget(metadata, %{"reasoning_budget_tokens" => ""})
+    blank = render_budget(%{reasoning: %{enabled: true}}, %{"reasoning_budget_tokens" => ""})
     assert attribute(blank, number, "value") == [""]
     assert attribute(blank, number, "max") == []
     assert LazyHTML.query(blank, slider) |> Enum.count() == 0
   end
 
-  test "renders reasoning controls only when metadata supports them" do
+  test "allows unverified reasoning settings and hides explicitly unsupported controls" do
     number = "#configured_agent_reasoning_budget_tokens"
     effort = "#configured_agent_reasoning_effort"
 
-    for metadata <- [
-          nil,
-          %{reasoning: %{enabled: false}},
-          %{reasoning: %{enabled: true}}
-        ] do
-      html = render_budget(metadata, %{})
-      assert LazyHTML.query(html, number) |> Enum.count() == 0
-      assert LazyHTML.query(html, effort) |> Enum.count() == 0
+    for metadata <- [nil, %{reasoning: %{enabled: true}}] do
+      html =
+        render_budget(metadata, %{
+          "reasoning_effort" => "future",
+          "reasoning_budget_tokens" => "3000"
+        })
 
-      expected_note =
-        case metadata do
-          nil -> "Reasoning controls are unknown for this model and provider."
-          %{reasoning: %{enabled: false}} -> "The model catalog reports no reasoning support."
-          _ -> "This model manages its reasoning automatically."
-        end
-
-      assert text(html, "#agent-token-budget") =~ expected_note
+      assert attribute(html, "input#{number}", "value") == ["3000"]
+      assert attribute(html, "input#{effort}", "value") == ["future"]
+      assert text(html, "#agent-token-budget") =~ "Not verified by model metadata"
+      refute text(html, "#agent-token-budget") =~ "unavailable"
     end
+
+    disabled = render_budget(%{reasoning: %{enabled: false}}, %{})
+    assert Enum.empty?(LazyHTML.query(disabled, number))
+    assert Enum.empty?(LazyHTML.query(disabled, effort))
+
+    assert text(disabled, "#agent-token-budget") =~
+             "The model catalog reports no reasoning support."
 
     unsupported =
       render_budget(

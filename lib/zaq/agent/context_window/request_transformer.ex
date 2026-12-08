@@ -17,6 +17,7 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformer do
   alias Jido.AI.Reasoning.ReAct.Config
   alias Zaq.Agent.ContextWindow.RequestEstimator
   alias Zaq.Agent.HistoryLoader
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Agent.ServerManager
   alias Zaq.Agent.TokenBudget
   alias Zaq.Event
@@ -25,7 +26,8 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformer do
   def transform_request(request, state, %Config{} = config, runtime_context) do
     window = Map.get(runtime_context || %{}, :context_window, %{})
 
-    with {:ok, request, context} <- refresh_history(request, state, runtime_context || %{}),
+    with :ok <- ProviderSpec.validate_request_token_budget(request),
+         {:ok, request, context} <- refresh_history(request, state, runtime_context || %{}),
          {:ok, budget} <- input_budget(window, request, config),
          {:ok, messages} <-
            fit_messages(

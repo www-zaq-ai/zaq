@@ -28,14 +28,20 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
   defmodule TokenBudgetGoogleModels do
     alias Zaq.Agent.ProviderModels.Adapter
 
-    @model_ids ~w(gemini-2.5-pro gemini-2.5-flash)
+    @budget_bounds %{
+      "gemini-2.5-pro" => %{min: 128, max: 32_768},
+      "gemini-2.5-flash" => %{max: 24_576}
+    }
 
     def models(:google) do
       Adapter.models(:google)
-      |> Enum.filter(&(&1.id in @model_ids))
+      |> Enum.filter(&Map.has_key?(@budget_bounds, &1.id))
       |> Enum.map(fn model ->
         capabilities =
-          Map.put(model.capabilities || %{}, :reasoning, %{enabled: true})
+          Map.put(model.capabilities || %{}, :reasoning, %{
+            enabled: true,
+            token_budget: Map.fetch!(@budget_bounds, model.id)
+          })
 
         %{
           model

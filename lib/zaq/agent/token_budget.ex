@@ -1,13 +1,8 @@
 defmodule Zaq.Agent.TokenBudget do
   @moduledoc """
-  Validates configured-agent token budgets and calculates the input capacity available
-  for one generation. Missing catalog limits do not impose an additional bound.
+  Validates configured-agent token budgets against model metadata and calculates
+  input capacity. Missing catalog information does not impose a restriction.
   """
-
-  alias ReqLLM.ModelHelpers
-  alias ReqLLM.Provider.Reasoning
-  alias ReqLLM.Providers.Anthropic
-  alias ReqLLM.RequestPlan
 
   @default_generation_tokens 4_096
   @safety_margin 0.05
@@ -15,11 +10,8 @@ defmodule Zaq.Agent.TokenBudget do
   def default_generation_tokens, do: @default_generation_tokens
   def safety_margin, do: @safety_margin
 
-  def generation_limit_supported?(provider), do: provider != :openai_codex
-
   def limits(model) do
-    metadata = model || %{}
-    limits = Map.get(metadata, :limits) || %{}
+    limits = Map.get(model || %{}, :limits) || %{}
     Map.new([:context, :input, :output], &{&1, positive_limit(Map.get(limits, &1))})
   end
 
@@ -40,95 +32,50 @@ defmodule Zaq.Agent.TokenBudget do
 
   def generation_ceiling(_context, %{output: output}), do: output
 
-  def generation_minimum(%LLMDB.Model{provider: :openai} = model, :openai) do
-    case RequestPlan.openai_surface(model) do
-      {:ok, :openai_responses, _, _} -> 16
-      _ -> 1
-    end
-  end
-
-  def generation_minimum(_model, _provider), do: 1
-
-  def reasoning_controls(model, provider) do
+  def reasoning_controls(model) do
     reasoning = get_in(Map.get(model || %{}, :capabilities) || %{}, [:reasoning]) || %{}
 
-    case {Map.get(reasoning, :enabled), provider} do
-      {false, _} -> %{status: :unsupported, efforts: [], tokens: nil}
-      {enabled, provider} -> supported_controls(model, provider, reasoning, enabled)
+    case reasoning do
+      %{enabled: false} ->
+        %{effort: %{status: :unsupported, values: []}, tokens: %{status: :unsupported}}
+
+      _ ->
+        %{
+          effort: effort_control(Map.get(reasoning, :effort)),
+          tokens: token_control(Map.get(reasoning, :token_budget))
+        }
     end
   end
 
-  defp supported_controls(model, provider, reasoning, enabled) do
-    efforts = effort_values(Map.get(reasoning, :effort))
-    tokens = reasoning_token_limits(model, provider, reasoning)
+  defp effort_control(%{supported: false}), do: %{status: :unsupported, values: []}
 
-    status =
-      cond do
-        efforts != [] or tokens -> :configurable
-        enabled == true -> :automatic
-        true -> :unknown
-      end
-
-    %{status: status, efforts: efforts, tokens: tokens}
+  defp effort_control(%{supported: true, values: values}) when is_list(values) do
+    values = Enum.filter(values, &(is_binary(&1) and String.trim(&1) != ""))
+    %{status: if(values == [], do: :unknown, else: :supported), values: values}
   end
 
-  defp effort_values(%{supported: true, values: values}) when is_list(values) do
-    Enum.filter(values, &(is_binary(&1) and is_atom(Reasoning.normalize_effort(&1))))
+  defp effort_control(_), do: %{status: :unknown, values: []}
+
+  defp token_control(%{} = budget) do
+    minimum = token_bound(Map.get(budget, :min))
+    maximum = token_bound(Map.get(budget, :max))
+
+    if minimum || maximum || token_bound(Map.get(budget, :default)),
+      do: %{status: :supported, min: minimum, max: maximum},
+      else: %{status: :unknown}
   end
 
-  defp effort_values(_effort), do: []
+  defp token_control(_), do: %{status: :unknown}
 
-  defp reasoning_token_limits(model, :anthropic, reasoning) do
-    if not ModelHelpers.adaptive_thinking_required?(model),
-      do: numeric_limits(Map.get(reasoning, :token_budget), 1_024)
-  end
-
-  defp reasoning_token_limits(%LLMDB.Model{id: "gemini-2.5-flash-lite" <> _}, :google, reasoning),
-    do: numeric_limits(Map.get(reasoning, :token_budget), 512, 24_576)
-
-  defp reasoning_token_limits(%LLMDB.Model{id: "gemini-2.5-flash" <> _}, :google, reasoning),
-    do: numeric_limits(Map.get(reasoning, :token_budget), 1, 24_576)
-
-  defp reasoning_token_limits(%LLMDB.Model{id: "gemini-2.5-pro" <> _}, :google, reasoning),
-    do: numeric_limits(Map.get(reasoning, :token_budget), 128, 32_768)
-
-  defp reasoning_token_limits(_model, :google, reasoning),
-    do: numeric_limits(Map.get(reasoning, :token_budget), 1)
-
-  defp reasoning_token_limits(_model, _provider, _reasoning), do: nil
-
-  defp numeric_limits(%{} = budget, minimum),
-    do: %{
-      min: max(positive_limit(Map.get(budget, :min)) || minimum, minimum),
-      max: positive_limit(Map.get(budget, :max))
-    }
-
-  defp numeric_limits(budget, minimum) when is_integer(budget) and budget > 0,
-    do: %{min: minimum, max: nil}
-
-  defp numeric_limits(_budget, _minimum), do: nil
-
-  defp numeric_limits(budget, provider_min, provider_max) do
-    bounds = numeric_limits(budget, provider_min) || %{min: provider_min, max: nil}
-    %{bounds | max: min(bounds.max || provider_max, provider_max)}
-  end
-
-  def errors(agent, model, provider) do
+  def errors(agent, model) do
     limits = limits(model)
-    generation = agent.generation_max_tokens
-    context = agent.model_max_context_tokens
-    controls = reasoning_controls(model, provider)
+    controls = reasoning_controls(model)
 
     []
-    |> check_max(:model_max_context_tokens, context, limits.context)
-    |> check_max(:generation_max_tokens, generation, limits.output)
-    |> check_min_generation(
-      :generation_max_tokens,
-      generation,
-      generation_minimum(model, provider)
-    )
-    |> check_input_capacity(context, generation, limits.input)
-    |> check_effort(agent, model, provider, controls.efforts)
+    |> check_max(:model_max_context_tokens, agent.model_max_context_tokens, limits.context)
+    |> check_max(:generation_max_tokens, agent.generation_max_tokens, limits.output)
+    |> check_input_capacity(agent.model_max_context_tokens, agent.generation_max_tokens)
+    |> check_effort(agent.reasoning_effort, controls.effort)
     |> check_reasoning_tokens(agent, controls.tokens)
   end
 
@@ -138,72 +85,50 @@ defmodule Zaq.Agent.TokenBudget do
 
   defp check_max(errors, _field, _value, _maximum), do: errors
 
-  defp check_input_capacity(errors, context, generation, input_limit)
+  defp check_input_capacity(errors, context, generation)
        when is_integer(context) and is_integer(generation) and context > 0 and generation > 0 do
-    case input_capacity(context, generation, input_limit) do
+    case input_capacity(context, generation, nil) do
       {:ok, _} -> errors
       {:error, _} -> [{:generation_max_tokens, "must leave room for model input"} | errors]
     end
   end
 
-  defp check_input_capacity(errors, _context, _generation, _input_limit), do: errors
+  defp check_input_capacity(errors, _context, _generation), do: errors
 
-  defp check_effort(errors, %{reasoning_effort: nil}, _model, _provider, _efforts), do: errors
+  defp check_effort(errors, nil, _control), do: errors
 
-  defp check_effort(errors, agent, model, provider, efforts) do
-    effort = agent.reasoning_effort
-
-    cond do
-      effort not in efforts ->
-        [{:reasoning_effort, "is not supported for this model and provider"} | errors]
-
-      effort not in ["none", "default"] and legacy_anthropic_effort?(model, provider) ->
-        minimum = Anthropic.map_reasoning_effort_to_budget(effort) + 1
-        check_min_generation(errors, :reasoning_effort, agent.generation_max_tokens, minimum)
-
-      true ->
-        errors
-    end
+  defp check_effort(errors, effort, %{status: :supported, values: values}) do
+    if effort in values, do: errors, else: unsupported(errors, :reasoning_effort)
   end
 
-  defp legacy_anthropic_effort?(model, :anthropic),
-    do: not ModelHelpers.adaptive_thinking_required?(model)
+  defp check_effort(errors, _effort, %{status: :unsupported}),
+    do: unsupported(errors, :reasoning_effort)
 
-  defp legacy_anthropic_effort?(%LLMDB.Model{} = model, :azure) do
-    String.starts_with?(model.provider_model_id || model.id, "claude") and
-      legacy_anthropic_effort?(%{model | provider: :anthropic}, :anthropic)
+  defp check_effort(errors, _effort, _control), do: errors
+
+  defp check_reasoning_tokens(errors, %{reasoning_budget_tokens: nil}, _control), do: errors
+
+  defp check_reasoning_tokens(errors, %{reasoning_effort: effort}, _control)
+       when is_binary(effort),
+       do: [{:reasoning_budget_tokens, "cannot be combined with reasoning effort"} | errors]
+
+  defp check_reasoning_tokens(errors, _agent, %{status: :unsupported}),
+    do: unsupported(errors, :reasoning_budget_tokens)
+
+  defp check_reasoning_tokens(errors, %{reasoning_budget_tokens: budget}, %{min: min, max: max}) do
+    if is_integer(min) and budget < min,
+      do: [{:reasoning_budget_tokens, "must be at least #{min} tokens"} | errors],
+      else: check_max(errors, :reasoning_budget_tokens, budget, max)
   end
 
-  defp legacy_anthropic_effort?(_model, _provider), do: false
+  defp check_reasoning_tokens(errors, _agent, _control), do: errors
 
-  defp check_reasoning_tokens(errors, %{reasoning_budget_tokens: nil}, _range), do: errors
-
-  defp check_reasoning_tokens(errors, _agent, nil),
-    do: [{:reasoning_budget_tokens, "is not supported for this model and provider"} | errors]
-
-  defp check_reasoning_tokens(errors, agent, range) do
-    budget = agent.reasoning_budget_tokens
-
-    cond do
-      agent.reasoning_effort ->
-        [{:reasoning_budget_tokens, "cannot be combined with reasoning effort"} | errors]
-
-      budget < range.min ->
-        [{:reasoning_budget_tokens, "must be at least #{range.min} tokens"} | errors]
-
-      true ->
-        errors
-        |> check_max(:reasoning_budget_tokens, budget, range.max)
-        |> check_min_generation(:reasoning_budget_tokens, agent.generation_max_tokens, budget + 1)
-    end
-  end
-
-  defp check_min_generation(errors, field, generation, minimum)
-       when is_integer(generation) and generation < minimum,
-       do: [{field, "requires at least #{minimum} generation tokens"} | errors]
-
-  defp check_min_generation(errors, _field, _generation, _minimum), do: errors
+  defp unsupported(errors, field),
+    do: [{field, "is not supported for this model and provider"} | errors]
 
   defp positive_limit(value) when is_integer(value) and value > 0, do: value
   defp positive_limit(_value), do: nil
+
+  defp token_bound(value) when is_integer(value) and value >= 0, do: value
+  defp token_bound(_value), do: nil
 end

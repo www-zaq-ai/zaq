@@ -64,10 +64,10 @@ defmodule Zaq.Agent.ConfiguredAgent do
   end
 
   @doc "Adds model-dependent token budget errors using already-resolved metadata."
-  def validate_token_budget(changeset, model, provider) do
+  def validate_token_budget(changeset, model) do
     changeset
     |> apply_changes()
-    |> TokenBudget.errors(model, provider)
+    |> TokenBudget.errors(model)
     |> Enum.reduce(changeset, fn {field, message}, changeset ->
       add_error(changeset, field, message)
     end)

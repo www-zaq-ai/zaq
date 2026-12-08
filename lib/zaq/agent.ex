@@ -301,10 +301,10 @@ defmodule Zaq.Agent do
       |> Map.put(:credential, credential)
 
     case ProviderSpec.build(configured_agent) do
-      {:ok, %{provider: provider}} ->
+      {:ok, _spec} ->
         model = resolve_model.(credential, configured_agent.model)
 
-        ConfiguredAgent.validate_token_budget(changeset, model, provider)
+        ConfiguredAgent.validate_token_budget(changeset, model)
 
       {:error, reason} ->
         Changeset.add_error(

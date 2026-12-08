@@ -11,7 +11,6 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
   attr :id, :string, required: true
   attr :form, Phoenix.HTML.Form, required: true
   attr :model, :map, default: nil
-  attr :provider, :atom, default: nil
   attr :errors, :map, default: %{}
   slot :context_action
 
@@ -19,18 +18,16 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
     limits = TokenBudget.limits(assigns.model)
     context = tokens(assigns.form[:model_max_context_tokens].value)
     generation = tokens(assigns.form[:generation_max_tokens].value)
-    reasoning = TokenBudget.reasoning_controls(assigns.model, assigns.provider)
+    reasoning = TokenBudget.reasoning_controls(assigns.model)
 
     assigns =
       assign(assigns,
         limits: limits,
-        generation_minimum: TokenBudget.generation_minimum(assigns.model, assigns.provider),
         generation_ceiling: TokenBudget.generation_ceiling(context, limits),
-        generation_supported?: TokenBudget.generation_limit_supported?(assigns.provider),
         segments: capacity_segments(context, generation, limits.input),
         reasoning: reasoning,
-        reasoning_ceiling: reasoning_ceiling(reasoning.tokens, generation),
-        effort_options: effort_options(reasoning.efforts, assigns.form[:reasoning_effort].value)
+        effort_options:
+          effort_options(reasoning.effort.values, assigns.form[:reasoning_effort].value)
       )
 
     ~H"""
@@ -58,15 +55,11 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
           <.token_control
             field={@form[:generation_max_tokens]}
             label="Generation reservation (tokens)"
-            minimum={@generation_minimum}
+            minimum={1}
             maximum={@generation_ceiling}
-            readonly={!@generation_supported?}
             errors={Map.get(@errors, :generation_max_tokens, [])}
           />
-          <.note :if={!@generation_supported?}>
-            This provider does not accept a generation limit. ZAQ uses the displayed reservation to plan input.
-          </.note>
-          <.note :if={@generation_supported? && !@limits.output}>
+          <.note :if={!@limits.output}>
             The model catalog does not specify an output limit.
           </.note>
         </div>
@@ -85,10 +78,24 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
         </p>
       </div>
       <.note>
-        Estimated capacity per model call. Generation includes reasoning where the provider counts it.
+        Estimated capacity per model call. Generation limit enforcement depends on the provider.
       </.note>
 
-      <div :if={@effort_options != []} class="zaq-field-row-block">
+      <div :if={@reasoning.effort.status == :unknown}>
+        <Input.input
+          id={@form[:reasoning_effort].id}
+          name={@form[:reasoning_effort].name}
+          value={@form[:reasoning_effort].value || ""}
+          label="Reasoning effort"
+          placeholder="Provider default"
+          errors={Map.get(@errors, :reasoning_effort, [])}
+        />
+        <.note>Not verified by model metadata. The provider may reject this setting.</.note>
+      </div>
+      <div
+        :if={@effort_options != [] and @reasoning.effort.status != :unknown}
+        class="zaq-field-row-block"
+      >
         <label for={@form[:reasoning_effort].id} class="zaq-field-label-uppercase zaq-text-caption">
           Reasoning effort
         </label>
@@ -108,24 +115,33 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
         </select>
         <FieldHint.field_messages errors={Map.get(@errors, :reasoning_effort, [])} />
       </div>
-      <div :if={@reasoning.tokens || present?(@form[:reasoning_budget_tokens].value)}>
+      <div :if={
+        @reasoning.tokens.status != :unsupported || present?(@form[:reasoning_budget_tokens].value)
+      }>
         <.token_control
           field={@form[:reasoning_budget_tokens]}
           label="Reasoning budget (tokens)"
-          minimum={if @reasoning.tokens, do: @reasoning.tokens.min, else: 1}
-          maximum={@reasoning_ceiling}
+          minimum={max(Map.get(@reasoning.tokens, :min) || 1, 1)}
+          maximum={Map.get(@reasoning.tokens, :max)}
           placeholder="Provider default"
           errors={Map.get(@errors, :reasoning_budget_tokens, [])}
         />
         <.note>
           Leave blank to use the provider default. A reasoning budget does not guarantee room for a final answer.
         </.note>
+        <.note :if={@reasoning.tokens.status == :unknown}>
+          Not verified by model metadata. The provider may reject this setting.
+        </.note>
       </div>
-      <.note :if={@reasoning.tokens && @reasoning.efforts != []}>
+      <.note :if={
+        @reasoning.tokens.status != :unsupported && @reasoning.effort.status != :unsupported
+      }>
         Set either a reasoning budget or an effort level.
       </.note>
-      <.note :if={@reasoning.status != :configurable}>
-        {reasoning_note(@reasoning.status)}
+      <.note :if={
+        @reasoning.tokens.status == :unsupported && @reasoning.effort.status == :unsupported
+      }>
+        The model catalog reports no reasoning support.
       </.note>
     </fieldset>
     """
@@ -210,10 +226,6 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
     """
   end
 
-  defp reasoning_note(:automatic), do: "This model manages its reasoning automatically."
-  defp reasoning_note(:unsupported), do: "The model catalog reports no reasoning support."
-  defp reasoning_note(:unknown), do: "Reasoning controls are unknown for this model and provider."
-
   defp effort_options(efforts, selected) do
     options = Enum.map(efforts, &{String.capitalize(&1), &1})
 
@@ -221,11 +233,6 @@ defmodule ZaqWeb.Components.DesignSystem.TokenBudget do
       do: [{selected <> " (unavailable)", selected} | options],
       else: options
   end
-
-  defp reasoning_ceiling(%{max: max}, generation) when is_integer(generation),
-    do: min(max || generation - 1, generation - 1)
-
-  defp reasoning_ceiling(_range, _generation), do: nil
 
   defp capacity_segments(context, generation, input_limit) do
     with {:ok, available} <- TokenBudget.input_capacity(context, generation, input_limit),

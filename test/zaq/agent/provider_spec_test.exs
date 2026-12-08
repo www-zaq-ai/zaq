@@ -769,8 +769,8 @@ defmodule Zaq.Agent.ProviderSpecTest do
         generation_max_tokens: 6_000
       }
 
-      assert "high" in TokenBudget.reasoning_controls(model, :azure).efforts
-      assert TokenBudget.errors(agent, model, :azure) == []
+      assert "high" in TokenBudget.reasoning_controls(model).effort.values
+      assert TokenBudget.errors(agent, model) == []
 
       Req.Test.stub(__MODULE__, fn conn ->
         assert String.ends_with?(conn.request_path, "/messages")
@@ -817,7 +817,6 @@ defmodule Zaq.Agent.ProviderSpecTest do
 
       assert Map.new(anthropic) == %{
                max_tokens: 6_000,
-               reasoning_effort: :low,
                reasoning_token_budget: 2_048
              }
 
@@ -903,7 +902,7 @@ defmodule Zaq.Agent.ProviderSpecTest do
       end
     end
 
-    test "Anthropic sends its generation and thinking budgets through ReqLLM" do
+    test "detects when ReqLLM cannot apply a canonical Anthropic numeric budget" do
       model = %LLMDB.Model{id: "claude-sonnet-4-5-20250929", provider: :anthropic}
 
       agent = %ConfiguredAgent{
@@ -918,28 +917,22 @@ defmodule Zaq.Agent.ProviderSpecTest do
       assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
       opts = ProviderSpec.with_agent_token_budget(opts, agent, :anthropic)
 
-      Req.Test.stub(__MODULE__, fn conn ->
-        assert conn.request_path == "/v1/messages"
-        {:ok, body, conn} = Plug.Conn.read_body(conn)
-        body = Jason.decode!(body)
-        assert body["max_tokens"] == 6_000
-        assert body["thinking"] == %{"type" => "enabled", "budget_tokens" => 2_048}
+      assert {:error, :invalid_reasoning_setting} =
+               ProviderSpec.validate_request_token_budget(%{model: model, llm_opts: opts})
+    end
 
-        Req.Test.json(conn, %{
-          id: "msg_test",
-          type: "message",
-          model: "claude-sonnet-4-5-20250929",
-          role: "assistant",
-          content: [%{type: "text", text: "Hello"}],
-          stop_reason: "end_turn",
-          usage: %{input_tokens: 1, output_tokens: 1}
-        })
-      end)
+    test "rejects a translated reasoning option that increases the reserved generation limit" do
+      model = %LLMDB.Model{id: "claude-sonnet-4-5-20250929", provider: :anthropic}
+      opts = [max_tokens: 4_096, reasoning_effort: :high]
 
-      opts = Keyword.put(opts, :api_key, "fake-api-key")
-      opts = Keyword.put(opts, :req_http_options, plug: {Req.Test, __MODULE__}, retry: false)
-      assert {:ok, response} = ReqLLM.generate_text(model, "Hello", opts)
-      assert ReqLLM.Response.text(response) == "Hello"
+      assert {:error, :reasoning_exceeds_generation_budget} =
+               ProviderSpec.validate_request_token_budget(%{model: model, llm_opts: opts})
+
+      assert :ok =
+               ProviderSpec.validate_request_token_budget(%{
+                 model: model,
+                 llm_opts: Keyword.put(opts, :max_tokens, 4_097)
+               })
     end
 
     test "Google sends its generation and thinking budgets through ReqLLM" do
@@ -956,6 +949,7 @@ defmodule Zaq.Agent.ProviderSpecTest do
 
       assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
       opts = ProviderSpec.with_agent_token_budget(opts, agent, :google)
+      assert :ok = ProviderSpec.validate_request_token_budget(%{model: model, llm_opts: opts})
 
       Req.Test.stub(__MODULE__, fn conn ->
         assert conn.request_path == "/v1beta/models/gemini-2.5-flash:generateContent"
