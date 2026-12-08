@@ -1077,6 +1077,51 @@ defmodule Zaq.Agent.ServerManagerTest do
     refute pid_before == pid_after
   end
 
+  test "ensure_server refreshes cached generation_max_tokens" do
+    assert_budget_option_refresh(%{
+      provider: "openai",
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-4.1-mini",
+      field: :generation_max_tokens,
+      initial_value: 4_096,
+      updated_value: 6_144,
+      expected_option: :max_tokens,
+      initial_option: 4_096,
+      updated_option: 6_144
+    })
+  end
+
+  test "ensure_server refreshes cached reasoning_effort" do
+    assert_budget_option_refresh(%{
+      provider: "openai",
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-6.2-sol",
+      field: :reasoning_effort,
+      initial_value: "low",
+      updated_value: "medium",
+      expected_option: :reasoning_effort,
+      initial_option: :low,
+      updated_option: :medium,
+      generation_max_tokens: 8_192
+    })
+  end
+
+  test "ensure_server refreshes cached reasoning_budget_tokens" do
+    assert_budget_option_refresh(%{
+      provider: "google",
+      endpoint: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash-native-audio-latest",
+      field: :reasoning_budget_tokens,
+      initial_value: 1_024,
+      updated_value: 2_048,
+      expected_option: :reasoning_token_budget,
+      initial_option: 1_024,
+      updated_option: 2_048,
+      reasoning_effort: nil,
+      generation_max_tokens: 8_192
+    })
+  end
+
   test "stop_server accepts string id and removes runtime server" do
     credential =
       ai_credential_fixture(%{
@@ -1115,6 +1160,86 @@ defmodule Zaq.Agent.ServerManagerTest do
     assert :ok = ServerManager.stop_server(configured_agent)
     assert_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 1_000
   end
+
+  defp assert_budget_option_refresh(config) do
+    credential =
+      ai_credential_fixture(%{
+        name: "Budget Refresh Credential #{System.unique_integer([:positive, :monotonic])}",
+        provider: config.provider,
+        endpoint: config.endpoint,
+        api_key: "x"
+      })
+
+    agent_options = %{
+      name: "Budget Refresh Agent #{System.unique_integer([:positive, :monotonic])}",
+      job: "Prompt",
+      model: config.model,
+      credential_id: credential.id,
+      strategy: "react",
+      active: true,
+      conversation_enabled: false,
+      enabled_tool_keys: [],
+      advanced_options: %{},
+      model_max_context_tokens: 16_000
+    }
+
+    agent_options =
+      agent_options
+      |> maybe_put(:generation_max_tokens, Map.get(config, :generation_max_tokens))
+      |> maybe_put(:reasoning_effort, Map.get(config, :reasoning_effort))
+
+    {:ok, agent} = Agent.create_agent(Map.put(agent_options, config.field, config.initial_value))
+    scope = "budget-refresh:#{agent.id}"
+    {:ok, ref} = ServerManager.ensure_server(agent, scope, nil, actor: @execution_actor)
+    original_pid = GenServer.whereis(ref)
+    assert is_pid(original_pid)
+
+    on_exit(fn ->
+      pid = GenServer.whereis(ref)
+      monitor_ref = if is_pid(pid), do: Process.monitor(pid)
+      ServerManager.stop_server(agent, scope)
+
+      if is_pid(pid) do
+        assert_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 1_000
+      end
+    end)
+
+    assert_cached_budget_option(original_pid, config, config.initial_option)
+
+    original_monitor = Process.monitor(original_pid)
+    {:ok, updated_agent} = Agent.update_agent(agent, %{config.field => config.updated_value})
+
+    assert {:ok, ^ref} =
+             ServerManager.ensure_server(updated_agent, scope, nil, actor: @execution_actor)
+
+    assert_receive {:DOWN, ^original_monitor, :process, ^original_pid, _reason}, 1_000
+    replacement_pid = GenServer.whereis(ref)
+    assert is_pid(replacement_pid)
+    refute replacement_pid == original_pid
+    assert Process.alive?(replacement_pid)
+    assert_cached_budget_option(replacement_pid, config, config.updated_option)
+
+    {:ok, same_agent} = Agent.update_agent(updated_agent, %{config.field => config.updated_value})
+
+    assert {:ok, ^ref} =
+             ServerManager.ensure_server(same_agent, scope, nil, actor: @execution_actor)
+
+    assert GenServer.whereis(ref) == replacement_pid
+    assert_cached_budget_option(replacement_pid, config, config.updated_option)
+  end
+
+  defp assert_cached_budget_option(pid, config, expected_value) do
+    {:ok, status} = Jido.AgentServer.status(pid)
+    options = status.raw_state.runtime_config.llm_opts
+    assert Keyword.fetch!(options, config.expected_option) == expected_value
+
+    if Map.has_key?(config, :generation_max_tokens) do
+      assert Keyword.fetch!(options, :max_tokens) == config.generation_max_tokens
+    end
+  end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
   test "init starts no servers — supervision tree is empty on start" do
     # init/1 no longer pre-spawns any servers; all spawning is lazy per-message.

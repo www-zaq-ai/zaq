@@ -10,6 +10,8 @@ defmodule Zaq.Agent.ProviderSpecTest do
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.System.OperationModelConfig, as: RAGModelConfig
 
+  @budget_option_aliases ~w(max_tokens max_new_tokens max_completion_tokens max_output_tokens maxOutputTokens maxTokens reasoning_effort reasoning_token_budget reasoning_budget_tokens reasoning thinking thinking_config thinkingConfig thinking_budget thinking_level google_thinking_budget google_thinking_level effort)a
+
   describe "operation_runtime/2 reranking" do
     test "catalog execution contracts preserve provider identity without a native adapter" do
       credential =
@@ -756,6 +758,184 @@ defmodule Zaq.Agent.ProviderSpecTest do
     end
   end
 
+  describe "with_agent_token_budget/3" do
+    test "translates generation and reasoning budgets for Anthropic and Google" do
+      agent = %ConfiguredAgent{
+        generation_max_tokens: 6_000,
+        reasoning_budget_tokens: 2_048
+      }
+
+      anthropic = ProviderSpec.with_agent_token_budget([], agent, :anthropic)
+      google = ProviderSpec.with_agent_token_budget([], agent, :google)
+
+      assert Map.new(anthropic) == %{
+               max_tokens: 6_000,
+               reasoning_effort: :low,
+               reasoning_token_budget: 2_048
+             }
+
+      assert Map.new(google) == %{max_tokens: 6_000, reasoning_token_budget: 2_048}
+
+      openai = %ConfiguredAgent{
+        generation_max_tokens: 6_000,
+        reasoning_budget_tokens: nil,
+        reasoning_effort: "high"
+      }
+
+      assert Map.new(ProviderSpec.with_agent_token_budget([], openai, :openai)) ==
+               %{max_tokens: 6_000, reasoning_effort: :high}
+    end
+
+    test "removes configured budget aliases while retaining unrelated nested options" do
+      {advanced_options, clean_options} = budget_alias_options(42, 17)
+
+      agent = %{
+        agent_base()
+        | generation_max_tokens: 6_000,
+          reasoning_budget_tokens: nil,
+          reasoning_effort: nil,
+          temperature: 0.4,
+          top_p: 0.9,
+          advanced_options: advanced_options
+      }
+
+      assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
+      budgeted = ProviderSpec.with_agent_token_budget(opts, agent, :openai)
+
+      assert Map.new(Keyword.take(budgeted, [:temperature, :top_p])) == %{
+               temperature: 0.4,
+               top_p: 0.9
+             }
+
+      assert length(budgeted) == map_size(clean_options) + 3
+
+      assert Map.new(Keyword.drop(budgeted, [:max_tokens, :temperature, :top_p])) ==
+               clean_options
+
+      assert budgeted[:max_tokens] == 6_000
+      refute Keyword.has_key?(budgeted, :reasoning_effort)
+      refute Keyword.has_key?(budgeted, :reasoning_token_budget)
+    end
+
+    property "removes every budget alias for bounded configured options" do
+      check all(
+              generation <- integer(4_096..8_192),
+              poison <- integer(1..99),
+              unrelated <- integer(1..50),
+              {configured_effort, expected_effort} <-
+                member_of([{"none", :none}, {"medium", :medium}, {"xhigh", :xhigh}]),
+              max_runs: 30
+            ) do
+        {advanced_options, clean_options} = budget_alias_options(poison, unrelated)
+
+        agent = %{
+          agent_base()
+          | generation_max_tokens: generation,
+            reasoning_budget_tokens: nil,
+            reasoning_effort: configured_effort,
+            temperature: 0.4,
+            top_p: 0.9,
+            advanced_options: advanced_options
+        }
+
+        assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
+        budgeted = ProviderSpec.with_agent_token_budget(opts, agent, :openai)
+        assert length(budgeted) == map_size(clean_options) + 4
+        assert budgeted[:max_tokens] == generation
+        assert budgeted[:reasoning_effort] == expected_effort
+
+        assert Map.new(Keyword.take(budgeted, [:temperature, :top_p])) == %{
+                 temperature: 0.4,
+                 top_p: 0.9
+               }
+
+        assert Map.new(
+                 Keyword.drop(budgeted, [:max_tokens, :reasoning_effort, :temperature, :top_p])
+               ) ==
+                 clean_options
+      end
+    end
+
+    test "Anthropic sends its generation and thinking budgets through ReqLLM" do
+      model = %LLMDB.Model{id: "claude-sonnet-4-5-20250929", provider: :anthropic}
+
+      agent = %ConfiguredAgent{
+        generation_max_tokens: 6_000,
+        reasoning_budget_tokens: 2_048,
+        advanced_options: %{
+          max_tokens: 9,
+          provider_options: [thinking: %{type: "disabled"}]
+        }
+      }
+
+      assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
+      opts = ProviderSpec.with_agent_token_budget(opts, agent, :anthropic)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        assert conn.request_path == "/v1/messages"
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        body = Jason.decode!(body)
+        assert body["max_tokens"] == 6_000
+        assert body["thinking"] == %{"type" => "enabled", "budget_tokens" => 2_048}
+
+        Req.Test.json(conn, %{
+          id: "msg_test",
+          type: "message",
+          model: "claude-sonnet-4-5-20250929",
+          role: "assistant",
+          content: [%{type: "text", text: "Hello"}],
+          stop_reason: "end_turn",
+          usage: %{input_tokens: 1, output_tokens: 1}
+        })
+      end)
+
+      opts = Keyword.put(opts, :api_key, "fake-api-key")
+      opts = Keyword.put(opts, :req_http_options, plug: {Req.Test, __MODULE__}, retry: false)
+      assert {:ok, response} = ReqLLM.generate_text(model, "Hello", opts)
+      assert ReqLLM.Response.text(response) == "Hello"
+    end
+
+    test "Google sends its generation and thinking budgets through ReqLLM" do
+      model = %LLMDB.Model{id: "gemini-2.5-flash", provider: :google}
+
+      agent = %ConfiguredAgent{
+        generation_max_tokens: 6_000,
+        reasoning_budget_tokens: 2_048,
+        advanced_options: %{
+          max_tokens: 9,
+          provider_options: [google_thinking_budget: 99]
+        }
+      }
+
+      assert {:ok, opts} = ProviderSpec.llm_opts(agent, nil)
+      opts = ProviderSpec.with_agent_token_budget(opts, agent, :google)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        assert conn.request_path == "/v1beta/models/gemini-2.5-flash:generateContent"
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        body = Jason.decode!(body)
+        assert body["generationConfig"]["maxOutputTokens"] == 6_000
+
+        assert body["generationConfig"]["thinkingConfig"] == %{
+                 "thinkingBudget" => 2_048,
+                 "includeThoughts" => true
+               }
+
+        Req.Test.json(conn, %{
+          candidates: [
+            %{content: %{role: "model", parts: [%{text: "Hello"}]}, finishReason: "STOP"}
+          ],
+          usageMetadata: %{promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2}
+        })
+      end)
+
+      opts = Keyword.put(opts, :api_key, "fake-api-key")
+      opts = Keyword.put(opts, :req_http_options, plug: {Req.Test, __MODULE__}, retry: false)
+      assert {:ok, response} = ReqLLM.generate_text(model, "Hello", opts)
+      assert ReqLLM.Response.text(response) == "Hello"
+    end
+  end
+
   describe "llm_opts/1" do
     test "includes api_key and base_url from pre-attached credential" do
       credential = %{api_key: "live-key", endpoint: "https://live.example.com/v1"}
@@ -991,5 +1171,48 @@ defmodule Zaq.Agent.ProviderSpecTest do
       assert {:error, {:unsupported_ai_authentication, "jwt_bearer"}} =
                ProviderSpec.llm_opts(agent_base(), resolved)
     end
+  end
+
+  defp budget_alias_options(poison, unrelated) do
+    aliases = Map.new(@budget_option_aliases, &{&1, poison})
+
+    nested_aliases =
+      Enum.flat_map(@budget_option_aliases, fn key ->
+        [{key, poison}, {Atom.to_string(key), poison}]
+      end)
+
+    clean_nested = %{top_k: unrelated}
+
+    provider_options =
+      Map.new(nested_aliases)
+      |> Map.merge(%{
+        "generation_config" => Map.merge(Map.new(nested_aliases), %{top_k: unrelated}),
+        :output_config => Map.merge(Map.new(nested_aliases), %{top_k: unrelated}),
+        :generationConfig => aliases |> Map.to_list() |> Keyword.put(:top_k, unrelated),
+        "additional_model_request_fields" =>
+          aliases |> Map.to_list() |> Keyword.put(:top_k, unrelated),
+        top_k: unrelated
+      })
+
+    advanced_options =
+      Map.merge(aliases, %{
+        seed: unrelated,
+        top_k: unrelated,
+        provider_options: provider_options
+      })
+
+    clean_options = %{
+      seed: unrelated,
+      top_k: unrelated,
+      provider_options: %{
+        "generation_config" => clean_nested,
+        :output_config => clean_nested,
+        :generationConfig => [top_k: unrelated],
+        "additional_model_request_fields" => [top_k: unrelated],
+        :top_k => unrelated
+      }
+    }
+
+    {advanced_options, clean_options}
   end
 end

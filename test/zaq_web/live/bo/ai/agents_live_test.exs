@@ -20,6 +20,35 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
   alias Zaq.System, as: ZaqSystem
   alias ZaqWeb.Live.BO.AI.AgentsLive
 
+  defmodule TokenBudgetGoogleModels do
+    alias Zaq.Agent.ProviderModels.Adapter
+
+    @model_ids ~w(gemini-2.5-pro gemini-2.5-flash)
+
+    def models(:google) do
+      Adapter.models(:google)
+      |> Enum.filter(&(&1.id in @model_ids))
+      |> Enum.map(fn model ->
+        capabilities =
+          Map.put(model.capabilities || %{}, :reasoning, %{enabled: true})
+
+        %{
+          model
+          | capabilities: capabilities,
+            limits: %{context: 1_048_576, output: 65_536},
+            deprecated: false,
+            retired: false
+        }
+      end)
+    end
+
+    def models(provider), do: Adapter.models(provider)
+    def available_models, do: []
+    defdelegate provider(provider), to: Adapter
+    defdelegate parse_provider(provider), to: Adapter
+    defdelegate model(spec), to: Adapter
+  end
+
   defmodule WarningRuntimeSync do
     def sync_agent_runtime(_agent, _server_ref, _opts) do
       {:ok,
@@ -63,6 +92,19 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
   end
 
   defp use_stub_config(socket), do: Phoenix.Component.assign(socket, :config, StubConfig)
+
+  defp install_token_budget_google_models do
+    previous = Application.fetch_env(:zaq, :provider_models_adapter)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      case previous do
+        {:ok, adapter} -> Application.put_env(:zaq, :provider_models_adapter, adapter)
+        :error -> Application.delete_env(:zaq, :provider_models_adapter)
+      end
+    end)
+
+    Application.put_env(:zaq, :provider_models_adapter, TokenBudgetGoogleModels)
+  end
 
   defp stubbed_raw_socket(socket) do
     socket
@@ -949,6 +991,96 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
     assert {:ok, agent} = Zaq.Agent.get_agent_by_name("Token Budget Agent")
     assert agent.generation_max_tokens == 6_000
     assert agent.model_max_context_tokens == 128_000
+  end
+
+  test "validates reasoning budget bounds by model and persists valid Google settings", %{
+    conn: conn
+  } do
+    install_token_budget_google_models()
+
+    credential =
+      ai_credential_fixture(%{
+        provider: "google",
+        endpoint: "https://generativelanguage.googleapis.com/v1beta"
+      })
+
+    {:ok, view, _html} = live(conn, ~p"/bo/agents")
+    render_click(element(view, "#new-agent-button"))
+
+    attrs = %{
+      "name" => "Google Reasoning Budget Agent",
+      "job" => "You are a helper",
+      "model" => "gemini-2.5-pro",
+      "credential_id" => to_string(credential.id),
+      "advanced_options_json" => "{}",
+      "model_max_context_tokens" => "1048576",
+      "generation_max_tokens" => "36000",
+      "reasoning_budget_tokens" => "28000"
+    }
+
+    render_change(view, "validate", %{"configured_agent" => attrs})
+
+    assert has_element?(
+             view,
+             ~s(#configured_agent_reasoning_budget_tokens[value="28000"][min="128"][max="32768"])
+           )
+
+    refute has_element?(
+             view,
+             "#configured_agent_reasoning_budget_tokens-control",
+             "is not supported for this model and provider"
+           )
+
+    flash_attrs = Map.put(attrs, "model", "gemini-2.5-flash")
+
+    render_change(view, "validate", %{
+      "_target" => ["configured_agent", "model"],
+      "configured_agent" => flash_attrs
+    })
+
+    assert has_element?(
+             view,
+             ~s(#configured-agent-model-select input[type="hidden"][value="gemini-2.5-flash"])
+           )
+
+    assert has_element?(
+             view,
+             ~s(#configured_agent_reasoning_budget_tokens[value="28000"][max="24576"])
+           )
+
+    assert has_element?(view, ~s(#configured_agent_generation_max_tokens[value="36000"]))
+
+    assert has_element?(
+             view,
+             "#configured_agent_reasoning_budget_tokens-control",
+             "must be at most 24576 tokens for this model"
+           )
+
+    render_submit(view, "save", %{"configured_agent" => flash_attrs})
+
+    assert has_element?(
+             view,
+             "#configured_agent_reasoning_budget_tokens-control",
+             "must be at most 24576 tokens for this model"
+           )
+
+    assert has_element?(
+             view,
+             ~s(#configured_agent_reasoning_budget_tokens[value="28000"][max="24576"])
+           )
+
+    assert {:error, :agent_not_found} =
+             Zaq.Agent.get_agent_by_name("Google Reasoning Budget Agent")
+
+    render_submit(view, "save", %{"configured_agent" => attrs})
+
+    assert render(view) =~ "Agent created"
+    assert {:ok, agent} = Zaq.Agent.get_agent_by_name("Google Reasoning Budget Agent")
+    assert agent.model == "gemini-2.5-pro"
+    assert agent.credential_id == credential.id
+    assert agent.generation_max_tokens == 36_000
+    assert agent.reasoning_budget_tokens == 28_000
+    assert is_nil(agent.reasoning_effort)
   end
 
   test "preserves manually overridden context window during unrelated validation", %{conn: conn} do
