@@ -23,11 +23,15 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
   alias Zaq.Agent
   alias Zaq.Agent.Executor
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.Tools.DataSource.GetDocument
   alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
   alias Zaq.Identity.ExecutionActor
+  alias Zaq.Materialization.Handle
   alias Zaq.System, as: ZaqSystem
   alias Zaq.TestSupport.{CredentialMutationJob, MultiAgentOpenAIStub, OpenAIStub}
 
@@ -43,7 +47,7 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
   # X's LLM: first turn → call run_agent(Y); after the tool result → final text.
   # Y's LLM: answer. `y_id_ref` is an :atomics cell filled once Y exists, so one
   # stub can be started before the agents are created.
-  defp nested_handler(test_pid, y_id_ref) do
+  defp nested_handler(test_pid, y_id_ref, extra_arguments) do
     fn conn, body ->
       send(test_pid, {:llm_request, body})
 
@@ -63,7 +67,10 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
           true ->
             MultiAgentOpenAIStub.tool_call_sse(
               "run_agent",
-              %{agent_id: :atomics.get(y_id_ref, 1), input: "ask Y"},
+              Map.merge(
+                %{agent_id: :atomics.get(y_id_ref, 1), input: "ask Y"},
+                extra_arguments.(body)
+              ),
               model: "gpt-4.1-mini"
             )
         end
@@ -149,9 +156,12 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     {agent_x, agent_y}
   end
 
-  defp setup_nested(test_pid) do
+  defp setup_nested(test_pid, extra_arguments \\ fn _body -> %{} end) do
     y_id_ref = :atomics.new(1, [])
-    {child_spec, endpoint} = OpenAIStub.server(nested_handler(test_pid, y_id_ref), test_pid)
+
+    {child_spec, endpoint} =
+      OpenAIStub.server(nested_handler(test_pid, y_id_ref, extra_arguments), test_pid)
+
     start_supervised!(child_spec)
 
     {agent_x, agent_y} = create_x_and_y(endpoint)
@@ -172,6 +182,33 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
       "assigns" => %{"trigger_type" => "manual"},
       "trace_id" => Ecto.UUID.generate()
     }
+  end
+
+  defp lazy_records do
+    for id <- ["second.pdf", "first.pdf"] do
+      {:ok, handle} =
+        Handle.issue("data_source_document", %{"provider" => "disk", "file_id" => id})
+
+      {:ok, record} =
+        Provenance.seal(%Record{
+          id: id,
+          name: id,
+          kind: :file,
+          mime_type: "application/pdf",
+          materialization_handle: handle
+        })
+
+      record
+    end
+  end
+
+  defp prompt_attachments(body) do
+    [_text, attachments] =
+      body
+      |> MultiAgentOpenAIStub.latest_user_message()
+      |> String.split("\nAttachments:\n", parts: 2)
+
+    attachments |> String.split("\n", parts: 2) |> hd() |> Jason.decode!()
   end
 
   defp drain_llm_bodies(acc) do
@@ -472,15 +509,7 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     def dispatch(%Zaq.Event{} = event), do: Zaq.NodeRouter.dispatch(event)
   end
 
-  # Carrier-only (Issue 1): the `context` param must survive the REAL workflow seam
-  # — schema validation of a `{:list, :map}` param, the JSONB round-trip, and
-  # StepRunner — and land as a normalised `Jido.AI.Context` on the dispatched event's
-  # `pipeline_opts[:context]`. Feeding those turns to the LLM is Issue 2, so we
-  # intercept at the node router instead of running a live agent.
-  test "T1 carrier: run_agent node delivers a normalised seeded context on the dispatched event" do
-    # Route the run's step-action dispatch through a capturing double via the
-    # `RuntimeDeps.workflow_step_node_router/0` config seam. `async: false` keeps this
-    # global override safe for the test's duration. The capture pid rides its own key.
+  defp capture_workflow_agent_dispatch do
     Application.put_env(:zaq, :workflow_step_node_router, CaptureIncomingRouter)
     Application.put_env(:zaq, :run_agent_capture_pid, self())
 
@@ -488,6 +517,12 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
       Application.delete_env(:zaq, :workflow_step_node_router)
       Application.delete_env(:zaq, :run_agent_capture_pid)
     end)
+  end
+
+  # Intercept the agent dispatch to observe the seeded context after the
+  # workflow's JSONB round-trip and StepRunner validation.
+  test "T1 carrier: run_agent node delivers a normalised seeded context on the dispatched event" do
+    capture_workflow_agent_dispatch()
 
     {:ok, workflow} =
       Workflows.create_workflow(%{
@@ -537,6 +572,102 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
 
     # The run's own user message is still substituted independently of the turns.
     assert incoming.content == "hello world"
+  end
+
+  test "a workflow node forwards ordered lazy Records after the JSONB round-trip" do
+    capture_workflow_agent_dispatch()
+    attachments = lazy_records()
+    actor = %{kind: :system, subject: "attachment-workflow"}
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Attachment Carrier WF #{System.unique_integer()}",
+        status: "active",
+        nodes: [
+          %{
+            name: "run_agent",
+            type: "action",
+            module: "Zaq.Agent.Tools.Workflow.RunAgent",
+            params: %{"agent_id" => 4242, "input" => "review files", "attachments" => attachments},
+            index: 0
+          }
+        ],
+        edges: []
+      })
+
+    assert {:ok, run} = Workflows.create_and_start_run(workflow, source_event(actor), %{})
+    assert run.status == "completed"
+    assert_received {:captured_incoming, %Incoming{} = incoming, event}
+    assert incoming.attachments == attachments
+    assert incoming.content == "review files"
+    assert incoming.metadata.run_id == run.id
+    assert ExecutionActor.identity(event.actor) == ExecutionActor.identity(actor)
+    assert event.opts[:pipeline_opts][:skip_permissions] == false
+  end
+
+  test "a resumed qualified mapping forwards the Record without making its fields template variables" do
+    capture_workflow_agent_dispatch()
+    [record | _] = lazy_records()
+    record = %{record | content: "body kept with the attachment"}
+    prompt = "Read {{title}}: {{content}}{{materialization_handle}}"
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Resume with an attachment",
+        status: "active",
+        nodes: [
+          %{name: "get_document", type: "action", module: inspect(GetDocument), index: 0},
+          %{
+            name: "read",
+            type: "action",
+            module: inspect(RunAgent),
+            index: 1,
+            params: %{
+              "agent_id" => 4242,
+              "input" => prompt,
+              "context" => [%{"role" => "user", "content" => prompt}]
+            }
+          }
+        ],
+        edges: [
+          %{
+            "from" => "get_document",
+            "to" => "read",
+            "mapping" => %{
+              "attachments" => "get_document.record"
+            }
+          }
+        ]
+      })
+
+    {:ok, run} = Workflows.create_run(workflow, source_event())
+
+    {:ok, step} =
+      Workflows.create_step_run(run, %{
+        step_name: "get_document",
+        step_index: 0,
+        status: "running"
+      })
+
+    results = %{record: record, row: %{id: "row", kind: "report", title: "the report"}}
+
+    assert {:ok, _} =
+             Workflows.complete_step_run(
+               step,
+               Map.put(results, :__cascade__, %{get_document: results})
+             )
+
+    assert {:ok, %{status: "completed"}} = Workflows.start_run(Workflows.get_run!(run.id))
+    assert_received {:captured_incoming, %Incoming{} = incoming, event}
+    assert [attachment] = incoming.attachments
+
+    assert Jason.encode!(attachment) |> Jason.decode!() ==
+             Jason.encode!(record) |> Jason.decode!()
+
+    assert incoming.content == "Read the report: "
+
+    assert [%{content: "Read the report: "}] =
+             AIContext.to_messages(event.opts[:pipeline_opts][:context])
   end
 
   test "T1: workflow → agent(X) → tool call run_agent(Y)" do
@@ -631,6 +762,67 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     assert x_server != y_server
     assert_server_actor(x_server, %{provider: :web, person: %{id: person.id}})
     assert_server_actor(y_server, %{provider: :web, person: %{id: person.id}})
+  end
+
+  test "a nested agent tool call forwards lazy attachments from model-facing aliases" do
+    {agent_x, agent_y} =
+      setup_nested(self(), fn body -> %{attachments: prompt_attachments(body)} end)
+
+    person = Repo.insert!(Person.changeset(%Person{}, %{full_name: "Attachment Actor"}))
+    attachments = lazy_records()
+
+    incoming = %Incoming{
+      content: "consult Y about these files",
+      channel_id: "attachment-tool-call",
+      provider: :web,
+      person: %{id: person.id},
+      attachments: attachments
+    }
+
+    outgoing = Executor.run(incoming, agent_id: to_string(agent_x.id))
+    assert outgoing.metadata.error == false
+    assert outgoing.body =~ "X_FINAL_OK"
+
+    requests = drain_llm_bodies([])
+    assert [child_request] = Enum.filter(requests, &String.contains?(&1, "MARKER_AGENT_Y"))
+
+    assert [
+             %{"id" => "second.pdf", "materialization_handle" => "mat_" <> _},
+             %{"id" => "first.pdf", "materialization_handle" => "mat_" <> _}
+           ] = prompt_attachments(child_request)
+
+    assert MultiAgentOpenAIStub.latest_user_message(child_request) =~ "ask Y"
+
+    assert [%{"name" => "run_agent", "arguments" => %{"attachments" => traced_attachments}}] =
+             outgoing.metadata.tool_calls
+
+    assert [
+             %{
+               "id" => "second.pdf",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             },
+             %{
+               "id" => "first.pdf",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }
+           ] = traced_attachments
+
+    trace = Jason.encode!(outgoing.metadata.trace)
+
+    for attachment <- attachments do
+      refute trace =~ attachment.materialization_handle
+      refute trace =~ attachment.provenance_ref
+    end
+
+    for attachment <- attachments, request <- requests do
+      refute request =~ attachment.materialization_handle
+      refute request =~ attachment.provenance_ref
+    end
+
+    assert [child_server] = server_ids_for(agent_y.name)
+    assert_server_actor(child_server, %{provider: :web, person: %{id: person.id}})
   end
 
   # Carrier through the agent-tool-call seam (Issue 1): when Agent X's LLM calls

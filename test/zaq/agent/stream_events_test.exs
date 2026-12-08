@@ -234,7 +234,7 @@ defmodule Zaq.Agent.StreamEventsTest do
            ] = public_steps(result)
 
     refute Jason.encode!(public_steps(result)) =~ "private"
-    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "private"}))
+    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "[REDACTED]"}))
 
     assert ToolStep.project(result.trace) == public_steps(result)
     assert ToolStep.project(Jason.decode!(Jason.encode!(result.trace))) == public_steps(result)
@@ -759,6 +759,105 @@ defmodule Zaq.Agent.StreamEventsTest do
         assert trace["status"] == "completed"
         assert trace["response"] == %{"result" => 2 + amount}
         assert result.measurements["tool_call_count"] == 1
+      end
+    end
+  end
+
+  property "native tool traces redact signed capabilities even when start events repeat or arrive late" do
+    check all(handle <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      args = %{
+        "materialization_handle" => handle,
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "signed-provenance", "id" => "one"},
+          %{materialization_handle: handle, provenance_ref: "signed-provenance", id: "two"}
+        ]
+      }
+
+      started = event(:tool_started, 10, %{arguments: args}, tool_call_id: "download")
+      completed = event(:tool_completed, 20, %{result: "done"}, tool_call_id: "download")
+      events = [completed, started, started, event(:request_completed, 30, %{result: "done"})]
+
+      assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+      expected = %{
+        "materialization_handle" => "[REDACTED]",
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "[REDACTED]", "id" => "one"},
+          %{
+            "materialization_handle" => "[REDACTED]",
+            "provenance_ref" => "[REDACTED]",
+            "id" => "two"
+          }
+        ]
+      }
+
+      assert [%{"arguments" => ^expected, "status" => "completed"}] = result.tool_calls
+      assert Enum.any?(result.trace, &match?(%{"arguments" => ^expected}, &1))
+    end
+  end
+
+  property "run_agent traces keep attachment metadata without recording the attachment body" do
+    check all(body <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      first = %{
+        "id" => "report",
+        "content" => "attachment-body-#{body}",
+        "attributes" => %{"materialization_source" => %{"reference" => "private-source"}},
+        "raw" => %{"private" => "provider-payload"},
+        "materialization_handle" => "signed-handle",
+        "provenance_ref" => "signed-provenance"
+      }
+
+      second = %{id: "appendix", content: "attachment-body-#{body}"}
+
+      for {attachments, expected} <- [
+            {first,
+             %{
+               "id" => "report",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }},
+            {[second, first],
+             [
+               %{"id" => "appendix"},
+               %{
+                 "id" => "report",
+                 "materialization_handle" => "[REDACTED]",
+                 "provenance_ref" => "[REDACTED]"
+               }
+             ]}
+          ] do
+        args = %{"attachments" => attachments, "input" => "review files"}
+        start = event(:tool_started, 10, %{arguments: args}, tool_call_id: "delegate")
+
+        complete =
+          event(:tool_completed, 20, %{tool_name: "run_agent", result: "done"},
+            tool_call_id: "delegate"
+          )
+
+        unrelated =
+          event(:tool_started, 40, %{tool_name: "write", arguments: %{content: "keep me"}},
+            tool_call_id: "write"
+          )
+
+        events = [
+          complete,
+          start,
+          start,
+          unrelated,
+          event(:request_completed, 50, %{result: "done"})
+        ]
+
+        assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+        for entries <- [result.tool_calls, result.trace] do
+          assert %{"arguments" => %{"attachments" => ^expected, "input" => "review files"}} =
+                   Enum.find(entries, &(&1["id"] == "delegate"))
+
+          assert %{"arguments" => %{"content" => "keep me"}} =
+                   Enum.find(entries, &(&1["id"] == "write"))
+        end
       end
     end
   end

@@ -70,6 +70,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   alias Zaq.Engine.Workflows.RunWatcher
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
+  alias Zaq.Types.WorkflowEvent
 
   @spec execute(WorkflowRun.t(), keyword()) :: {:ok, WorkflowRun.t()} | {:error, term()}
   def execute(run, opts \\ [])
@@ -410,6 +411,9 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   # Normalizes only the known event-envelope structural keys to atoms. Arbitrary
   # payload/assigns values are preserved verbatim. No dynamic atom creation
   # (atom-exhaustion safe) — only the fixed keys this module controls.
+  defp normalize_input(%_{} = input),
+    do: input |> WorkflowEvent.dump_payload() |> normalize_input()
+
   defp normalize_input(input) when is_map(input) do
     case Zaq.MapUtils.fetch_either(input, :event, "event") do
       event_map when is_map(event_map) ->

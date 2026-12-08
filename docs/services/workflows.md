@@ -368,6 +368,23 @@ calls use the same shared actor contract, not a workflow-specific identity path.
 Warm servers reject different stable identities rather than rebinding credentials
 or silently inheriting the first caller's identity.
 
+A `run_agent` step can pass Records from earlier steps in `attachments` alongside
+the required text. For example, with `report_record` and `appendix_record` bound to
+source Records:
+
+```elixir
+%{
+  agent_id: 42,
+  input: "Summarize the report, then check it against the appendix.",
+  attachments: [report_record, appendix_record]
+}
+```
+
+The list defaults to `[]`. Map `start.attachments` for a channel message or
+`record` from an upstream `GetDocument` step to `attachments`. `RunAgent` wraps
+a single Record in a list and leaves materialization handles unresolved until
+the receiving agent uses them.
+
 ---
 
 ## Adding a New Action Type

@@ -358,6 +358,7 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp start_tool_call(event, state, tool_call_id, invocation_id, existing) do
     data = data(event)
+    tool_name = field(event, :tool_name) || data_get(data, :tool_name) || existing["name"]
 
     tool_call = %{
       "id" => tool_call_id,
@@ -366,8 +367,8 @@ defmodule Zaq.Agent.StreamEvents do
       "outcome" => "running",
       "type" => "tool_call",
       "turn_id" => to_string(field(event, :iteration) || 0),
-      "content" => field(event, :tool_name) || data_get(data, :tool_name) || "tool",
-      "name" => field(event, :tool_name) || data_get(data, :tool_name),
+      "content" => tool_name || "tool",
+      "name" => tool_name,
       "arguments" => data_get(data, :arguments),
       "started_at" => timestamp(event),
       "started_at_ms" => field(event, :at_ms),
@@ -395,8 +396,8 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp normalize_tool_arguments(%{"arguments" => nil} = call), do: Map.delete(call, "arguments")
 
-  defp normalize_tool_arguments(%{"arguments" => arguments} = call),
-    do: Map.put(call, "arguments", json_safe(arguments))
+  defp normalize_tool_arguments(%{"arguments" => arguments, "name" => tool_name} = call),
+    do: Map.put(call, "arguments", tool_name |> TraceEvidence.arguments(arguments) |> json_safe())
 
   defp handle_tool_completed(event, state) do
     data = data(event)
