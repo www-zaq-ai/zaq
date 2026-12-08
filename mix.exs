@@ -127,7 +127,9 @@ defmodule Zaq.MixProject do
       {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
-      {:lingua, "~> 0.3.6"},
+      {:lingua,
+       git: "https://github.com/jat10/lingua_ex.git",
+       ref: "a5e58a091b0cc59cc619e292c6110e06a507773e"},
       {:stream_data, "~> 1.3"},
       {:sage, "~> 0.6.3"},
 
