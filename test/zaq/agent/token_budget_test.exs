@@ -2,6 +2,7 @@ defmodule Zaq.Agent.TokenBudgetTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias ReqLLM.Providers.Azure
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.TokenBudget
 
@@ -209,6 +210,24 @@ defmodule Zaq.Agent.TokenBudgetTest do
              TokenBudget.reasoning_controls(automatic, :google)
   end
 
+  test "an Azure Claude legacy effort cannot increase the generation reservation" do
+    {:ok, model} = LLMDB.model(:azure, "claude-sonnet-4-6")
+    agent = %ConfiguredAgent{reasoning_effort: "high", generation_max_tokens: 4_096}
+
+    {translated, _warnings} =
+      Azure.translate_options(:chat, model,
+        max_tokens: 4_096,
+        reasoning_effort: :high
+      )
+
+    assert translated[:max_tokens] > agent.generation_max_tokens
+
+    assert [reasoning_effort: "requires at least 4097 generation tokens"] =
+             TokenBudget.errors(agent, model, :azure)
+
+    assert [] == TokenBudget.errors(%{agent | generation_max_tokens: 4_097}, model, :azure)
+  end
+
   property "Gemini reasoning reservations require generation room" do
     for {model, minimum, maximum} <- gemini_reasoning_ranges() do
       check all(budget <- integer(minimum..maximum), max_runs: 30) do
@@ -286,7 +305,7 @@ defmodule Zaq.Agent.TokenBudgetTest do
     ]
   end
 
-  defp budget_agent(overrides \\ %{}) do
+  defp budget_agent(overrides) do
     struct(
       %ConfiguredAgent{model_max_context_tokens: 100_000, generation_max_tokens: 60_000},
       overrides

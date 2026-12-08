@@ -822,11 +822,7 @@ defmodule Zaq.Agent.Executor do
     public_reason = ErrorMessage.public_reason_for(reason)
 
     %{
-      answer:
-        ErrorMessage.from_reason(
-          reason,
-          "Sorry, something went wrong while executing the selected agent."
-        ),
+      answer: execution_error_answer(reason, partial),
       error_type: ErrorMessage.error_type_for(reason),
       error_recovery: ErrorMessage.recovery_for(reason),
       error_retryable: ErrorMessage.retryable?(reason),
@@ -841,6 +837,20 @@ defmodule Zaq.Agent.Executor do
       sources: []
     }
     |> Map.merge(partial_execution_data(partial))
+  end
+
+  defp execution_error_answer(reason, partial) do
+    with :output_limit_reached <- ErrorMessage.error_type_for(reason),
+         %{truncated_answer: text} when is_binary(text) <- partial,
+         true <- String.trim(text) != "" do
+      text <> "\n\nThe model reached its output limit before finishing its answer."
+    else
+      _ ->
+        ErrorMessage.from_reason(
+          reason,
+          "Sorry, something went wrong while executing the selected agent."
+        )
+    end
   end
 
   defp partial_execution_data(partial) when is_map(partial) do

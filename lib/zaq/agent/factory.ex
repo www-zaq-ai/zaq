@@ -182,7 +182,8 @@ defmodule Zaq.Agent.Factory do
 
   defp build_runtime_config(%ConfiguredAgent{} = configured_agent, llm_opts) do
     skills = Skills.enabled_for_agent(configured_agent)
-    model = budget_model(configured_agent)
+    credential = ProviderSpec.resolve_credential(configured_agent)
+    model = ProviderModels.model_for_credential(credential, configured_agent.model)
 
     with {:ok, skill_integration} <- skill_runtime_integration(skills),
          {:ok, tools} <-
@@ -194,7 +195,7 @@ defmodule Zaq.Agent.Factory do
            ProviderSpec.with_agent_token_budget(
              llm_opts,
              configured_agent,
-             budget_provider(configured_agent)
+             budget_provider(%{configured_agent | credential: credential})
            ),
          system_prompt: runtime_system_prompt(configured_agent, skill_integration),
          tool_context: skill_integration.tool_context,
@@ -203,19 +204,12 @@ defmodule Zaq.Agent.Factory do
     end
   end
 
-  defp budget_model(%ConfiguredAgent{credential: %{provider: provider}, model: model}),
-    do: ProviderModels.model(provider, model)
-
-  defp budget_model(_configured_agent), do: nil
-
-  defp budget_provider(%ConfiguredAgent{credential: %{provider: _}} = configured_agent) do
+  defp budget_provider(configured_agent) do
     case ProviderSpec.build(configured_agent) do
       {:ok, %{provider: provider}} -> provider
       {:error, _} -> nil
     end
   end
-
-  defp budget_provider(_configured_agent), do: nil
 
   @doc """
   Builds lifecycle runtime configuration with an explicit, validated execution actor.

@@ -1044,7 +1044,7 @@ for model ownership and migration.
   kept or removed together, including when a unit intersects the active boundary.
 - Mandatory request material is preserved: system messages, the latest user turn, active ReAct/tool interaction, tools, and output schema. If mandatory material cannot fit after reserving output tokens and safety margin, the transformer returns `context_window_exceeded` instead of sending an invalid provider request.
 - `Zaq.Agent.ErrorMessage` maps `context_window_exceeded` failures to safe, actionable user-facing messages and metadata `error_type: :context_window_exceeded`.
-- A provider response that reaches its output limit without an answer or tool call is surfaced as `error_type: :output_limit_reached`.
+- A final answer that hits the provider's output limit is surfaced as `error_type: :output_limit_reached`. Visible partial text is returned with the notice; a completed tool call can still proceed to the next model turn.
 
 ### Prompt Security (`Zaq.Agent.PromptGuard`)
 - `validate/1` — blocks prompt injection and persona hijacking at entry point

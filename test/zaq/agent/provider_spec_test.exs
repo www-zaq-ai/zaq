@@ -6,6 +6,7 @@ defmodule Zaq.Agent.ProviderSpecTest do
 
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.ProviderSpec
+  alias Zaq.Agent.TokenBudget
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.System.OperationModelConfig, as: RAGModelConfig
@@ -759,6 +760,52 @@ defmodule Zaq.Agent.ProviderSpecTest do
   end
 
   describe "with_agent_token_budget/3" do
+    test "serializes an advertised Azure Claude reasoning effort" do
+      {:ok, model} = LLMDB.model(:azure, "claude-fable-5")
+
+      agent = %ConfiguredAgent{
+        reasoning_effort: "high",
+        model_max_context_tokens: 16_000,
+        generation_max_tokens: 6_000
+      }
+
+      assert "high" in TokenBudget.reasoning_controls(model, :azure).efforts
+      assert TokenBudget.errors(agent, model, :azure) == []
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        assert String.ends_with?(conn.request_path, "/messages")
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+        assert %{"max_tokens" => 6_000, "output_config" => %{"effort" => "high"}} =
+                 Jason.decode!(body)
+
+        Req.Test.json(conn, %{
+          id: "msg_azure_test",
+          type: "message",
+          model: "claude-fable-5",
+          role: "assistant",
+          content: [%{type: "text", text: "Hello"}],
+          stop_reason: "end_turn",
+          usage: %{input_tokens: 1, output_tokens: 1}
+        })
+      end)
+
+      opts =
+        ProviderSpec.with_agent_token_budget(
+          [
+            api_key: "fake-api-key",
+            base_url: "https://example.openai.azure.com",
+            deployment: "claude-budget",
+            req_http_options: [plug: {Req.Test, __MODULE__}, retry: false]
+          ],
+          agent,
+          :azure
+        )
+
+      assert {:ok, response} = ReqLLM.generate_text(model, "Hello", opts)
+      assert ReqLLM.Response.text(response) == "Hello"
+    end
+
     test "translates generation and reasoning budgets for Anthropic and Google" do
       agent = %ConfiguredAgent{
         generation_max_tokens: 6_000,

@@ -5,12 +5,12 @@ defmodule Zaq.Agent.TokenBudget do
   """
 
   alias ReqLLM.ModelHelpers
+  alias ReqLLM.Provider.Reasoning
   alias ReqLLM.Providers.Anthropic
   alias ReqLLM.RequestPlan
 
   @default_generation_tokens 4_096
   @safety_margin 0.05
-  @efforts ~w(none minimal low medium high xhigh max)
 
   def default_generation_tokens, do: @default_generation_tokens
   def safety_margin, do: @safety_margin
@@ -59,7 +59,7 @@ defmodule Zaq.Agent.TokenBudget do
   end
 
   defp supported_controls(model, provider, reasoning, enabled) do
-    efforts = effort_values(provider, Map.get(reasoning, :effort))
+    efforts = effort_values(Map.get(reasoning, :effort))
     tokens = reasoning_token_limits(model, provider, reasoning)
 
     status =
@@ -72,12 +72,11 @@ defmodule Zaq.Agent.TokenBudget do
     %{status: status, efforts: efforts, tokens: tokens}
   end
 
-  defp effort_values(provider, %{supported: true, values: values})
-       when provider in [:openai, :anthropic, :google] and is_list(values) do
-    Enum.filter(values, &(&1 in @efforts))
+  defp effort_values(%{supported: true, values: values}) when is_list(values) do
+    Enum.filter(values, &(is_binary(&1) and is_atom(Reasoning.normalize_effort(&1))))
   end
 
-  defp effort_values(_provider, _effort), do: []
+  defp effort_values(_effort), do: []
 
   defp reasoning_token_limits(model, :anthropic, reasoning) do
     if not ModelHelpers.adaptive_thinking_required?(model),
@@ -158,8 +157,7 @@ defmodule Zaq.Agent.TokenBudget do
       effort not in efforts ->
         [{:reasoning_effort, "is not supported for this model and provider"} | errors]
 
-      provider == :anthropic and effort != "none" and
-          not ModelHelpers.adaptive_thinking_required?(model) ->
+      effort not in ["none", "default"] and legacy_anthropic_effort?(model, provider) ->
         minimum = Anthropic.map_reasoning_effort_to_budget(effort) + 1
         check_min_generation(errors, :reasoning_effort, agent.generation_max_tokens, minimum)
 
@@ -167,6 +165,16 @@ defmodule Zaq.Agent.TokenBudget do
         errors
     end
   end
+
+  defp legacy_anthropic_effort?(model, :anthropic),
+    do: not ModelHelpers.adaptive_thinking_required?(model)
+
+  defp legacy_anthropic_effort?(%LLMDB.Model{} = model, :azure) do
+    String.starts_with?(model.provider_model_id || model.id, "claude") and
+      legacy_anthropic_effort?(%{model | provider: :anthropic}, :anthropic)
+  end
+
+  defp legacy_anthropic_effort?(_model, _provider), do: false
 
   defp check_reasoning_tokens(errors, %{reasoning_budget_tokens: nil}, _range), do: errors
 

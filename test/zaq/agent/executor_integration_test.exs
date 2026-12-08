@@ -2341,6 +2341,28 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
     assert %{"max_tokens" => 6_000} = Jason.decode!(body)
   end
 
+  test "preserves visible text and reports a terminal output limit" do
+    model = "custom-partial-output"
+    text = "The first part of the answer"
+    handler = fn _conn, _body -> {200, streamed_chat_reply(text, model, "length")} end
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "partial-output-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+    assert {:ok, agent} = Agent.update_agent(agent, %{model: model})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+
+    outgoing =
+      run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert outgoing.body ==
+             text <> "\n\nThe model reached its output limit before finishing its answer."
+
+    assert %{error: true, error_type: :output_limit_reached, error_retryable: false} =
+             outgoing.metadata
+  end
+
   test "returns graceful error when provider call fails" do
     handler = fn _conn, _body ->
       {500, %{error: %{message: "upstream failure"}}}
@@ -3023,7 +3045,7 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
     Event.new(nil, :agent, actor: actor)
   end
 
-  defp streamed_reply("/v1/chat/completions", text, model) do
+  defp streamed_chat_reply(text, model, finish_reason) do
     chunk =
       Jason.encode!(%{
         "id" => "chatcmpl-test",
@@ -3037,12 +3059,15 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
         "id" => "chatcmpl-test",
         "object" => "chat.completion.chunk",
         "model" => model,
-        "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}],
+        "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => finish_reason}],
         "usage" => %{"prompt_tokens" => 5, "completion_tokens" => 1, "total_tokens" => 6}
       })
 
     "data: #{chunk}\n\ndata: #{done_chunk}\n\ndata: [DONE]\n\n"
   end
+
+  defp streamed_reply("/v1/chat/completions", text, model),
+    do: streamed_chat_reply(text, model, "stop")
 
   defp streamed_reply(_path, text, model) do
     delta_event = Jason.encode!(%{"delta" => text})

@@ -62,6 +62,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
       |> assign(:job_preview, false)
       |> assign(:selected_agent_id, nil)
       |> assign(:selected_agent, nil)
+      |> assign(:form_params, %{})
       |> assign(:model_options, [])
       |> assign(:model_context_catalog_tokens, nil)
       |> assign(:selected_model_tool_capability, nil)
@@ -250,61 +251,32 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
      |> assign(:selected_agent_id, agent.id)
      |> assign(:selected_agent, agent)
      |> assign(:model_options, model_options_for_credential(agent.credential_id, socket))
-     |> assign(:advanced_options_json, pretty_json(agent.advanced_options || %{}))
+     |> assign_form_params(saved_form_params(agent))
      |> assign(:advanced_options_error, nil)
      |> assign(:form_notice, nil)
      |> assign(:tools_picker_open, false)
      |> assign(:tools_picker_value, "")
      |> assign(:mcp_picker_open, false)
      |> assign(:mcp_picker_value, "")
-     |> assign_changeset(Agent.change_agent(agent))}
+     |> assign_changeset(ConfiguredAgent.changeset(agent, %{}))}
   end
 
   def handle_event("validate", %{"configured_agent" => attrs} = params, socket) do
-    base = current_form_agent(socket)
     attrs = maybe_populate_model_context_tokens(attrs, Map.get(params, "_target", []), socket)
-
-    case parse_form_attrs(attrs) do
-      {:ok, parsed_attrs} ->
-        changeset =
-          base
-          |> Agent.change_agent(parsed_attrs)
-
-        {:noreply,
-         socket
-         |> assign_changeset(changeset)
-         |> assign(:model_options, model_options_from_attrs(parsed_attrs, socket))
-         |> assign(:advanced_options_json, Map.get(attrs, "advanced_options_json", "{}"))
-         |> assign(:advanced_options_error, nil)
-         |> assign(:form_notice, nil)}
-
-      {:error, _message, parsed_attrs} ->
-        changeset =
-          base
-          |> Agent.change_agent(parsed_attrs)
-          |> Map.put(:action, nil)
-
-        {:noreply,
-         socket
-         |> assign_changeset(changeset)
-         |> assign(:model_options, model_options_from_attrs(parsed_attrs, socket))
-         |> assign(:advanced_options_json, Map.get(attrs, "advanced_options_json", "{}"))
-         |> assign(:advanced_options_error, nil)
-         |> assign(:form_notice, nil)}
-    end
+    {:noreply, preview_form(socket, attrs)}
   end
 
   def handle_event("save", %{"configured_agent" => attrs}, socket) do
+    socket = assign_form_params(socket, attrs)
+
     case parse_form_attrs(attrs) do
       {:ok, parsed_attrs} ->
         save_agent(socket |> assign(:form_notice, nil) |> clear_flash(:error), parsed_attrs)
 
       {:error, message, parsed_attrs} ->
-        base = current_form_agent(socket)
-
         changeset =
-          base
-          |> Agent.change_agent(parsed_attrs)
+          socket
+          |> preview_changeset(parsed_attrs)
           |> Changeset.add_error(:advanced_options, message)
           |> Map.put(:action, save_action(socket))
 
@@ -312,7 +284,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
          socket
          |> assign_changeset(changeset)
          |> assign(:model_options, model_options_from_attrs(parsed_attrs, socket))
-         |> assign(:advanced_options_json, Map.get(attrs, "advanced_options_json", "{}"))
          |> assign(:advanced_options_error, message)
          |> assign(:form_notice, nil)}
     end
@@ -321,11 +292,8 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   def handle_event("reset_model_context_tokens", _params, socket) do
     case socket.assigns.model_context_catalog_tokens do
       tokens when is_integer(tokens) and tokens > 0 ->
-        params = socket.assigns.changeset.params || %{}
-        attrs = Map.put(params, "model_max_context_tokens", tokens)
-        changeset = Agent.change_agent(current_form_agent(socket), attrs)
-
-        {:noreply, assign_changeset(socket, changeset)}
+        attrs = Map.put(socket.assigns.form_params, "model_max_context_tokens", to_string(tokens))
+        {:noreply, preview_form(socket, attrs)}
 
       _ ->
         {:noreply, socket}
@@ -426,8 +394,8 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
           |> assign(:selected_agent, updated)
           |> assign(:advanced_options_error, nil)
           |> assign(:form_notice, update_notice(payload))
-          |> assign(:advanced_options_json, pretty_json(updated.advanced_options || %{}))
-          |> assign_changeset(Agent.change_agent(updated))
+          |> assign_form_params(saved_form_params(updated))
+          |> assign_changeset(ConfiguredAgent.changeset(updated, %{}))
           |> assign(:model_options, model_options_for_credential(updated.credential_id, socket))
           |> assign(:mcp_endpoints, MCP.list_mcp_endpoints())
           |> refresh_agents()
@@ -450,9 +418,14 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
 
   defp current_form_agent(socket) do
     case socket.assigns do
-      %{mode: :edit, selected_agent: %ConfiguredAgent{} = agent} -> agent
-      %{mode: :edit, selected_agent_id: id} when is_integer(id) -> Agent.get_agent!(id)
-      _ -> %ConfiguredAgent{}
+      %{mode: :edit, selected_agent: %ConfiguredAgent{} = agent} ->
+        agent
+
+      %{mode: :edit, selected_agent_id: id, agents: agents} ->
+        Enum.find(agents, %ConfiguredAgent{}, &(&1.id == id))
+
+      _ ->
+        %ConfiguredAgent{}
     end
   end
 
@@ -483,7 +456,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   end
 
   defp assign_new_changeset(socket) do
-    assign_changeset(socket, Agent.change_agent(%ConfiguredAgent{}))
+    assign_changeset(socket, ConfiguredAgent.changeset(%ConfiguredAgent{}, %{}))
   end
 
   defp assign_changeset(socket, %Changeset{} = changeset) do
@@ -501,7 +474,10 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     )
     |> assign(:budget_errors, budget_errors(changeset))
     |> assign(:selected_model_modalities, model && model.modalities)
-    |> assign(:selected_model_tool_capability, selected_model_tool_capability(changeset, socket))
+    |> assign(
+      :selected_model_tool_capability,
+      if(credential_id && model_id not in [nil, ""], do: Registry.model_tool_capability(model))
+    )
     |> assign(:mcp_notice, nil)
     |> assign(:form, to_form(changeset, as: :configured_agent))
   end
@@ -542,6 +518,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     |> assign(:job_preview, false)
     |> assign(:selected_agent_id, nil)
     |> assign(:selected_agent, nil)
+    |> assign(:form_params, %{})
     |> assign(:model_options, [])
     |> assign(:model_context_catalog_tokens, nil)
     |> assign(:advanced_options_json, "{}")
@@ -572,18 +549,11 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
 
   defp put_selected_tools(socket, keys) do
     deduped_keys = keys |> Enum.reject(&(&1 in [nil, ""])) |> Enum.uniq()
-    changeset = Changeset.put_change(socket.assigns.changeset, :enabled_tool_keys, deduped_keys)
-
-    assign_changeset(socket, changeset)
+    put_form_change(socket, :enabled_tool_keys, deduped_keys)
   end
 
   defp put_selected_mcp_endpoint_ids(socket, endpoint_ids) do
-    normalized_ids = normalize_mcp_endpoint_ids(endpoint_ids)
-
-    changeset =
-      Changeset.put_change(socket.assigns.changeset, :enabled_mcp_endpoint_ids, normalized_ids)
-
-    assign_changeset(socket, changeset)
+    put_form_change(socket, :enabled_mcp_endpoint_ids, normalize_mcp_endpoint_ids(endpoint_ids))
   end
 
   defp selected_skill_ids(socket) do
@@ -591,19 +561,63 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   end
 
   defp put_selected_skill_ids(socket, skill_ids) do
-    normalized_ids = normalize_skill_ids(skill_ids)
-
-    changeset =
-      Changeset.put_change(socket.assigns.changeset, :enabled_skill_ids, normalized_ids)
-
-    assign_changeset(socket, changeset)
+    put_form_change(socket, :enabled_skill_ids, normalize_skill_ids(skill_ids))
   end
 
   defp update_form_boolean(socket, field, value)
        when field in ["conversation_enabled", "active"] do
-    atom_field = String.to_existing_atom(field)
-    changeset = Changeset.put_change(socket.assigns.changeset, atom_field, value)
-    assign_changeset(socket, changeset)
+    put_form_change(socket, String.to_existing_atom(field), value)
+  end
+
+  defp put_form_change(socket, field, value) do
+    socket
+    |> update(:form_params, &Map.put(&1, Atom.to_string(field), value))
+    |> assign_changeset(Changeset.put_change(socket.assigns.changeset, field, value))
+  end
+
+  defp saved_form_params(agent) do
+    %{
+      "advanced_options_json" => pretty_json(agent.advanced_options || %{}),
+      "enabled_tool_keys" => agent.enabled_tool_keys,
+      "enabled_mcp_endpoint_ids" => agent.enabled_mcp_endpoint_ids,
+      "enabled_skill_ids" => agent.enabled_skill_ids
+    }
+  end
+
+  defp assign_form_params(socket, attrs) do
+    socket
+    |> assign(:form_params, attrs)
+    |> assign(:advanced_options_json, Map.get(attrs, "advanced_options_json", "{}"))
+  end
+
+  defp preview_form(socket, attrs) do
+    parsed_attrs =
+      case parse_form_attrs(attrs) do
+        {:ok, parsed} -> parsed
+        {:error, _message, parsed} -> parsed
+      end
+
+    socket
+    |> assign_form_params(attrs)
+    |> assign_changeset(preview_changeset(socket, parsed_attrs))
+    |> assign(:model_options, model_options_from_attrs(parsed_attrs, socket))
+    |> assign(:advanced_options_error, nil)
+    |> assign(:form_notice, nil)
+  end
+
+  defp preview_changeset(socket, attrs) do
+    changeset = ConfiguredAgent.changeset(current_form_agent(socket), attrs)
+    credential_id = Changeset.get_field(changeset, :credential_id)
+    model_id = Changeset.get_field(changeset, :model)
+
+    case Map.get(socket.assigns.credentials_by_id, credential_id) do
+      nil ->
+        changeset
+
+      credential ->
+        model = model_metadata(credential_id, model_id, socket)
+        ConfiguredAgent.validate_token_budget(changeset, model, budget_provider(credential))
+    end
   end
 
   defp normalize_filters(filters) do
@@ -783,25 +797,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   end
 
   defp pretty_json(_), do: "{}"
-
-  defp selected_model_tool_capability(%Changeset{} = changeset, socket) do
-    credential_id = Changeset.get_field(changeset, :credential_id)
-    model_id = Changeset.get_field(changeset, :model)
-
-    with true <- is_integer(credential_id),
-         true <- is_binary(model_id),
-         true <- model_id != "",
-         %{provider: provider_id} when is_binary(provider_id) <-
-           credential_for_id(socket.assigns.credentials_by_id, credential_id) do
-      Registry.model_tool_capability(provider_id, model_id)
-    else
-      _ -> nil
-    end
-  end
-
-  defp credential_for_id(credentials_by_id, credential_id) when is_map(credentials_by_id) do
-    Map.get(credentials_by_id, credential_id) || System.get_ai_provider_credential(credential_id)
-  end
 
   defp show_field_errors?(%Changeset{action: action}) when action in [:insert, :update], do: true
   defp show_field_errors?(_), do: false

@@ -63,6 +63,16 @@ defmodule Zaq.Agent.ConfiguredAgent do
     |> foreign_key_constraint(:credential_id)
   end
 
+  @doc "Adds model-dependent token budget errors using already-resolved metadata."
+  def validate_token_budget(changeset, model, provider) do
+    changeset
+    |> apply_changes()
+    |> TokenBudget.errors(model, provider)
+    |> Enum.reduce(changeset, fn {field, message}, changeset ->
+      add_error(changeset, field, message)
+    end)
+  end
+
   defp normalize_mcp_endpoint_ids(changeset) do
     ids = get_field(changeset, :enabled_mcp_endpoint_ids) || []
     put_change(changeset, :enabled_mcp_endpoint_ids, Enum.uniq(ids))

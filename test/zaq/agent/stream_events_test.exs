@@ -419,6 +419,16 @@ defmodule Zaq.Agent.StreamEventsTest do
            } = result.usage
   end
 
+  test "a length stop on a tool-call turn does not mark the answer as truncated" do
+    events = [
+      event(:llm_completed, 1, %{turn_type: :tool_calls, finish_reason: :length}),
+      event(:request_completed, 2, %{result: "Finished"})
+    ]
+
+    assert {:ok, %{answer: "Finished", truncated_answer: nil}} =
+             StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+  end
+
   test "coalesces small deltas into the final result without a forced terminal update" do
     incoming = incoming()
 

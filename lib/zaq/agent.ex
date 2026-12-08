@@ -11,8 +11,7 @@ defmodule Zaq.Agent do
     ProviderModels,
     ProviderSpec,
     QueryFilters,
-    ServerManager,
-    TokenBudget
+    ServerManager
   }
 
   alias Zaq.Agent.Tools.Registry
@@ -190,7 +189,7 @@ defmodule Zaq.Agent do
   def change_agent(%ConfiguredAgent{} = agent, attrs \\ %{}) do
     agent
     |> ConfiguredAgent.changeset(attrs)
-    |> apply_runtime_validations()
+    |> apply_runtime_validations(&catalog_model/2)
   end
 
   @spec provider_for_agent(ConfiguredAgent.t()) :: String.t() | nil
@@ -226,12 +225,17 @@ defmodule Zaq.Agent do
 
   defp preload_credential(other), do: other
 
-  defp apply_runtime_validations(%Changeset{} = changeset) do
+  defp apply_runtime_validations(
+         changeset,
+         resolve_model \\ &ProviderModels.model_for_credential/2
+       )
+
+  defp apply_runtime_validations(%Changeset{} = changeset, resolve_model) do
     credential = credential_from_changeset(changeset)
     provider = if credential, do: credential.provider
 
     changeset
-    |> validate_runtime_provider(credential)
+    |> validate_runtime_provider(credential, resolve_model)
     |> validate_tool_capability(provider)
     |> validate_mcp_endpoint_assignments()
   end
@@ -281,9 +285,16 @@ defmodule Zaq.Agent do
     end
   end
 
-  defp validate_runtime_provider(%Changeset{} = changeset, nil), do: changeset
+  defp catalog_model(credential, model_id),
+    do: ProviderModels.model(credential.provider, model_id)
 
-  defp validate_runtime_provider(%Changeset{} = changeset, %AIProviderCredential{} = credential) do
+  defp validate_runtime_provider(%Changeset{} = changeset, nil, _resolve_model), do: changeset
+
+  defp validate_runtime_provider(
+         %Changeset{} = changeset,
+         %AIProviderCredential{} = credential,
+         resolve_model
+       ) do
     configured_agent =
       changeset
       |> Changeset.apply_changes()
@@ -291,13 +302,9 @@ defmodule Zaq.Agent do
 
     case ProviderSpec.build(configured_agent) do
       {:ok, %{provider: provider}} ->
-        model = ProviderModels.model(credential.provider, configured_agent.model)
+        model = resolve_model.(credential, configured_agent.model)
 
-        configured_agent
-        |> TokenBudget.errors(model, provider)
-        |> Enum.reduce(changeset, fn {field, message}, changeset ->
-          Changeset.add_error(changeset, field, message)
-        end)
+        ConfiguredAgent.validate_token_budget(changeset, model, provider)
 
       {:error, reason} ->
         Changeset.add_error(

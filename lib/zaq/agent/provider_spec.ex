@@ -478,19 +478,21 @@ defmodule Zaq.Agent.ProviderSpec do
 
   defp present?(value), do: is_binary(value) and value != ""
 
-  defp resolve_credential(%ConfiguredAgent{
-         credential: %System.AIProviderCredential{} = credential
-       }),
-       do: credential
+  @doc false
+  @spec resolve_credential(ConfiguredAgent.t()) :: map() | nil
+  def resolve_credential(%ConfiguredAgent{
+        credential: %System.AIProviderCredential{} = credential
+      }),
+      do: credential
 
-  defp resolve_credential(%ConfiguredAgent{credential: credential})
-       when is_map(credential) and not is_struct(credential),
-       do: credential
+  def resolve_credential(%ConfiguredAgent{credential: credential})
+      when is_map(credential) and not is_struct(credential),
+      do: credential
 
-  defp resolve_credential(%ConfiguredAgent{credential_id: id}) when is_integer(id),
+  def resolve_credential(%ConfiguredAgent{credential_id: id}) when is_integer(id),
     do: Zaq.System.get_ai_provider_credential(id)
 
-  defp resolve_credential(_), do: nil
+  def resolve_credential(_), do: nil
 
   defp credential_value(credential, key) when is_map(credential),
     do: Map.get(credential, key, Map.get(credential, Atom.to_string(key)))
