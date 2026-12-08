@@ -304,6 +304,31 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              })
   end
 
+  test "relays complete embedding vectors only within their Agent scope", %{scope: scope} do
+    alias Zaq.Agent.Tools.Ingestion.{GenerateEmbeddings, StoreEmbeddedChunks}
+
+    vector = List.duplicate(0.125, 1536)
+    result = {:ok, %{results: [%{vector: vector}]}, []}
+
+    assert {:ok, {:ok, %{results: [%{vector: "vec_" <> _ = reference}]}, []}} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: GenerateEmbeddings},
+               result,
+               %{opaque_alias_scope: scope}
+             )
+
+    call = %{
+      action_module: StoreEmbeddedChunks,
+      arguments: %{"items" => [%{"embedding" => %{"vector" => reference}}]}
+    }
+
+    assert {:ok, %{arguments: %{"items" => [%{"embedding" => %{"vector" => ^vector}}]}}} =
+             OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope})
+
+    assert {:error, {:unknown_opaque_alias, ^reference}} =
+             OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope <> "-other"})
+  end
+
   test "propagates unknown alias errors from list traversal", %{scope: scope} do
     tool_call = %{
       arguments: %{records: [record("unknown", "mat_unknown")]},

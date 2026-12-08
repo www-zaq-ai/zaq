@@ -116,20 +116,19 @@ trusted actor for a current Back Office super admin. A signed source Record
 identifies the document; a read handle or an actorless workflow does not grant
 indexing access.
 
-For indexing, set `include_indexing_metadata: true` in the trusted
-`DownloadDocument` Action context and pass its Record to conversion and storage.
-The source name, URL, MIME type, and parent IDs travel with the content when
-available. Permission synchronization reads grants separately.
+Pass the whole `GetDocument.record` as `DownloadDocument.record`, then pass the
+materialized Record to conversion and storage. The download checks that the
+provenance and handle name the same source. The upstream metadata travels with
+the bytes, without a second metadata lookup.
 Start storage with a new UUID as `attempt_id`, that `record`, converted
 `markdown`, and up to 16 `items`. Each item pairs a `chunk` from `ChunkContent`
 with its successful `embedding` result. Set `embedding.chunk_index` to the
 original chunk index after mapping the embedding result's batch `index` back
 to the submitted chunk. Keep the model, dimension, and vector in the embedding.
 
-Setup verifies `provenance_ref` and uses the signed source identity and metadata
-without contacting the source again. Changing the Record's display fields does
-not change what is indexed as source metadata. The snapshot does not sign or
-validate the generated Markdown, chunks, or vectors.
+Setup verifies `provenance_ref` and uses source identity and ancestry from the
+signed claims. Filename, URL, and MIME type are descriptive and may be edited.
+The seal does not cover the generated Markdown, chunks, or vectors.
 
 Indexing existing documents leaves their grants alone. Creating a source-backed
 document schedules a separate permission sync. Until that succeeds, the new
@@ -144,6 +143,29 @@ one item do not undo other writes, and a newer refresh fences the previous
 attempt. The configured model and dimension must still match the attempt;
 start a new refresh after changing either. The Action does not call the
 embedding provider.
+
+### Index a downloaded document with `IndexDocument`
+
+Pass the signed materialized `record` from `DownloadDocument` and a new UUID
+in `attempt_id`. The caller must be a current Back Office super admin. The
+coordinator reserves the source before conversion, then runs the existing
+conversion, chunking, embedding, and storage Actions. It accepts up to 256
+chunks and makes embedding and storage calls in batches of at most 16. An
+empty document returns `no_searchable_content` without replacing the index.
+
+The result contains the attempt UUID, the document ID once storage starts,
+and per-index `stored`, `already_stored`, `error`, or `not_attempted` outcomes.
+If rate-limited, it keeps successful writes and returns `retry_after_seconds`
+for the blocked work. Each call has a three-minute child processing budget;
+the workflow step or Agent may enforce an earlier deadline. A timed-out
+storage request may already have committed chunks.
+
+Retry with the same `attempt_id` after the reported delay. Once storage has
+started, omit the Record: the Action reads the saved Markdown and skips
+already indexed chunks. An incompatible chunk layout or a superseded attempt
+is rejected. If storage never started, pass the original Record again; no
+staged copy of the converted document is retained. The previous index stays
+readable in that case. No download is performed by the coordinator.
 
 #### When to reserve a refresh
 

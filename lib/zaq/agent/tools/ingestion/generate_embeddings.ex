@@ -29,7 +29,9 @@ defmodule Zaq.Agent.Tools.Ingestion.GenerateEmbeddings do
             Zoi.object(%{
               index: Zoi.integer() |> Zoi.positive(),
               status: Zoi.enum(["ok", "error", "not_attempted"]),
-              vector: Zoi.list(Zoi.number()) |> Zoi.optional(),
+              vector:
+                Zoi.list(Zoi.number(), metadata: [zaq_semantic_type: :embedding_vector])
+                |> Zoi.optional(),
               dimension: Zoi.integer() |> Zoi.positive() |> Zoi.optional(),
               model: Zoi.string() |> Zoi.optional(),
               error: Zoi.string() |> Zoi.optional(),

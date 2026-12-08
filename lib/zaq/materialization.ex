@@ -4,6 +4,7 @@ defmodule Zaq.Materialization do
   """
 
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.MapUtils
   alias Zaq.Materialization.{Handle, Registry}
 
@@ -27,6 +28,59 @@ defmodule Zaq.Materialization do
     materialize_handle(handle, context, error_prefix, 0, options)
   end
 
+  @doc "Downloads content for a signed source Record, retaining its metadata and provenance."
+  @spec materialize_record(Record.t(), map(), String.t(), map()) ::
+          {:ok, map()} | {:error, term()}
+  def materialize_record(
+        %Record{kind: :file, materialization_handle: handle} = record,
+        context,
+        prefix,
+        options
+      ) do
+    with {:ok, claims} <- Provenance.verify(record),
+         {:ok, locator} <-
+           Handle.verify(handle, Map.get(context, :materialization_handle_opts, [])),
+         :ok <- match_source(claims, locator),
+         {:ok, %{record: downloaded}} <-
+           materialize_verified(locator, context, prefix, 0, options),
+         :ok <- match_download(downloaded, locator) do
+      record = merge_record(record, downloaded)
+      {:ok, %{record: %{record | mime_type: downloaded.mime_type || record.mime_type}}}
+    end
+  end
+
+  def materialize_record(_record, _context, _prefix, _options),
+    do: {:error, :materialized_source_record_required}
+
+  defp match_source(claims, %{type: "disk_document", locator: locator}),
+    do: match_locator(claims, "disk", locator)
+
+  defp match_source(claims, %{type: "data_source_document", locator: locator}),
+    do: match_locator(claims, locator["provider"], locator)
+
+  defp match_source(_claims, _verified), do: {:error, :download_source_mismatch}
+
+  defp match_download(_record, %{type: "disk_document"}), do: :ok
+
+  defp match_download(record, locator) do
+    with {:ok, claims} <- Provenance.verify_ref(record.provenance_ref),
+         do: match_source(claims, locator)
+  end
+
+  defp match_locator(
+         %{"provider" => provider, "config_id" => config, "provider_record_id" => file},
+         provider,
+         %{"config_id" => locator_config, "file_id" => file}
+       )
+       when is_binary(provider) and (is_integer(config) or is_binary(config)) and
+              (is_integer(locator_config) or is_binary(locator_config)) do
+    if to_string(config) == to_string(locator_config),
+      do: :ok,
+      else: {:error, :download_source_mismatch}
+  end
+
+  defp match_locator(_claims, _provider, _locator), do: {:error, :download_source_mismatch}
+
   defp materialize_handle(_handle, _context, error_prefix, depth, _options)
        when depth >= @max_nested_materializations do
     {:error, "#{error_prefix}: materialization depth exceeded"}
@@ -35,15 +89,29 @@ defmodule Zaq.Materialization do
   defp materialize_handle(handle, context, error_prefix, depth, options) do
     handle_opts = Map.get(context, :materialization_handle_opts, [])
 
-    with {:ok, %{type: type, locator: locator}} <- Handle.verify(handle, handle_opts),
-         {:ok, handler, locator, options} <- Registry.resolve(type, locator, options) do
-      case materialize_with_handler(handler, locator, context, options) do
-        {:ok, payload} -> normalize_payload(payload, context, error_prefix, depth)
-        {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
-        other -> {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
-      end
-    else
+    case Handle.verify(handle, handle_opts) do
+      {:ok, verified} -> materialize_verified(verified, context, error_prefix, depth, options)
       {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
+    end
+  end
+
+  defp materialize_verified(
+         %{type: type, locator: locator},
+         context,
+         error_prefix,
+         depth,
+         options
+       ) do
+    case Registry.resolve(type, locator, options) do
+      {:ok, handler, locator, options} ->
+        case materialize_with_handler(handler, locator, context, options) do
+          {:ok, payload} -> normalize_payload(payload, context, error_prefix, depth)
+          {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
+          other -> {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
+        end
+
+      {:error, reason} ->
+        {:error, "#{error_prefix}: #{format_reason(reason)}"}
     end
   end
 

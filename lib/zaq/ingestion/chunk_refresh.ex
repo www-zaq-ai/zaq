@@ -56,8 +56,11 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     end
   end
 
-  defp reserve_attempt(id, source, user, config) do
+  defp reserve_attempt(id, source, user, config, existing_only? \\ false) do
     case Repo.get(__MODULE__, id) do
+      nil when existing_only? ->
+        Repo.rollback(:invalid_refresh_reservation)
+
       nil ->
         document = lock_source_document(source)
 
@@ -70,11 +73,80 @@ defmodule Zaq.Ingestion.ChunkRefresh do
       %__MODULE__{} = attempt ->
         unwrap(check_reservation(attempt, user.id, source, config))
         check_reserved_target!(attempt, user, config)
+        attempt
     end
   end
 
+  @doc """
+  Reserves a coordinator's signed source or reopens its existing attempt.
+  Returns committed Markdown and chunk identities only after storage has started.
+  """
+  @spec indexing_state(map(), map()) :: {:ok, map()} | {:error, term()}
+  def indexing_state(%{attempt_id: attempt_id} = input, context) do
+    reservation_id = input[:reservation_id]
+
+    with {:ok, id} <- cast_id(attempt_id),
+         :ok <- validate_reservation_id(id, reservation_id),
+         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]),
+         {:ok, source} <- indexing_source(input[:record]) do
+      config = configuration(context)
+
+      Repo.transaction(fn ->
+        id
+        |> indexing_attempt(source, user, config, reservation_id)
+        |> indexing_snapshot(user, config)
+      end)
+    end
+  end
+
+  defp indexing_source(nil), do: {:ok, nil}
+
+  defp indexing_source(record) do
+    with {:ok, %{source: source}} <- ChunkRefreshSource.identity(record), do: {:ok, source}
+  end
+
+  defp indexing_attempt(id, nil, user, config, reservation_id) do
+    attempt = Repo.get(__MODULE__, id)
+    unwrap(check_supplied_reservation(reservation_id, attempt, user.id, nil, config))
+
+    case attempt do
+      %__MODULE__{initialized: false} ->
+        unwrap(check_reservation(attempt, user.id, nil, config))
+        Repo.rollback(:materialized_record_required)
+
+      _ ->
+        attempt
+    end
+  end
+
+  defp indexing_attempt(id, source, user, config, reservation_id) do
+    lock_source(source)
+    reserve_attempt(id, source, user, config, not is_nil(reservation_id))
+  end
+
+  defp indexing_snapshot(%__MODULE__{initialized: false, id: id}, _user, _config),
+    do: %{reservation_id: id, stored_chunks: []}
+
+  defp indexing_snapshot(attempt, user, config) do
+    document = unwrap(current_document(attempt, user.id, nil, config))
+
+    stored_chunks =
+      from(chunk in Chunk,
+        where: chunk.document_id == ^document.id,
+        select: {chunk.chunk_index, chunk.content, chunk.section_path}
+      )
+      |> Repo.all()
+
+    %{
+      reservation_id: if(attempt.reserved_at, do: attempt.id),
+      document_id: document.id,
+      markdown: document.content,
+      stored_chunks: stored_chunks
+    }
+  end
+
   defp check_reserved_target!(%__MODULE__{initialized: true} = attempt, user, config),
-    do: unwrap(current_document(attempt, user.id, attempt.source, config))
+    do: unwrap(current_document(attempt, user.id, attempt.source, config, &lock_version/1))
 
   defp check_reserved_target!(attempt, _user, _config),
     do: check_reserved_document!(attempt, lock_source_document(attempt.source))

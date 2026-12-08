@@ -183,6 +183,23 @@ interruption can leave a persisted start without a completion, displayed as unkn
 once the enclosing execution is terminal. Callback failures do not replace Action
 outcomes, and closures never enter workflow snapshots or service events.
 
+`IndexDocument` emits child lifecycle and outcome evidence for conversion,
+chunking, each embedding batch, and storage. Child arguments and results are
+omitted because they contain source content or vectors. The workflow step
+retains its authorized business inputs and per-chunk result under the normal
+run history access rules. See the [indexing contract](ingestion.md#index-a-downloaded-document-with-indexdocument)
+for attempt IDs, retry behavior, and deadlines.
+
+Map `GetDocument.record` to `DownloadDocument.record` to preserve metadata
+and its provenance while fetching the bytes. Map the resulting `record` to
+`IndexDocument.record` and supply a new UUID as `attempt_id`.
+For individual Actions, map `ConvertDocumentToMarkdown.content` to
+`ChunkContent.content`. Build the ordered `GenerateEmbeddings.texts` from
+`chunks[*].embedding_input`, then map each successful result's batch `index`
+back to the corresponding `chunk_index` before building `StoreEmbeddedChunks.items`.
+In an export-only workflow, bind the converted `content`, `name`, and `mime_type`
+to `CreateDocument` with an explicit destination.
+
 The local `Workflows.record_step_event/2` API validates the captured
 `workflow_step:<step_run_uuid>` root, child identity/path and lifecycle kind, then
 locks the latest step row to deduplicate by event ID and append atomically.

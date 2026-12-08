@@ -7,6 +7,7 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown do
   """
 
   alias Jido.Action.Tool
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Contracts.Record
   alias Zaq.Ingestion.DocumentConversion
   alias Zaq.Ingestion.Events
@@ -47,7 +48,7 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{record: record} = params, context) do
+  def run(%{record: %Record{} = record} = params, context) do
     with {:ok, input} <- DocumentConversion.prepare(record, params[:image_handling], context) do
       event = Events.build_convert_document_event(input, actor: context[:actor])
       router = context[:node_router] || NodeRouter
@@ -59,4 +60,13 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown do
       end
     end
   end
+
+  def run(params, context) when is_map(params) do
+    case ActionContract.validate(__MODULE__, params) do
+      {:ok, validated} -> run(validated, context)
+      {:error, _validation} -> {:error, :materialized_file_required}
+    end
+  end
+
+  def run(_params, _context), do: {:error, :materialized_file_required}
 end

@@ -232,7 +232,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     run(DownloadDocument, %{materialization_handle: handle}, context)
   end
 
-  test "downloads, converts, chunks, embeds and stores with signed metadata after model aliasing",
+  test "indexes edited display metadata while preserving signed source identity and ancestry after model aliasing",
        %{
          config: config,
          context: context
@@ -313,9 +313,9 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
 
     document = Document.get(id)
     assert document.source == "data_source/google_drive/#{config.id}/report"
-    assert document.title == "Quarterly report"
-    assert document.metadata["provider_url"] == "https://example.org/reports/quarterly"
-    assert document.metadata["provider_mime_type"] == @source_mime
+    assert document.title == "Invented title"
+    assert document.metadata["provider_url"] == "https://example.org/forged"
+    assert document.metadata["provider_mime_type"] == "text/html"
     assert document.metadata["provider_parent_id"] == "folder"
     assert document.metadata["provider_parent_ids"] == ["folder", "root"]
     refute Permissions.public?(document)

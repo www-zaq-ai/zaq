@@ -15,6 +15,15 @@ defmodule Zaq.Ingestion.Events do
     )
   end
 
+  @doc "Builds the coordinator's private refresh state request."
+  @spec build_prepare_chunk_indexing_event(map(), keyword()) :: Event.t()
+  def build_prepare_chunk_indexing_event(request, opts \\ []) when is_map(request) do
+    Event.new(request, :ingestion,
+      actor: opts[:actor],
+      opts: [action: :prepare_chunk_indexing, confidential: true]
+    )
+  end
+
   @doc "Builds an Ingestion event that reads a document's bytes off its volume."
   @spec build_materialize_document_event(map(), keyword()) :: Event.t()
   def build_materialize_document_event(request, opts \\ []) when is_map(request) do

@@ -1,6 +1,6 @@
 defmodule Zaq.Agent.OpaqueAliases do
   @moduledoc """
-  Agent-only aliases for signed Record values in model-facing tool calls.
+  Agent-only aliases for signed Record values and embedding vectors in tool calls.
 
   Canonical signed handles and provenance tokens remain the contract for actions,
   workflows, and stored results. This module only rewrites schema-declared paths
@@ -15,6 +15,7 @@ defmodule Zaq.Agent.OpaqueAliases do
   @jido_instance Zaq.Agent.Jido
   @alias_prefix "mat_"
   @provenance_alias_prefix "prov_"
+  @embedding_alias_prefix "vec_"
   @alias_bytes 18
 
   @type tool_call :: %{required(:arguments) => map(), required(:action_module) => module()}
@@ -134,14 +135,20 @@ defmodule Zaq.Agent.OpaqueAliases do
     Enum.flat_map(fields, fn {key, schema} -> collect_paths(schema, path ++ [key]) end)
   end
 
+  defp collect_paths(
+         %Zoi.Types.Array{meta: %{metadata: [zaq_semantic_type: :embedding_vector]}},
+         path
+       ),
+       do: [{path, :embedding}]
+
   defp collect_paths(%Zoi.Types.Array{inner: %{meta: %{metadata: metadata}} = inner}, path) do
     semantic_paths(metadata, path ++ [:*]) ++ collect_paths(inner, path ++ [:*])
   end
 
   defp collect_paths(%Zoi.Types.Array{inner: inner}, path), do: collect_paths(inner, path ++ [:*])
 
-  defp collect_paths(%Zoi.Types.Union{schemas: schemas}, path) do
-    Enum.flat_map(schemas, &collect_paths(&1, path))
+  defp collect_paths(%Zoi.Types.Union{schemas: schemas, meta: %{metadata: metadata}}, path) do
+    semantic_paths(metadata, path) ++ Enum.flat_map(schemas, &collect_paths(&1, path))
   end
 
   defp collect_paths(%Zoi.Types.Any{meta: %{metadata: metadata}}, path) do
@@ -167,6 +174,7 @@ defmodule Zaq.Agent.OpaqueAliases do
     cond do
       semantic_type == Handle.semantic_type() -> [{path, :handle}]
       semantic_type == Record.semantic_type() -> record_alias_paths(path)
+      semantic_type == :embedding_vector -> [{path, :embedding}]
       true -> []
     end
   end
@@ -258,7 +266,13 @@ defmodule Zaq.Agent.OpaqueAliases do
   defp expand_value(@provenance_alias_prefix <> _ = alias, :provenance, scope),
     do: fetch_alias(scope, alias)
 
+  defp expand_value(@embedding_alias_prefix <> _ = alias, :embedding, scope),
+    do: fetch_alias(scope, alias)
+
   defp expand_value(value, _kind, _scope), do: {:ok, value}
+
+  defp alias_value(value, :embedding, scope) when is_list(value),
+    do: store_alias(value, :embedding, scope)
 
   defp alias_value(value, _kind, _scope) when not is_binary(value), do: {:ok, value}
   defp alias_value(@alias_prefix <> _ = value, :handle, _scope), do: {:ok, value}
@@ -266,7 +280,9 @@ defmodule Zaq.Agent.OpaqueAliases do
   defp alias_value(@provenance_alias_prefix <> _ = value, :provenance, _scope),
     do: {:ok, value}
 
-  defp alias_value(value, kind, scope) do
+  defp alias_value(value, kind, scope), do: store_alias(value, kind, scope)
+
+  defp store_alias(value, kind, scope) do
     key = {scope, kind, value}
 
     case RuntimeStore.fetch(@jido_instance, @hive, key) do
@@ -292,6 +308,9 @@ defmodule Zaq.Agent.OpaqueAliases do
 
   defp short_alias(:handle, value), do: short_alias(@alias_prefix, value)
   defp short_alias(:provenance, value), do: short_alias(@provenance_alias_prefix, value)
+
+  defp short_alias(:embedding, value),
+    do: short_alias(@embedding_alias_prefix, :erlang.term_to_binary(value))
 
   defp short_alias(prefix, value) do
     digest = :crypto.hash(:sha256, value) |> Base.url_encode64(padding: false)

@@ -9,6 +9,31 @@ defmodule Zaq.Agent.TraceEvidenceTest do
   alias Zaq.Agent.TraceEvidence
   alias Zaq.Contracts.Record
 
+  test "document processing lifecycle evidence omits source text and vectors" do
+    arguments = %{
+      "attempt_id" => "attempt",
+      "record" => %{"content" => "private text", "provenance_ref" => "signed value"},
+      "markdown" => "private text",
+      "items" => [%{"embedding" => %{"vector" => [0.125]}}]
+    }
+
+    assert TraceEvidence.arguments("index_document", arguments) == %{"attempt_id" => "attempt"}
+
+    assert TraceEvidence.arguments("ingestion.store_embedded_chunks", arguments) ==
+             %{"attempt_id" => "attempt"}
+
+    for action <-
+          ~w(convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks) do
+      assert {nil, []} =
+               TraceEvidence.externalize(
+                 {:ok, %{content: "private text"}, []},
+                 "call",
+                 action,
+                 false
+               )
+    end
+  end
+
   test "legacy serialization retains exact shapes and its public wrapper" do
     value = %{
       {:tuple, :key} => :value,

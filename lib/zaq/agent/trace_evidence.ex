@@ -29,12 +29,19 @@ defmodule Zaq.Agent.TraceEvidence do
     :provenance_ref,
     "provenance_ref"
   ]
+  @document_processing_payload_tools ~w(
+    convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks
+    ingestion.convert_document_to_markdown ingestion.chunk_content
+    ingestion.generate_embeddings ingestion.store_embedded_chunks
+  )
+  @document_processing_argument_tools @document_processing_payload_tools ++
+                                        ~w(index_document ingestion.index_document)
 
   @doc "Prepares bounded metadata without inline artifact bytes or capabilities."
   @spec metadata(term()) :: term()
   def metadata(value), do: trace_value(value, false, 0)
 
-  @doc "Prepares tool arguments for traces, projecting RunAgent attachments to metadata."
+  @doc "Prepares bounded tool arguments, omitting document processing payloads."
   @spec arguments(String.t() | nil, term()) :: term()
   # An unnamed start may arrive before the event that identifies its tool.
   def arguments(tool_name, args)
@@ -42,6 +49,13 @@ defmodule Zaq.Agent.TraceEvidence do
     args
     |> Map.replace_lazy(:attachments, &trace_attachments/1)
     |> Map.replace_lazy("attachments", &trace_attachments/1)
+    |> metadata()
+  end
+
+  def arguments(tool_name, args)
+      when tool_name in @document_processing_argument_tools and is_map(args) do
+    args
+    |> Map.take([:attempt_id, "attempt_id", :image_handling, "image_handling"])
     |> metadata()
   end
 
@@ -73,6 +87,10 @@ defmodule Zaq.Agent.TraceEvidence do
   existing required-storage behavior. Unsupported result shapes pass through.
   """
   @spec externalize(term(), binary(), binary() | nil, boolean()) :: {term(), [map()]}
+  def externalize(_result, _tool_call_id, tool_name, _nested?)
+      when tool_name in @document_processing_payload_tools,
+      do: {nil, []}
+
   def externalize(result, tool_call_id, tool_name, nested?) do
     {evidence, artifacts} = externalize_trace_artifacts(result, tool_call_id, tool_name, nested?)
 

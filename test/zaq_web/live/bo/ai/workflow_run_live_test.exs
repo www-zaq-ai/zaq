@@ -102,6 +102,22 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
   end
 
   describe "mount" do
+    test "requires a BO session before showing stored document processing inputs" do
+      workflow = workflow_fixture(%{})
+      run = run_fixture(workflow, %{status: "completed"})
+
+      step_run_fixture(run, %{
+        input: %{"record" => %{"content" => "Private workflow document"}},
+        results: %{"content" => "Private converted Markdown"}
+      })
+
+      conn = get(build_conn(), ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+
+      assert redirected_to(conn) == ~p"/bo/login"
+      refute conn.resp_body =~ "Private workflow document"
+      refute conn.resp_body =~ "Private converted Markdown"
+    end
+
     test "renders run status badge and short run ID in page", %{conn: conn} do
       workflow = workflow_fixture(%{nodes: [@valid_node]})
       run = run_fixture(workflow)

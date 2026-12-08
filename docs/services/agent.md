@@ -480,6 +480,17 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   confirmed support, confirmed lack of support, or unknown metadata. Unknown capability
   does not block tool/MCP selection; the BO warns about possible runtime failures.
 
+Document processing keys sit under `ingestion.*`. Select individual tools
+(`convert_document_to_markdown`, `chunk_content`, `generate_embeddings`,
+`store_embedded_chunks`) or `index_document` on the configured Agent. Storage
+and indexing both require a current Back Office super admin. Pass the whole
+Record from `GetDocument` to `DownloadDocument` to retain format metadata
+and signed ancestry. The Agent relays embedding vectors as scoped `vec_`
+aliases; pass the returned value unchanged to `StoreEmbeddedChunks`.
+Workflow and direct Action calls continue to use numeric lists.
+See the [ingestion contracts](ingestion.md)
+for the supported formats, bounds, and resume behavior.
+
 ### DataSource Success Payload Contract
 - Any successful DataSource bridge callback must return one of these shapes only:
   - `{:ok, %Zaq.Contracts.RecordPage{...}}`
@@ -650,6 +661,10 @@ provider `raw` payloads even when they contain a second copy of resource content
 Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
+
+`IndexDocument` uses this boundary with payload-free child traces. Its native
+tool trace retains the attempt ID and per-chunk outcomes without copying the
+downloaded Record, Markdown, or vectors into diagnostic evidence.
 
 ### Runtime Factory (`Zaq.Agent.Factory`)
 - Standard runtime agent for all configured agents
