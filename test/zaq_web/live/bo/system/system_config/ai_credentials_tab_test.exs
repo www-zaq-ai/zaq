@@ -89,7 +89,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTabTest do
     assert html =~ "OAuth Anthropic"
     assert html =~ "OAuth2"
     assert html =~ "Grant revoked"
-    assert html =~ "text-red-700 bg-red-50 border-red-200"
+    assert html =~ "zaq-pill--danger border-[var(--zaq-border-color-danger)]"
   end
 
   test "active grants with nil expiry render active bearer status" do
@@ -121,7 +121,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTabTest do
       )
 
     assert html =~ "Bearer grant active"
-    assert html =~ "text-emerald-700 bg-emerald-50 border-emerald-200"
+    assert html =~ "zaq-pill--success border-[var(--zaq-border-color-success)]"
   end
 
   test "person grants do not satisfy the global AI credential badge" do

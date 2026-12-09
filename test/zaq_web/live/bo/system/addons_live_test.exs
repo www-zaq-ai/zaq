@@ -383,7 +383,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
     test "shows red days left for expired add-on package", %{conn: conn} do
       {:ok, _view, html} = live(conn, ~p"/bo/addons")
-      assert html =~ "text-red-600"
+      assert html =~ "text-[var(--zaq-text-color-body-danger)]"
     end
   end
 
@@ -399,7 +399,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
       {:ok, _view, html} = live(conn, ~p"/bo/addons")
 
       assert html =~ "—"
-      assert html =~ ~r/Time Left.*?text-black/s
+      assert html =~ ~r/Time Left.*?text-\[var\(--zaq-text-color-body-default\)\]/s
     end
 
     test "renders invalid expiration string with neutral class", %{conn: conn} do
@@ -408,7 +408,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
       {:ok, _view, html} = live(conn, ~p"/bo/addons")
 
       assert html =~ "not-a-date"
-      assert html =~ ~r/Time Left.*?text-black/s
+      assert html =~ ~r/Time Left.*?text-\[var\(--zaq-text-color-body-default\)\]/s
     end
 
     test "renders amber class for medium-term expiration", %{conn: conn} do
@@ -416,7 +416,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
       {:ok, _view, html} = live(conn, ~p"/bo/addons")
 
-      assert html =~ ~r/Time Left.*?text-amber-600/s
+      assert html =~ ~r/Time Left.*?text-\[var\(--zaq-text-color-body-warning\)\]/s
     end
 
     test "renders green class for long-term expiration", %{conn: conn} do
@@ -424,7 +424,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
 
       {:ok, _view, html} = live(conn, ~p"/bo/addons")
 
-      assert html =~ ~r/Time Left.*?text-emerald-600/s
+      assert html =~ ~r/Time Left.*?text-\[var\(--zaq-text-color-body-success\)\]/s
     end
 
     test "renders day and hour breakdown for short expiration", %{conn: conn} do
@@ -513,7 +513,9 @@ defmodule ZaqWeb.Live.BO.System.AddonsLiveTest do
     assert time_left_card
     [_, time_left_value | _] = time_left_card |> LazyHTML.query("p") |> Enum.to_list()
     assert LazyHTML.text(time_left_value) |> String.trim() == expected
-    assert LazyHTML.attribute(time_left_value, "class") |> List.first() =~ "text-red-600"
+
+    assert LazyHTML.attribute(time_left_value, "class") |> List.first() =~
+             "text-[var(--zaq-text-color-body-danger)]"
   end
 
   defp feature_card(document, name) do

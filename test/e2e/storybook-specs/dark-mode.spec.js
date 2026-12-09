@@ -13,6 +13,19 @@ const DARK = {
   black400: "rgb(243, 245, 247)",   // #F3F5F7
 };
 
+const FEEDBACK_COLORS = {
+  light: {
+    danger: { text: "rgb(183, 0, 48)", border: "rgb(234, 0, 62)", surface: "rgb(255, 250, 250)" },
+    success: { text: "rgb(0, 124, 107)", border: "rgb(0, 186, 166)", surface: "rgb(239, 255, 253)" },
+    warning: { text: "rgb(132, 63, 0)", border: "rgb(223, 111, 0)", surface: "rgb(255, 251, 240)" },
+  },
+  dark: {
+    danger: { text: "rgb(255, 107, 130)", border: "rgb(127, 29, 47)", surface: "rgb(32, 13, 18)" },
+    success: { text: "rgb(52, 217, 154)", border: "rgb(15, 74, 47)", surface: "rgb(10, 33, 24)" },
+    warning: { text: "rgb(255, 170, 77)", border: "rgb(122, 61, 0)", surface: "rgb(30, 18, 8)" },
+  },
+};
+
 async function waitForStory(page, url) {
   const errors = [];
   page.on("pageerror", (e) => {
@@ -49,6 +62,22 @@ async function getTokenValue(page, token) {
 }
 
 test.describe("Storybook dark mode bridge", () => {
+  for (const theme of ["light", "dark"]) {
+    test(`feedback banners render approved colors in ${theme} mode`, async ({ page }) => {
+      await waitForStory(page, "/storybook/components/feedback/flash");
+      if (theme === "dark") await setDarkMode(page);
+      else await setLightMode(page);
+
+      for (const [tone, colors] of Object.entries(FEEDBACK_COLORS[theme])) {
+        const banner = page.locator(`.zaq-feedback-banner.zaq-${tone}`).first();
+        await expect(banner).toBeVisible();
+        await expect(banner).toHaveCSS("color", colors.text);
+        await expect(banner).toHaveCSS("background-color", colors.surface);
+        await expect(banner).toHaveCSS("border-top-color", colors.border);
+      }
+    });
+  }
+
   test("on-load sync: data-theme=dark is applied from localStorage before navigation", async ({ page }) => {
     // Set the Storybook localStorage key before navigating — tests the bridge's load-time path
     await page.addInitScript(() => {

@@ -22,43 +22,71 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
 
   def panel(assigns) do
     ~H"""
-    <div class="bg-white rounded-2xl border border-black/[0.06] shadow-sm overflow-hidden">
-      <div class="px-8 py-5 border-b border-black/[0.06] bg-[#fafafa] flex items-center justify-between">
+    <div
+      class="rounded-2xl border shadow-sm overflow-hidden"
+      style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    >
+      <div
+        class="px-8 py-5 border-b flex items-center justify-between"
+        style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
+      >
         <div>
-          <h2 class="font-mono text-[0.95rem] font-bold text-black">AI Credentials</h2>
-          <p class="font-mono text-[0.75rem] text-black/40 mt-0.5">
+          <h2
+            class="font-mono text-[0.95rem] font-bold"
+            style="color: var(--zaq-text-color-body-default);"
+          >
+            AI Credentials
+          </h2>
+          <p
+            class="font-mono text-[0.75rem] mt-0.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
+          >
             Reusable AI provider credentials used by configured agents and RAG operations.
           </p>
         </div>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="button"
           phx-click="new_ai_credential"
-          class="font-mono text-[0.75rem] font-bold px-4 py-2 rounded-lg bg-[#03b6d4] text-white hover:bg-[#029ab3] transition-all"
+          variant={:primary}
+          class="zaq-focus-visible"
         >
           + New credential
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
 
       <div :if={@credentials == []} class="px-8 py-10 text-center">
-        <p class="font-mono text-[0.85rem] text-black/50">No AI credentials configured yet.</p>
+        <p class="font-mono text-[0.85rem]" style="color: var(--zaq-text-color-body-secondary);">
+          No AI credentials configured yet.
+        </p>
       </div>
 
-      <div :if={@credentials != []} class="divide-y divide-black/[0.06]">
+      <div :if={@credentials != []} class="divide-y divide-[var(--zaq-border-color-default)]">
         <button
           :for={credential <- @credentials}
           type="button"
           phx-click="edit_ai_credential"
           phx-value-id={credential.id}
-          class="w-full text-left px-8 py-4 hover:bg-black/[0.02] transition-all"
+          class="w-full text-left px-8 py-4 hover:bg-[var(--zaq-surface-color-base)] transition-all"
         >
           <div class="flex items-center justify-between gap-4">
             <div>
-              <p class="font-mono text-[0.82rem] font-semibold text-black">{credential.name}</p>
-              <p class="font-mono text-[0.7rem] text-black/50 mt-0.5">
+              <p
+                class="font-mono text-[0.82rem] font-semibold"
+                style="color: var(--zaq-text-color-body-default);"
+              >
+                {credential.name}
+              </p>
+              <p
+                class="font-mono text-[0.7rem] mt-0.5"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 {credential.provider}
               </p>
               <div class="mt-2 flex flex-wrap items-center gap-2">
-                <span class="font-mono text-[0.64rem] px-2 py-1 rounded border border-black/10 bg-black/[0.03] text-black/55">
+                <span
+                  class="font-mono text-[0.64rem] px-2 py-1 rounded border"
+                  style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base); color: var(--zaq-text-color-body-secondary);"
+                >
                   {auth_mode_label(credential)}
                 </span>
                 <% {status_label, status_class} = bearer_status(credential, @ai_grants) %>
@@ -66,15 +94,19 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
                   {status_label}
                 </span>
               </div>
-              <p :if={credential.description} class="font-mono text-[0.7rem] text-black/35 mt-0.5">
+              <p
+                :if={credential.description}
+                class="font-mono text-[0.7rem] mt-0.5"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 {credential.description}
               </p>
             </div>
             <span class={[
               "font-mono text-[0.64rem] px-2 py-1 rounded border",
               if(credential.sovereign,
-                do: "text-emerald-700 bg-emerald-50 border-emerald-200",
-                else: "text-black/60 bg-black/[0.03] border-black/10"
+                do: "zaq-pill--success border-[var(--zaq-border-color-success)]",
+                else: "zaq-pill--elevated border-[var(--zaq-border-color-default)]"
               )
             ]}>
               {if credential.sovereign, do: "Sovereign", else: "Non-sovereign"}
@@ -101,31 +133,39 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
       >
         <p
           :for={{msg, opts} <- Keyword.get_values(@form.errors, :base)}
-          class="font-mono text-[0.72rem] text-red-500 bg-red-50 border border-red-100 rounded-xl px-3 py-2"
+          class="font-mono text-[0.72rem] border rounded-xl px-3 py-2"
+          style="color: var(--zaq-text-color-body-danger); background-color: var(--zaq-surface-color-danger); border-color: var(--zaq-border-color-danger);"
         >
           {translate_error({msg, opts})}
         </p>
 
         <div class="grid grid-cols-2 gap-4">
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Name
             </label>
             <input
               type="text"
               name="ai_credential[name]"
               value={@form[:name].value}
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+              class="w-full zaq-control-text"
             />
             <p
               :for={{msg, opts} <- @form[:name].errors}
-              class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+              class="font-mono text-[0.72rem] mt-1.5"
+              style="color: var(--zaq-text-color-body-danger);"
             >
               {translate_error({msg, opts})}
             </p>
           </div>
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Provider
             </label>
             <.searchable_select
@@ -138,7 +178,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
             />
             <p
               :for={{msg, opts} <- @form[:provider].errors}
-              class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+              class="font-mono text-[0.72rem] mt-1.5"
+              style="color: var(--zaq-text-color-body-danger);"
             >
               {translate_error({msg, opts})}
             </p>
@@ -146,25 +187,32 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
         </div>
 
         <div>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Endpoint URL
           </label>
           <input
             type="text"
             name="ai_credential[endpoint]"
             value={@form[:endpoint].value}
-            class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           />
           <p
             :for={{msg, opts} <- @form[:endpoint].errors}
-            class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+            class="font-mono text-[0.72rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-danger);"
           >
             {translate_error({msg, opts})}
           </p>
         </div>
 
         <div>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Auth mode
           </label>
           <input
@@ -173,28 +221,48 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
             name="ai_credential[auth_mode]"
             value="oauth2"
           />
-          <select
-            name="ai_credential[auth_mode]"
-            disabled={oauth_only_provider?(@form)}
-            class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+          <div class="relative">
+            <select
+              name="ai_credential[auth_mode]"
+              disabled={oauth_only_provider?(@form)}
+              class="w-full zaq-control-select"
+            >
+              <option
+                :if={not oauth_only_provider?(@form)}
+                value="api_key"
+                selected={auth_mode(@form) == "api_key"}
+              >
+                API key
+              </option>
+              <option value="oauth2" selected={auth_mode(@form) == "oauth2"}>OAuth2</option>
+              <option
+                :if={not oauth_only_provider?(@form)}
+                value="none"
+                selected={auth_mode(@form) == "none"}
+              >
+                No authentication
+              </option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
+          <p
+            class="font-mono text-[0.7rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
           >
-            <option
-              :if={not oauth_only_provider?(@form)}
-              value="api_key"
-              selected={auth_mode(@form) == "api_key"}
-            >
-              API key
-            </option>
-            <option value="oauth2" selected={auth_mode(@form) == "oauth2"}>OAuth2</option>
-            <option
-              :if={not oauth_only_provider?(@form)}
-              value="none"
-              selected={auth_mode(@form) == "none"}
-            >
-              No authentication
-            </option>
-          </select>
-          <p class="font-mono text-[0.7rem] text-black/40 mt-1.5">
             <%= if oauth_only_provider?(@form) do %>
               OpenAI Codex uses ChatGPT subscription OAuth2 and does not accept API keys.
             <% else %>
@@ -204,70 +272,118 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
         </div>
 
         <div :if={auth_mode(@form) == "oauth2"}>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             OAuth behaviour
           </label>
-          <select
-            name="ai_credential[oauth_behaviour]"
-            class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
-          >
-            <option
-              :for={behaviour <- @oauth_behaviours}
-              value={behaviour.id}
-              selected={oauth_behaviour(@form) == behaviour.id}
+          <div class="relative">
+            <select
+              name="ai_credential[oauth_behaviour]"
+              class="w-full zaq-control-select"
             >
-              {behaviour.title}
-            </option>
-          </select>
+              <option
+                :for={behaviour <- @oauth_behaviours}
+                value={behaviour.id}
+                selected={oauth_behaviour(@form) == behaviour.id}
+              >
+                {behaviour.title}
+              </option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
           <p
             :for={behaviour <- @oauth_behaviours}
             :if={oauth_behaviour(@form) == behaviour.id}
-            class="font-mono text-[0.7rem] text-black/45 mt-1.5"
+            class="font-mono text-[0.7rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
           >
             {behaviour.description}
           </p>
         </div>
 
         <div :if={auth_mode(@form) != "none"}>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Personal credentials
           </label>
-          <select
-            name="ai_credential[personal_credential_policy]"
-            class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+          <div class="relative">
+            <select
+              name="ai_credential[personal_credential_policy]"
+              class="w-full zaq-control-select"
+            >
+              <option
+                value="disabled"
+                selected={@form[:personal_credential_policy].value in [:disabled, "disabled"]}
+              >
+                Disabled — everyone uses the global credential
+              </option>
+              <option
+                value="optional"
+                selected={@form[:personal_credential_policy].value in [:optional, "optional"]}
+              >
+                Optional — People may use their own credential
+              </option>
+              <option
+                value="required"
+                selected={@form[:personal_credential_policy].value in [:required, "required"]}
+              >
+                Required for People
+              </option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+              style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
+          <p
+            class="font-mono text-[0.7rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
           >
-            <option
-              value="disabled"
-              selected={@form[:personal_credential_policy].value in [:disabled, "disabled"]}
-            >
-              Disabled — everyone uses the global credential
-            </option>
-            <option
-              value="optional"
-              selected={@form[:personal_credential_policy].value in [:optional, "optional"]}
-            >
-              Optional — People may use their own credential
-            </option>
-            <option
-              value="required"
-              selected={@form[:personal_credential_policy].value in [:required, "required"]}
-            >
-              Required for People
-            </option>
-          </select>
-          <p class="font-mono text-[0.7rem] text-black/45 mt-1.5">
             Disabled and optional require a usable global credential. Required allows People to authenticate without one.
           </p>
           <p
             :if={@form[:personal_credential_policy].value in [:required, "required"]}
-            class="font-mono text-[0.7rem] text-amber-700 bg-amber-50 border border-amber-100 rounded-xl px-3 py-2 mt-2"
+            class="font-mono text-[0.7rem] border rounded-xl px-3 py-2 mt-2"
+            style="color: var(--zaq-text-color-body-warning); background-color: var(--zaq-surface-color-warning); border-color: var(--zaq-border-color-warning);"
           >
             Without a global credential, BO, anonymous, system, and other non-Person executions will fail.
           </p>
         </div>
 
         <div :if={auth_mode(@form) == "api_key" and not oauth_only_provider?(@form)}>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             API Key
           </label>
           <div class="relative">
@@ -278,7 +394,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
               value={@form[:api_key].value}
               autocomplete="off"
               style="-webkit-text-security: disc;"
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 pr-10 bg-[#fafafa]"
+              class="w-full zaq-control-text zaq-control-secret"
             />
             <button
               type="button"
@@ -288,7 +404,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
                 |> JS.add_class("hidden", to: "#ai-credential-api-key-show")
                 |> JS.remove_class("hidden", to: "#ai-credential-api-key-hide")
               }
-              class="absolute inset-y-0 right-0 flex items-center px-3 text-black/30 hover:text-black/60 transition-colors"
+              class="absolute inset-y-0 right-0 flex items-center px-3 hover:text-[var(--zaq-text-color-body-secondary)] transition-colors"
+              style="color: var(--zaq-text-color-body-tertiary);"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -319,7 +436,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
                 |> JS.remove_class("hidden", to: "#ai-credential-api-key-show")
                 |> JS.add_class("hidden", to: "#ai-credential-api-key-hide")
               }
-              class="hidden absolute inset-y-0 right-0 flex items-center px-3 text-black/30 hover:text-black/60 transition-colors"
+              class="hidden absolute inset-y-0 right-0 flex items-center px-3 hover:text-[var(--zaq-text-color-body-secondary)] transition-colors"
+              style="color: var(--zaq-text-color-body-tertiary);"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -339,66 +457,66 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
           </div>
           <p
             :for={{msg, opts} <- @form[:api_key].errors}
-            class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+            class="font-mono text-[0.72rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-danger);"
           >
             {translate_error({msg, opts})}
           </p>
-          <p class="font-mono text-[0.7rem] text-black/45 mt-1.5">
+          <p
+            class="font-mono text-[0.7rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
+          >
             Leave blank when editing to retain the current key. New API-key credentials require a key.
           </p>
         </div>
 
         <div>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Metadata JSON
           </label>
           <textarea
             name="ai_credential[metadata]"
             rows="5"
-            class="w-full font-mono text-[0.78rem] text-black border border-black/10 rounded-xl px-4 py-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           >{metadata_json(@form[:metadata].value)}</textarea>
           <p
             :for={{msg, opts} <- @form[:metadata].errors}
-            class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+            class="font-mono text-[0.72rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-danger);"
           >
             {translate_error({msg, opts})}
           </p>
           <p
             :if={auth_mode(@form) == "oauth2"}
-            class="font-mono text-[0.7rem] text-black/45 mt-1.5"
+            class="font-mono text-[0.7rem] mt-1.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
           >
             Include provider-specific OAuth2 metadata. OpenAI Codex credentials seed the ChatGPT Codex OAuth and backend defaults.
           </p>
         </div>
 
         <div>
-          <label class="flex items-center gap-3 cursor-pointer">
-            <input
-              type="hidden"
-              name="ai_credential[sovereign]"
-              value="false"
-            />
-            <input
-              type="checkbox"
-              name="ai_credential[sovereign]"
-              value="true"
-              checked={@form[:sovereign].value in [true, "true"]}
-              class="sr-only peer"
-            />
-            <div class="w-11 h-6 bg-black/10 peer-checked:bg-[#03b6d4] rounded-full transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-5 after:shadow-sm relative">
-            </div>
-            <span class="font-mono text-[0.78rem] text-black/70">Sovereign credential</span>
-          </label>
+          <ZaqWeb.Components.DesignSystem.Switch.switch
+            name="ai_credential[sovereign]"
+            checked={@form[:sovereign].value in [true, "true"]}
+            label="Sovereign credential"
+          />
         </div>
 
         <div>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Description
           </label>
           <textarea
             name="ai_credential[description]"
             rows="3"
-            class="w-full font-mono text-[0.84rem] text-black border border-black/10 rounded-xl px-4 py-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           >{@form[:description].value}</textarea>
         </div>
       </.form>
@@ -524,32 +642,37 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.AICredentialsTab do
 
   defp grant_status(credential, grant) do
     case credential.auth_kind do
-      "none" -> {"No authentication", "text-emerald-700 bg-emerald-50 border-emerald-200"}
-      nil -> {"Authentication unavailable", "text-red-700 bg-red-50 border-red-200"}
-      _ -> configured_grant_status(credential, grant)
+      "none" ->
+        {"No authentication", "zaq-pill--success border-[var(--zaq-border-color-success)]"}
+
+      nil ->
+        {"Authentication unavailable", "zaq-pill--danger border-[var(--zaq-border-color-danger)]"}
+
+      _ ->
+        configured_grant_status(credential, grant)
     end
   end
 
   defp configured_grant_status(credential, grant) do
     cond do
       is_nil(grant) ->
-        {"No bearer grant", "text-amber-700 bg-amber-50 border-amber-200"}
+        {"No bearer grant", "zaq-pill--warning border-[var(--zaq-border-color-warning)]"}
 
       grant.status != "active" ->
-        {"Grant #{grant.status}", "text-red-700 bg-red-50 border-red-200"}
+        {"Grant #{grant.status}", "zaq-pill--danger border-[var(--zaq-border-color-danger)]"}
 
       expired?(grant.expires_at) ->
-        {"Grant expired", "text-red-700 bg-red-50 border-red-200"}
+        {"Grant expired", "zaq-pill--danger border-[var(--zaq-border-color-danger)]"}
 
       is_nil(grant.expires_at) and auth_mode_label(credential) == "API key" ->
-        {"API key configured", "text-emerald-700 bg-emerald-50 border-emerald-200"}
+        {"API key configured", "zaq-pill--success border-[var(--zaq-border-color-success)]"}
 
       is_nil(grant.expires_at) ->
-        {"Bearer grant active", "text-emerald-700 bg-emerald-50 border-emerald-200"}
+        {"Bearer grant active", "zaq-pill--success border-[var(--zaq-border-color-success)]"}
 
       true ->
         {"Bearer until #{Calendar.strftime(grant.expires_at, "%Y-%m-%d %H:%M")}",
-         "text-emerald-700 bg-emerald-50 border-emerald-200"}
+         "zaq-pill--success border-[var(--zaq-border-color-success)]"}
     end
   end
 

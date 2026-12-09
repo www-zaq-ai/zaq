@@ -2176,7 +2176,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='args'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='args'][class*='zaq-btn-danger']"
              )
 
       render_change(view, "validate_mcp_endpoint", %{
@@ -2205,7 +2205,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='zaq-btn-danger']"
              )
     end
 
@@ -5618,7 +5618,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         |> render_click()
 
       assert html =~ "Grants — #{credential.name}"
-      assert html =~ "bg-red-500"
+      assert html =~ "zaq-status-dot--inactive"
       assert html =~ "scopes: scope.read"
 
       html =
