@@ -25,6 +25,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Repo
   alias Zaq.System
   alias Zaq.System.EmbeddingConfig
+  alias Zaq.TestSupport.ModelCatalogFixture
   alias Zaq.UserPortal.{ClientMock, Onboarding}
 
   # Explicit non-mutating mount reads and the credential changeset builder; all other actions fail.
@@ -4169,6 +4170,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     end
 
     test "validate_image_to_text lists image-capable Codex models", %{conn: conn} do
+      ModelCatalogFixture.add_models!([
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-vision",
+          name: "Fixture Codex Vision Model",
+          modalities: %{input: [:text, :image], output: [:text]}
+        },
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-text-only",
+          modalities: %{input: [:text], output: [:text]}
+        },
+        %LLMDB.Model{provider: :openai, id: "fixture-codex-sparse", modalities: nil}
+      ])
+
       credential =
         ai_credential_fixture(%{
           name: "Codex Vision",
@@ -4187,8 +4203,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         })
 
       assert html =~ "image-to-text-config-form"
-      assert html =~ "GPT-5.3 Codex Spark"
-      assert html =~ ~s(data-select-value="gpt-5.3-codex-spark")
+      assert html =~ "Fixture Codex Vision Model"
+      assert html =~ ~s(data-select-value="fixture-codex-vision")
+      refute html =~ ~s(data-select-value="fixture-codex-text-only")
+      refute html =~ ~s(data-select-value="fixture-codex-sparse")
       assert html =~ ~s(id="image-to-text-model-select")
     end
 
