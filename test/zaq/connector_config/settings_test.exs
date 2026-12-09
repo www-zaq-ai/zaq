@@ -7,6 +7,21 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
   alias Zaq.ConnectorConfig.FileSettings
 
   describe "file settings" do
+    property "explicit whole-map clearing removes every stored limit and policy without defaults" do
+      check all(
+              bytes <- integer(1..100_000_000_000),
+              policy <- boolean(),
+              clear <- member_of([true, "true"])
+            ) do
+        existing = %{"max_attachment_bytes" => bytes, "send_on_file_failure" => policy}
+        form = Map.put(FileSettings.form_values(existing), "clear_stored", clear)
+        assert FileSettings.normalize_form(form) == {:ok, %{}}
+        assert FileSettings.merge_form(existing, form) == {:ok, %{}}
+        assert {:ok, ^existing} = FileSettings.merge_form(existing, %{"clear_stored" => "false"})
+        assert {:ok, ^existing} = FileSettings.merge_form(existing, %{})
+      end
+    end
+
     test "file error enrichment preserves caller messages and optional capability results" do
       ordinary = %{settings: ["Connection invalid"], name: ["Required"]}
       changeset = Ecto.Changeset.change({%{}, %{settings: :map}})

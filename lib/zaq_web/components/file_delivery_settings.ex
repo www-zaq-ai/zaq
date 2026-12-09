@@ -42,7 +42,7 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
   ]
 
   @usage_markers Enum.map(@fields ++ @additional_fields, &("_unused_" <> &1.input)) ++
-                   ["_unused_send_on_file_failure"]
+                   ["_unused_send_on_file_failure", "_unused_clear_stored"]
 
   @doc "Removes known LiveView usage markers at the file-controls path, preserving omitted fields."
   def form_params(params, []), do: clean_file_params(params)
@@ -75,7 +75,11 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
 
     assigns =
       assigns
-      |> assign(:visible?, FileSettings.visible?(assigns.snapshot))
+      |> assign(
+        :visible?,
+        FileSettings.visible?(assigns.snapshot, assigns.stored_settings || assigns.settings)
+      )
+      |> assign(:clear_only?, not FileSettings.visible?(assigns.snapshot))
       |> assign(:fields, fields(assigns.snapshot, stored_values))
       |> assign(:values, Map.merge(FileSettings.form_values(assigns.settings), params))
       |> assign(:stored_values, stored_values)
@@ -100,81 +104,99 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
         />
         <Button.button variant={:secondary} phx-click="open_capabilities">Retry capabilities</Button.button>
       <% else %>
-        <p :if={not FileSettings.supported?(@snapshot, :file)} class="zaq-text-body-sm">
-          Attachment sending is unavailable for this connection.
-        </p>
-        <div :for={field <- @fields} class="zaq-layout-stack-tight">
-          <% definition = FileSettings.limit(@snapshot, field.key) %>
-          <% error = Map.get(@errors, field.input) || Map.get(@errors, to_string(field.key)) %>
-          <% required? = @required_errors[to_string(field.key)] == "Required for file delivery" %>
-          <% bounds = bounds(definition, field) %>
-          <%= if definition.configurable && definition.value != :not_applicable do %>
-            <Input.input
-              id={@id <> "-" <> field.input}
-              name={@name <> "[" <> field.input <> "]"}
-              type="number"
-              label={field.label}
-              value={Map.get(@values, field.input)}
-              min={bounds.min}
-              step={if field.bytes?, do: "0.000001", else: "1"}
-              max={bounds.max}
-              hint={hint(field, required?)}
+        <%= if @clear_only? do %>
+          <p class="zaq-text-body-sm">
+            This connection no longer supports file delivery or declares file limits.
+            Clear its stored file settings to save other changes.
+          </p>
+          <label class="zaq-text-body-sm zaq-layout-row">
+            <input type="hidden" name={@name <> "[clear_stored]"} value="false" />
+            <input
+              id={@id <> "-clear-stored"}
+              type="checkbox"
+              name={@name <> "[clear_stored]"}
+              value="true"
+              checked={@values["clear_stored"] in [true, "true"]}
+              class="zaq-focus-visible accent-[var(--zaq-border-color-accent)]"
+            /> Clear stored file settings
+          </label>
+        <% else %>
+          <p :if={not FileSettings.supported?(@snapshot, :file)} class="zaq-text-body-sm">
+            Attachment sending is unavailable for this connection.
+          </p>
+          <div :for={field <- @fields} class="zaq-layout-stack-tight">
+            <% definition = FileSettings.limit(@snapshot, field.key) %>
+            <% error = Map.get(@errors, field.input) || Map.get(@errors, to_string(field.key)) %>
+            <% required? = @required_errors[to_string(field.key)] == "Required for file delivery" %>
+            <% bounds = bounds(definition, field) %>
+            <%= if definition.configurable && definition.value != :not_applicable do %>
+              <Input.input
+                id={@id <> "-" <> field.input}
+                name={@name <> "[" <> field.input <> "]"}
+                type="number"
+                label={field.label}
+                value={Map.get(@values, field.input)}
+                min={bounds.min}
+                step={if field.bytes?, do: "0.000001", else: "1"}
+                max={bounds.max}
+                hint={hint(field, required?)}
+                errors={List.wrap(error)}
+                error_id={@id <> "-" <> field.input <> "-error"}
+                aria-required={to_string(required?)}
+                aria-invalid={to_string(not is_nil(error))}
+                aria-describedby={if error, do: @id <> "-" <> field.input <> "-error"}
+              />
+            <% else %>
+              <p class="zaq-text-body-sm">
+                {field.label}: <strong>{limit_text(definition.value, field)}</strong>
+              </p>
+              <p :if={is_integer(definition.value)} class="zaq-text-caption">Fixed transport limit</p>
+              <label
+                :if={
+                  Map.has_key?(@values, field.input) || Map.has_key?(@values, to_string(field.key)) ||
+                    Map.has_key?(@stored_values, field.input) ||
+                    Map.has_key?(@stored_values, to_string(field.key))
+                }
+                class="zaq-text-body-sm zaq-layout-row"
+              >
+                <input
+                  type="hidden"
+                  name={@name <> "[" <> field.input <> "]"}
+                  value={
+                    Map.get(
+                      @stored_values,
+                      field.input,
+                      Map.get(@stored_values, to_string(field.key), "")
+                    )
+                  }
+                />
+                <input
+                  id={@id <> "-clear-" <> field.input}
+                  type="checkbox"
+                  name={@name <> "[" <> field.input <> "]"}
+                  value=""
+                  checked={Map.get(@values, field.input) == ""}
+                  class="zaq-focus-visible accent-[var(--zaq-border-color-accent)]"
+                  aria-label={"Clear stored override for " <> field.label}
+                /> Clear stored override
+              </label>
+            <% end %>
+            <FieldHint.field_messages
+              :if={!definition.configurable || definition.value == :not_applicable}
               errors={List.wrap(error)}
               error_id={@id <> "-" <> field.input <> "-error"}
-              aria-required={to_string(required?)}
-              aria-invalid={to_string(not is_nil(error))}
-              aria-describedby={if error, do: @id <> "-" <> field.input <> "-error"}
             />
-          <% else %>
-            <p class="zaq-text-body-sm">
-              {field.label}: <strong>{limit_text(definition.value, field)}</strong>
-            </p>
-            <p :if={is_integer(definition.value)} class="zaq-text-caption">Fixed transport limit</p>
-            <label
-              :if={
-                Map.has_key?(@values, field.input) || Map.has_key?(@values, to_string(field.key)) ||
-                  Map.has_key?(@stored_values, field.input) ||
-                  Map.has_key?(@stored_values, to_string(field.key))
-              }
-              class="zaq-text-body-sm zaq-layout-row"
-            >
-              <input
-                type="hidden"
-                name={@name <> "[" <> field.input <> "]"}
-                value={
-                  Map.get(
-                    @stored_values,
-                    field.input,
-                    Map.get(@stored_values, to_string(field.key), "")
-                  )
-                }
-              />
-              <input
-                id={@id <> "-clear-" <> field.input}
-                type="checkbox"
-                name={@name <> "[" <> field.input <> "]"}
-                value=""
-                checked={Map.get(@values, field.input) == ""}
-                class="zaq-focus-visible accent-[var(--zaq-border-color-accent)]"
-                aria-label={"Clear stored override for " <> field.label}
-              /> Clear stored override
-            </label>
-          <% end %>
-          <FieldHint.field_messages
-            :if={!definition.configurable || definition.value == :not_applicable}
-            errors={List.wrap(error)}
-            error_id={@id <> "-" <> field.input <> "-error"}
+          </div>
+          <Switch.switch
+            id={@id <> "-send_on_file_failure"}
+            name={@name <> "[send_on_file_failure]"}
+            label="Send message if files fail"
+            description="Continue with the message when its files cannot be delivered."
+            layout={:setting_row}
+            checked={@values["send_on_file_failure"] in [true, "true"]}
           />
-        </div>
-        <Switch.switch
-          id={@id <> "-send_on_file_failure"}
-          name={@name <> "[send_on_file_failure]"}
-          label="Send message if files fail"
-          description="Continue with the message when its files cannot be delivered."
-          layout={:setting_row}
-          checked={@values["send_on_file_failure"] in [true, "true"]}
-        />
-        <FieldHint.field_messages errors={List.wrap(@errors["send_on_file_failure"])} />
+          <FieldHint.field_messages errors={List.wrap(@errors["send_on_file_failure"])} />
+        <% end %>
         <FieldHint.field_messages
           errors={List.wrap(@errors["file_delivery"])}
           error_id={@id <> "-error"}

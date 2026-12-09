@@ -5,6 +5,38 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
 
   alias ZaqWeb.Components.FileDeliverySettings
 
+  test "lost file support retains only explicit whole-map clearing until stored settings are removed" do
+    for stored <- [
+          %{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false},
+          %{"send_on_file_failure" => false}
+        ],
+        clear <- ["false", "true"] do
+      html =
+        render_settings(%{resolved: %{file: :unsupported}},
+          stored_settings: stored,
+          settings: %{},
+          params: %{"clear_stored" => clear}
+        )
+
+      tree = LazyHTML.from_fragment(html)
+      assert html =~ "Clear stored file settings"
+      assert html =~ "no longer supports file delivery"
+      assert Enum.count(LazyHTML.query(tree, "#file-settings-clear-stored")) == 1
+
+      assert Enum.count(LazyHTML.query(tree, "#file-settings-clear-stored[checked]")) ==
+               if(clear == "true", do: 1, else: 0)
+
+      refute html =~ "send_on_file_failure"
+      refute html =~ ~s(type="number")
+
+      unavailable = render_settings(%{}, stored_settings: stored, unavailable: true)
+      assert unavailable =~ "Retry capabilities"
+      refute unavailable =~ "Clear stored file settings"
+    end
+
+    refute render_settings(%{resolved: %{file: :unsupported}}, []) =~ "Clear stored file settings"
+  end
+
   test "policy and root errors use shared field messages without editable metadata" do
     html =
       render_settings(%{resolved: %{file: :native}},

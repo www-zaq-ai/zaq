@@ -398,6 +398,82 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert Repo.reload!(config).settings["file_delivery"]["max_attachment_bytes"] == 4_000_000
   end
 
+  for {label, stored} <- [
+        {"limits and policy",
+         %{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false}},
+        {"false policy only", %{"send_on_file_failure" => false}}
+      ] do
+    @tag stored: stored
+    test "complete loss of file support clears #{label} only on Save", %{
+      conn: conn,
+      stored: stored
+    } do
+      file_tab_capabilities()
+
+      config =
+        insert_channel_config(%{settings: %{"file_delivery" => stored, "retained" => "value"}})
+
+      BridgeFake.put(:capability_snapshot, {:ok, %{resolved: %{file: :unsupported}}})
+      {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+
+      for cancel? <- [true, false] do
+        view |> element("#edit-config-#{config.id}") |> render_click()
+        assert has_element?(view, "#channel-file-delivery-clear-stored:not([checked])")
+        refute has_element?(view, "#channel-file-delivery-send_on_file_failure")
+        refute has_element?(view, "#channel-file-delivery input[type=number]")
+
+        view
+        |> form("#config-form",
+          form: %{
+            name: "Recovered file settings",
+            settings: %{file_delivery: %{clear_stored: "true"}}
+          }
+        )
+        |> render_change()
+
+        assert has_element?(view, "#channel-file-delivery-clear-stored[checked]")
+        assert Repo.reload!(config).settings == config.settings
+        assert Repo.reload!(config).name == config.name
+
+        if cancel? do
+          render_click(view, "close_modal")
+          assert Repo.reload!(config).settings == config.settings
+        else
+          view |> form("#config-form") |> render_submit()
+          refute has_element?(view, "#config-form")
+        end
+      end
+
+      saved = Repo.reload!(config)
+      assert saved.name == "Recovered file settings"
+      refute Map.has_key?(saved.settings, "file_delivery")
+
+      for {key, value} <- Map.delete(config.settings, "file_delivery") do
+        assert saved.settings[key] == value
+      end
+
+      view |> element("#edit-config-#{config.id}") |> render_click()
+      refute has_element?(view, "#channel-file-delivery")
+      assert has_element?(view, "input[name='form[name]'][value='Recovered file settings']")
+    end
+  end
+
+  test "failed capability lookup with stored file settings offers Retry without clearing", %{
+    conn: conn
+  } do
+    file_tab_capabilities()
+
+    config =
+      insert_channel_config(%{settings: %{"file_delivery" => %{"send_on_file_failure" => false}}})
+
+    BridgeFake.put(:capability_snapshot, {:error, :unavailable})
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    view |> element("#edit-config-#{config.id}") |> render_click()
+    assert has_element?(view, "#channel-file-delivery button", "Retry capabilities")
+    refute has_element?(view, "#channel-file-delivery-clear-stored")
+    assert Repo.reload!(config).settings == config.settings
+  end
+
   test "removed optional declarations can be cleared while saving an unrelated edit", %{
     conn: conn
   } do

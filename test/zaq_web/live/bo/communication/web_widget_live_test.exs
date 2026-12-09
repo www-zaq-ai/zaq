@@ -78,6 +78,93 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     %{conn: init_test_session(conn, %{user_id: user.id})}
   end
 
+  for {label, stored} <- [
+        {"limits and policy",
+         %{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false}},
+        {"false policy only", %{"send_on_file_failure" => false}}
+      ] do
+    @tag stored: stored
+    test "complete loss of widget file support clears #{label} only on Save", %{
+      conn: conn,
+      stored: stored
+    } do
+      configure_adapter(Adapter)
+      {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+      create(view, "Widget with obsolete file settings")
+      config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete file settings")
+
+      config =
+        config
+        |> Ecto.Changeset.change(
+          settings:
+            Map.merge(config.settings, %{"file_delivery" => stored, "retained" => "value"})
+        )
+        |> Repo.update!()
+
+      render_click(view, "close_modal")
+
+      for cancel? <- [true, false] do
+        render_click(view, "select_connector", %{"id" => to_string(config.id)})
+        assert has_element?(view, "#widget-file-delivery-clear-stored:not([checked])")
+        refute has_element?(view, "#widget-file-delivery-send_on_file_failure")
+        refute has_element?(view, "#widget-file-delivery input[type=number]")
+
+        view
+        |> form("#widget-config-form",
+          widget: %{name: "Recovered widget files", file_delivery: %{clear_stored: "true"}}
+        )
+        |> render_change()
+
+        assert has_element?(view, "#widget-file-delivery-clear-stored[checked]")
+        assert Repo.reload!(config).settings == config.settings
+        assert Repo.reload!(config).name == config.name
+
+        if cancel? do
+          render_click(view, "close_modal")
+          assert Repo.reload!(config).settings == config.settings
+        else
+          view |> form("#widget-config-form") |> render_submit()
+        end
+      end
+
+      saved = Repo.reload!(config)
+      assert saved.name == "Recovered widget files"
+      refute Map.has_key?(saved.settings, "file_delivery")
+
+      for {key, value} <- Map.delete(config.settings, "file_delivery") do
+        assert saved.settings[key] == value
+      end
+
+      {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/web_widget")
+      render_click(reloaded, "select_connector", %{"id" => to_string(config.id)})
+      refute has_element?(reloaded, "#widget-file-delivery")
+      assert has_element?(reloaded, "#widget_name[value='Recovered widget files']")
+    end
+  end
+
+  test "failed widget lookup with stored file settings offers Retry without clearing", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    create(view, "Widget with retained policy")
+    config = Repo.get_by!(ChannelConfig, name: "Widget with retained policy")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"send_on_file_failure" => false})
+      )
+      |> Repo.update!()
+
+    render_click(view, "close_modal")
+    remove_capability_bridge(:web_widget)
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    assert has_element?(view, "#widget-file-delivery button", "Retry capabilities")
+    refute has_element?(view, "#widget-file-delivery-clear-stored")
+    assert Repo.reload!(config).settings == config.settings
+  end
+
   test "widget rejected saves reveal current file controls without replacing drafts", %{
     conn: conn
   } do
