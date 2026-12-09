@@ -471,13 +471,13 @@
           phx-hook="DetailsKeepOpen"
           open={
             @advanced_options_error != nil or
+              Enum.any?(@budget_errors, fn {_field, errors} -> errors != [] end) or
               Enum.any?(
                 [
                   :temperature,
                   :top_p,
                   :max_iterations,
                   :idle_time_seconds,
-                  :model_max_context_tokens,
                   :strategy,
                   :advanced_options
                 ],
@@ -562,6 +562,9 @@
                 rows="5"
                 class="w-full zaq-control-text"
               >{@advanced_options_json}</textarea>
+              <p class="mt-1 zaq-text-caption" style="color: var(--zaq-text-color-body-tertiary)">
+                Options that duplicate the form’s sampling, generation, or reasoning settings are ignored.
+              </p>
               <p
                 :if={@advanced_options_error}
                 class="zaq-field-error mt-1"
@@ -604,49 +607,31 @@
                 {msg}
               </p>
             </div>
-            <div>
-              <div class="mb-1 flex items-center justify-between gap-3">
-                <label class="zaq-field-label-uppercase block">
-                  Model Context Window (tokens)
-                </label>
-                <DSButton.button
-                  :if={@model_context_catalog_tokens}
-                  id="reset-model-context-tokens"
-                  variant={:tertiary}
-                  icon="hero-arrow-path"
-                  type="button"
-                  phx-click="reset_model_context_tokens"
-                  disabled={
-                    to_string(@form[:model_max_context_tokens].value) ==
-                      to_string(@model_context_catalog_tokens)
-                  }
-                  title="Reset to model default"
-                >
-                  Reset
-                </DSButton.button>
-              </div>
-              <input
-                type="number"
-                name="configured_agent[model_max_context_tokens]"
-                value={@form[:model_max_context_tokens].value || ""}
-                placeholder="Populated from selected model"
-                class="w-full zaq-control-text"
-              />
-              <p
-                class="mt-1 zaq-text-caption"
-                style="color: var(--zaq-text-color-body-tertiary)"
-              >
-                Maximum complete provider request size. Auto-filled from model metadata when available.
-              </p>
-              <p
-                :for={msg <- error_messages(@changeset, :model_max_context_tokens)}
-                data-error-message
-                class="zaq-field-error mt-1"
-              >
-                {msg}
-              </p>
-            </div>
           </div>
+          <DSTokenBudget.token_budget
+            id="agent-token-budget"
+            form={@form}
+            model={@budget_model}
+            errors={@budget_errors}
+          >
+            <:context_action>
+              <DSButton.button
+                :if={@model_context_catalog_tokens}
+                id="reset-model-context-tokens"
+                variant={:tertiary}
+                icon="hero-arrow-path"
+                type="button"
+                phx-click="reset_model_context_tokens"
+                disabled={
+                  to_string(@form[:model_max_context_tokens].value) ==
+                    to_string(@model_context_catalog_tokens)
+                }
+                title="Reset to model default"
+              >
+                Reset
+              </DSButton.button>
+            </:context_action>
+          </DSTokenBudget.token_budget>
         </details>
       </.form>
 

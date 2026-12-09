@@ -408,7 +408,7 @@ defmodule Zaq.Agent.FactoryTest do
         assert {:ok, runtime} = Factory.runtime_config(agent, actor: @execution_actor)
         assert runtime.llm_opts[:temperature] == temperature
         assert runtime.llm_opts[:top_p] == top_p
-        assert runtime.llm_opts[:max_tokens] == 40
+        assert runtime.llm_opts[:max_tokens] == 4_096
         refute Keyword.has_key?(runtime.llm_opts, :api_key)
       end
     end
@@ -584,6 +584,32 @@ defmodule Zaq.Agent.FactoryTest do
     assert {:ok, config} = Factory.runtime_config(configured_agent)
     assert config.context_window.max_context_tokens == 128_000
     assert config.context_window.tokens_per_character == 0.5
+  end
+
+  test "runtime_config preserves generation reservation without reasoning for a non-chat model" do
+    credential =
+      ai_credential_fixture(%{
+        provider: "google",
+        endpoint: "https://generativelanguage.googleapis.com/v1beta",
+        api_key: "test-google-key"
+      })
+
+    agent = %ConfiguredAgent{
+      job: "Inspect an existing agent",
+      model: "gemini-embedding-2",
+      credential_id: credential.id,
+      credential: credential,
+      model_max_context_tokens: 8_192,
+      generation_max_tokens: 2_048,
+      reasoning_budget_tokens: 1_024,
+      advanced_options: %{"max_tokens" => 64}
+    }
+
+    assert {:error, :model_not_supported} = Agent.runtime_provider_for_agent(agent)
+    assert {:ok, config} = Factory.runtime_config(agent)
+    assert Keyword.get_values(config.llm_opts, :max_tokens) == [2_048]
+    refute Keyword.has_key?(config.llm_opts, :reasoning_token_budget)
+    refute Keyword.has_key?(config.llm_opts, :reasoning_effort)
   end
 
   test "runtime_config does not expose max iterations directly" do

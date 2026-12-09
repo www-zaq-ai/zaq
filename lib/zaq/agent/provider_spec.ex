@@ -11,12 +11,20 @@ defmodule Zaq.Agent.ProviderSpec do
   """
 
   alias ReqLLM.Provider.Adapter
+  alias ReqLLM.Provider.Options
+  alias ReqLLM.Provider.Reasoning
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.ProviderSpec.Registry
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.System
   alias Zaq.Utils.Map, as: MapUtils
   require Logger
+
+  @budget_option_keys ~w(max_tokens max_new_tokens max_completion_tokens max_output_tokens maxOutputTokens maxTokens
+                         reasoning_effort reasoning_token_budget reasoning_budget_tokens reasoning thinking thinking_config
+                         thinkingConfig thinking_budget thinking_level google_thinking_budget google_thinking_level
+                         effort)
+  @nested_option_keys ~w(provider_options generation_config generationConfig additional_model_request_fields output_config)
 
   @doc """
   Returns whether a provider is catalogued or has a registered runtime adapter.
@@ -348,6 +356,95 @@ defmodule Zaq.Agent.ProviderSpec do
     end
   end
 
+  @doc "Applies the configured agent’s dedicated generation and reasoning options."
+  def with_agent_token_budget(opts, %ConfiguredAgent{} = agent, provider) do
+    opts
+    |> drop_budget_overrides()
+    |> Keyword.put(:max_tokens, agent.generation_max_tokens)
+    |> Keyword.merge(reasoning_options(agent, provider))
+  end
+
+  defp reasoning_options(_agent, nil), do: []
+
+  defp reasoning_options(%{reasoning_budget_tokens: budget}, _provider) when is_integer(budget),
+    do: [reasoning_token_budget: budget]
+
+  defp reasoning_options(%{reasoning_effort: effort}, _provider) when is_binary(effort),
+    do: [reasoning_effort: Reasoning.normalize_effort(effort)]
+
+  defp reasoning_options(_agent, _provider), do: []
+
+  @doc "Checks whether the request adapter rejects or changes explicit reasoning settings."
+  @spec validate_request_token_budget(map()) :: :ok | {:error, atom()}
+  def validate_request_token_budget(%{model: model, llm_opts: opts}) do
+    reasoning = Keyword.take(opts, [:reasoning_effort, :reasoning_token_budget])
+
+    if reasoning == [] do
+      :ok
+    else
+      check_reasoning_translation(
+        model,
+        reasoning ++ Keyword.take(opts, [:max_tokens, :tool_choice])
+      )
+    end
+  end
+
+  def validate_request_token_budget(_request), do: :ok
+
+  defp check_reasoning_translation(model_spec, opts) do
+    with {:ok, model} <- ReqLLM.model(model_spec),
+         {:ok, adapter} <- ReqLLM.provider(model.provider) do
+      case Options.process(adapter, :chat, model, Keyword.put(opts, :on_unsupported, :ignore)) do
+        {:ok, translated} -> check_translated_budget(adapter, model, opts, translated)
+        {:error, _error} -> {:error, :invalid_reasoning_setting}
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp check_translated_budget(adapter, model, opts, translated) do
+    generation = opts[:max_tokens]
+
+    effective =
+      translated[:max_output_tokens] || translated[:max_completion_tokens] ||
+        translated[:max_tokens]
+
+    cond do
+      is_integer(effective) and is_integer(generation) and effective > generation ->
+        {:error, :reasoning_exceeds_generation_budget}
+
+      Enum.any?(Reasoning.advisories(adapter, model, opts, translated), &(&1.kind == :ignored)) ->
+        {:error, :invalid_reasoning_setting}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp drop_budget_overrides(%{} = opts), do: Map.new(drop_budget_overrides(Map.to_list(opts)))
+
+  defp drop_budget_overrides(opts) when is_list(opts) do
+    Enum.flat_map(opts, &keep_budget_independent_option/1)
+  end
+
+  defp keep_budget_independent_option({key, value}) when is_atom(key) or is_binary(key) do
+    name = to_string(key)
+
+    cond do
+      name in @budget_option_keys ->
+        []
+
+      name in @nested_option_keys and (is_map(value) or is_list(value)) ->
+        [{key, drop_budget_overrides(value)}]
+
+      true ->
+        [{key, value}]
+    end
+  end
+
+  defp keep_budget_independent_option(other), do: [other]
+
   @doc """
   Builds ReqLLM keyword opts from one AI provider credential.
   """
@@ -429,19 +526,21 @@ defmodule Zaq.Agent.ProviderSpec do
 
   defp present?(value), do: is_binary(value) and value != ""
 
-  defp resolve_credential(%ConfiguredAgent{
-         credential: %System.AIProviderCredential{} = credential
-       }),
-       do: credential
+  @doc false
+  @spec resolve_credential(ConfiguredAgent.t()) :: map() | nil
+  def resolve_credential(%ConfiguredAgent{
+        credential: %System.AIProviderCredential{} = credential
+      }),
+      do: credential
 
-  defp resolve_credential(%ConfiguredAgent{credential: credential})
-       when is_map(credential) and not is_struct(credential),
-       do: credential
+  def resolve_credential(%ConfiguredAgent{credential: credential})
+      when is_map(credential) and not is_struct(credential),
+      do: credential
 
-  defp resolve_credential(%ConfiguredAgent{credential_id: id}) when is_integer(id),
+  def resolve_credential(%ConfiguredAgent{credential_id: id}) when is_integer(id),
     do: Zaq.System.get_ai_provider_credential(id)
 
-  defp resolve_credential(_), do: nil
+  def resolve_credential(_), do: nil
 
   defp credential_value(credential, key) when is_map(credential),
     do: Map.get(credential, key, Map.get(credential, Atom.to_string(key)))

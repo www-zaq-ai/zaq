@@ -408,6 +408,65 @@ test.describe("Agents", () => {
     await expect(contextWindow).toHaveValue(modelDefault)
   })
 
+  test("previews, validates, and persists the agent token budget", async ({ page }) => {
+    await loginToBackOffice(page)
+    const credential = await createE2EAiCredential(page, {
+      name: "E2E Token Budget Credential",
+      provider: "Anthropic",
+      endpoint: "https://api.anthropic.com",
+      api_key: "e2e-token-budget-key",
+    })
+    const name = "E2E Agent Token Budget"
+    await openNewAgentForm(page, name)
+    await selectAgentCredential(page, credential.name)
+    await selectModelFromPicker(page, "claude-sonnet-4-6")
+    await page.locator("#agent-advanced-options summary").click()
+
+    const budget = page.getByRole("group", { name: "Token budget" })
+    const context = budget.getByRole("spinbutton", { name: "Model context window (tokens)" })
+    const generation = budget.getByRole("spinbutton", { name: "Generation reservation (tokens)" })
+    const slider = budget.getByRole("slider", { name: "Generation reservation (tokens) slider" })
+    const effort = budget.getByLabel("Reasoning effort")
+    const capacity = budget.locator("#agent-token-budget-capacity")
+
+    await expect(generation).toHaveValue("4096")
+    await context.fill("128000")
+    await expect(capacity).toContainText("117,708 input capacity")
+    await slider.press("ArrowRight")
+    await expect(generation).toHaveValue("4097")
+    await expect(capacity).toContainText("4,097 generation")
+
+    await generation.fill("128000")
+    await expect(budget.getByText("must leave room for model input")).toBeVisible()
+    await expect(generation).toHaveValue("128000")
+
+    await generation.fill("6000")
+    await expect(slider).toHaveValue("6000")
+    await expect(capacity).toContainText("115,900 input capacity")
+    await effort.selectOption("medium")
+    await waitForLiveViewSettled(page)
+    await page.locator("#save-agent-button").click()
+
+    const row = page.locator("#agents-table tr").filter({ hasText: name })
+    await expect(row).toBeVisible()
+    await row.locator("td").first().click()
+    await page.locator("#agent-advanced-options summary").click()
+    await expect(generation).toHaveValue("6000")
+    await expect(effort).toHaveValue("medium")
+
+    await generation.fill("7000")
+    await expect(capacity).toContainText("114,950 input capacity")
+    await page.locator("#save-agent-button").click()
+    await expect(page.getByText("Agent updated")).toBeVisible()
+
+    await gotoBackOfficeLive(page, AGENTS_PATH)
+    await row.locator("td").first().click()
+    await page.locator("#agent-advanced-options summary").click()
+    await expect(context).toHaveValue("128000")
+    await expect(generation).toHaveValue("7000")
+    await expect(effort).toHaveValue("medium")
+  })
+
   test("add tools and MCP endpoint for a tool-capable model", async ({ page }) => {
     const req = await apiRequest.newContext()
     const credential = await getZaqRouterCredential(req)

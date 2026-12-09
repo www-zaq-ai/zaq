@@ -185,6 +185,14 @@ defmodule Zaq.Agent.ErrorMessageTest do
                "I couldn't save this exchange, so I can't safely deliver the answer. Please try again."
     end
 
+    test "explains a model response that stopped at its output limit" do
+      reason = {:failed, :error, {:incomplete_response, :length}}
+
+      assert ErrorMessage.from_reason(reason) =~ "reached its output limit"
+      assert ErrorMessage.error_type_for(reason) == :output_limit_reached
+      refute ErrorMessage.retryable?(reason)
+    end
+
     test "maps incomplete provider responses to temporarily unavailable" do
       assert ErrorMessage.from_reason({:incomplete_response, :incomplete}) ==
                "The AI service is temporarily unavailable."

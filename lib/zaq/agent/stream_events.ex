@@ -32,6 +32,7 @@ defmodule Zaq.Agent.StreamEvents do
   """
 
   alias ReqLLM.ToolResult
+  alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.Status
   alias Zaq.Agent.TraceEvidence
   alias Zaq.ConnectorConfig.LiveUpdates
@@ -56,6 +57,7 @@ defmodule Zaq.Agent.StreamEvents do
 
   @type result :: %{
           answer: term(),
+          truncated_answer: term(),
           answer_published?: boolean(),
           pending_answer: String.t() | nil,
           usage: map(),
@@ -139,6 +141,7 @@ defmodule Zaq.Agent.StreamEvents do
       usage: %{},
       llm_calls: %{},
       llm_call_order: [],
+      output_limit_reached?: false,
       termination_reason: nil,
       error: nil
     }
@@ -336,10 +339,17 @@ defmodule Zaq.Agent.StreamEvents do
   defp latest_answer(state, _intent, _text), do: state.latest_answer
 
   defp handle_llm_completed(event, state) do
-    usage = normalize_usage(data_get(data(event), :usage))
+    data = data(event)
+    usage = normalize_usage(data_get(data, :usage))
     state = upsert_llm_call(state, event, usage)
 
-    %{state | usage: aggregate_llm_call_usage(state)}
+    %{
+      state
+      | usage: aggregate_llm_call_usage(state),
+        output_limit_reached?:
+          data_get(data, :turn_type) in [:final_answer, "final_answer"] and
+            data_get(data, :finish_reason) in [:length, "length"]
+    }
   end
 
   defp handle_tool_started(event, state) do
@@ -500,14 +510,32 @@ defmodule Zaq.Agent.StreamEvents do
       state
       | answer: data_get(data, :result),
         usage: usage,
+        error: completed_request_error(state),
         termination_reason: data_get(data, :termination_reason) || :complete
     }
   end
 
+  defp completed_request_error(%{output_limit_reached?: true}),
+    do: {:incomplete_response, :length}
+
+  defp completed_request_error(state), do: state.error
+
   defp handle_request_failed(state, event) do
     data = data(event)
+    reason = data_get(data, :error) || data_get(data, :reason) || :request_failed
 
-    %{state | error: data_get(data, :error) || data_get(data, :reason) || :request_failed}
+    usage =
+      if ErrorMessage.error_type_for(reason) == :output_limit_reached do
+        usage = normalize_usage(data_get(data, :usage))
+        details = data_get(usage, :completion_tokens_details)
+        sources = usage_sources(usage) ++ Enum.filter(List.wrap(details), &is_map/1)
+        reasoning = first_token_value(sources, [:reasoning_tokens, :reasoning])
+        maybe_put_token_count(usage, :reasoning_tokens, reasoning)
+      else
+        state.usage
+      end
+
+    %{state | error: reason, usage: usage}
   end
 
   defp maybe_flush(state, event) do
@@ -644,6 +672,7 @@ defmodule Zaq.Agent.StreamEvents do
 
     %{
       answer: state.answer || state.latest_answer || state.current_full,
+      truncated_answer: if(state.output_limit_reached?, do: state.answer || state.latest_answer),
       answer_published?: not is_nil(state.published_answer),
       pending_answer: pending_answer(state),
       usage: state.usage,
