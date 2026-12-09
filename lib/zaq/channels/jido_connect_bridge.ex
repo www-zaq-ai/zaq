@@ -1797,7 +1797,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
     with {:ok, runtime} <- runtime_ctx(config),
          {:ok, action} <- resolve_action(config.provider, intent, params) do
       runtime = normalize_runtime_profile(runtime, action)
-      normalized_params = FieldNormalization.normalize_all(config.provider, action.id, params)
+      connector_params = Map.drop(params, [:config_id, "config_id"])
+
+      normalized_params =
+        FieldNormalization.normalize_all(config.provider, action.id, connector_params)
 
       opts = [
         context: %{
