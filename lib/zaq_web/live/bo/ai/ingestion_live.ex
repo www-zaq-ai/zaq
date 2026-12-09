@@ -33,6 +33,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   import Ecto.Query
 
   @allowed_extensions ~w(.md .txt .pdf .docx .pptx .xlsx .csv .png .jpg .jpeg)
+  @disk_audio_extensions ~w(.m4a .mp3 .wav .ogg .oga .opus .flac .weba)
   @ingestion_topic "ingestion:jobs"
 
   # A "Preparing…" entry normally clears via a terminal job broadcast. If a job
@@ -55,6 +56,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
     provider_config_id = active_source_config_id(active_source, provider)
     action_capabilities = action_capabilities(provider, provider_config_id)
+
+    upload_extensions =
+      if provider == "disk",
+        do: @allowed_extensions ++ @disk_audio_extensions,
+        else: @allowed_extensions
 
     {:ok,
      socket
@@ -135,7 +141,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
      |> load_jobs()
      |> load_entries()
      |> allow_upload(:files,
-       accept: @allowed_extensions,
+       accept: upload_extensions,
        max_entries: 10,
        max_file_size: 20_000_000
      )}

@@ -53,6 +53,7 @@ defmodule Zaq.Storage.Materializers.DiskDocument do
       when is_map(locator) and is_map(context) and is_map(options) do
     with {:ok, request} <- validate_locator(locator) do
       request
+      |> Map.merge(Map.take(context, [:materialization_max_bytes]))
       |> Events.build_and_dispatch_materialize_document_event(
         TrustedContext.event_builder_opts(context)
       )

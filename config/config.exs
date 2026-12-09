@@ -63,7 +63,9 @@ config :zaq,
   generators: [timestamp_type: :utc_datetime]
 
 config :mime, :types, %{
+  "audio/flac" => ["flac"],
   "audio/mp4" => ["m4a"],
+  "audio/ogg" => ["oga", "ogg"],
   "application/jsonc" => ["jsonc"],
   "application/vnd.zaq-license" => ["zaq-license"]
 }

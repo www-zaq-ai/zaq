@@ -56,6 +56,8 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   end
 
   defp transcribe(record, context) do
+    max_bytes = max_audio_bytes(context)
+
     with {:runtime, {:ok, model, opts}} <-
            {:runtime,
             ProviderSpec.operation_runtime(
@@ -63,8 +65,9 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
               :transcription
             )},
          {:materialization, {:ok, materialized}} <-
-           {:materialization, materialize(record, context)},
-         {:audio, {:ok, audio, mime_type}} <- {:audio, audio_input(record, materialized, context)},
+           {:materialization, materialize(record, context, max_bytes)},
+         {:audio, {:ok, audio, mime_type}} <-
+           {:audio, audio_input(record, materialized, max_bytes)},
          {:deadline, {:ok, timeout}} <- {:deadline, remaining_timeout(context)},
          {:request, {:ok, response}} <-
            {:request,
@@ -86,20 +89,22 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     _ -> error("transcription_request_failed")
   end
 
-  defp materialize(%Record{kind: :file, materialization_handle: handle}, context)
+  defp materialize(%Record{kind: :file, materialization_handle: handle}, context, max_bytes)
        when is_binary(handle) and handle != "" do
+    context = Map.put(context, :materialization_max_bytes, max_bytes)
+
     case Materialization.materialize(handle, context) do
       {:ok, %{record: %Record{} = record}} -> {:ok, record}
+      {:error, :file_too_large} = error -> error
       _ -> {:error, :unavailable_record}
     end
   end
 
-  defp materialize(_record, _context), do: {:error, :invalid_record}
+  defp materialize(_record, _context, _max_bytes), do: {:error, :invalid_record}
 
-  defp audio_input(original, materialized, context) do
+  defp audio_input(original, materialized, max_bytes) do
     mime_type = materialized.mime_type || original.mime_type
     name = materialized.name || original.name
-    max_bytes = max_audio_bytes(context)
 
     with true <- is_binary(name) and name != "",
          true <- mime_type in @audio_types,
@@ -181,6 +186,7 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   defp transcript(_response), do: {:error, :invalid_transcript}
 
   defp failure(_stage, :model_not_configured), do: error("transcription_model_not_configured")
+  defp failure(:materialization, :file_too_large), do: error("transcription_audio_invalid")
   defp failure(:materialization, _), do: error("transcription_record_unavailable")
   defp failure(:audio, _), do: error("transcription_audio_invalid")
   defp failure(:response, _), do: error("transcription_response_invalid")

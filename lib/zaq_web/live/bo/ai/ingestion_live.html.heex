@@ -134,6 +134,8 @@
   <.modal_upload
     :if={@modal == :upload}
     uploads={@uploads}
+    input_accept={@uploads.files.accept}
+    hint={"#{String.replace(@uploads.files.accept, ",", " ")} — max 20 MB"}
     embedding_ready={@embedding_ready}
     folder_drop_skipped={@folder_drop_skipped}
   />

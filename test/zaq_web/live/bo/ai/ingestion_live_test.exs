@@ -10,6 +10,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Channels.DataSourceBridge
+  alias Zaq.Channels.DiskBridge
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Ingestion
@@ -19,12 +20,14 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Ingestion.ExternalSource
   alias Zaq.Ingestion.IngestJob
   alias Zaq.Ingestion.JobLifecycle
+  alias Zaq.Materialization
   alias Zaq.Permissions
   alias Zaq.Repo
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.StorageEntry
   alias Zaq.System, as: ZaqSystem
   alias Zaq.SystemConfigFixtures
+  alias ZaqWeb.Live.BO.AI.BOActor
 
   defmodule ProviderBrowserBridgeStub do
     def list_files(provider, params, context) do
@@ -499,6 +502,17 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
   defp open_upload_modal(view) do
     view |> element("#upload-data-button") |> render_click()
+  end
+
+  defp sign_in_bo_user(user) do
+    password = "StrongPass1!"
+    {:ok, user} = Accounts.change_password(user, %{password: password})
+
+    conn =
+      post(build_conn(), ~p"/bo/session", %{"username" => user.username, "password" => password})
+
+    assert redirected_to(conn) == ~p"/bo/dashboard"
+    recycle(conn)
   end
 
   defp create_provider_config(provider \\ "google_drive") do
@@ -2294,6 +2308,67 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     |> render_submit()
 
     assert File.exists?(Path.join(tmp_dir, "upload.txt"))
+  end
+
+  test "uploads a Disk recording to the selected folder with its original bytes" do
+    uploader = super_admin_fixture(%{must_change_password: false})
+
+    {:ok, view, _html} = live(sign_in_bo_user(uploader), ~p"/bo/ingestion")
+
+    state = :sys.get_state(view.pid)
+    actor = BOActor.build(state.socket.assigns.current_user)
+    assert actor.user_id == uploader.id
+
+    view |> element("button", "docs") |> render_click()
+    open_upload_modal(view)
+
+    assert has_element?(view, ~s(#upload-form input[type="file"][accept*=".ogg"]))
+    assert has_element?(view, ~s(#upload-form input[type="file"][accept*=".flac"]))
+
+    audio = File.read!(Path.join(__DIR__, "../../../../support/fixtures/audio/tone.ogg"))
+
+    upload =
+      file_input(view, "#upload-form", :files, [
+        %{name: "recording.ogg", content: audio, type: "audio/ogg"}
+      ])
+
+    assert render_upload(upload, "recording.ogg")
+    view |> form("#upload-form") |> render_submit()
+
+    assert has_element?(
+             view,
+             ~s(#ingestion-file-list button[title="recording.ogg"] .hero-musical-note)
+           )
+
+    config = Repo.get!(ChannelConfig, config_id_for("disk"))
+    request = %{"file_id" => "default/docs/recording.ogg"}
+
+    assert {:ok, %{record: %Record{materialization_handle: handle}}} =
+             DiskBridge.get_file(config, request, %{actor: actor})
+
+    assert {:ok, %{record: %Record{content: bytes, attributes: %{"encoding" => "base64"}}}} =
+             Materialization.materialize(handle, %{actor: actor})
+
+    assert Base.decode64!(bytes) == audio
+    assert {:error, "Materialization failed: :unauthorized"} = Materialization.materialize(handle)
+
+    render_hook(view, "toggle_view_mode", %{"mode" => "grid"})
+
+    assert has_element?(
+             view,
+             ~s(#ingestion-file-grid [phx-value-path="docs/recording.ogg"] .hero-musical-note)
+           )
+
+    other_user = staff_fixture(%{must_change_password: false})
+    {:ok, other_view, _html} = live(sign_in_bo_user(other_user), ~p"/bo/ingestion")
+    other_state = :sys.get_state(other_view.pid)
+    other_actor = BOActor.build(other_state.socket.assigns.current_user)
+
+    assert other_actor.user_id == other_user.id
+    refute other_actor.skip_permissions
+
+    assert {:error, "Materialization failed: :unauthorized"} =
+             Materialization.materialize(handle, %{actor: other_actor})
   end
 
   test "closes upload modal after all files upload successfully", %{conn: conn, tmp_dir: tmp_dir} do
