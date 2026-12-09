@@ -255,6 +255,11 @@ defmodule Zaq.Engine.ChannelConfig do
     end
   end
 
+  @doc "Builds a state-only disable for a locked, persisted connector."
+  @spec disable_changeset(%__MODULE__{}) :: Ecto.Changeset.t()
+  def disable_changeset(%__MODULE__{id: id, archived_at: nil} = config) when is_integer(id),
+    do: change(config, enabled: false)
+
   @doc "Archives a connector without deleting its scoped identities or history references."
   def archive(%__MODULE__{archived_at: %DateTime{}} = config), do: {:ok, config}
 

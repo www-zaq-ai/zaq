@@ -72,6 +72,14 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     def sync_runtime(_, _), do: :ok
   end
 
+  defmodule ScopedCapabilityBridge do
+    def capability_snapshot(config) do
+      {:ok, snapshot} = WebBridge.capability_snapshot(config)
+      mode = if config.id, do: "widget-#{config.id}", else: "provider-scope"
+      {:ok, put_in(snapshot, [:resolved, :mode], mode)}
+    end
+  end
+
   setup %{conn: conn} do
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :channels@localhost end)
     user = admin_fixture(%{must_change_password: false})
@@ -501,6 +509,62 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     assert Repo.reload!(selected).name == "Selected widget"
   end
 
+  for entry <- [:initial_load, :after_editor_close] do
+    @tag entry: entry
+    test "page capabilities use provider scope on #{entry}", %{conn: conn, entry: entry} do
+      channels = Application.fetch_env!(:zaq, :channels)
+
+      Application.put_env(
+        :zaq,
+        :channels,
+        Map.put(channels, :web_widget, %{bridge: ScopedCapabilityBridge, adapter: Adapter})
+      )
+
+      on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+
+      config =
+        %ChannelConfig{}
+        |> ChannelConfig.changeset(%{
+          name: "Scoped widget",
+          provider: "web_widget",
+          kind: "retrieval",
+          enabled: false
+        })
+        |> Repo.insert!()
+
+      observe_capability_lookups()
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      trigger = "[data-testid='channel-capabilities-trigger']"
+      close = "[data-testid='channel-capabilities-close']"
+      connector_mode = "Mode: widget-#{config.id}"
+
+      if entry == :after_editor_close do
+        view |> element("#edit-widget-#{config.id}") |> render_click()
+        editor_lookups = capability_lookup_count()
+        view |> element(trigger) |> render_click()
+        assert has_element?(view, "#capabilities-modal li", connector_mode)
+        assert capability_lookup_count() == editor_lookups
+        view |> element(close) |> render_click()
+        view |> element("#close-widget-modal") |> render_click()
+      end
+
+      view |> element(trigger) |> render_click()
+      refute has_element?(view, "#capabilities-modal li", connector_mode)
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+      lookups = capability_lookup_count()
+
+      view |> element(close) |> render_click()
+      view |> element(trigger) |> render_click()
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+      assert capability_lookup_count() == lookups
+
+      view |> element(close) |> render_click()
+      view |> element("#new-widget-config") |> render_click()
+      view |> element(trigger) |> render_click()
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+    end
+  end
+
   for connector_count <- [0, 2] do
     test "capability retries preserve drafts with #{connector_count} widget connectors", %{
       conn: conn
@@ -586,7 +650,16 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
 
     assert {:noreply, retried} = WebWidgetLive.handle_event("open_capabilities", %{}, socket)
     refute retried.assigns.capabilities_error
-    keys = [:__changed__, :capabilities_error, :capabilities_snapshot, :capability_modal_open]
+    assert retried.assigns.capabilities_scope == %{provider: "web_widget", scope: :provider}
+
+    keys = [
+      :__changed__,
+      :capabilities_error,
+      :capabilities_snapshot,
+      :capabilities_scope,
+      :capability_modal_open
+    ]
+
     assert Map.drop(retried.assigns, keys) == Map.drop(socket.assigns, keys)
   end
 
@@ -1027,6 +1100,50 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     render_click(view, "toggle_enabled", %{"id" => to_string(config.id)})
     assert render(view) =~ "Install and configure the widget adapter"
     refute Repo.get!(ChannelConfig, config.id).enabled
+  end
+
+  for {label, lookup_fails?} <- [{"file support loss", false}, {"failed capability lookup", true}] do
+    @tag lookup_fails?: lookup_fails?
+    test "Disable preserves the stored widget settings after #{label}", %{
+      conn: conn,
+      lookup_fails?: lookup_fails?
+    } do
+      configure_adapter()
+      assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      create(view, "Widget with obsolete file policy")
+      config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete file policy")
+
+      config =
+        config
+        |> Ecto.Changeset.change(
+          enabled: true,
+          settings: Map.put(config.settings, "file_delivery", %{"send_on_file_failure" => false})
+        )
+        |> Repo.update!()
+
+      if lookup_fails?, do: remove_capability_bridge(:web_widget)
+
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      toggle = "#toggle-widget-#{config.id}"
+      view |> element(toggle, "Disable") |> render_click()
+
+      saved = Repo.reload!(config)
+      refute saved.enabled
+      assert saved.settings == config.settings
+      assert has_element?(view, "#widget-connector-#{config.id}", "Disabled")
+
+      if lookup_fails? do
+        assert has_element?(view, toggle <> "[disabled]", "Enable")
+      else
+        view |> element(toggle, "Enable") |> render_click()
+        assert Repo.reload!(config) == saved
+      end
+
+      view |> element("#edit-widget-#{config.id}") |> render_click()
+      view |> form("#widget-config-form", widget: %{name: "Rejected edit"}) |> render_submit()
+      assert Repo.reload!(config) == saved
+    end
   end
 
   test "banner toggles only the target connector and allows disabling without prerequisites", %{

@@ -70,18 +70,15 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
 
   defp snapshot(id, opts) do
     configs = ChannelConfig.list_by_provider(@provider) |> Enum.filter(&is_nil(&1.archived_at))
-    id = if is_nil(id), do: first_id(configs), else: id
+    selected_id = if is_nil(id), do: first_id(configs), else: id
 
-    with {:ok, config} <- selected(id) do
-      capabilities =
-        dispatch(
-          :channel_capability_snapshot,
-          if(config.id,
-            do: %{provider: @provider, scope: :configuration, config_id: config.id},
-            else: %{provider: @provider, scope: :provider}
-          ),
-          opts
-        )
+    with {:ok, config} <- selected(selected_id) do
+      capabilities_scope =
+        if id in [nil, :new],
+          do: %{provider: @provider, scope: :provider},
+          else: %{provider: @provider, scope: :configuration, config_id: config.id}
+
+      capabilities = dispatch(:channel_capability_snapshot, capabilities_scope, opts)
 
       {:ok,
        %{
@@ -89,7 +86,8 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
          selected: if(config.id, do: projection(config)),
          base_url: SystemConfig.get_global_base_url(),
          adapter: adapter_capabilities(capabilities),
-         capabilities: capabilities
+         capabilities: capabilities,
+         capabilities_scope: capabilities_scope
        }}
     end
   end
@@ -139,6 +137,11 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
       {:ok, saved} -> {if(config.id, do: config), saved}
       {:error, reason} -> Repo.rollback(reason)
     end
+  end
+
+  defp persist(%ChannelConfig{id: id} = config, params, _opts)
+       when is_integer(id) and params in [%{"enabled" => false}, %{"enabled" => "false"}] do
+    config |> ChannelConfig.disable_changeset() |> persist_changeset()
   end
 
   defp persist(config, params, opts) do

@@ -26,6 +26,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       |> assign(:current_path, "/bo/channels/retrieval/web_widget")
       |> assign(:page_title, ChannelProvider.label("web_widget"))
       |> assign(:capabilities_snapshot, %{})
+      |> assign(:capabilities_scope, nil)
       |> assign(:capabilities_error, true)
       |> assign(:capability_modal_open, false)
       |> assign(:configs, [])
@@ -72,18 +73,20 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   @impl true
   def handle_event("open_capabilities", _params, socket) do
-    request =
+    config_id =
       case {socket.assigns[:modal_open], socket.assigns[:selected]} do
-        {true, %{id: id}} -> %{provider: "web_widget", scope: :configuration, config_id: id}
-        _ -> %{provider: "web_widget", scope: :provider}
+        {true, %{id: id}} -> id
+        _ -> nil
       end
 
-    socket =
-      if socket.assigns[:capabilities_error] do
-        capabilities =
-          dispatch(socket, :channels, :channel_capability_snapshot, request)
+    request = capability_scope(config_id)
 
-        CapabilitySnapshot.apply_result(socket, capabilities)
+    socket =
+      if socket.assigns[:capabilities_error] != false or
+           socket.assigns[:capabilities_scope] != request or
+           not is_map(socket.assigns[:capabilities_snapshot]) do
+        capabilities = dispatch(socket, :channels, :channel_capability_snapshot, request)
+        assign_capabilities(socket, capabilities, request)
       else
         socket
       end
@@ -103,8 +106,18 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   def handle_event("select_connector", %{"id" => id}, socket),
     do: {:noreply, socket |> reload(id) |> assign(:modal_open, true)}
 
-  def handle_event("close_modal", _params, socket),
-    do: {:noreply, socket |> clear_key() |> assign(:modal_open, false)}
+  def handle_event("close_modal", _params, socket) do
+    {:noreply,
+     socket
+     |> clear_key()
+     |> assign(
+       modal_open: false,
+       capability_modal_open: false,
+       capabilities_snapshot: %{},
+       capabilities_scope: nil,
+       capabilities_error: true
+     )}
+  end
 
   def handle_event("open_installation", %{"id" => id}, socket) do
     case Enum.find(socket.assigns.configs, &(to_string(&1.id) == id)) do
@@ -284,7 +297,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
         saved(socket, result, message)
 
       {:error, {:validation, errors}} ->
-        socket = CapabilitySnapshot.recover(socket, errors)
+        socket = recover_capabilities(socket, errors, request.id)
         file_errors = Map.get(errors, :file_delivery, %{})
 
         errors =
@@ -323,10 +336,28 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     FileSettings.visible?(snapshot, stored_settings) || capabilities_error
   end
 
+  defp capability_scope(id) when is_integer(id),
+    do: %{provider: "web_widget", scope: :configuration, config_id: id}
+
+  defp capability_scope(_id), do: %{provider: "web_widget", scope: :provider}
+
+  defp assign_capabilities(socket, capabilities, scope) do
+    socket
+    |> CapabilitySnapshot.apply_result(capabilities)
+    |> assign(:capabilities_scope, scope)
+  end
+
+  defp recover_capabilities(socket, errors, id) do
+    case FileSettings.validation_capabilities(errors) do
+      nil -> socket
+      capabilities -> assign_capabilities(socket, capabilities, capability_scope(id))
+    end
+  end
+
   defp apply_snapshot(socket, snapshot) do
     socket
     |> clear_key()
-    |> CapabilitySnapshot.apply_result(snapshot.capabilities)
+    |> assign_capabilities(snapshot.capabilities, snapshot.capabilities_scope)
     |> assign(:configs, snapshot.configs)
     |> assign(:selected, snapshot.selected)
     |> assign(:live_update_policy, snapshot.selected && snapshot.selected.live_updates)
