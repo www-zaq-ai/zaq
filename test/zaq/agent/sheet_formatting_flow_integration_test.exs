@@ -391,8 +391,8 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
          %{
            "spreadsheetId" => "s1",
            "sheets" => [
-             %{"properties" => %{"sheetId" => 0, "title" => "Q!'s"}},
-             %{"properties" => %{"sheetId" => 9, "title" => "sheet 1 copied"}}
+             sheet_metadata(0, "Q!'s"),
+             sheet_metadata(9, "sheet 1 copied")
            ]
          }}
 
@@ -648,7 +648,7 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
         {200,
          %{
            "spreadsheetId" => id,
-           "sheets" => [%{"properties" => %{"sheetId" => 0, "title" => "Sheet1"}}]
+           "sheets" => [sheet_metadata(0, "Sheet1")]
          }}
 
       {"PUT", "/v4/spreadsheets/" <> _} ->
@@ -660,6 +660,16 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
       {"POST", "/v4/spreadsheets/" <> target} ->
         google_batch_response(state, target, decoded, failure?)
     end
+  end
+
+  defp sheet_metadata(id, title) do
+    %{
+      "properties" => %{
+        "sheetId" => id,
+        "title" => title,
+        "gridProperties" => %{"rowCount" => 1000, "columnCount" => 26}
+      }
+    }
   end
 
   defp google_batch_response(_state, _target, _decoded, true),

@@ -1182,9 +1182,9 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
               Req.Test.json(conn, %{
                 "spreadsheetId" => "s1",
                 "sheets" => [
-                  %{"properties" => %{"sheetId" => 99, "title" => "Other"}},
-                  %{"properties" => %{"sheetId" => source_id, "title" => "Q!'s"}},
-                  %{"properties" => %{"sheetId" => destination_id, "title" => "sheet 1 copied"}}
+                  sheet_metadata(99, "Other"),
+                  sheet_metadata(source_id, "Q!'s"),
+                  sheet_metadata(destination_id, "sheet 1 copied")
                 ]
               })
 
@@ -1260,14 +1260,14 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     test "copy mode requires both exact tabs and rejects ambiguous or malformed source IDs", %{
       config: config
     } do
-      source = %{"properties" => %{"sheetId" => 0, "title" => "S"}}
-      destination = %{"properties" => %{"sheetId" => 8, "title" => "D"}}
+      source = sheet_metadata(0, "S")
+      destination = sheet_metadata(8, "D")
 
       for sheets <- [
             [source],
             [destination],
             [source, source, destination],
-            [%{"properties" => %{"sheetId" => "bad", "title" => "S"}}, destination]
+            [sheet_metadata("bad", "S"), destination]
           ] do
         Req.Test.stub(__MODULE__, fn conn ->
           assert conn.method == "GET"
@@ -1295,7 +1295,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
           else
             Req.Test.json(conn, %{
               "spreadsheetId" => "s1",
-              "sheets" => [%{"properties" => %{"sheetId" => 0, "title" => "S"}}]
+              "sheets" => [sheet_metadata(0, "S")]
             })
           end
         end)
@@ -1335,8 +1335,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
             Req.Test.json(conn, %{
               "spreadsheetId" => "s1",
               "sheets" => [
-                %{"properties" => %{"sheetId" => 8, "title" => "Other"}},
-                %{"properties" => %{"sheetId" => 0, "title" => "Q!'s"}}
+                sheet_metadata(8, "Other"),
+                sheet_metadata(0, "Q!'s")
               ]
             })
 
@@ -1407,13 +1407,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     test "missing, ambiguous and malformed sheet IDs never write", %{config: config} do
       for sheets <- [
             [],
-            [%{"properties" => %{"sheetId" => 1, "title" => "Other"}}],
-            [%{"properties" => %{"sheetId" => "bad", "title" => "S"}}],
-            [%{"properties" => %{"sheetId" => -1, "title" => "S"}}],
-            [
-              %{"properties" => %{"sheetId" => 0, "title" => "S"}},
-              %{"properties" => %{"sheetId" => 1, "title" => "S"}}
-            ]
+            [sheet_metadata(1, "Other")],
+            [sheet_metadata("bad", "S")],
+            [sheet_metadata(-1, "S")],
+            [sheet_metadata(0, "S"), sheet_metadata(1, "S")]
           ] do
         Req.Test.stub(__MODULE__, fn conn ->
           assert conn.method == "GET"
@@ -1443,7 +1440,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
           else
             Req.Test.json(conn, %{
               "spreadsheetId" => "s1",
-              "sheets" => [%{"properties" => %{"sheetId" => 1, "title" => "S"}}]
+              "sheets" => [sheet_metadata(1, "S")]
             })
           end
         end)
@@ -1484,6 +1481,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       assert descriptor.risk == :destructive
       assert descriptor.confirmation == :always
     end
+  end
+
+  defp sheet_metadata(id, title) do
+    %{
+      "properties" => %{
+        "sheetId" => id,
+        "title" => title,
+        "gridProperties" => %{"rowCount" => 1000, "columnCount" => 26}
+      }
+    }
   end
 
   setup do
