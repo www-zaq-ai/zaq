@@ -138,6 +138,35 @@ defmodule Zaq.Channels.TransportRequirementsTest do
     end
   end
 
+  test "string and atom capability keys resolve the same transport requirements" do
+    caps =
+      put_in(snapshot(true), [:file_delivery, :limits, :max_attachment_bytes], %{
+        value: :unresolved,
+        configurable: true,
+        required: true
+      })
+
+    for resolved <- [%{"file" => true, "threads" => :fallback}, caps.resolved] do
+      caps = %{caps | resolved: resolved}
+
+      assert {:error,
+              {:invalid_configuration, %{"max_attachment_bytes" => "Required for file delivery"}}} =
+               TransportRequirements.resolve(caps, connection())
+
+      assert {:ok,
+              %TransportRequirements{
+                transfer_mode: :upload_then_publish,
+                max_attachment_bytes: 1_000,
+                max_attachments_per_message: 10,
+                supports_threads: true
+              }} =
+               TransportRequirements.resolve(
+                 caps,
+                 connection(%{"max_attachment_bytes" => 1_000})
+               )
+    end
+  end
+
   test "configured limits lower ceilings and explicit false means abort" do
     config =
       connection(%{

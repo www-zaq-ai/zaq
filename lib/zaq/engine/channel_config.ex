@@ -115,12 +115,13 @@ defmodule Zaq.Engine.ChannelConfig do
     end
   end
 
-  defp put_file_settings(settings, %{"clear_stored" => clear}, _file_settings)
-       when clear in [true, "true"],
-       do: Map.delete(settings, "file_delivery")
-
-  defp put_file_settings(settings, _form, file_settings),
-    do: Map.put(settings, "file_delivery", file_settings)
+  defp put_file_settings(settings, form, file_settings) do
+    if FileSettings.clear_stored?(form) do
+      Map.delete(settings, "file_delivery")
+    else
+      Map.put(settings, "file_delivery", file_settings)
+    end
+  end
 
   defp prepare_file_validation(changeset, opts) do
     submitted? = match?(%{"settings" => %{"file_delivery" => _}}, changeset.params)

@@ -293,8 +293,11 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
           |> Map.drop(Map.keys(socket.assigns.live_update_errors))
 
         advanced? =
-          FileSettings.visible?(socket.assigns.capabilities_snapshot) ||
+          file_settings_visible?(
+            socket.assigns.capabilities_snapshot,
+            socket.assigns.selected,
             socket.assigns.capabilities_error
+          )
 
         policy_errors? = socket.assigns.live_update_errors != %{}
 
@@ -313,6 +316,11 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       {:error, reason} ->
         failure(socket, reason)
     end
+  end
+
+  defp file_settings_visible?(snapshot, selected, capabilities_error) do
+    stored_settings = if selected, do: selected.file_delivery, else: %{}
+    FileSettings.visible?(snapshot, stored_settings) || capabilities_error
   end
 
   defp apply_snapshot(socket, snapshot) do

@@ -923,6 +923,44 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     assert Map.take(saved_second.settings, fields) == Map.take(second.settings, fields)
   end
 
+  test "changing the SMTP default keeps the selected draft and immediately saves it to that connector",
+       %{conn: conn} do
+    first = insert_enabled_smtp_channel()
+    assert {:ok, _} = ChannelConfig.set_default_smtp_connector(first.id)
+
+    second =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Backup SMTP",
+        provider: "email:smtp",
+        kind: "retrieval",
+        enabled: true,
+        url: "smtp://configured-in-settings",
+        token: "smtp-unused",
+        settings: %{"relay" => "backup.example.com"}
+      })
+      |> Repo.insert!()
+
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+    render_click(view, "select_connector", %{"id" => to_string(first.id)})
+
+    view
+    |> form("#smtp-config-form", email_config: %{relay: "draft.example.com"})
+    |> render_change()
+
+    view |> element("#smtp-default-#{second.id}") |> render_click()
+
+    assert has_element?(view, "#smtp-connector-#{first.id} [aria-current='true']")
+    assert has_element?(view, "input[name='email_config[relay]'][value='draft.example.com']")
+
+    view |> form("#smtp-config-form") |> render_submit()
+
+    assert has_element?(view, "#save-status-ok")
+    assert Repo.reload!(first).settings["relay"] == "draft.example.com"
+    assert %{notification_default: true, settings: settings} = Repo.reload!(second)
+    assert settings == second.settings
+  end
+
   test "select_connector rejects an unknown id without changing the selected connector", %{
     conn: conn
   } do
