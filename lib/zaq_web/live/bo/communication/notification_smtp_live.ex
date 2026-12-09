@@ -117,7 +117,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
     with {config_id, ""} <- Integer.parse(id),
          true <- Enum.any?(socket.assigns.configs, &(&1.id == config_id)),
          {:ok, snapshot} <- email_settings(socket, :set_default, %{id: config_id}) do
-      {:noreply, ConnectorSelection.refresh(socket, snapshot)}
+      {:noreply, assign(socket, :configs, snapshot.configs)}
     else
       _ ->
         {:noreply, put_flash(socket, :error, "Cannot designate this SMTP connector as default.")}

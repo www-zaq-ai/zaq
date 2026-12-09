@@ -287,7 +287,10 @@
             <:advanced
               :if={
                 @capabilities_error ||
-                  Zaq.ConnectorConfig.FileSettings.visible?(@capabilities_snapshot)
+                  Zaq.ConnectorConfig.FileSettings.visible?(
+                    @capabilities_snapshot,
+                    @form.source.data.file_delivery
+                  )
               }
               id="smtp-files-section"
               label="File delivery"

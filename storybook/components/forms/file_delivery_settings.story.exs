@@ -39,6 +39,16 @@ defmodule Storybook.Components.Forms.FileDeliverySettings do
         }
       },
       %Variation{
+        id: :file_support_removed,
+        attributes: %{
+          id: "obsolete-files",
+          name: "connection[file_delivery]",
+          snapshot: %{resolved: %{file: :unsupported}},
+          stored_settings: %{"max_attachment_bytes" => 4_000_000, "send_on_file_failure" => false},
+          settings: %{}
+        }
+      },
+      %Variation{
         id: :lookup_failure,
         attributes: %{id: "unavailable-files", name: "files", unavailable: true}
       },

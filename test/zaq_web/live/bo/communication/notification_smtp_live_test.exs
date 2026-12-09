@@ -103,6 +103,11 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     end
   end
 
+  defmodule NoFileSmtpBridge do
+    def capability_snapshot(_config), do: {:ok, %{resolved: %{file: :unsupported}}}
+    def sync_runtime(_, _), do: :ok
+  end
+
   setup :verify_on_exit!
 
   setup %{conn: conn} do
@@ -127,6 +132,100 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :channels@localhost end)
 
     %{conn: conn, user: user}
+  end
+
+  for {label, stored} <- [
+        {"limits and policy",
+         %{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false}},
+        {"false policy only", %{"send_on_file_failure" => false}}
+      ] do
+    @tag stored: stored
+    test "complete loss of SMTP file support clears #{label} only on Save", %{
+      conn: conn,
+      stored: stored
+    } do
+      config = insert_smtp_channel(%{})
+
+      config =
+        config
+        |> Ecto.Changeset.change(
+          settings:
+            Map.merge(config.settings, %{
+              "file_delivery" => stored,
+              "retained" => "value",
+              "password" => nil
+            })
+        )
+        |> Repo.update!()
+
+      channels = remove_capability_bridge(:email)
+
+      Application.put_env(
+        :zaq,
+        :channels,
+        Map.update!(channels, :email, &Map.put(&1, :bridge, NoFileSmtpBridge))
+      )
+
+      {:ok, view, _} = live(conn, "/bo/channels/retrieval/email/smtp")
+
+      for cancel? <- [true, false] do
+        render_click(view, "select_connector", %{"id" => to_string(config.id)})
+        assert has_element?(view, "#smtp-file-delivery-clear-stored:not([checked])")
+        refute has_element?(view, "#smtp-file-delivery-send_on_file_failure")
+        refute has_element?(view, "#smtp-file-delivery input[type=number]")
+
+        view
+        |> form("#smtp-config-form",
+          email_config: %{
+            connector_name: "Recovered SMTP files",
+            file_delivery: %{clear_stored: "true"}
+          }
+        )
+        |> render_change()
+
+        assert has_element?(view, "#smtp-file-delivery-clear-stored[checked]")
+        assert Repo.reload!(config).settings == config.settings
+        assert Repo.reload!(config).name == config.name
+
+        if cancel? do
+          render_click(view, "select_connector", %{"id" => to_string(config.id)})
+          assert Repo.reload!(config).settings == config.settings
+          assert has_element?(view, "#smtp-file-delivery-clear-stored:not([checked])")
+        else
+          view |> form("#smtp-config-form") |> render_submit()
+          assert has_element?(view, "#save-status-ok")
+        end
+      end
+
+      saved = Repo.reload!(config)
+      assert saved.name == "Recovered SMTP files"
+      refute Map.has_key?(saved.settings, "file_delivery")
+
+      for {key, value} <- Map.delete(config.settings, "file_delivery") do
+        assert saved.settings[key] == value
+      end
+
+      {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/email/smtp")
+      refute has_element?(reloaded, "#smtp-file-delivery")
+      assert has_element?(reloaded, "#smtp-connector-name[value='Recovered SMTP files']")
+    end
+  end
+
+  test "failed SMTP lookup with stored file settings offers Retry without clearing", %{conn: conn} do
+    config = insert_smtp_channel(%{})
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"send_on_file_failure" => false})
+      )
+      |> Repo.update!()
+
+    remove_capability_bridge(:email)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/email/smtp")
+    assert has_element?(view, "#smtp-file-delivery button", "Retry capabilities")
+    refute has_element?(view, "#smtp-file-delivery-clear-stored")
+    assert Repo.reload!(config).settings == config.settings
   end
 
   test "SMTP tabs retain credentials, false policy and inactive advanced controls on save", %{
@@ -780,6 +879,50 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     assert has_element?(view, "#smtp-default-#{second.id}[aria-pressed='true']")
   end
 
+  test "saving immediately after making another SMTP connector default preserves both connectors",
+       %{conn: conn} do
+    first = insert_enabled_smtp_channel()
+
+    second =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Backup SMTP",
+        provider: "email:smtp",
+        kind: "retrieval",
+        enabled: true,
+        url: "smtp://configured-in-settings",
+        token: "smtp-unused",
+        settings: %{
+          "relay" => "backup.example.com",
+          "port" => "2525",
+          "username" => "backup-user",
+          "from_email" => "backup@example.com"
+        }
+      })
+      |> Repo.insert!()
+
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+
+    view
+    |> element("#smtp-connector-#{first.id} [phx-click='select_connector']")
+    |> render_click()
+
+    view |> element("#smtp-default-#{second.id}") |> render_click()
+    view |> form("#smtp-config-form") |> render_submit()
+
+    assert has_element?(view, "#save-status-ok")
+
+    saved_first = Repo.reload!(first)
+    saved_second = Repo.reload!(second)
+
+    assert saved_second.notification_default
+    refute saved_first.notification_default
+
+    fields = ["relay", "port", "username", "from_email"]
+    assert Map.take(saved_first.settings, fields) == Map.take(first.settings, fields)
+    assert Map.take(saved_second.settings, fields) == Map.take(second.settings, fields)
+  end
+
   test "select_connector rejects an unknown id without changing the selected connector", %{
     conn: conn
   } do
@@ -839,7 +982,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
            )
   end
 
-  test "new and default selections refresh form defaults and ignore a previous selection's test",
+  test "new selections refresh defaults while setting another default preserves the editor and its test",
        %{
          conn: conn
        } do
@@ -863,6 +1006,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
       })
       |> Repo.insert!()
 
+    observe_capability_lookups()
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
     render_click(view, "select_connector", %{"id" => to_string(first.id)})
     render_click(view, "new_connector")
@@ -870,17 +1014,36 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     assert has_element?(view, "input[name='email_config[from_email]'][value='noreply@zaq.local']")
 
     render_click(view, "select_connector", %{"id" => to_string(first.id)})
+    render_change(view, "validate", %{"email_config" => %{"relay" => "draft.example.com"}})
+    send(view.pid, {:send_test, "user@example.com", first.id})
+    assert current_test_status(view) == :ok
+    assert_receive {:smtp_send, "user@example.com", _, %{"smtp_config_id" => first_id}}
+    assert first_id == first.id
+    lookups_before_default = capability_lookup_count()
+
     render_click(view, "set_default_connector", %{"id" => to_string(second.id)})
-    assert has_element?(view, "input[name='email_config[relay]'][value='smtp.example.com']")
+    assert current_test_status(view) == :ok
+    assert capability_lookup_count() == lookups_before_default
+    assert has_element?(view, "input[name='email_config[relay]'][value='draft.example.com']")
+    assert has_element?(view, "#smtp-connector-#{first.id} [aria-current='true']")
+    refute has_element?(view, "#smtp-connector-#{second.id} [aria-current='true']")
+    assert has_element?(view, "#smtp-default-#{second.id}[aria-pressed='true']")
+    assert Repo.reload!(first).settings == first.settings
+    assert Repo.reload!(second).settings == second.settings
 
     send(view.pid, {:send_test, "user@example.com", first.id})
-    assert current_test_status(view) == :idle
-    refute_received {:smtp_send, _, _, _}
+    assert current_test_status(view) == :ok
+    assert_receive {:smtp_send, "user@example.com", _, %{"smtp_config_id" => ^first_id}}
 
     render_change(view, "validate", %{"email_config" => %{"relay" => "draft.example.com"}})
-    assert has_element?(view, "input[name='email_config[port]'][value='2525']")
-    assert has_element?(view, "input[name='email_config[from_email]'][value='other@example.com']")
-    assert has_element?(view, "#smtp-password[value='other-password']")
+    assert has_element?(view, "input[name='email_config[port]'][value='587']")
+
+    assert has_element?(
+             view,
+             "input[name='email_config[from_email]'][value='sender@example.com']"
+           )
+
+    assert has_element?(view, "#smtp-password[value='']")
   end
 
   test "validate renders smtp security warnings", %{conn: conn} do

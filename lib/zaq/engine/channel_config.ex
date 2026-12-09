@@ -96,7 +96,7 @@ defmodule Zaq.Engine.ChannelConfig do
         case FileSettings.merge_form(existing, form) do
           {:ok, file_settings} ->
             changeset
-            |> put_change(:settings, Map.put(settings, "file_delivery", file_settings))
+            |> put_change(:settings, put_file_settings(settings, form, file_settings))
             |> prepare_file_validation(opts)
 
           {:error, errors} ->
@@ -114,6 +114,13 @@ defmodule Zaq.Engine.ChannelConfig do
         prepare_file_validation(changeset, opts)
     end
   end
+
+  defp put_file_settings(settings, %{"clear_stored" => clear}, _file_settings)
+       when clear in [true, "true"],
+       do: Map.delete(settings, "file_delivery")
+
+  defp put_file_settings(settings, _form, file_settings),
+    do: Map.put(settings, "file_delivery", file_settings)
 
   defp prepare_file_validation(changeset, opts) do
     submitted? = match?(%{"settings" => %{"file_delivery" => _}}, changeset.params)

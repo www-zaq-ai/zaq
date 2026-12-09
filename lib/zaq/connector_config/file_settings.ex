@@ -84,8 +84,10 @@ defmodule Zaq.ConnectorConfig.FileSettings do
     end
   end
 
-  @doc "Converts submitted decimal MB/count/policy fields to stored values and field errors."
+  @doc "Normalizes file fields; clear_stored=true clears all fields without adding policy defaults."
   @spec normalize_form(term()) :: {:ok, map()} | {:error, map()}
+  def normalize_form(%{"clear_stored" => clear}) when clear in [true, "true"], do: {:ok, %{}}
+
   def normalize_form(form) when is_map(form) do
     {settings, errors} =
       Enum.reduce(form, {%{}, %{}}, fn {key, value}, {settings, errors} ->
@@ -106,8 +108,11 @@ defmodule Zaq.ConnectorConfig.FileSettings do
 
   def normalize_form(_), do: {:error, %{"file_delivery" => "Must be a settings map"}}
 
-  @doc "Merges a partial form; explicit blanks clear overrides and omitted fields are retained."
+  @doc "Retains omitted fields, clears blank overrides, and clears the whole map for clear_stored=true."
   @spec merge_form(map(), map()) :: {:ok, map()} | {:error, map()}
+  def merge_form(_existing, %{"clear_stored" => clear}) when clear in [true, "true"],
+    do: {:ok, %{}}
+
   def merge_form(existing, form) do
     with {:ok, normalized} <- normalize_form(form) do
       submitted_keys = Enum.map(Map.keys(form), &Map.get(@mb_fields, &1, &1))
@@ -159,12 +164,16 @@ defmodule Zaq.ConnectorConfig.FileSettings do
 
   def supported?(_, _), do: false
 
-  @doc "Shows settings when configuration is declared or file delivery has an applicable policy."
-  @spec visible?(term()) :: boolean()
-  def visible?(snapshot) do
+  @doc "Shows declared settings and retains stored settings for explicit removal after support is lost."
+  @spec visible?(term(), map()) :: boolean()
+  def visible?(snapshot, stored_settings \\ %{}) do
     case metadata(snapshot) do
-      %{limits: limits} when map_size(limits) > 0 -> true
-      _ -> supported?(snapshot, :file)
+      %{limits: limits} when map_size(limits) > 0 ->
+        true
+
+      _ ->
+        supported?(snapshot, :file) or
+          (is_map(snapshot) and is_map(stored_settings) and map_size(stored_settings) > 0)
     end
   end
 
@@ -341,6 +350,8 @@ defmodule Zaq.ConnectorConfig.FileSettings do
       supports_attachment_edits: Map.get(metadata, :supports_attachment_edits, false)
     }
   end
+
+  defp normalize_value("clear_stored", value) when value in [false, "false"], do: :blank
 
   defp normalize_value(key, value) when is_map_key(@mb_fields, key) do
     if blank?(value),

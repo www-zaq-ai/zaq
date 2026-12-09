@@ -343,7 +343,11 @@
               />
               <ZaqWeb.Components.LiveUpdateSettings.fields
                 :if={
-                  @selected && !FileSettings.visible?(@capabilities_snapshot) &&
+                  @selected &&
+                    !FileSettings.visible?(
+                      @capabilities_snapshot,
+                      @selected.file_delivery
+                    ) &&
                     !@capabilities_error
                 }
                 id={"stream-updates-#{@selected.id}"}
@@ -357,7 +361,10 @@
             <:advanced
               :if={
                 @selected &&
-                  (FileSettings.visible?(@capabilities_snapshot) || @capabilities_error)
+                  (FileSettings.visible?(
+                     @capabilities_snapshot,
+                     @selected.file_delivery
+                   ) || @capabilities_error)
               }
               id="widget-streamed-updates"
               label="Streamed message updates"
@@ -373,7 +380,12 @@
               />
             </:advanced>
             <:advanced
-              :if={FileSettings.visible?(@capabilities_snapshot) || @capabilities_error}
+              :if={
+                FileSettings.visible?(
+                  @capabilities_snapshot,
+                  if(@selected, do: @selected.file_delivery, else: %{})
+                ) || @capabilities_error
+              }
               id="widget-files-section"
               label="File delivery"
             >
