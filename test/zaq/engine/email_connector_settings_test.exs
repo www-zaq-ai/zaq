@@ -409,6 +409,46 @@ defmodule Zaq.Engine.EmailConnectorSettingsTest do
     assert ChannelConfig.get(channel.id).settings == settings
   end
 
+  test "SMTP disable with edits still validates files and a state-only disable preserves credentials" do
+    request = %{
+      provider: "email:smtp",
+      selected_config_id: :new,
+      params:
+        smtp_params("Disable SMTP")
+        |> Map.put("enabled", "true")
+        |> Map.put("file_delivery", %{"send_on_file_failure" => false})
+    }
+
+    assert {:ok, %{selected_config_id: id}} =
+             EmailConnectorSettings.save(request, node_router: RuntimeStub)
+
+    assert_received {:runtime_sync, %Event{request: %{config: %{id: ^id, enabled: true}}}}
+    before = Repo.get!(ChannelConfig, id)
+    assert {:ok, "secret"} = EncryptedString.decrypt(before.settings["password"])
+
+    Zaq.ChannelCapabilityFixtures.remove_capability_bridge(:email)
+    request = %{request | selected_config_id: id}
+    edited = %{request | params: %{"enabled" => false, "relay" => "draft.example.com"}}
+
+    assert {:error, %Ecto.Changeset{data: %EmailConfig{}} = errors} =
+             EmailConnectorSettings.save(edited, node_router: RuntimeStub)
+
+    assert FileSettings.errors(errors)["file_delivery"] == "File capabilities are unavailable"
+    assert Repo.reload!(before) == before
+    refute_received {:runtime_sync, _}
+
+    assert {:ok, %{runtime: :synced}} =
+             EmailConnectorSettings.save(%{request | params: %{"enabled" => false}},
+               node_router: RuntimeStub
+             )
+
+    saved = Repo.reload!(before)
+    refute saved.enabled
+    assert saved.settings == before.settings
+    assert saved.token == before.token
+    assert_received {:runtime_sync, %Event{request: %{config: %{id: ^id, enabled: false}}}}
+  end
+
   test "SMTP persistence name errors retain the form schema and every submitted draft" do
     for selection <- [:new, insert_config("email:smtp", "Original name").id] do
       params =

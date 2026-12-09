@@ -86,7 +86,7 @@ defmodule Zaq.Engine.LiveUpdateSettings do
 
     changeset =
       if params in [%{"enabled" => false}, %{"enabled" => "false"}] and not policy_changed? do
-        Ecto.Changeset.change(config, enabled: false)
+        ChannelConfig.disable_changeset(config)
       else
         attrs = Map.take(params, ~w(name url token enabled settings))
         ChannelConfig.changeset(config, attrs, defer_file_validation: policy_changed?)

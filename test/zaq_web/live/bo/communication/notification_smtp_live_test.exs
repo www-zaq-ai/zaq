@@ -30,6 +30,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
         assigns: %{
           __changed__: %{},
           capabilities_snapshot: %{},
+          capabilities_scope: %{provider: "web_widget", scope: :provider},
           capabilities_error: false,
           capability_modal_open: false
         }
@@ -106,6 +107,20 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
   defmodule NoFileSmtpBridge do
     def capability_snapshot(_config), do: {:ok, %{resolved: %{file: :unsupported}}}
     def sync_runtime(_, _), do: :ok
+
+    def sync_provider_runtime(config, _opts) do
+      send(Application.fetch_env!(:zaq, :smtp_live_test_owner), {:smtp_runtime_sync, config})
+      :ok
+    end
+  end
+
+  defmodule UnavailableSmtpCapabilitiesBridge do
+    def capability_snapshot(_config), do: {:error, :unavailable}
+
+    def sync_provider_runtime(config, opts) do
+      NoFileSmtpBridge.sync_provider_runtime(config, opts)
+      {:error, :runtime_down}
+    end
   end
 
   setup :verify_on_exit!
@@ -1239,6 +1254,55 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
 
       assert render(view) =~ "Invalid encryption key configuration."
     end)
+  end
+
+  for {label, bridge, error} <- [
+        {"confirmed file support loss", NoFileSmtpBridge,
+         "File configuration capabilities are unavailable"},
+        {"failed capability lookup", UnavailableSmtpCapabilitiesBridge,
+         "File capabilities are unavailable"}
+      ] do
+    @tag bridge: bridge, activation_error: error
+    test "Deactivate preserves stored SMTP settings after #{label}", %{
+      conn: conn,
+      bridge: bridge,
+      activation_error: activation_error
+    } do
+      files = %{"send_on_file_failure" => false}
+      config = insert_enabled_smtp_channel(%{"file_delivery" => files})
+      channels = remove_capability_bridge(:email)
+
+      Application.put_env(
+        :zaq,
+        :channels,
+        Map.update!(channels, :email, &Map.put(&1, :bridge, bridge))
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+      render_click(view, "select_connector", %{"id" => to_string(config.id)})
+      id = config.id
+
+      view |> element("button[phx-click='activate']", "Deactivate") |> render_click()
+
+      saved = Repo.reload!(config)
+      refute saved.enabled, inspect(current_save_status(view))
+      assert saved.settings == config.settings
+      assert has_element?(view, "button[phx-click='activate']", "Activate")
+      refute has_element?(view, "#save-status-error")
+
+      assert_receive {:smtp_runtime_sync,
+                      %{id: ^id, enabled: false, settings: %{"file_delivery" => ^files}}}
+
+      if bridge == UnavailableSmtpCapabilitiesBridge do
+        assert render(view) =~ "SMTP settings saved, but runtime sync is pending: :runtime_down"
+      end
+
+      view |> element("button[phx-click='activate']", "Activate") |> render_click()
+
+      assert has_element?(view, "#save-status-error", activation_error)
+      assert Repo.reload!(config) == saved
+      refute_received {:smtp_runtime_sync, _}
+    end
   end
 
   test "activate toggles enabled state in both directions", %{conn: conn} do

@@ -214,10 +214,15 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   @impl true
   def handle_event("activate", _params, socket) do
     config = current_email_config(socket)
-    new_enabled = !config.enabled
-    changeset = EmailConfig.changeset(config, %{"enabled" => to_string(new_enabled)})
 
-    case save_email_settings(socket, changeset) do
+    result =
+      if config.enabled do
+        persist_email_settings(socket, %{"enabled" => "false"})
+      else
+        save_email_settings(socket, EmailConfig.changeset(config, %{"enabled" => "true"}))
+      end
+
+    case result do
       {:ok, result} ->
         socket = ConnectorSelection.refresh(socket, result.snapshot)
 
@@ -433,11 +438,14 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   defp save_email_settings(_socket, %Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
 
-  defp save_email_settings(socket, %Ecto.Changeset{valid?: true} = changeset) do
+  defp save_email_settings(socket, %Ecto.Changeset{valid?: true} = changeset),
+    do: persist_email_settings(socket, changeset.params || %{})
+
+  defp persist_email_settings(socket, params) do
     email_settings(socket, :save, %{
       provider: @smtp_provider,
       selected_config_id: socket.assigns.selected_config_id,
-      params: changeset.params || %{}
+      params: params
     })
   end
 
