@@ -1383,8 +1383,12 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   defp configuration_draft(changeset, socket, raw_token) do
+    settings = Ecto.Changeset.get_field(changeset, :settings) || %{}
+    file_settings = Map.get(settings, "file_delivery", %{})
+    snapshot = Map.get(socket.assigns, :capabilities_snapshot, %{})
+
     changeset
-    |> validate_file_settings(Map.get(socket.assigns, :capabilities_snapshot, %{}))
+    |> FileSettings.validate_changeset(file_settings, :settings, snapshot)
     |> with_visible_token(raw_token)
   end
 
@@ -1755,16 +1759,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       capabilities_error: nil,
       capability_modal_open: false
     )
-  end
-
-  defp validate_file_settings(changeset, snapshot) do
-    file_settings =
-      Map.get(Ecto.Changeset.get_field(changeset, :settings) || %{}, "file_delivery", %{})
-
-    case FileSettings.validate(file_settings, snapshot) do
-      :ok -> changeset
-      {:error, errors} -> FileSettings.add_errors(changeset, :settings, errors)
-    end
   end
 
   defp ingress_statuses(configs) when is_list(configs) do

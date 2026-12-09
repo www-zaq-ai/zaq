@@ -75,20 +75,29 @@ defmodule Zaq.ConnectorConfig.FileSettings do
     end
   end
 
-  @doc "Validates an embedded file-settings field using cached capability facts."
-  @spec validate_changeset(Ecto.Changeset.t(), atom(), term()) :: Ecto.Changeset.t()
-  def validate_changeset(changeset, field, snapshot) do
-    case validate(Ecto.Changeset.get_field(changeset, field) || %{}, snapshot) do
+  @doc "Validates draft file settings using cached capability facts and attaches errors to the given field."
+  @spec validate_changeset(Ecto.Changeset.t(), term(), atom(), term()) :: Ecto.Changeset.t()
+  def validate_changeset(changeset, settings, field, snapshot) do
+    case validate(settings, snapshot) do
       :ok -> changeset
       {:error, errors} -> add_errors(changeset, field, errors)
     end
   end
 
-  @doc "Normalizes file fields; clear_stored=true clears all fields without adding policy defaults."
-  @spec normalize_form(term()) :: {:ok, map()} | {:error, map()}
-  def normalize_form(%{"clear_stored" => clear}) when clear in [true, "true"], do: {:ok, %{}}
+  @doc "Returns whether the form explicitly requests removal of all stored file settings."
+  @spec clear_stored?(term()) :: boolean()
+  def clear_stored?(%{"clear_stored" => clear}) when clear in [true, "true"], do: true
+  def clear_stored?(_), do: false
 
+  @doc "Normalizes file fields. An explicit clear returns an empty map without policy defaults."
+  @spec normalize_form(term()) :: {:ok, map()} | {:error, map()}
   def normalize_form(form) when is_map(form) do
+    if clear_stored?(form), do: {:ok, %{}}, else: normalize_fields(form)
+  end
+
+  def normalize_form(_), do: {:error, %{"file_delivery" => "Must be a settings map"}}
+
+  defp normalize_fields(form) do
     {settings, errors} =
       Enum.reduce(form, {%{}, %{}}, fn {key, value}, {settings, errors} ->
         case normalize_value(key, value) do
@@ -106,17 +115,16 @@ defmodule Zaq.ConnectorConfig.FileSettings do
     if errors == %{}, do: {:ok, settings}, else: {:error, errors}
   end
 
-  def normalize_form(_), do: {:error, %{"file_delivery" => "Must be a settings map"}}
-
   @doc "Retains omitted fields, clears blank overrides, and clears the whole map for clear_stored=true."
   @spec merge_form(map(), map()) :: {:ok, map()} | {:error, map()}
-  def merge_form(_existing, %{"clear_stored" => clear}) when clear in [true, "true"],
-    do: {:ok, %{}}
-
   def merge_form(existing, form) do
-    with {:ok, normalized} <- normalize_form(form) do
-      submitted_keys = Enum.map(Map.keys(form), &Map.get(@mb_fields, &1, &1))
-      {:ok, existing |> Map.drop(submitted_keys) |> Map.merge(normalized)}
+    if clear_stored?(form) do
+      {:ok, %{}}
+    else
+      with {:ok, normalized} <- normalize_form(form) do
+        submitted_keys = Enum.map(Map.keys(form), &Map.get(@mb_fields, &1, &1))
+        {:ok, existing |> Map.drop(submitted_keys) |> Map.merge(normalized)}
+      end
     end
   end
 
@@ -157,9 +165,9 @@ defmodule Zaq.ConnectorConfig.FileSettings do
   @spec supported?(term(), atom()) :: boolean()
   def supported?(%{kind: kind}, _) when kind in [:data_source, "data_source"], do: false
 
-  def supported?(snapshot, capability) when is_map(snapshot) do
-    resolved = Map.get(snapshot, :resolved, %{})
-    is_map(resolved) and Map.get(resolved, capability) in [:native, :fallback, true]
+  def supported?(%{resolved: resolved}, capability) when is_map(resolved) do
+    value = Map.get(resolved, capability, Map.get(resolved, to_string(capability)))
+    value in [:native, :fallback, true]
   end
 
   def supported?(_, _), do: false

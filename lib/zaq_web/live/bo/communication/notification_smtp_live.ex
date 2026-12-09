@@ -128,14 +128,13 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   def handle_event("validate", %{"email_config" => params}, socket) do
     config = current_email_config(socket)
     params = FileDeliverySettings.form_params(params, ["file_delivery"])
+    changeset = EmailConfig.changeset(config, params)
+    file_settings = Ecto.Changeset.get_field(changeset, :file_delivery) || %{}
+    snapshot = socket.assigns.capabilities_snapshot
 
     changeset =
-      config
-      |> EmailConfig.changeset(params)
-      |> FileSettings.validate_changeset(
-        :file_delivery,
-        socket.assigns.capabilities_snapshot
-      )
+      changeset
+      |> FileSettings.validate_changeset(file_settings, :file_delivery, snapshot)
       |> Map.put(:action, :validate)
 
     {:noreply,

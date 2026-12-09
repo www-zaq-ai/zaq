@@ -116,7 +116,7 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
               type="checkbox"
               name={@name <> "[clear_stored]"}
               value="true"
-              checked={@values["clear_stored"] in [true, "true"]}
+              checked={FileSettings.clear_stored?(@values)}
               class="zaq-focus-visible accent-[var(--zaq-border-color-accent)]"
             /> Clear stored file settings
           </label>
@@ -205,9 +205,6 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
     </section>
     """
   end
-
-  @doc "Extracts file-local errors without duplicating changeset error conventions in forms."
-  defdelegate errors(changeset), to: FileSettings
 
   defp fields(snapshot, stored_values) do
     limits = (FileSettings.metadata(snapshot) || %{limits: %{}}).limits

@@ -565,6 +565,31 @@ defmodule Zaq.Engine.ChannelConfigTest do
     end
 
     @tag bridge: OptionalFileBridge
+    test "explicit clear removes the file settings key while unchecked and omitted fields retain it" do
+      stored_files = %{"max_attachment_bytes" => 1_000, "send_on_file_failure" => false}
+      unrelated = %{"unrelated" => "kept"}
+
+      for clear <- [true, "true"] do
+        config =
+          insert_channel_config(%{settings: Map.put(unrelated, "file_delivery", stored_files)})
+
+        for form <- [%{}, %{"clear_stored" => false}, %{"clear_stored" => "false"}] do
+          settings = Map.put(unrelated, "file_delivery", form)
+          assert {:ok, _} = save_file_configuration(config, %{"settings" => settings})
+
+          assert %{"file_delivery" => ^stored_files, "unrelated" => "kept"} =
+                   Repo.reload!(config).settings
+        end
+
+        settings = Map.put(unrelated, "file_delivery", %{"clear_stored" => clear})
+        assert {:ok, _} = save_file_configuration(config, %{"settings" => settings})
+        saved_settings = Repo.reload!(config).settings
+        assert saved_settings["unrelated"] == "kept"
+        refute Map.has_key?(saved_settings, "file_delivery")
+      end
+    end
+
+    @tag bridge: OptionalFileBridge
     test "clearing the last optional override persists an empty file map" do
       config =
         insert_channel_config(%{

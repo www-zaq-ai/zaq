@@ -142,6 +142,73 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     end
   end
 
+  test "widget interval rejection keeps the obsolete file clear draft visible in Advanced", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    create(view, "Widget with obsolete files")
+    config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete files")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"max_attachment_bytes" => 1_000})
+      )
+      |> Repo.update!()
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    render_click(view, "switch_settings_tab", %{"tab" => "advanced"})
+    assert has_element?(view, "#widget-settings-panel-advanced:not([hidden])")
+
+    view
+    |> form("#widget-config-form",
+      widget: %{file_delivery: %{clear_stored: "true"}},
+      live_updates: %{min_interval_ms: "0"}
+    )
+    |> render_change()
+
+    view |> form("#widget-config-form") |> render_submit()
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-advanced .zaq-field-error",
+             "must be a positive integer"
+           )
+
+    assert has_element?(view, "#widget-file-delivery-clear-stored[checked]")
+    assert Repo.reload!(config).settings == config.settings
+    assert has_element?(view, "#widget-settings-panel-advanced:not([hidden])")
+
+    view
+    |> form("#widget-config-form", live_updates: %{min_interval_ms: "350"})
+    |> render_submit()
+
+    saved = Repo.reload!(config)
+    assert saved.settings["live_updates"]["min_interval_ms"] == 350
+    refute Map.has_key?(saved.settings, "file_delivery")
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    refute has_element?(view, "#widget-settings-panel-advanced")
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-main input[name='live_updates[min_interval_ms]']"
+           )
+
+    view
+    |> form("#widget-config-form", live_updates: %{min_interval_ms: "0"})
+    |> render_submit()
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-main:not([hidden]) .zaq-field-error",
+             "must be a positive integer"
+           )
+  end
+
   test "failed widget lookup with stored file settings offers Retry without clearing", %{
     conn: conn
   } do

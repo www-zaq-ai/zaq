@@ -22,6 +22,33 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
       end
     end
 
+    test "draft validation attaches file-local errors to the caller's field" do
+      snapshot = %{
+        resolved: %{file: :native},
+        file_delivery: %{
+          limits: %{
+            max_attachment_bytes: %{value: :unresolved, configurable: true, required: true}
+          }
+        }
+      }
+
+      changeset = Ecto.Changeset.change({%{}, %{settings: :map, file_delivery: :map}})
+
+      for field <- [:settings, :file_delivery] do
+        invalid = FileSettings.validate_changeset(changeset, %{}, field, snapshot)
+
+        assert [{^field, {"Required for file delivery", [file_field: "max_attachment_bytes"]}}] =
+                 invalid.errors
+
+        assert FileSettings.validate_changeset(
+                 changeset,
+                 %{"max_attachment_bytes" => 1_000},
+                 field,
+                 snapshot
+               ) == changeset
+      end
+    end
+
     test "file error enrichment preserves caller messages and optional capability results" do
       ordinary = %{settings: ["Connection invalid"], name: ["Required"]}
       changeset = Ecto.Changeset.change({%{}, %{settings: :map}})
@@ -47,6 +74,38 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
           do: refute(Map.has_key?(errors, :capabilities)),
           else: assert(errors.capabilities == capabilities)
       end
+    end
+
+    test "string-keyed file support enforces required limits just like atom-keyed support" do
+      for key <- ["file", :file] do
+        snapshot = %{
+          kind: :communication,
+          resolved: %{key => true},
+          file_delivery: %{
+            limits: %{
+              max_attachment_bytes: %{value: :unresolved, configurable: true, required: true}
+            }
+          }
+        }
+
+        assert FileSettings.validate(%{}, snapshot) ==
+                 {:error, %{"max_attachment_bytes" => "Required for file delivery"}}
+
+        assert :ok = FileSettings.validate(%{"max_attachment_bytes" => 1_000}, snapshot)
+      end
+    end
+
+    test "string-keyed capabilities keep the existing support values and data-source exclusion" do
+      for support <- [:native, :fallback, true] do
+        assert FileSettings.supported?(%{resolved: %{"file" => support}}, :file)
+      end
+
+      for support <- [:unsupported, false, nil, "native", "true"] do
+        refute FileSettings.supported?(%{resolved: %{"file" => support}}, :file)
+      end
+
+      refute FileSettings.supported?(%{resolved: %{"file" => true, file: false}}, :file)
+      refute FileSettings.supported?(%{kind: :data_source, resolved: %{"file" => true}}, :file)
     end
 
     test "declared numeric rules validate effective values for every shared consumer" do
