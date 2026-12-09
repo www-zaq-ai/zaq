@@ -1,5 +1,6 @@
 defmodule Zaq.Channels.JidoChatBridgeTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
   import ExUnit.CaptureLog
 
   alias Jido.Chat
@@ -7,12 +8,16 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   alias Jido.Chat.ChannelMeta
   alias Jido.Chat.Incoming, as: ChatIncoming
   alias Jido.Chat.Media
+  alias Jido.Chat.ReplyContext
+  alias Jido.Chat.Telegram.Adapter, as: TelegramAdapter
   alias Zaq.Agent.{MCP, ServerManager}
   alias Zaq.Agent.Tools.DataSource.DownloadDocument
+  alias Zaq.Channels.Bridge
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Channels.JidoChatBridge.State
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Channels.Supervisor
+  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Conversations
@@ -633,7 +638,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   defmodule StubAccounts do
-    def get_user_by_username("alice"), do: %{id: "u1", username: "alice"}
+    def get_user_by_username(name) when name in ["alice", "Alice"],
+      do: %{id: "u1", username: "alice"}
+
     def get_user_by_username(_), do: nil
   end
 
@@ -3261,6 +3268,1038 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
   end
 
+  describe "Telegram normalized reply evidence" do
+    @describetag :telegram_reply
+
+    test "mention delivery retains the supplied Chat identity" do
+      config = telegram_reply_config("other-bot")
+      chat = %{telegram_reply_chat(config) | user_name: "runtime_bot"}
+      incoming = %{telegram_reply() | text: "@runtime_bot hello", reply_context: nil}
+
+      key =
+        JidoChatBridge.thread_key(:telegram, incoming.external_room_id, incoming.external_room_id)
+
+      Chat.process_message(chat, :telegram, key, incoming, [])
+
+      assert_received {:pipeline_run, "@runtime_bot hello", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "an unaddressed Telegram room message retains passive history capture" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      incoming = telegram_reply()
+      config = telegram_reply_config("other-bot")
+
+      process_telegram_reply(incoming, config)
+
+      assert_received {:passive_history_event,
+                       %Zaq.Event{request: %Incoming{content: "follow-up question"}} = event}
+
+      assert event.opts[:action] == :receive_incoming_message
+      refute_received {:passive_history_event, _}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "an exact reply to the configured bot is eligible without a mention" do
+      process_telegram_reply(telegram_reply(), telegram_reply_config())
+
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "missing or malformed evidence never adds eligibility" do
+      incoming = telegram_reply()
+
+      for invalid <- [nil, "", " ", false, :unknown, 1.5, [], %{}, <<255>>] do
+        context = %ReplyContext{
+          external_message_id: invalid,
+          author: %Author{user_id: invalid, user_name: "zaq"}
+        }
+
+        process_telegram_reply(
+          %{incoming | external_reply_to_id: invalid, reply_context: context},
+          telegram_reply_config(invalid)
+        )
+
+        process_telegram_reply(incoming, telegram_reply_config(invalid))
+
+        process_telegram_reply(
+          %{incoming | external_reply_to_id: invalid},
+          telegram_reply_config()
+        )
+
+        context = %{incoming.reply_context | external_message_id: invalid}
+        process_telegram_reply(%{incoming | reply_context: context}, telegram_reply_config())
+
+        context = %{
+          incoming.reply_context
+          | author: %{incoming.reply_context.author | user_id: invalid}
+        }
+
+        process_telegram_reply(%{incoming | reply_context: context}, telegram_reply_config())
+      end
+
+      for context <- [nil, %{}, %ReplyContext{}, %{incoming.reply_context | author: nil}] do
+        process_telegram_reply(%{incoming | reply_context: context}, telegram_reply_config())
+      end
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "human targets, contradictory targets and unquoted raw evidence do not qualify" do
+      incoming = telegram_reply()
+
+      for context <- [
+            %{incoming.reply_context | external_message_id: "another-target"},
+            %{incoming.reply_context | author: %Author{user_id: "human", user_name: "human"}},
+            %{incoming.reply_context | author: %Author{user_id: "unknown", user_name: "zaq"}}
+          ] do
+        process_telegram_reply(%{incoming | reply_context: context}, telegram_reply_config())
+      end
+
+      process_telegram_reply(
+        %{
+          incoming
+          | reply_context: nil,
+            raw: %{"reply_to_message" => %{"from" => %{"id" => "bot-1"}}}
+        },
+        telegram_reply_config()
+      )
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "missing sender and contradictory provider context cannot activate replies" do
+      incoming = telegram_reply()
+
+      process_telegram_reply(%{incoming | author: nil}, telegram_reply_config())
+
+      for provider <- [nil, :discord] do
+        incoming = %{incoming | channel_meta: %{incoming.channel_meta | adapter_name: provider}}
+        process_telegram_reply(incoming, telegram_reply_config())
+      end
+
+      process_telegram_reply(incoming, %{telegram_reply_config() | provider: "discord"})
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    property "integer and string representations preserve verified reply eligibility" do
+      check all(
+              bot_id <- positive_integer(),
+              target_id <- integer(),
+              string_bot? <- boolean(),
+              string_author? <- boolean(),
+              string_target? <- boolean(),
+              string_context? <- boolean()
+            ) do
+        incoming = telegram_reply()
+
+        incoming = %{
+          incoming
+          | external_reply_to_id: if(string_target?, do: to_string(target_id), else: target_id),
+            reply_context: %ReplyContext{
+              external_message_id: if(string_context?, do: to_string(target_id), else: target_id),
+              author: %Author{
+                user_id: if(string_author?, do: to_string(bot_id), else: bot_id),
+                user_name: "zaq"
+              }
+            }
+        }
+
+        config = telegram_reply_config(if(string_bot?, do: to_string(bot_id), else: bot_id))
+        process_telegram_reply(incoming, config)
+
+        assert_received {:pipeline_run, "follow-up question", _opts}
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
+    property "different targets and different bot identities never qualify" do
+      check all(id <- positive_integer(), difference <- positive_integer()) do
+        incoming = telegram_reply()
+        context = %{incoming.reply_context | external_message_id: id + difference}
+
+        process_telegram_reply(
+          %{incoming | external_reply_to_id: id, reply_context: context},
+          telegram_reply_config()
+        )
+
+        process_telegram_reply(incoming, telegram_reply_config("other-bot-#{id}"))
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+  end
+
+  describe "subscribed DM admission" do
+    @describetag :subscribed_dm_regression
+
+    test "subscribed Mattermost DMs keep the hook without responding, while ordinary DMs respond" do
+      config = %{telegram_reply_config() | provider: "mattermost"}
+
+      incoming = %{
+        telegram_reply()
+        | external_thread_id: "watched-thread",
+          external_reply_to_id: nil,
+          reply_context: nil,
+          channel_meta: %ChannelMeta{adapter_name: :mattermost, is_dm: true}
+      }
+
+      process_telegram_reply(incoming, config, subscribed: true)
+
+      assert_received {:reply_received,
+                       %{root_id: "watched-thread", message: "follow-up question"}}
+
+      refute_received {:reply_received, _}
+      refute_received {:pipeline_run, _, _}
+      refute_received {:router_deliver, _}
+
+      process_telegram_reply(incoming, config)
+
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+      refute_received {:reply_received, _}
+    end
+
+    test "subscribed Mattermost DMs capture history once after the hook through both ingress paths" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      config = %{telegram_reply_config() | provider: "mattermost"}
+
+      incoming = %{
+        telegram_reply()
+        | external_thread_id: "watched-thread",
+          external_reply_to_id: nil,
+          reply_context: nil,
+          channel_meta: %ChannelMeta{adapter_name: :mattermost, is_dm: true}
+      }
+
+      for ingress <- [:registered, :legacy] do
+        case ingress do
+          :registered -> process_telegram_reply(incoming, config, subscribed: true)
+          :legacy -> assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+        end
+
+        assert_receive first
+        assert {:reply_received, %{root_id: "watched-thread"}} = first
+        assert_receive second
+
+        assert {:passive_history_event,
+                %Zaq.Event{request: %Incoming{is_dm: true, thread_id: "watched-thread"}} = event} =
+                 second
+
+        assert event.opts[:action] == :receive_incoming_message
+        refute_received {:reply_received, _}
+        refute_received {:passive_history_event, _}
+        refute_received {:pipeline_run, _, _}
+        refute_received {:router_deliver, _}
+      end
+    end
+  end
+
+  describe "Telegram reply callback integration" do
+    @describetag :telegram_reply
+
+    @tag :telegram_review
+    test "another connector matching two independent patterns invokes its pipeline once" do
+      config =
+        put_in(telegram_reply_config("other-bot"), [:settings, "jido_chat", "message_patterns"], [
+          "follow",
+          "question"
+        ])
+
+      incoming = telegram_reply()
+
+      process_telegram_reply(incoming, config)
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+
+      Application.put_env(:zaq, :chat_bridge_node_router_module, ErrorTuplePipeline)
+
+      assert capture_log(fn ->
+               assert {:error, :pipeline_failed} =
+                        JidoChatBridge.handle_from_listener(config, incoming, [])
+             end) =~ "Failed to process message"
+    end
+
+    @tag :telegram_review
+    test "plain messages also process overlapping patterns once without reply evidence" do
+      config =
+        put_in(telegram_reply_config(), [:settings, "jido_chat", "message_patterns"], [
+          "follow",
+          "question"
+        ])
+
+      incoming = %{telegram_reply() | external_reply_to_id: nil, reply_context: nil}
+
+      process_telegram_reply(incoming, config)
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    @tag :telegram_review
+    test "independent patterns must match and preserve their individual regex semantics" do
+      for {patterns, expected?} <- [
+            {["deployment", "incident"], false},
+            {["(?<topic>follow)", "(?<topic>question)"], true}
+          ] do
+        config =
+          put_in(
+            telegram_reply_config("other-bot"),
+            [:settings, "jido_chat", "message_patterns"],
+            patterns
+          )
+
+        process_telegram_reply(telegram_reply(), config)
+
+        if expected? do
+          assert_received {:pipeline_run, "follow-up question", _opts}
+        end
+
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
+    @tag :telegram_review
+    test "registered admission preserves the supplied Chat mention identity" do
+      config = telegram_reply_config("other-bot")
+
+      chat =
+        Chat.new(user_name: "receiver", adapters: %{telegram: TelegramAdapter})
+        |> JidoChatBridge.register_handlers(config)
+
+      incoming = %{
+        telegram_reply()
+        | reply_context: nil,
+          external_reply_to_id: nil,
+          text: "@zaq follow-up question"
+      }
+
+      assert {:ok, chat, _} =
+               Chat.process_message(chat, :telegram, "telegram:group-1", incoming, [])
+
+      refute_received {:pipeline_run, _, _}
+
+      incoming = %{
+        incoming
+        | text: "@receiver follow-up question",
+          external_message_id: "reply-2"
+      }
+
+      assert {:ok, _, _} = Chat.process_message(chat, :telegram, "telegram:group-1", incoming, [])
+      assert_received {:pipeline_run, "@receiver follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    @tag :telegram_review
+    test "overlapping patterns preserve mention, DM and subscribed callback priority for both bots" do
+      for bot_id <- ["bot-1", "other-bot"] do
+        config =
+          put_in(telegram_reply_config(bot_id), [:settings, "jido_chat", "message_patterns"], [
+            "follow",
+            "question"
+          ])
+
+        for kind <- [:mention, :dm] do
+          incoming = telegram_reply()
+
+          incoming = %{
+            incoming
+            | was_mentioned: kind == :mention,
+              channel_meta: %{incoming.channel_meta | is_dm: kind == :dm}
+          }
+
+          process_telegram_reply(incoming, config)
+          assert_received {:pipeline_run, "follow-up question", _opts}
+          refute_received {:pipeline_run, _, _}
+        end
+
+        incoming = %{telegram_reply() | external_thread_id: "topic-17", was_mentioned: true}
+        process_telegram_reply(incoming, config, subscribed: true)
+        assert_receive first
+        assert {:reply_received, %{root_id: "topic-17"}} = first
+
+        assert_received {:pipeline_run, "follow-up question", _opts}
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
+    @tag :telegram_review
+    property "additional matching patterns never multiply processing for either receiving bot" do
+      check all(
+              extra_patterns <-
+                list_of(member_of(["follow", "question", "^follow", "nomatch"]), max_length: 8),
+              bot_id <- member_of(["bot-1", "other-bot"]),
+              mentioned? <- boolean()
+            ) do
+        config =
+          put_in(telegram_reply_config(bot_id), [:settings, "jido_chat", "message_patterns"], [
+            "follow" | extra_patterns
+          ])
+
+        incoming = %{telegram_reply() | was_mentioned: mentioned?}
+        process_telegram_reply(incoming, config)
+
+        assert_received {:pipeline_run, "follow-up question", _opts}
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
+    @tag :telegram_review
+    test "legacy normalized Telegram admission preserves direct processing failures" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, ErrorTuplePipeline)
+      incoming = %{telegram_reply() | was_mentioned: true}
+
+      assert capture_log(fn ->
+               assert {:error, :pipeline_failed} =
+                        JidoChatBridge.handle_from_listener(telegram_reply_config(), incoming, [])
+             end) =~ "Failed to process message"
+    end
+
+    @tag :telegram_review
+    test "legacy errors and invalid responses propagate through direct and shared incoming routes" do
+      config = telegram_reply_config()
+
+      for {pipeline, expected} <- [
+            {ErrorTuplePipeline, {:error, :pipeline_failed}},
+            {InvalidPipeline, {:error, {:unexpected_response, :unexpected}}}
+          ] do
+        Application.put_env(:zaq, :chat_bridge_node_router_module, pipeline)
+
+        log =
+          capture_log(fn ->
+            for topic <- [nil, "topic-17"] do
+              incoming = %{telegram_reply() | was_mentioned: true, external_thread_id: topic}
+              assert ^expected = JidoChatBridge.handle_from_listener(config, incoming, [])
+              assert ^expected = Bridge.route_incoming(JidoChatBridge, config, incoming, [])
+
+              if topic do
+                assert_received {:reply_received, %{root_id: "topic-17"}}
+                assert_received {:reply_received, %{root_id: "topic-17"}}
+              end
+            end
+          end)
+
+        assert log =~ "Failed to process message"
+        assert log =~ "channel=group-1 provider=telegram"
+      end
+    end
+
+    @tag :telegram_review
+    test "legacy successful outgoing, nil and ok tuple responses retain their acknowledgement contract" do
+      config = telegram_reply_config()
+      incoming = telegram_reply()
+
+      for pipeline <- [StubNodeRouter, NilPipeline, OkTuplePipeline] do
+        Application.put_env(:zaq, :chat_bridge_node_router_module, pipeline)
+        assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+        assert :ok = Bridge.route_incoming(JidoChatBridge, config, incoming, [])
+
+        if pipeline == StubNodeRouter do
+          assert_received {:pipeline_run, "follow-up question", _opts}
+          assert_received {:pipeline_run, "follow-up question", _opts}
+        end
+
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
+    @tag :telegram_review
+    test "legacy ignored inputs return ok without invoking processing and retain thread hooks" do
+      config = telegram_reply_config("other-bot")
+      incoming = telegram_reply()
+
+      for topic <- [nil, "topic-17"] do
+        message = %{incoming | external_thread_id: topic}
+        assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
+        assert :ok = Bridge.route_incoming(JidoChatBridge, config, message, [])
+
+        if topic do
+          assert_received {:reply_received, %{root_id: "topic-17"}}
+          assert_received {:reply_received, %{root_id: "topic-17"}}
+        end
+      end
+
+      self_message = %{
+        incoming
+        | author: %{incoming.author | user_id: "bot-1"},
+          was_mentioned: true
+      }
+
+      assert :ok = JidoChatBridge.handle_from_listener(telegram_reply_config(), self_message, [])
+
+      assert :ok =
+               Bridge.route_incoming(JidoChatBridge, telegram_reply_config(), self_message, [])
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    @tag :telegram_review
+    test "legacy admission preserves independent normalized mentions, text mentions, DMs and patterns" do
+      incoming = telegram_reply()
+
+      incoming = %{
+        incoming
+        | reply_context: %{
+            incoming.reply_context
+            | author: %Author{user_id: "human", user_name: "human"}
+          }
+      }
+
+      config = telegram_reply_config(nil)
+      pattern_config = put_in(config, [:settings, "jido_chat", "message_patterns"], ["follow"])
+
+      for {receiving_config, message} <- [
+            {config, %{incoming | was_mentioned: true}},
+            {config, %{incoming | text: "please @zaq answer"}},
+            {config, %{incoming | channel_meta: %{incoming.channel_meta | is_dm: true}}},
+            {pattern_config, incoming}
+          ] do
+        assert :ok = JidoChatBridge.handle_from_listener(receiving_config, message, [])
+        content = message.text
+        assert_received {:pipeline_run, ^content, _opts}
+        refute_received {:pipeline_run, _, _}
+      end
+
+      assert :ok =
+               JidoChatBridge.handle_from_listener(
+                 config,
+                 %{incoming | text: "not@zaq or @zaquarium"},
+                 []
+               )
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "a verified forum reply bypasses mention thread suppression" do
+      incoming = %{telegram_reply() | external_thread_id: "topic-17", was_mentioned: true}
+      process_telegram_reply(incoming, telegram_reply_config())
+
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "subscribed hooks execute before a verified reply is processed once" do
+      incoming = %{telegram_reply() | external_thread_id: "topic-17", was_mentioned: true}
+
+      config =
+        put_in(telegram_reply_config(), [:settings, "jido_chat", "message_patterns"], ["follow"])
+
+      process_telegram_reply(incoming, config, subscribed: true)
+
+      assert_receive first
+
+      assert {:reply_received,
+              %{root_id: "topic-17", user_id: "u1", message: "follow-up question"}} = first
+
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "subscribed replies to another connector only dispatch the existing hook" do
+      incoming = %{telegram_reply() | external_thread_id: "topic-17"}
+      process_telegram_reply(incoming, telegram_reply_config("other-bot"), subscribed: true)
+
+      assert_received {:reply_received, %{root_id: "topic-17"}}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "overlapping message patterns and a verified reply process once" do
+      config =
+        put_in(telegram_reply_config(), [:settings, "jido_chat", "message_patterns"], [
+          "follow",
+          "question"
+        ])
+
+      process_telegram_reply(telegram_reply(), config)
+
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "other connectors retain their independent mention and pattern triggers" do
+      incoming = %{telegram_reply() | was_mentioned: true}
+      process_telegram_reply(incoming, telegram_reply_config("other-bot"))
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+
+      config =
+        put_in(telegram_reply_config("other-bot"), [:settings, "jido_chat", "message_patterns"], [
+          "follow"
+        ])
+
+      process_telegram_reply(telegram_reply(), config)
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "self messages are ignored in every callback even without the adapter is_me flag" do
+      for is_me <- [true, false], delivery <- [:message, :mention, :subscribed] do
+        incoming = telegram_reply()
+
+        incoming = %{
+          incoming
+          | author: %Author{user_id: "bot-1", user_name: "zaq", is_me: is_me},
+            was_mentioned: delivery != :message
+        }
+
+        process_telegram_reply(incoming, telegram_reply_config(),
+          subscribed: delivery == :subscribed
+        )
+      end
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "Discord remains inactive for normalized reply evidence" do
+      config = %{telegram_reply_config() | provider: "discord"}
+
+      incoming = %{
+        telegram_reply()
+        | channel_meta: %ChannelMeta{adapter_name: :discord, is_dm: false}
+      }
+
+      process_telegram_reply(incoming, config)
+
+      refute_received {:pipeline_run, _, _}
+    end
+
+    test "legacy normalized ingress uses the same Telegram eligibility and hooks" do
+      incoming = telegram_reply()
+      forum_incoming = %{incoming | external_thread_id: "topic-17"}
+
+      assert :ok =
+               JidoChatBridge.handle_from_listener(telegram_reply_config(), forum_incoming, [])
+
+      assert_received {:reply_received, %{root_id: "topic-17"}}
+      assert_received {:pipeline_run, "follow-up question", _opts}
+      refute_received {:pipeline_run, _, _}
+
+      assert :ok =
+               JidoChatBridge.handle_from_listener(
+                 telegram_reply_config("other-bot"),
+                 incoming,
+                 []
+               )
+
+      assert :ok =
+               JidoChatBridge.handle_from_listener(
+                 telegram_reply_config("other-bot"),
+                 forum_incoming,
+                 []
+               )
+
+      assert_received {:reply_received, %{root_id: "topic-17"}}
+      refute_received {:pipeline_run, _, _}
+    end
+  end
+
+  describe "Telegram direct replies through real adapter ingress" do
+    @describetag :telegram_reply
+
+    setup do
+      observer = self()
+      Process.register(observer, :bridge_test_observer)
+      Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn
+        %Zaq.Event{name: :incoming_message_routing_requested, request: %Incoming{}} = event ->
+          assert event.opts[:action] == :route_incoming_message
+          send(observer, {:telegram_reply_routed, event})
+          %{event | response: :ok}
+
+        %Zaq.Event{opts: opts} = event ->
+          assert opts[:action] == :receive_incoming_message
+          %{event | response: {:ok, %{message_id: "stored"}}}
+      end)
+
+      :ok
+    end
+
+    test "two connectors in one group only grant reply eligibility to the quoted bot" do
+      first = Map.put(telegram_reply_config(101), :id, 10_101)
+      second = Map.put(telegram_reply_config(202), :id, 10_202)
+      update = telegram_reply_update()
+
+      for config <- [first, second] do
+        assert {:ok, _, _, _} = process_telegram_webhook(config, update)
+      end
+
+      assert_received {:telegram_reply_routed, event}
+      assert event.request.provider == :telegram
+      assert event.request.channel_id == "-1001"
+      assert event.request.thread_id == nil
+      assert event.request.message_id == "1001"
+      assert event.request.author_id == "303"
+      assert event.request.author_name == "Alice"
+      assert event.request.routing_context.channel_config_id == first.id
+      assert event.opts[:pipeline_opts][:role_ids] == ["role1", "role2"]
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    @tag :telegram_review
+    test "two State connectors process reply and independent overlapping patterns once each" do
+      states =
+        for {bot_id, config_id} <- [{101, 10_101}, {202, 10_202}] do
+          config =
+            telegram_reply_config(bot_id)
+            |> Map.put(:id, config_id)
+            |> put_in([:settings, "jido_chat", "message_patterns"], ["follow", "question"])
+
+          pid =
+            start_supervised!(
+              Elixir.Supervisor.child_spec(
+                {State,
+                 bridge_id: "reply_overlap_#{config_id}", config: config, provider: :telegram},
+                id: {State, config_id}
+              )
+            )
+
+          allow(Zaq.NodeRouterMock, self(), pid)
+          {config, pid}
+        end
+
+      update = telegram_reply_update()
+
+      for {config, pid} <- states do
+        assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
+      end
+
+      assert_received {:telegram_reply_routed, first}
+      assert_received {:telegram_reply_routed, second}
+      assert first.request.routing_context.channel_config_id == 10_101
+      assert second.request.routing_context.channel_config_id == 10_202
+      refute_received {:telegram_reply_routed, _}
+
+      for {config, pid} <- states do
+        assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
+      end
+
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    @tag :telegram_review
+    test "State refresh replaces configured reply identity while preserving subscriptions and dedupe" do
+      config = telegram_reply_config(101)
+
+      pid =
+        start_supervised!(
+          {State, bridge_id: "reply_refresh", config: config, provider: :telegram}
+        )
+
+      allow(Zaq.NodeRouterMock, self(), pid)
+      assert :ok = State.subscribe_thread(pid, :telegram, "-1001", "17")
+      update = telegram_reply_update(%{"message_thread_id" => 17})
+
+      assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
+      assert_received {:reply_received, %{root_id: "17"}}
+      assert_received {:telegram_reply_routed, _}
+
+      refreshed_config = telegram_reply_config(202)
+      assert :ok = State.refresh_config(pid, refreshed_config)
+
+      assert {:ok, _} =
+               State.process_webhook_request(pid, refreshed_config, %{"payload" => update})
+
+      refute_received {:reply_received, _}
+      refute_received {:telegram_reply_routed, _}
+
+      old_bot_reply = put_in(update, ["message", "message_id"], 1002)
+
+      assert {:ok, _} =
+               State.process_webhook_request(pid, refreshed_config, %{"payload" => old_bot_reply})
+
+      assert_received {:reply_received, %{root_id: "17"}}
+      refute_received {:telegram_reply_routed, _}
+
+      new_bot_reply =
+        update
+        |> put_in(["message", "message_id"], 1003)
+        |> put_in(["message", "reply_to_message", "from", "id"], 202)
+
+      assert {:ok, _} =
+               State.process_webhook_request(pid, refreshed_config, %{"payload" => new_bot_reply})
+
+      assert_received {:reply_received, %{root_id: "17"}}
+      assert_received {:telegram_reply_routed, _}
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "another connector can independently qualify through a mention" do
+      first = Map.put(telegram_reply_config(101), :id, 10_101)
+
+      second =
+        telegram_reply_config(202)
+        |> put_in([:settings, "jido_chat", "bot_name"], "other")
+        |> Map.put(:id, 10_202)
+
+      update = telegram_reply_update(%{"text" => "@other follow-up question"})
+      process_telegram_webhook(first, update)
+      process_telegram_webhook(second, update)
+
+      assert_received {:telegram_reply_routed, first_event}
+      assert_received {:telegram_reply_routed, second_event}
+      assert first_event.request.routing_context.channel_config_id == first.id
+      assert second_event.request.routing_context.channel_config_id == second.id
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "subscribed forum mentions qualify each connector and unmentioned replies isolate the quoted bot" do
+      first = Map.put(telegram_reply_config(101), :id, 10_101)
+      second = Map.put(telegram_reply_config(202), :id, 10_202)
+
+      states =
+        for config <- [first, second] do
+          pid =
+            start_supervised!(
+              Elixir.Supervisor.child_spec(
+                {State, bridge_id: "reply_#{config.id}", config: config, provider: :telegram},
+                id: {State, config.id}
+              )
+            )
+
+          allow(Zaq.NodeRouterMock, self(), pid)
+          assert :ok = State.subscribe_thread(pid, :telegram, "-1001", "17")
+          {config, pid}
+        end
+
+      update =
+        telegram_reply_update(%{"message_thread_id" => 17, "text" => "@zaq follow-up question"})
+
+      for {config, pid} <- states do
+        assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
+
+        assert_receive first_observation
+        assert {:reply_received, %{root_id: "17", user_id: "303"}} = first_observation
+        assert_receive second_observation
+        assert {:telegram_reply_routed, event} = second_observation
+        assert event.request.thread_id == "17"
+        assert event.request.channel_id == "-1001"
+        assert event.request.routing_context.channel_config_id == config.id
+        refute_received {:telegram_reply_routed, _}
+        refute_received {:reply_received, _}
+      end
+
+      unmentioned_update =
+        telegram_reply_update(%{"message_thread_id" => 17, "message_id" => 1002})
+
+      for {config, pid} <- states do
+        assert {:ok, _} =
+                 State.process_webhook_request(pid, config, %{"payload" => unmentioned_update})
+
+        assert_receive first_observation
+        assert {:reply_received, %{root_id: "17", user_id: "303"}} = first_observation
+
+        if config.id == first.id do
+          assert_receive second_observation
+          assert {:telegram_reply_routed, event} = second_observation
+          assert event.request.thread_id == "17"
+          assert event.request.channel_id == "-1001"
+          assert event.request.routing_context.channel_config_id == first.id
+        end
+
+        refute_received {:telegram_reply_routed, _}
+        refute_received {:reply_received, _}
+      end
+
+      # State keeps Jido.Chat's existing webhook dedupe within each connector.
+      for {config, pid} <- states, duplicate <- [update, unmentioned_update] do
+        assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => duplicate})
+      end
+
+      refute_received {:telegram_reply_routed, _}
+      refute_received {:reply_received, _}
+    end
+
+    test "subscribed group replies preserve hooks before routing without inventing a thread" do
+      config = telegram_reply_config(101)
+      process_telegram_webhook(config, telegram_reply_update(), subscribed: "telegram:-1001")
+
+      assert_receive first_observation
+      assert {:reply_received, %{root_id: nil, user_id: "303"}} = first_observation
+      assert_received {:telegram_reply_routed, event}
+      assert event.request.thread_id == nil
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "human, missing, malformed and forwarded-only target evidence fails closed" do
+      update = telegram_reply_update()
+      target = update["message"]["reply_to_message"]
+
+      targets = [
+        nil,
+        Map.delete(target, "message_id"),
+        Map.delete(target, "from"),
+        %{target | "from" => %{"username" => "zaq", "is_bot" => true}},
+        %{target | "from" => %{"id" => 404, "username" => "human"}},
+        %{
+          "message_id" => 777,
+          "forward_origin" => %{"type" => "user", "sender_user" => %{"id" => 101}}
+        }
+      ]
+
+      for invalid <- [nil, "", " ", false, 1.5, [], %{}] do
+        process_telegram_webhook(
+          telegram_reply_config(101),
+          telegram_reply_update(%{"reply_to_message" => Map.put(target, "message_id", invalid)})
+        )
+
+        process_telegram_webhook(
+          telegram_reply_config(101),
+          telegram_reply_update(%{"reply_to_message" => put_in(target, ["from", "id"], invalid)})
+        )
+
+        process_telegram_webhook(telegram_reply_config(invalid), update)
+      end
+
+      for target <- targets do
+        process_telegram_webhook(
+          telegram_reply_config(101),
+          telegram_reply_update(%{"reply_to_message" => target})
+        )
+      end
+
+      for metadata <- [
+            %{
+              "external_reply" => %{
+                "origin" => %{"type" => "user", "sender_user" => %{"id" => 101}}
+              }
+            },
+            %{"forward_origin" => %{"type" => "user", "sender_user" => %{"id" => 101}}}
+          ] do
+        process_telegram_webhook(
+          telegram_reply_config(101),
+          telegram_reply_update(Map.put(metadata, "reply_to_message", nil))
+        )
+      end
+
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "a real reply without an identified sender is ignored safely" do
+      process_telegram_webhook(
+        telegram_reply_config(101),
+        telegram_reply_update(%{"from" => nil})
+      )
+
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "sender_chat wins over a contradictory placeholder from identity" do
+      update =
+        telegram_reply_update()
+        |> put_in(["message", "reply_to_message", "sender_chat"], %{
+          "id" => -9000,
+          "title" => "A channel"
+        })
+
+      process_telegram_webhook(telegram_reply_config(101), update)
+      refute_received {:telegram_reply_routed, _}
+
+      process_telegram_webhook(telegram_reply_config(-9000), update)
+      assert_received {:telegram_reply_routed, _}
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "real own-bot messages are filtered, including mention, pattern and subscribed ingress" do
+      config =
+        put_in(telegram_reply_config(101), [:settings, "jido_chat", "message_patterns"], [
+          "follow"
+        ])
+
+      for text <- ["follow-up question", "@zaq follow-up question"] do
+        update =
+          telegram_reply_update(%{
+            "text" => text,
+            "from" => %{"id" => 101, "username" => "zaq", "is_bot" => true}
+          })
+
+        process_telegram_webhook(config, update)
+        process_telegram_webhook(config, update, subscribed: "telegram:-1001")
+      end
+
+      assert_received {:reply_received, %{user_id: "101"}}
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "raw reply plus multiple matching patterns routes once" do
+      config =
+        put_in(telegram_reply_config(101), [:settings, "jido_chat", "message_patterns"], [
+          "follow",
+          "question"
+        ])
+
+      process_telegram_webhook(config, telegram_reply_update())
+
+      assert_received {:telegram_reply_routed, _}
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "a real forum mention processes an exact reply without using its target as the topic" do
+      update =
+        telegram_reply_update(%{
+          "message_thread_id" => 17,
+          "text" => "@zaq follow-up question"
+        })
+
+      process_telegram_webhook(telegram_reply_config(101), update)
+
+      assert_received {:telegram_reply_routed, event}
+      assert event.request.thread_id == "17"
+      assert event.request.message_id == "1001"
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "unverified replies retain independent mention, pattern and DM eligibility" do
+      update = telegram_reply_update()
+      human_target = put_in(update, ["message", "reply_to_message", "from", "id"], 404)
+
+      process_telegram_webhook(
+        telegram_reply_config(101),
+        put_in(human_target, ["message", "text"], "@zaq follow-up question")
+      )
+
+      assert_received {:telegram_reply_routed, _}
+      refute_received {:telegram_reply_routed, _}
+
+      config =
+        put_in(telegram_reply_config(101), [:settings, "jido_chat", "message_patterns"], [
+          "follow"
+        ])
+
+      process_telegram_webhook(config, human_target)
+      assert_received {:telegram_reply_routed, _}
+      refute_received {:telegram_reply_routed, _}
+
+      process_telegram_webhook(
+        telegram_reply_config(nil),
+        put_in(human_target, ["message", "chat"], %{"id" => 303, "type" => "private"})
+      )
+
+      assert_received {:telegram_reply_routed, event}
+      assert event.request.is_dm
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    property "real forum normalization keeps topic and target IDs independent" do
+      check all(topic_id <- positive_integer(), distance <- positive_integer()) do
+        target_id = topic_id + distance
+        update = telegram_reply_update(%{"message_thread_id" => topic_id})
+        update = put_in(update, ["message", "reply_to_message", "message_id"], target_id)
+
+        assert {:ok, incoming} = TelegramAdapter.transform_incoming(update)
+        assert incoming.external_thread_id == to_string(topic_id)
+        assert incoming.external_reply_to_id == target_id
+        assert incoming.reply_context.external_message_id == target_id
+        assert incoming.reply_context.author.user_id == "101"
+
+        process_telegram_webhook(telegram_reply_config(101), update)
+        assert_received {:telegram_reply_routed, event}
+        assert event.request.thread_id == to_string(topic_id)
+        refute_received {:telegram_reply_routed, _}
+      end
+    end
+  end
+
   describe "register_handlers/3" do
     test "default handler opts path handles DM and configured channel pattern" do
       config = %{
@@ -4057,8 +5096,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "channel pattern matching a DM message is silently skipped" do
-      # handle_channel_message_event guards against DM messages; the pattern
-      # handler fires but is_dm: true causes it to return without processing.
+      # DM eligibility and a matching channel pattern share one admission decision.
       chat =
         Chat.new(user_name: "zaq", adapters: %{mattermost: StubListenerAdapter})
         |> JidoChatBridge.register_handlers(@config)
@@ -4083,11 +5121,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
                  []
                )
 
-      # on_new_message (all-match) fires because is_dm: true, but "deploy"
-      # pattern is in handle_channel_message_event which skips DM.
-      # Pipeline runs from on_new_message DM handler, not the channel pattern.
-      # The key assertion is that handle_channel_message_event does NOT trigger
-      # a second pipeline run.
+      # The independent pattern match must not add a second pipeline invocation.
       assert_received {:pipeline_run, "deploy from dm", _opts}
       refute_received {:pipeline_run, _, _}
     end
@@ -5741,6 +6775,94 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
   defp mcp_timeout_server(test_pid) do
     mcp_server(test_pid, timeout_ms: 300, tool_name: "slow_tool", server_name: "mcp-timeout")
+  end
+
+  defp telegram_reply_config(bot_id \\ "bot-1") do
+    %{
+      provider: "telegram",
+      url: "https://api.telegram.org",
+      token: "tok",
+      settings: %{"jido_chat" => %{"bot_name" => "zaq", "bot_user_id" => bot_id}}
+    }
+  end
+
+  defp telegram_reply do
+    %ChatIncoming{
+      text: "follow-up question",
+      external_room_id: "group-1",
+      external_message_id: "reply-1",
+      external_reply_to_id: "target-1",
+      reply_context: %ReplyContext{
+        external_message_id: "target-1",
+        author: %Author{user_id: "bot-1", user_name: "zaq"}
+      },
+      author: %Author{user_id: "u1", user_name: "alice", is_me: false},
+      channel_meta: %ChannelMeta{adapter_name: :telegram, is_dm: false}
+    }
+  end
+
+  defp process_telegram_reply(incoming, config, opts \\ []) do
+    provider = JidoChatBridge.provider_to_atom(config.provider)
+    chat = telegram_reply_chat(config)
+
+    key =
+      JidoChatBridge.thread_key(
+        provider,
+        incoming.external_room_id,
+        incoming.external_thread_id || incoming.external_room_id
+      )
+
+    chat = if opts[:subscribed], do: Chat.subscribe(chat, key), else: chat
+
+    Chat.process_message(
+      chat,
+      provider,
+      key,
+      incoming,
+      []
+    )
+  end
+
+  defp telegram_reply_chat(config) do
+    provider = JidoChatBridge.provider_to_atom(config.provider)
+    {:ok, adapter} = JidoChatBridge.adapter_for(provider)
+
+    Chat.new(
+      user_name: Settings.jido_chat_bot_name(config) || "zaq",
+      adapters: %{provider => adapter}
+    )
+    |> JidoChatBridge.register_handlers(config)
+  end
+
+  defp process_telegram_webhook(config, update, opts \\ []) do
+    chat = telegram_reply_chat(config)
+    chat = if opts[:subscribed], do: Chat.subscribe(chat, opts[:subscribed]), else: chat
+    request = JidoChatBridge.webhook_request_from_payload(%{"payload" => update}, :telegram)
+
+    result =
+      Chat.handle_webhook_request(chat, :telegram, request,
+        adapters: %{telegram: TelegramAdapter}
+      )
+
+    assert {:ok, %Chat{}, _incoming, _response} = result
+    result
+  end
+
+  defp telegram_reply_update(message_overrides \\ %{}) do
+    message = %{
+      "message_id" => 1001,
+      "date" => 1_700_000_000,
+      "chat" => %{"id" => -1001, "type" => "supergroup", "title" => "Shared group"},
+      "from" => %{"id" => 303, "username" => "alice", "first_name" => "Alice"},
+      "text" => "follow-up question",
+      "reply_to_message" => %{
+        "message_id" => 777,
+        "from" => %{"id" => 101, "username" => "zaq", "is_bot" => true},
+        "text" => "Earlier bot answer"
+      }
+    }
+
+    %{"update_id" => 1, "message" => Map.merge(message, message_overrides)}
   end
 
   defp mcp_server(test_pid, opts) do

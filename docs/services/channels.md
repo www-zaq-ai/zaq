@@ -1029,7 +1029,7 @@ data-source connector refreshes also update capability data and failure state.
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.
 4. The `Chat` handlers fire: `on_new_mention`, `on_new_message`, `on_subscribed_message`, `on_reaction`.
-5. For qualifying messages, `handle_message_event/3` converts the `Chat.Incoming` to an `%Incoming{}` via `to_internal/2`, resolves the author's role IDs, calls `CommunicationBridge.route_incoming_message/4`, and delivers the `%Outgoing{}` result returned after Engine routing and Agent execution.
+5. For qualifying messages, `handle_message_event` converts the `Chat.Incoming` to an `%Incoming{}` via `to_internal/2`, resolves the author's role IDs, calls `CommunicationBridge.route_incoming_message/4`, and delivers the `%Outgoing{}` result returned after Engine routing and Agent execution.
 
 Both ingress modes converge on the handlers registered in `register_handlers/3`: webhook-mode providers (Telegram) reach them through `Chat.handle_webhook_request/4`, listener-mode providers (Mattermost, Discord) through `Chat.route_event/4`. Reaction normalization belongs to the adapter and `Jido.Chat.EventNormalizer` — never to ZAQ.
 
@@ -1119,6 +1119,91 @@ starting a runtime. BO callers without a delivery descriptor still receive the
 plain acknowledgement. Widget no-answer acknowledgements keep their own protocol.
 
 ---
+
+## Telegram direct replies (#987)
+
+A verified Telegram reply adds response eligibility without requiring a mention.
+DMs, mentions and configured patterns remain independent: a reply to Bot A can
+also qualify Bot B through B's own triggers. One message callback evaluates all
+patterns and invokes processing at most once per connector. Discord reply
+activation remains deferred; GitHub #987 stays open for that work.
+
+`JidoChatBridge.reply_identity/1` is the private Telegram rollout boundary. It uses
+`ConnectorConfig.Settings.jido_chat_bot_user_id/1`. Shared admission consumes the
+adapter's normalized `Jido.Chat.Incoming`, `ReplyContext` and `Author` before
+canonical conversion. It requires an identified sender, nonempty target/context
+IDs that agree, and a quoted author ID exactly matching the configured bot.
+Integer IDs normalize to strings; empty, padded, invalid UTF-8 and unsupported
+values fail closed. Missing or contradictory evidence adds no eligibility.
+
+The Telegram adapter owns provider parsing, including `sender_chat` precedence
+and forum topic metadata. Topic IDs remain delivery thread IDs, separate from
+quoted target IDs. There is no Telegram message fetch, name-based ownership
+inference, ownership store or fallback lookup. Existing thread-root admission for
+other providers remains in place.
+
+Subscribed callbacks dispatch `:reply_received` before admission. The bridge
+reuses `handle_unaddressed_message` for a single decision,
+`normalized_message_patterns` for configuration, and `capture_unaddressed_message`
+for passive history delivery. `response_patterns` compiles configured regexes
+separately at registration and per stateless legacy call. It preserves individual
+regex semantics and the supplied Chat's mention name, which can differ from the
+configured name used by `explicit_bot_mention?` in existing thread-root admission.
+`is_me` and the configured Telegram bot's own author ID suppress self responses.
+Ignored room messages retain passive Engine history capture.
+
+For providers outside reply activation, subscribed callbacks retain the base
+`non_dm_thread_reply_for_bot?` policy. A subscribed Mattermost DM dispatches the
+reply hook and captures history without requesting an agent response. Ordinary
+unsubscribed DMs still respond; non-DM thread-root and mention admission is
+unchanged. Both legacy and registered ingress reuse the same subscribed handler.
+
+Legacy `handle_from_listener/3` returns processing errors through the existing
+`handle_message_event`, `CommunicationBridge.route_incoming_message/4` and
+`normalize_pipeline_result/1` paths. State owns Chat construction, subscriptions,
+config refresh and dedupe. Engine owns identity, permissions and agent selection.
+No reply metadata is added to canonical `Incoming`, and no bot-to-agent mapping
+or persistent deduplication state is introduced.
+
+The private reply-evidence and ID helpers are necessary because `thread_reply?/1`
+only checks thread presence. The shared eligibility predicate prevents repeated
+pipeline calls when several patterns match; it does not create another processing
+path. The bridge consumes normalized reply evidence without extending the
+provider-normalization modules.
+
+The Telegram adapter is pinned to Git
+`4cec6634f91c9740ea74e55d3ac69bcf750dba5e` for upstream PR #55's reply target and
+author metadata. `jido_chat` requires `~> 1.2.1`. Other dependency declarations and
+locks follow the current base; runtime requirements are defined in `mix.exs` and
+CI. Zoi default traversal and the Jido compatibility updates are already present
+on this base and need no additional workaround.
+
+Regression coverage in `test/zaq/channels/jido_chat_bridge_test.exs` reuses
+DataCase, existing hooks, the NodeRouter boundary and real Telegram normalization
+and webhooks. Independent State runtimes exercise two bots in a shared group and
+forum, hook ordering, connector-local dedupe and config refresh. Properties cover
+ID representations, contradictory identity, topic/target separation and
+independent overlapping patterns.
+
+Migration validation against `jat10/main` at `4cce8355` on 2026-12-09 uses
+Elixir 1.20.4/OTP 28.1:
+
+| Check | Result |
+| --- | --- |
+| Complete bridge, State, Bridge and OpaqueAliases modules | 310 tests and 6 properties passed |
+| All Channels plus Engine routing and Agent compatibility modules | 1,945 tests, 50 properties and 6 doctests passed |
+| Changed executable bridge lines | 67/68 (98.53%) |
+| Complete bridge module | 688/709 (97.04%) |
+| OpaqueAliases compatibility module | 97/101 (96.04%) |
+
+The subscribed-DM regressions verify hook-before-capture ordering through both
+ingress paths and preserve ordinary DM responses. Real forum ingress verifies
+exactly one response per independently mentioned connector, then isolates a
+separate unmentioned reply to the quoted bot. Both scenarios retain connector,
+room and topic identity checks and connector-local dedupe assertions.
+
+Quality-gate and final combined-review evidence is recorded in Beadwork
+`zaq-fze.11`. Missing-target acquisition and Discord activation remain deferred.
 
 ## Jido Chat Bridge State
 
