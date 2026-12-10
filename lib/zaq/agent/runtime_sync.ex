@@ -519,7 +519,10 @@ defmodule Zaq.Agent.RuntimeSync do
       :job,
       :strategy,
       :idle_time_seconds,
-      :model_max_context_tokens
+      :model_max_context_tokens,
+      :generation_max_tokens,
+      :reasoning_effort,
+      :reasoning_budget_tokens
     ]
 
     Enum.all?(fields, fn field -> Map.get(previous, field) == Map.get(current, field) end)

@@ -240,9 +240,13 @@ textarea.zaq-control-text {
 }
 
 /* Keyboard focus ring — add to any interactive control (buttons, links, custom inputs). */
-.zaq-focus-visible:focus-visible {
+.zaq-focus-visible:focus-visible,
+.zaq-switch-input:focus-visible + .zaq-switch-track {
   outline: var(--zaq-scale-2) solid var(--zaq-border-color-accent);
   outline-offset: var(--zaq-scale-2);
+}
+
+.zaq-focus-visible:focus-visible {
   border-radius: var(--zaq-scale-4);
 }
 
@@ -375,7 +379,7 @@ textarea.zaq-control-text {
 
 .zaq-sidebar-nav-item-active {
   background: var(--zaq-surface-color-accent);
-  color: var(--zaq-text-color-body-secondary);
+  color: var(--zaq-text-color-body-accent);
 }
 
 .zaq-sidebar-nav-item-locked {

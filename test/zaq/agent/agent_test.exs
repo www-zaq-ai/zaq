@@ -16,6 +16,24 @@ defmodule Zaq.AgentTest do
   alias Zaq.System, as: ZaqSystem
   alias Zaq.System.AIProviderCredential
 
+  test "persists the generation default and rejects a reservation that leaves no room for input" do
+    credential = ai_credential_fixture(%{provider: "openai"})
+
+    assert {:ok, agent} =
+             Agent.create_agent(%{
+               name: "Budget #{System.unique_integer([:positive])}",
+               job: "Answer briefly",
+               model: "gpt-4.1-mini",
+               credential_id: credential.id
+             })
+
+    assert Agent.get_agent!(agent.id).generation_max_tokens == 4_096
+
+    assert {:error, changeset} = Agent.update_agent(agent, %{model_max_context_tokens: 4_096})
+    assert "must leave room for model input" in errors_on(changeset).generation_max_tokens
+    assert Agent.get_agent!(agent.id).model_max_context_tokens == 5_000
+  end
+
   test "list, get, and id helpers" do
     credential =
       ai_credential_fixture(%{

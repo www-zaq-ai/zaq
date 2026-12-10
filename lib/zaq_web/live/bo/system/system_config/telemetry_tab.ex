@@ -51,10 +51,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
         Only administrators can enable and access Jido Studio.
       </p>
     </div>
-    <div class="bg-white rounded-2xl border border-black/[0.06] shadow-sm overflow-hidden">
-      <div class="px-8 py-5 border-b border-black/[0.06] bg-[#fafafa]">
-        <h2 class="font-mono text-[0.95rem] font-bold text-black">Telemetry Collection</h2>
-        <p class="font-mono text-[0.75rem] text-black/40 mt-0.5">
+    <div
+      class="rounded-2xl border shadow-sm overflow-hidden"
+      style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    >
+      <div
+        class="px-8 py-5 border-b"
+        style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
+      >
+        <h2
+          class="font-mono text-[0.95rem] font-bold"
+          style="color: var(--zaq-text-color-body-default);"
+        >
+          Telemetry Collection
+        </h2>
+        <p class="font-mono text-[0.75rem] mt-0.5" style="color: var(--zaq-text-color-body-tertiary);">
           Control infra event capture and minimum duration thresholds.
         </p>
       </div>
@@ -66,31 +77,19 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
           phx-change="validate_telemetry"
           class="space-y-5"
         >
-          <div class="flex items-center justify-between py-2 border-b border-black/[0.05]">
-            <div>
-              <p class="font-mono text-[0.82rem] font-semibold text-black">
-                Capture infra metrics
-              </p>
-              <p class="font-mono text-[0.72rem] text-black/40 mt-0.5">
-                Collect Phoenix request, Repo query, and Oban runtime metrics.
-              </p>
-            </div>
-            <label class="relative inline-flex items-center cursor-pointer">
-              <input type="hidden" name="telemetry_config[capture_infra_metrics]" value="false" />
-              <input
-                type="checkbox"
-                name="telemetry_config[capture_infra_metrics]"
-                value="true"
-                checked={@form[:capture_infra_metrics].value in [true, "true"]}
-                class="sr-only peer"
-              />
-              <div class="w-11 h-6 bg-black/10 peer-checked:bg-[#03b6d4] rounded-full transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-5 after:shadow-sm">
-              </div>
-            </label>
-          </div>
+          <ZaqWeb.Components.DesignSystem.Switch.switch
+            name="telemetry_config[capture_infra_metrics]"
+            checked={@form[:capture_infra_metrics].value in [true, "true"]}
+            label="Capture infra metrics"
+            description="Collect Phoenix request, Repo query, and Oban runtime metrics."
+            layout={:setting_row}
+          />
           <div class="grid grid-cols-2 gap-4">
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 Request Duration Threshold (ms)
               </label>
               <input
@@ -100,17 +99,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
                 value={@form[:request_duration_threshold_ms].value}
                 phx-debounce="400"
                 placeholder="0"
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :for={{msg, opts} <- @form[:request_duration_threshold_ms].errors}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {translate_error({msg, opts})}
               </p>
             </div>
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 Repo Query Threshold (ms)
               </label>
               <input
@@ -120,17 +123,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
                 value={@form[:repo_query_duration_threshold_ms].value}
                 phx-debounce="400"
                 placeholder="0"
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :for={{msg, opts} <- @form[:repo_query_duration_threshold_ms].errors}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {translate_error({msg, opts})}
               </p>
             </div>
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 No-Answer Alert Threshold (%)
               </label>
               <input
@@ -141,17 +148,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
                 value={@form[:no_answer_alert_threshold_percent].value}
                 phx-debounce="400"
                 placeholder="10"
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :for={{msg, opts} <- @form[:no_answer_alert_threshold_percent].errors}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {translate_error({msg, opts})}
               </p>
             </div>
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 Conversations Response SLA (ms)
               </label>
               <input
@@ -161,29 +172,39 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.TelemetryTab do
                 value={@form[:conversation_response_sla_ms].value}
                 phx-debounce="400"
                 placeholder="1500"
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :for={{msg, opts} <- @form[:conversation_response_sla_ms].errors}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {translate_error({msg, opts})}
               </p>
             </div>
           </div>
-          <div class="bg-[#fafafa] rounded-xl border border-black/5 px-4 py-3">
-            <p class="font-mono text-[0.72rem] text-black/50 leading-relaxed">
+          <div
+            class="rounded-xl border px-4 py-3"
+            style="background-color: var(--zaq-surface-color-base); border-color: var(--zaq-border-color-default);"
+          >
+            <p
+              class="font-mono text-[0.72rem] leading-relaxed"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Thresholds are applied by the telemetry collector and Conversations dashboard alerts.
-              Use <span class="font-semibold text-black/70">0</span> to capture every event.
+              Use
+              <span class="font-semibold" style="color: var(--zaq-text-color-body-secondary);">0</span>
+              to capture every event.
             </p>
           </div>
           <div class="pt-2">
-            <button
+            <ZaqWeb.Components.DesignSystem.Button.button
               type="submit"
-              class="font-mono text-[0.82rem] font-bold px-6 py-3 rounded-xl bg-[#03b6d4] text-white hover:bg-[#029ab3] shadow-sm shadow-[#03b6d4]/20 transition-all"
+              variant={:primary}
+              class="zaq-focus-visible"
             >
               Save Telemetry Settings
-            </button>
+            </ZaqWeb.Components.DesignSystem.Button.button>
           </div>
         </.form>
       </div>

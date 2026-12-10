@@ -62,12 +62,22 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.WebBrowsingTab do
 
         <div class="zaq-field-row-block">
           <span class="zaq-field-label-uppercase zaq-text-caption">Screenshot destination</span>
-          <div class="rounded-xl border border-black/[0.08] bg-white px-4 py-3 flex items-center justify-between gap-4">
+          <div
+            class="rounded-xl border px-4 py-3 flex items-center justify-between gap-4"
+            style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
+          >
             <div class="min-w-0">
-              <p id="web-browsing-selected-folder" class="font-mono text-[0.8rem] text-black truncate">
+              <p
+                id="web-browsing-selected-folder"
+                class="font-mono text-[0.8rem] truncate"
+                style="color: var(--zaq-text-color-body-default);"
+              >
                 {@folder_label}
               </p>
-              <p class="font-mono text-[0.7rem] text-black/40 mt-1">
+              <p
+                class="font-mono text-[0.7rem] mt-1"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 {if @config.provider,
                   do: "Open the data-source browser to choose or create the destination folder.",
                   else: "Browsing works, but screenshots cannot be stored without a destination."}

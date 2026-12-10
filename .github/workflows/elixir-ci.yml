@@ -214,19 +214,11 @@ jobs:
       - name: Verify non-superuser installation
         run: mix run --no-start .github/scripts/extension_installation_test.exs postgres
 
-      - name: Send coverage to Coveralls (internal PRs + main pushes)
-        if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-        env:
-          COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: mix coveralls.github
-
-      - name: Run tests with coverage (fork PRs + merge groups)
-        if: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+      - name: Run tests with coverage
         shell: bash
         run: |
           coverage_status=0
-          mix coveralls 2>&1 | tee coverage.txt || coverage_status=$?
+          mix coveralls.cobertura 2>&1 | tee coverage.txt || coverage_status=$?
 
           {
             echo "## Test Coverage"
@@ -246,6 +238,16 @@ jobs:
           mix db.extensions
           mix ecto.migrate
           mix test test/zaq/agent/tools/search_knowledge_base_retrieval_evaluation_test.exs --include integration
+
+      - name: Store coverage report (internal PRs + main pushes)
+        if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: actions/upload-artifact@v4
+        with:
+          # Keep the name stable across attempts so an upload-only retry can reuse the report.
+          name: native-postgres-coverage-${{ github.sha }}
+          path: cover/cobertura.xml
+          if-no-files-found: error
+          overwrite: true
 
   test-paradedb:
     name: Test (ParadeDB)
@@ -335,6 +337,38 @@ jobs:
           mix db.extensions
           mix ecto.migrate
           mix test test/zaq/agent/tools/search_knowledge_base_retrieval_evaluation_test.exs --include integration
+
+  coverage-upload:
+    name: Coverage upload
+    needs: [test, test-paradedb]
+    if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download coverage report
+        uses: actions/download-artifact@v4
+        with:
+          name: native-postgres-coverage-${{ github.sha }}
+          path: cover
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: Publish coverage to Coveralls
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
+        with:
+          file: cover/cobertura.xml
+          format: cobertura
+          # ExCoveralls writes source filenames relative to lib/.
+          base-path: lib
+          git-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+          build-number: ${{ github.run_id }}-${{ github.run_attempt }}
 
   # Early-warning signal for the next Elixir version — failures never block the PR.
   docs:

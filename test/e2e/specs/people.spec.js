@@ -241,7 +241,8 @@ test.describe("People", () => {
       "ZaqWeb.Components.DesignSystem.ChannelPriorityList.PriorityDrag",
       "ZaqWeb.Components.DesignSystem.Checkbox.MixedCheckbox",
       "ZaqWeb.Components.DesignSystem.ModelModalities.ModalityTooltips",
-      "ZaqWeb.Components.DesignSystem.PersonProfile.ProfileFocus", "liveViewHooks",
+      "ZaqWeb.Components.DesignSystem.PersonProfile.ProfileFocus",
+      "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange", "liveViewHooks",
     ].sort())
     expect(registered).not.toContain("DetectTimezone")
     expect(registered).not.toContain("DialogOverlay")

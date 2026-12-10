@@ -9,6 +9,23 @@ defmodule Zaq.Agent.ContextWindow.RequestTransformerTest do
   alias Zaq.Agent.ContextWindow.RequestEstimator
   alias Zaq.Agent.ContextWindow.RequestTransformer
 
+  test "reserves the max_tokens in the outgoing request ahead of Jido's base default" do
+    context = AIContext.new() |> AIContext.append_user("hello")
+
+    request = %{
+      messages: AIContext.to_messages(context),
+      llm_opts: [max_tokens: 100]
+    }
+
+    assert {:error, {:context_window_exceeded, :no_input_budget}} =
+             RequestTransformer.transform_request(
+               request,
+               %{context: context},
+               config(1),
+               %{context_window: window(100)}
+             )
+  end
+
   test "steering cannot make the original task and its tool exchange evictable" do
     context =
       AIContext.new()
