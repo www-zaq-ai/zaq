@@ -46,10 +46,523 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
          }}
   end
 
+  defmodule DeclaredFileBridge do
+    def capability_snapshot(config) do
+      {:ok, snapshot} = WebBridge.capability_snapshot(config)
+
+      {:ok,
+       snapshot
+       |> Map.update!(:resolved, &Map.put(&1, :file, :native))
+       |> Map.put(:file_delivery, %{
+         transfer_mode: :send_with_attachments,
+         limits: %{
+           max_attachment_bytes: %{
+             value: Map.get(config.settings, "declared_limit", 2_000_000),
+             configurable: true,
+             required: false,
+             type: :integer,
+             unit: :bytes,
+             validation: %{greater_than: 0}
+           },
+           max_attachments_per_message: %{value: 2, configurable: false, required: true}
+         }
+       })}
+    end
+
+    def sync_runtime(_, _), do: :ok
+  end
+
+  defmodule ScopedCapabilityBridge do
+    def capability_snapshot(config) do
+      {:ok, snapshot} = WebBridge.capability_snapshot(config)
+      mode = if config.id, do: "widget-#{config.id}", else: "provider-scope"
+      {:ok, put_in(snapshot, [:resolved, :mode], mode)}
+    end
+  end
+
   setup %{conn: conn} do
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :channels@localhost end)
     user = admin_fixture(%{must_change_password: false})
     %{conn: init_test_session(conn, %{user_id: user.id})}
+  end
+
+  for {label, stored} <- [
+        {"limits and policy",
+         %{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false}},
+        {"false policy only", %{"send_on_file_failure" => false}}
+      ] do
+    @tag stored: stored
+    test "complete loss of widget file support clears #{label} only on Save", %{
+      conn: conn,
+      stored: stored
+    } do
+      configure_adapter(Adapter)
+      {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+      create(view, "Widget with obsolete file settings")
+      config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete file settings")
+
+      config =
+        config
+        |> Ecto.Changeset.change(
+          settings:
+            Map.merge(config.settings, %{"file_delivery" => stored, "retained" => "value"})
+        )
+        |> Repo.update!()
+
+      render_click(view, "close_modal")
+
+      for cancel? <- [true, false] do
+        render_click(view, "select_connector", %{"id" => to_string(config.id)})
+        assert has_element?(view, "#widget-file-delivery-clear-stored:not([checked])")
+        refute has_element?(view, "#widget-file-delivery-send_on_file_failure")
+        refute has_element?(view, "#widget-file-delivery input[type=number]")
+
+        view
+        |> form("#widget-config-form",
+          widget: %{name: "Recovered widget files", file_delivery: %{clear_stored: "true"}}
+        )
+        |> render_change()
+
+        assert has_element?(view, "#widget-file-delivery-clear-stored[checked]")
+        assert Repo.reload!(config).settings == config.settings
+        assert Repo.reload!(config).name == config.name
+
+        if cancel? do
+          render_click(view, "close_modal")
+          assert Repo.reload!(config).settings == config.settings
+        else
+          view |> form("#widget-config-form") |> render_submit()
+        end
+      end
+
+      saved = Repo.reload!(config)
+      assert saved.name == "Recovered widget files"
+      refute Map.has_key?(saved.settings, "file_delivery")
+
+      for {key, value} <- Map.delete(config.settings, "file_delivery") do
+        assert saved.settings[key] == value
+      end
+
+      {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/web_widget")
+      render_click(reloaded, "select_connector", %{"id" => to_string(config.id)})
+      refute has_element?(reloaded, "#widget-file-delivery")
+      assert has_element?(reloaded, "#widget_name[value='Recovered widget files']")
+    end
+  end
+
+  test "widget interval rejection keeps the obsolete file clear draft visible in Advanced", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    create(view, "Widget with obsolete files")
+    config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete files")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"max_attachment_bytes" => 1_000})
+      )
+      |> Repo.update!()
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    render_click(view, "switch_settings_tab", %{"tab" => "advanced"})
+    assert has_element?(view, "#widget-settings-panel-advanced:not([hidden])")
+
+    view
+    |> form("#widget-config-form",
+      widget: %{file_delivery: %{clear_stored: "true"}},
+      live_updates: %{min_interval_ms: "0"}
+    )
+    |> render_change()
+
+    view |> form("#widget-config-form") |> render_submit()
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-advanced .zaq-field-error",
+             "must be a positive integer"
+           )
+
+    assert has_element?(view, "#widget-file-delivery-clear-stored[checked]")
+    assert Repo.reload!(config).settings == config.settings
+    assert has_element?(view, "#widget-settings-panel-advanced:not([hidden])")
+
+    view
+    |> form("#widget-config-form", live_updates: %{min_interval_ms: "350"})
+    |> render_submit()
+
+    saved = Repo.reload!(config)
+    assert saved.settings["live_updates"]["min_interval_ms"] == 350
+    refute Map.has_key?(saved.settings, "file_delivery")
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    refute has_element?(view, "#widget-settings-panel-advanced")
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-main input[name='live_updates[min_interval_ms]']"
+           )
+
+    view
+    |> form("#widget-config-form", live_updates: %{min_interval_ms: "0"})
+    |> render_submit()
+
+    assert has_element?(
+             view,
+             "#widget-settings-panel-main:not([hidden]) .zaq-field-error",
+             "must be a positive integer"
+           )
+  end
+
+  test "failed widget lookup with stored file settings offers Retry without clearing", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    create(view, "Widget with retained policy")
+    config = Repo.get_by!(ChannelConfig, name: "Widget with retained policy")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings: Map.put(config.settings, "file_delivery", %{"send_on_file_failure" => false})
+      )
+      |> Repo.update!()
+
+    render_click(view, "close_modal")
+    remove_capability_bridge(:web_widget)
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    assert has_element?(view, "#widget-file-delivery button", "Retry capabilities")
+    refute has_element?(view, "#widget-file-delivery-clear-stored")
+    assert Repo.reload!(config).settings == config.settings
+  end
+
+  test "widget rejected saves reveal current file controls without replacing drafts", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    render_click(view, "new_connector")
+    refute has_element?(view, "#widget-file-delivery-max_attachment_mb")
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :web_widget, &Map.put(&1, :bridge, DeclaredFileBridge))
+    )
+
+    params = %{
+      "name" => "Recovered widget",
+      "file_delivery" => %{"max_attachment_mb" => "3", "send_on_file_failure" => "false"}
+    }
+
+    render_submit(view, "save", %{"widget" => params})
+    assert has_element?(view, "#widget-file-delivery-max_attachment_mb[max='2'][value='3']")
+    assert has_element?(view, "input[name='widget[name]'][value='Recovered widget']")
+    refute has_element?(view, "#widget-file-delivery-send_on_file_failure[checked]")
+    refute Repo.get_by(ChannelConfig, name: "Recovered widget")
+
+    render_submit(view, "save", %{
+      "widget" => put_in(params, ["file_delivery", "max_attachment_mb"], "1")
+    })
+
+    assert Repo.get_by!(ChannelConfig, name: "Recovered widget").settings["file_delivery"] == %{
+             "max_attachment_bytes" => 1_000_000,
+             "send_on_file_failure" => false
+           }
+  end
+
+  test "widget saves keep file overrides while deleting cleared names and legacy stylesheets", %{
+    conn: conn
+  } do
+    configure_adapter(Adapter)
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :web_widget, &Map.put(&1, :bridge, DeclaredFileBridge))
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    render_click(view, "new_connector")
+
+    render_submit(view, "save", %{
+      "widget" => %{
+        "name" => "Legacy widget",
+        "display_name" => "Support Assistant",
+        "file_delivery" => %{"max_attachment_mb" => "1", "send_on_file_failure" => "false"}
+      }
+    })
+
+    config = Repo.get_by!(ChannelConfig, name: "Legacy widget")
+    assert config.settings["display_name"] == "Support Assistant"
+
+    config
+    |> Ecto.Changeset.change(settings: Map.put(config.settings, "stylesheet_url", "/old.css"))
+    |> Repo.update!()
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+
+    view
+    |> element("#widget-config-form")
+    |> render_submit(%{"widget" => %{"display_name" => ""}})
+
+    saved = Repo.reload!(config)
+    refute Map.has_key?(saved.settings, "display_name")
+    refute Map.has_key?(saved.settings, "stylesheet_url")
+
+    assert saved.settings["file_delivery"] == %{
+             "max_attachment_bytes" => 1_000_000,
+             "send_on_file_failure" => false
+           }
+
+    {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    render_click(reloaded, "select_connector", %{"id" => to_string(config.id)})
+    assert has_element?(reloaded, "#widget-file-delivery-max_attachment_mb[value='1']")
+  end
+
+  test "declared widget files share Advanced controls and save/reload through Engine", %{
+    conn: conn
+  } do
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.put(channels, :web_widget, %{bridge: DeclaredFileBridge, adapter: Adapter})
+    )
+
+    on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    render_click(view, "new_connector")
+    assert has_element?(view, "#widget-settings-panel-advanced[hidden] #widget-file-delivery")
+
+    params = %{
+      "name" => "Files widget",
+      "file_delivery" => %{"max_attachment_mb" => "1.000001", "send_on_file_failure" => "false"}
+    }
+
+    observe_capability_lookups()
+    render_change(view, "validate", %{"widget" => params})
+    assert capability_lookup_count() == 0
+    render_click(view, "switch_settings_tab", %{"tab" => "advanced"})
+    render_click(view, "switch_settings_tab", %{"tab" => "main"})
+    assert has_element?(view, "#widget-file-delivery-max_attachment_mb[value='1.000001']")
+    render_submit(view, "save", %{"widget" => params})
+    config = Repo.get_by!(ChannelConfig, name: "Files widget")
+
+    assert config.settings["file_delivery"] == %{
+             "max_attachment_bytes" => 1_000_001,
+             "send_on_file_failure" => false
+           }
+
+    invalid = put_in(params, ["file_delivery", "max_attachment_mb"], "3")
+    render_submit(view, "save", %{"widget" => invalid})
+    assert has_element?(view, "#widget-settings-panel-advanced:not([hidden])")
+    assert render(view) =~ "Must not exceed the transport limit"
+    assert Repo.reload!(config).settings == config.settings
+
+    render_submit(view, "save", %{
+      "widget" => put_in(params, ["file_delivery", "max_attachment_mb"], "")
+    })
+
+    assert Repo.reload!(config).settings["file_delivery"] == %{"send_on_file_failure" => false}
+    {:ok, reloaded, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    render_click(reloaded, "select_connector", %{"id" => to_string(config.id)})
+    refute has_element?(reloaded, "#widget-file-delivery-send_on_file_failure[checked]")
+
+    render_change(reloaded, "validate", %{
+      "widget" => %{"file_delivery" => %{"max_attachment_mb" => "1.2"}}
+    })
+
+    render_change(reloaded, "validate", %{
+      "widget" => %{"file_delivery" => %{"send_on_file_failure" => "true"}}
+    })
+
+    assert has_element?(reloaded, "#widget-file-delivery-max_attachment_mb[value='1.2']")
+
+    before_invalid_policy = Repo.reload!(config)
+
+    render_submit(reloaded, "save", %{
+      "widget" => %{"name" => "Rejected policy"},
+      "live_updates" => %{"min_interval_ms" => "0"}
+    })
+
+    assert has_element?(reloaded, "#widget-settings-panel-advanced:not([hidden])")
+    assert Repo.reload!(config).settings == before_invalid_policy.settings
+    assert Repo.reload!(config).name == before_invalid_policy.name
+  end
+
+  test "fixed widget override Clear can be undone without deleting it on Save", %{conn: conn} do
+    configure_adapter(Adapter)
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      Map.update!(channels, :web_widget, &Map.put(&1, :bridge, DeclaredFileBridge))
+    )
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    create(view, "Undo clear widget")
+    config = Repo.get_by!(ChannelConfig, name: "Undo clear widget")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings:
+          Map.put(config.settings, "file_delivery", %{
+            "max_attachments_per_message" => 3,
+            "send_on_file_failure" => false
+          })
+      )
+      |> Repo.update!()
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    control = "#widget-file-delivery-clear-max_attachments_per_message"
+    assert has_element?(view, control <> ":not([checked])")
+
+    refute has_element?(
+             view,
+             "input[type=number][name='widget[file_delivery][max_attachments_per_message]']"
+           )
+
+    view
+    |> form("#widget-config-form", widget: %{file_delivery: %{max_attachments_per_message: ""}})
+    |> render_change()
+
+    assert has_element?(view, control <> "[checked]")
+    assert Repo.reload!(config).settings == config.settings
+
+    view
+    |> form("#widget-config-form", widget: %{file_delivery: %{max_attachments_per_message: "3"}})
+    |> render_change(%{"_target" => ["widget", "file_delivery", "max_attachments_per_message"]})
+
+    assert has_element?(view, control <> ":not([checked])")
+    view |> form("#widget-config-form", widget: %{name: "Unrelated draft"}) |> render_change()
+    assert has_element?(view, control <> ":not([checked])")
+    view |> form("#widget-config-form") |> render_submit()
+    assert render(view) =~ "Fixed or unavailable transport limits cannot be overridden"
+    assert Repo.reload!(config).settings == config.settings
+    assert Repo.reload!(config).name == config.name
+
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+
+    view
+    |> form("#widget-config-form", widget: %{file_delivery: %{max_attachments_per_message: ""}})
+    |> render_change()
+
+    render_click(view, "close_modal")
+    assert Repo.reload!(config).settings == config.settings
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    assert has_element?(view, control <> ":not([checked])")
+
+    view
+    |> form("#widget-config-form", widget: %{file_delivery: %{max_attachments_per_message: ""}})
+    |> render_change()
+
+    view |> form("#widget-config-form") |> render_submit()
+    assert Repo.reload!(config).settings["file_delivery"] == %{"send_on_file_failure" => false}
+    render_click(view, "close_modal")
+    render_click(view, "select_connector", %{"id" => to_string(config.id)})
+    refute has_element?(view, control)
+  end
+
+  test "widget capability inspection and recovery stay on the selected connection", %{conn: conn} do
+    channels = Application.fetch_env!(:zaq, :channels)
+    configured = Map.put(channels, :web_widget, %{bridge: DeclaredFileBridge, adapter: Adapter})
+    Application.put_env(:zaq, :channels, configured)
+    on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+
+    configs =
+      for {name, ceiling} <- [{"Larger widget", 2_000_000}, {"Selected widget", 1_000_000}] do
+        %ChannelConfig{}
+        |> ChannelConfig.changeset(%{
+          name: name,
+          provider: "web_widget",
+          kind: "retrieval",
+          enabled: false,
+          settings: %{"declared_limit" => ceiling}
+        })
+        |> Repo.insert!()
+      end
+
+    selected = List.last(configs)
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/web_widget")
+    Application.put_env(:zaq, :channels, Map.put(configured, :web_widget, %{adapter: Adapter}))
+    render_click(view, "select_connector", %{"id" => to_string(selected.id)})
+    assert has_element?(view, "#widget-file-delivery-unavailable")
+    render_change(view, "validate", %{"widget" => %{"name" => "Selected draft"}})
+    Application.put_env(:zaq, :channels, configured)
+    view |> element("#widget-file-delivery button", "Retry capabilities") |> render_click()
+    assert has_element?(view, "#widget-file-delivery-max_attachment_mb[max='1']")
+    assert has_element?(view, "#widget_name[value='Selected draft']")
+    refute has_element?(view, "#widget-file-delivery-unavailable")
+    assert Repo.reload!(selected).name == "Selected widget"
+  end
+
+  for entry <- [:initial_load, :after_editor_close] do
+    @tag entry: entry
+    test "page capabilities use provider scope on #{entry}", %{conn: conn, entry: entry} do
+      channels = Application.fetch_env!(:zaq, :channels)
+
+      Application.put_env(
+        :zaq,
+        :channels,
+        Map.put(channels, :web_widget, %{bridge: ScopedCapabilityBridge, adapter: Adapter})
+      )
+
+      on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+
+      config =
+        %ChannelConfig{}
+        |> ChannelConfig.changeset(%{
+          name: "Scoped widget",
+          provider: "web_widget",
+          kind: "retrieval",
+          enabled: false
+        })
+        |> Repo.insert!()
+
+      observe_capability_lookups()
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      trigger = "[data-testid='channel-capabilities-trigger']"
+      close = "[data-testid='channel-capabilities-close']"
+      connector_mode = "Mode: widget-#{config.id}"
+
+      if entry == :after_editor_close do
+        view |> element("#edit-widget-#{config.id}") |> render_click()
+        editor_lookups = capability_lookup_count()
+        view |> element(trigger) |> render_click()
+        assert has_element?(view, "#capabilities-modal li", connector_mode)
+        assert capability_lookup_count() == editor_lookups
+        view |> element(close) |> render_click()
+        view |> element("#close-widget-modal") |> render_click()
+      end
+
+      view |> element(trigger) |> render_click()
+      refute has_element?(view, "#capabilities-modal li", connector_mode)
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+      lookups = capability_lookup_count()
+
+      view |> element(close) |> render_click()
+      view |> element(trigger) |> render_click()
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+      assert capability_lookup_count() == lookups
+
+      view |> element(close) |> render_click()
+      view |> element("#new-widget-config") |> render_click()
+      view |> element(trigger) |> render_click()
+      assert has_element?(view, "#capabilities-modal li", "Mode: provider-scope")
+    end
   end
 
   for connector_count <- [0, 2] do
@@ -137,7 +650,16 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
 
     assert {:noreply, retried} = WebWidgetLive.handle_event("open_capabilities", %{}, socket)
     refute retried.assigns.capabilities_error
-    keys = [:__changed__, :capabilities_error, :capabilities_snapshot, :capability_modal_open]
+    assert retried.assigns.capabilities_scope == %{provider: "web_widget", scope: :provider}
+
+    keys = [
+      :__changed__,
+      :capabilities_error,
+      :capabilities_snapshot,
+      :capabilities_scope,
+      :capability_modal_open
+    ]
+
     assert Map.drop(retried.assigns, keys) == Map.drop(socket.assigns, keys)
   end
 
@@ -578,6 +1100,50 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     render_click(view, "toggle_enabled", %{"id" => to_string(config.id)})
     assert render(view) =~ "Install and configure the widget adapter"
     refute Repo.get!(ChannelConfig, config.id).enabled
+  end
+
+  for {label, lookup_fails?} <- [{"file support loss", false}, {"failed capability lookup", true}] do
+    @tag lookup_fails?: lookup_fails?
+    test "Disable preserves the stored widget settings after #{label}", %{
+      conn: conn,
+      lookup_fails?: lookup_fails?
+    } do
+      configure_adapter()
+      assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      create(view, "Widget with obsolete file policy")
+      config = Repo.get_by!(ChannelConfig, name: "Widget with obsolete file policy")
+
+      config =
+        config
+        |> Ecto.Changeset.change(
+          enabled: true,
+          settings: Map.put(config.settings, "file_delivery", %{"send_on_file_failure" => false})
+        )
+        |> Repo.update!()
+
+      if lookup_fails?, do: remove_capability_bridge(:web_widget)
+
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+      toggle = "#toggle-widget-#{config.id}"
+      view |> element(toggle, "Disable") |> render_click()
+
+      saved = Repo.reload!(config)
+      refute saved.enabled
+      assert saved.settings == config.settings
+      assert has_element?(view, "#widget-connector-#{config.id}", "Disabled")
+
+      if lookup_fails? do
+        assert has_element?(view, toggle <> "[disabled]", "Enable")
+      else
+        view |> element(toggle, "Enable") |> render_click()
+        assert Repo.reload!(config) == saved
+      end
+
+      view |> element("#edit-widget-#{config.id}") |> render_click()
+      view |> form("#widget-config-form", widget: %{name: "Rejected edit"}) |> render_submit()
+      assert Repo.reload!(config) == saved
+    end
   end
 
   test "banner toggles only the target connector and allows disabling without prerequisites", %{

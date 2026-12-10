@@ -8,6 +8,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   alias Zaq.Channels.{AgentRouting, Bridge}
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
   alias Zaq.Channels.RetrievalChannel, as: RetChannel
+  alias Zaq.ConnectorConfig.FileSettings
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect.Credential
   alias Zaq.Engine.IncomingMessageRouting
@@ -18,11 +19,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   alias Zaq.Types.EncryptedString
   alias Zaq.Utils.ParseUtils
   alias ZaqWeb.ChangesetErrors
+  alias ZaqWeb.Components.ConnectionSettings
   alias ZaqWeb.Components.DesignSystem.ChannelConnectorCard
+  alias ZaqWeb.Components.FileDeliverySettings
   alias ZaqWeb.Components.LiveUpdateSettings
   alias ZaqWeb.Helpers.Timezone
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
+  alias ZaqWeb.Live.BO.Communication.CapabilitySnapshot
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
@@ -80,6 +84,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:changeset, nil)
      |> assign(:form, nil)
      |> assign(:modal_errors, [])
+     |> assign(:settings_tab, :main)
+     |> assign(:live_update_policy, nil)
+     |> assign(:live_update_errors, %{})
+     |> assign(:live_update_load_error, nil)
      |> assign(:credential_modal, false)
      |> assign(:credential_changeset, nil)
      |> assign(:credential_form, nil)
@@ -180,6 +188,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     {:noreply,
      socket
      |> assign(:modal, :new)
+     |> assign(:settings_tab, :main)
+     |> assign(:live_update_errors, %{})
+     |> load_capabilities(nil)
+     |> load_global_base_url_presence()
      |> assign(:changeset, changeset)
      |> assign(:form, to_form(changeset, as: :form))
      |> assign(:modal_errors, [])}
@@ -192,16 +204,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     {:noreply,
      socket
      |> assign(:modal, :edit)
+     |> assign(:settings_tab, :main)
+     |> load_capabilities(config.id)
+     |> load_global_base_url_presence()
      |> load_live_updates(config)
      |> assign(:changeset, changeset)
      |> assign(:form, to_form(changeset, as: :form))
      |> assign(:modal_errors, [])}
   end
 
+  def handle_event("switch_settings_tab", params, socket),
+    do: ConnectionSettings.switch_settings_tab(params, socket)
+
   def handle_event("close_modal", _params, socket) do
     {:noreply,
      socket
      |> assign(:modal, nil)
+     |> invalidate_capabilities()
      |> assign(:changeset, nil)
      |> assign(:form, nil)
      |> assign(:modal_errors, [])
@@ -291,20 +310,12 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   def handle_event("validate", %{"form" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
-    raw_token = Map.get(params, "token")
-
-    params =
-      case socket.assigns.modal do
-        :edit -> if params["token"] == "", do: Map.delete(params, "token"), else: params
-        _ -> params
-      end
+    {params, raw_token} = configuration_params(socket, params)
 
     changeset =
-      socket.assigns.changeset.data
-      |> ChannelConfig.changeset(params)
-      |> maybe_validate_connect_credential_provider(socket.assigns.provider)
-      |> maybe_validate_global_base_url_requirement(socket.assigns.kind, socket.assigns.provider)
-      |> with_visible_token(raw_token)
+      socket
+      |> configuration_changeset(params)
+      |> configuration_draft(socket, raw_token)
       |> Map.put(:action, :validate)
 
     {:noreply,
@@ -315,19 +326,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   def handle_event("save", %{"form" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    {params, raw_token} = configuration_params(socket, params)
 
     previous_config =
       if socket.assigns.modal == :edit, do: socket.assigns.changeset.data, else: nil
 
-    raw_token = Map.get(params, "token")
-
-    params =
-      case socket.assigns.modal do
-        :edit -> if params["token"] == "", do: Map.delete(params, "token"), else: params
-        _ -> params
-      end
-
-    result = persist_modal_configuration(socket, params)
+    socket = refresh_save_capabilities(socket)
+    changeset = configuration_changeset(socket, params)
+    draft = configuration_draft(changeset, socket, raw_token)
+    socket = socket |> assign(:changeset, draft) |> assign(:form, to_form(draft, as: :form))
+    result = persist_modal_configuration(socket, params, changeset)
 
     case result do
       {:ok, config} ->
@@ -339,6 +347,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
         {:noreply,
          socket
          |> assign(:modal, nil)
+         |> invalidate_capabilities()
          |> assign(:changeset, nil)
          |> assign(:form, nil)
          |> assign(:modal_errors, [])
@@ -351,7 +360,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
          |> maybe_put_runtime_sync_flash(sync_result, "Channel config saved.")}
 
       {:error, reason} ->
-        {:noreply, configuration_save_error(socket, reason, raw_token)}
+        socket = configuration_save_error(socket, reason, raw_token)
+
+        errors =
+          configuration_tab_errors(socket.assigns.changeset, socket.assigns.live_update_errors)
+
+        {:noreply,
+         assign(
+           socket,
+           :settings_tab,
+           ConnectionSettings.tab_for_errors(socket.assigns.settings_tab, errors)
+         )}
     end
   end
 
@@ -364,7 +383,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("open_capabilities", _params, socket) do
-    socket = if socket.assigns[:capabilities_error], do: load_capabilities(socket), else: socket
+    config_id =
+      if socket.assigns[:modal] == :edit, do: socket.assigns.changeset.data.id, else: nil
+
+    socket =
+      if socket.assigns[:capabilities_error] != false or
+           socket.assigns[:capabilities_scope] != capability_scope(socket, config_id) or
+           not is_map(socket.assigns[:capabilities_snapshot]),
+         do: load_capabilities(socket, config_id),
+         else: socket
+
     {:noreply, assign(socket, :capability_modal_open, true)}
   end
 
@@ -894,12 +922,43 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     |> Repo.all()
   end
 
+  defp toggle_active_config(socket, %{kind: "retrieval"} = previous_config) do
+    with {:ok, snapshot} <-
+           dispatch_live_update_settings(socket, %{op: :snapshot, id: previous_config.id}),
+         {:ok, %{id: id}} <-
+           dispatch_live_update_settings(socket, %{
+             op: :save_configuration,
+             id: previous_config.id,
+             revision: snapshot.revision,
+             policy: snapshot.policy,
+             params: %{"enabled" => !previous_config.enabled}
+           }) do
+      config = Repo.get!(ChannelConfig, id)
+      toggle_config_success(socket, previous_config, config)
+    else
+      {:error, {:configuration, errors}} ->
+        messages =
+          errors
+          |> Map.drop([:capabilities, :file_delivery])
+          |> Enum.flat_map(fn {field, messages} -> Enum.map(messages, &"#{field}: #{&1}") end)
+
+        {:noreply, put_flash(socket, :error, Enum.join(messages, "; "))}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Unable to update connector. Reload and try again.")}
+    end
+  end
+
   defp toggle_active_config(socket, previous_config) do
     config =
       previous_config
       |> Ecto.Changeset.change(enabled: !previous_config.enabled)
       |> Repo.update!()
 
+    toggle_config_success(socket, previous_config, config)
+  end
+
+  defp toggle_config_success(socket, previous_config, config) do
     sync_result = sync_channel_runtime(previous_config, config)
     configs = list_configs(socket.assigns.provider)
     selected = selected_config(configs, selected_id(socket))
@@ -1290,10 +1349,65 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     NodeRouter.dispatch(event).response
   end
 
+  defp merge_partial_file_form(
+         socket,
+         %{"settings" => %{"file_delivery" => _} = settings} = params
+       ) do
+    Map.put(
+      params,
+      "settings",
+      Map.merge(socket.assigns.changeset.data.settings || %{}, settings)
+    )
+  end
+
+  defp merge_partial_file_form(_socket, params), do: params
+
+  defp configuration_params(socket, params) do
+    params = FileDeliverySettings.form_params(params, ["settings", "file_delivery"])
+    params = merge_partial_file_form(socket, params)
+    raw_token = Map.get(params, "token")
+
+    params =
+      if socket.assigns.modal == :edit and raw_token == "",
+        do: Map.delete(params, "token"),
+        else: params
+
+    {params, raw_token}
+  end
+
+  defp configuration_changeset(socket, params) do
+    socket.assigns.changeset.data
+    |> ChannelConfig.changeset(params)
+    |> maybe_validate_connect_credential_provider(socket.assigns.provider)
+    |> maybe_validate_global_base_url_requirement(socket)
+  end
+
+  defp configuration_draft(changeset, socket, raw_token) do
+    settings = Ecto.Changeset.get_field(changeset, :settings) || %{}
+    file_settings = Map.get(settings, "file_delivery", %{})
+    snapshot = Map.get(socket.assigns, :capabilities_snapshot, %{})
+
+    changeset
+    |> FileSettings.validate_changeset(file_settings, :settings, snapshot)
+    |> with_visible_token(raw_token)
+  end
+
+  defp configuration_tab_errors(changeset, live_update_errors) do
+    errors = if changeset.action, do: changeset.errors, else: []
+
+    %{
+      main: Enum.any?(errors, fn {_field, {_message, options}} -> !options[:file_field] end),
+      advanced:
+        Enum.any?(errors, fn {_field, {_message, options}} -> !!options[:file_field] end) or
+          live_update_errors != %{}
+    }
+  end
+
   defp configuration_save_error(socket, %Ecto.Changeset{} = changeset, raw_token) do
-    changeset = with_visible_token(changeset, raw_token)
+    changeset = changeset |> Map.put(:action, :validate) |> with_visible_token(raw_token)
 
     socket
+    |> CapabilitySnapshot.recover(changeset)
     |> assign(:changeset, changeset)
     |> assign(:form, to_form(changeset, as: :form))
     |> assign(:modal_errors, format_errors(changeset))
@@ -1301,6 +1415,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp configuration_save_error(socket, {:validation, errors}, _token),
     do: assign(socket, :live_update_errors, errors)
+
+  defp configuration_save_error(
+         socket,
+         {:configuration, %{file_delivery: errors} = validation},
+         token
+       ) do
+    socket = CapabilitySnapshot.recover(socket, validation)
+
+    changeset =
+      socket.assigns.changeset
+      |> FileSettings.add_errors(:settings, errors)
+      |> Map.put(:action, :validate)
+
+    configuration_save_error(socket, changeset, token)
+  end
 
   defp configuration_save_error(socket, {:configuration, errors}, _token) do
     assign(
@@ -1355,30 +1484,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     end
   end
 
-  defp persist_modal_configuration(socket, params) do
-    validate = fn changeset, provider ->
-      changeset
-      |> maybe_validate_connect_credential_provider(provider)
-      |> maybe_validate_global_base_url_requirement(socket.assigns.kind, provider)
-    end
-
+  defp persist_modal_configuration(socket, params, changeset) do
     if socket.assigns.modal == :edit and socket.assigns.kind == :retrieval do
-      changeset =
-        socket.assigns.changeset.data
-        |> ChannelConfig.changeset(params)
-        |> validate.(socket.assigns.provider)
-
       if changeset.valid?,
         do: persist_grouped_configuration(socket, params),
         else: {:error, changeset}
     else
-      ChannelConfigPersistence.persist(
-        socket.assigns.modal,
-        socket.assigns.changeset.data,
-        params,
-        socket.assigns.provider,
-        validate
-      )
+      ChannelConfigPersistence.persist(socket.assigns.modal, changeset)
     end
   end
 
@@ -1551,30 +1663,38 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     end
   end
 
-  defp maybe_validate_global_base_url_requirement(changeset, kind, provider) do
-    if provider_requires_global_base_url?(kind, provider) and
-         is_nil(Zaq.System.get_global_base_url()) do
-      Ecto.Changeset.add_error(
-        changeset,
-        :settings,
-        "Global base URL is required for webhook/watch capable providers. Configure it in System Configuration > Global."
-      )
-    else
-      changeset
+  defp maybe_validate_global_base_url_requirement(changeset, socket) do
+    cond do
+      socket.assigns[:global_base_url_present?] != false ->
+        changeset
+
+      socket.assigns.kind == :data_source and socket.assigns[:capabilities_error] != false ->
+        Ecto.Changeset.add_error(
+          changeset,
+          :settings,
+          "Capabilities unavailable. Retry capabilities before saving."
+        )
+
+      provider_requires_global_base_url?(socket) ->
+        Ecto.Changeset.add_error(
+          changeset,
+          :settings,
+          "Global base URL is required for webhook/watch capable providers. Configure it in System Configuration > Global."
+        )
+
+      true ->
+        changeset
     end
   end
 
-  defp provider_requires_global_base_url?(:data_source, provider) do
-    case Bridge.capability_snapshot(provider) do
-      {:ok, %{resolved: resolved}} when is_map(resolved) ->
-        Bridge.webhook_capability_declared?(resolved)
-
-      _ ->
-        false
-    end
+  defp provider_requires_global_base_url?(%{assigns: %{kind: :data_source}} = socket) do
+    socket.assigns
+    |> Map.get(:capabilities_snapshot, %{})
+    |> Map.get(:resolved, %{})
+    |> Bridge.webhook_capability_declared?()
   end
 
-  defp provider_requires_global_base_url?(_kind, provider) do
+  defp provider_requires_global_base_url?(%{assigns: %{provider: provider}}) do
     Application.get_env(:zaq, :channels, %{})
     |> Enum.find_value(false, fn {key, cfg} ->
       if to_string(key) == to_string(provider) do
@@ -1583,6 +1703,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
         false
       end
     end)
+  end
+
+  defp refresh_save_capabilities(%{assigns: %{kind: :data_source}} = socket) do
+    socket
+    |> load_capabilities(socket.assigns.changeset.data.id)
+    |> load_global_base_url_presence()
+  end
+
+  defp refresh_save_capabilities(socket), do: load_global_base_url_presence(socket)
+
+  defp load_global_base_url_presence(socket) do
+    required_or_unknown? =
+      provider_requires_global_base_url?(socket) or
+        (socket.assigns.kind == :data_source and socket.assigns[:capabilities_error] != false)
+
+    present? = required_or_unknown? and not is_nil(Zaq.System.get_global_base_url())
+    assign(socket, :global_base_url_present?, present?)
   end
 
   defp ensure_global_base_url_for_oauth2("oauth2") do
@@ -1596,23 +1733,32 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp ensure_global_base_url_for_oauth2(_), do: :ok
 
-  defp load_capabilities(socket) do
-    event =
-      Event.new(%{provider: socket.assigns.provider}, :channels,
-        opts: [action: :channel_capability_snapshot]
-      )
+  defp load_capabilities(socket, config_id \\ :provider) do
+    request =
+      case config_id do
+        :provider -> %{provider: socket.assigns.provider, scope: :provider}
+        nil -> %{provider: socket.assigns.provider, scope: :provider}
+        id -> %{provider: socket.assigns.provider, scope: :configuration, config_id: id}
+      end
 
-    case NodeRouter.dispatch(event).response do
-      {:ok, snapshot} when is_map(snapshot) ->
-        assign(socket, capabilities_snapshot: snapshot, capabilities_error: false)
+    socket
+    |> CapabilitySnapshot.load(request)
+    |> assign(:capabilities_scope, capability_scope(socket, config_id))
+  end
 
-      _ ->
-        assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
-    end
-  rescue
-    _error -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
-  catch
-    _kind, _reason -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
+  defp capability_scope(socket, config_id) when config_id in [nil, :provider],
+    do: {:provider, socket.assigns.provider}
+
+  defp capability_scope(socket, config_id),
+    do: {:configuration, socket.assigns.provider, config_id}
+
+  defp invalidate_capabilities(socket) do
+    assign(socket,
+      capabilities_snapshot: %{},
+      capabilities_scope: nil,
+      capabilities_error: nil,
+      capability_modal_open: false
+    )
   end
 
   defp ingress_statuses(configs) when is_list(configs) do
