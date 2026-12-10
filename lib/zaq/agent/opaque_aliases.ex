@@ -61,6 +61,12 @@ defmodule Zaq.Agent.OpaqueAliases do
       {_key, _stored} -> :ok
     end)
 
+    hive = {@hive, scope}
+
+    @jido_instance
+    |> RuntimeStore.list(hive)
+    |> Enum.each(fn {key, _vector} -> RuntimeStore.delete(@jido_instance, hive, key) end)
+
     :ok
   end
 
@@ -267,7 +273,7 @@ defmodule Zaq.Agent.OpaqueAliases do
     do: fetch_alias(scope, alias)
 
   defp expand_value(@embedding_alias_prefix <> _ = alias, :embedding, scope),
-    do: fetch_alias(scope, alias)
+    do: fetch_alias({@hive, scope}, alias, alias)
 
   defp expand_value(value, _kind, _scope), do: {:ok, value}
 
@@ -281,6 +287,14 @@ defmodule Zaq.Agent.OpaqueAliases do
     do: {:ok, value}
 
   defp alias_value(value, kind, scope), do: store_alias(value, kind, scope)
+
+  defp store_alias(value, :embedding, scope) do
+    alias = short_alias(:embedding, value)
+
+    with :ok <- RuntimeStore.put(@jido_instance, {@hive, scope}, alias, value) do
+      {:ok, alias}
+    end
+  end
 
   defp store_alias(value, kind, scope) do
     key = {scope, kind, value}
@@ -299,9 +313,11 @@ defmodule Zaq.Agent.OpaqueAliases do
     end
   end
 
-  defp fetch_alias(scope, alias) do
-    case RuntimeStore.fetch(@jido_instance, @hive, {scope, :alias, alias}) do
-      {:ok, handle} -> {:ok, handle}
+  defp fetch_alias(scope, alias), do: fetch_alias(@hive, {scope, :alias, alias}, alias)
+
+  defp fetch_alias(hive, key, alias) do
+    case RuntimeStore.fetch(@jido_instance, hive, key) do
+      {:ok, value} -> {:ok, value}
       :error -> {:error, {:unknown_opaque_alias, alias}}
     end
   end

@@ -3,6 +3,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
   use ExUnitProperties
 
   alias Jido.AI.Turn
+  alias Jido.RuntimeStore
   alias Zaq.Agent.{Factory, OpaqueAliases}
   alias Zaq.Agent.Tools.DataSource.{DeleteDocument, SearchDocuments}
   alias Zaq.Contracts.{Record, RecordPage}
@@ -309,13 +310,18 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
     vector = List.duplicate(0.125, 1536)
     result = {:ok, %{results: [%{vector: vector}]}, []}
+    generate = %{action_module: GenerateEmbeddings}
+    context = %{opaque_alias_scope: scope}
+    other_scope = scope <> "-other"
+    other_context = %{opaque_alias_scope: other_scope}
+    on_exit(fn -> OpaqueAliases.clear_scope(other_scope) end)
 
     assert {:ok, {:ok, %{results: [%{vector: "vec_" <> _ = reference}]}, []}} =
-             OpaqueAliases.alias_tool_result(
-               %{action_module: GenerateEmbeddings},
-               result,
-               %{opaque_alias_scope: scope}
-             )
+             aliased =
+             OpaqueAliases.alias_tool_result(generate, result, context)
+
+    assert OpaqueAliases.alias_tool_result(generate, result, context) == aliased
+    assert RuntimeStore.list(Zaq.Agent.Jido, {:opaque_aliases, scope}) == [{reference, vector}]
 
     call = %{
       action_module: StoreEmbeddedChunks,
@@ -323,10 +329,20 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
     }
 
     assert {:ok, %{arguments: %{"items" => [%{"embedding" => %{"vector" => ^vector}}]}}} =
-             OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope})
+             expanded =
+             OpaqueAliases.expand_tool_call(call, context)
 
     assert {:error, {:unknown_opaque_alias, ^reference}} =
-             OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope <> "-other"})
+             OpaqueAliases.expand_tool_call(call, other_context)
+
+    assert OpaqueAliases.alias_tool_result(generate, result, other_context) == aliased
+    assert :ok = OpaqueAliases.clear_scope(scope)
+    assert RuntimeStore.list(Zaq.Agent.Jido, {:opaque_aliases, scope}) == []
+
+    assert {:error, {:unknown_opaque_alias, ^reference}} =
+             OpaqueAliases.expand_tool_call(call, context)
+
+    assert OpaqueAliases.expand_tool_call(call, other_context) == expanded
   end
 
   test "propagates unknown alias errors from list traversal", %{scope: scope} do

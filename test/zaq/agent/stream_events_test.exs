@@ -36,7 +36,12 @@ defmodule Zaq.Agent.StreamEventsTest do
   end
 
   test "nested diagnostics retain hierarchy but cannot publish labels, sources or root counts" do
-    hierarchy = %{origin: "zaq_action", invocation_path: ["root", "child"], parent_id: "root"}
+    hierarchy = %{
+      origin: "zaq_action",
+      invocation_path: ["root", "child"],
+      parent_id: "root",
+      tool_name: "lookup"
+    }
 
     start =
       event(:tool_started, 1, Map.put(hierarchy, :arguments, %{value: 42}), tool_call_id: "child")
@@ -65,7 +70,7 @@ defmodule Zaq.Agent.StreamEventsTest do
     assert child["outcome"] == "failed"
     assert result.sources == ["public.md"]
     assert result.measurements["tool_call_count"] == 1
-    refute_received {:snapshot, :tool_call, "Using tool", _}
+    refute_received {:snapshot, :tool_call, "Using lookup", _}
   end
 
   test "nested document results use existing artifact storage without inline trace bytes" do
@@ -103,6 +108,7 @@ defmodule Zaq.Agent.StreamEventsTest do
       origin: "zaq_action",
       invocation_path: ["absent-root", "parent"],
       parent_id: "absent-root",
+      tool_name: "parent",
       arguments: %{}
     }
 
@@ -110,6 +116,7 @@ defmodule Zaq.Agent.StreamEventsTest do
       origin: "zaq_action",
       invocation_path: ["absent-root", "parent", "child"],
       parent_id: "parent",
+      tool_name: "child",
       arguments: %{}
     }
 
@@ -126,13 +133,22 @@ defmodule Zaq.Agent.StreamEventsTest do
 
   property "final native-root turn attribution is independent of descendant arrival order" do
     check all(turn <- integer(1..100), order <- member_of([:root_first, :child_first])) do
-      root = event(:tool_started, 1, %{arguments: %{}}, tool_call_id: "root", iteration: turn)
+      root =
+        event(:tool_started, 1, %{tool_name: "root", arguments: %{}},
+          tool_call_id: "root",
+          iteration: turn
+        )
 
       child =
         event(
           :tool_started,
           2,
-          %{origin: "zaq_action", invocation_path: ["root", "child"], parent_id: "root"},
+          %{
+            origin: "zaq_action",
+            invocation_path: ["root", "child"],
+            parent_id: "root",
+            tool_name: "child"
+          },
           tool_call_id: "child",
           iteration: 0
         )
@@ -140,8 +156,11 @@ defmodule Zaq.Agent.StreamEventsTest do
       calls = if order == :root_first, do: [root, child], else: [child, root]
       events = calls ++ [event(:request_completed, 3, %{result: "done"})]
       assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
-      assert Enum.all?(result.tool_calls, &(&1["turn_id"] == to_string(turn)))
-      assert Enum.all?(result.trace, &(&1["turn_id"] == to_string(turn)))
+
+      for calls <- [result.tool_calls, result.trace] do
+        assert Enum.sort(Enum.map(calls, & &1["id"])) == ["child", "root"]
+        assert Enum.all?(calls, &(&1["turn_id"] == to_string(turn)))
+      end
     end
   end
 
@@ -808,7 +827,11 @@ defmodule Zaq.Agent.StreamEventsTest do
         ]
       }
 
-      started = event(:tool_started, 10, %{arguments: args}, tool_call_id: "download")
+      started =
+        event(:tool_started, 10, %{tool_name: "download_document", arguments: args},
+          tool_call_id: "download"
+        )
+
       completed = event(:tool_completed, 20, %{result: "done"}, tool_call_id: "download")
       events = [completed, started, started, event(:request_completed, 30, %{result: "done"})]
 
@@ -863,7 +886,11 @@ defmodule Zaq.Agent.StreamEventsTest do
              ]}
           ] do
         args = %{"attachments" => attachments, "input" => "review files"}
-        start = event(:tool_started, 10, %{arguments: args}, tool_call_id: "delegate")
+
+        start =
+          event(:tool_started, 10, %{tool_name: "run_agent", arguments: args},
+            tool_call_id: "delegate"
+          )
 
         complete =
           event(:tool_completed, 20, %{tool_name: "run_agent", result: "done"},
@@ -893,6 +920,41 @@ defmodule Zaq.Agent.StreamEventsTest do
                    Enum.find(entries, &(&1["id"] == "write"))
         end
       end
+    end
+  end
+
+  for name <- [nil, "", " \t\n"] do
+    @tag invalid_tool_name: name
+    test "ignores tool starts with name #{inspect(name)}", %{invalid_tool_name: name} do
+      data = %{arguments: %{texts: ["Private source text."]}}
+      data = if is_nil(name), do: data, else: Map.put(data, :tool_name, name)
+      started = event(:tool_started, 10, data, tool_call_id: "embed")
+
+      completed =
+        event(:tool_completed, 20, %{tool_name: "generate_embeddings", result: {:ok, %{}}},
+          tool_call_id: "embed"
+        )
+
+      finished = event(:request_completed, 30, %{result: "done"})
+      opts = [status_module: FakeStatus]
+
+      assert {:ok, %{tool_calls: [], trace: []}} =
+               StreamEvents.consume([started, finished], incoming(), opts)
+
+      for events <- [[started, completed, finished], [completed, started, finished]] do
+        assert {:ok, result} = StreamEvents.consume(events, incoming(), opts)
+
+        for entries <- [result.tool_calls, result.trace] do
+          assert [
+                   %{"id" => "embed", "name" => "generate_embeddings", "outcome" => "succeeded"} =
+                     call
+                 ] = entries
+
+          refute Map.has_key?(call, "arguments")
+        end
+      end
+
+      refute_received {:broadcast, :tool_call, "Using " <> _, :tool_call}
     end
   end
 

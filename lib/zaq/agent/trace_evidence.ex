@@ -43,9 +43,8 @@ defmodule Zaq.Agent.TraceEvidence do
 
   @doc "Prepares bounded tool arguments, omitting document processing payloads."
   @spec arguments(String.t() | nil, term()) :: term()
-  # An unnamed start may arrive before the event that identifies its tool.
   def arguments(tool_name, args)
-      when tool_name in ["run_agent", "workflow.run_agent", nil] and is_map(args) do
+      when tool_name in ["run_agent", "workflow.run_agent"] and is_map(args) do
     args
     |> Map.replace_lazy(:attachments, &trace_attachments/1)
     |> Map.replace_lazy("attachments", &trace_attachments/1)
