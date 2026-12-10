@@ -1,0 +1,96 @@
+defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
+  use Zaq.DataCase, async: false
+
+  alias Zaq.Accounts.People
+  alias Zaq.Agent.ServerManager
+  alias Zaq.Engine.Workflows
+  alias Zaq.Event
+  alias Zaq.Storage
+  alias Zaq.TestSupport.{IntegrationAgent, MultiAgentOpenAIStub, TranscriptionFixture}
+
+  @fixture "test/support/fixtures/workflows/transcribe_audio_help_me.json"
+
+  setup do
+    original = Application.fetch_env!(:zaq, :node_router)
+    Application.put_env(:zaq, :node_router, Zaq.NodeRouter)
+    on_exit(fn -> Application.put_env(:zaq, :node_router, original) end)
+    :ok
+  end
+
+  test "two-step workflow snapshots its Record and hands transcript text to HelpMe" do
+    owner = self()
+
+    credential =
+      TranscriptionFixture.configure!(
+        fn conn, body ->
+          case conn.request_path do
+            "/v1/audio/transcriptions" ->
+              {200, %{text: "Explain how I reset my password"}}
+
+            "/v1/responses" ->
+              assert body =~ "Explain how I reset my password"
+              refute body =~ "ftypM4A"
+              send(owner, :help_me_received_transcript)
+              {200, MultiAgentOpenAIStub.text_sse("Use the reset password link.", "gpt-4.1-mini")}
+          end
+        end,
+        self()
+      )
+
+    scope = "workflow-transcription-#{Ecto.UUID.generate()}"
+    agent = IntegrationAgent.create!(credential.endpoint, scope, "HelpMe: help the user", [])
+    on_exit(fn -> ServerManager.stop_server(agent) end)
+    {:ok, workflow} = Workflows.create_workflow(definition(agent.id))
+    {record, _context} = TranscriptionFixture.disk_record!()
+    source_event = source_event(record)
+    assert {:ok, pending} = Workflows.create_run(workflow, source_event)
+    persisted = Workflows.get_run!(pending.id)
+    assert persisted.steps_snapshot["nodes"] |> length() == 2
+
+    assert {:ok, run} = Workflows.start_run(persisted)
+    assert run.status == "completed"
+    assert_received :help_me_received_transcript
+
+    assert %{status: "completed", results: %{"text" => "Explain how I reset my password"}} =
+             Workflows.get_step_run_by_name(run.id, "transcribe")
+
+    assert %{status: "completed", results: %{"output" => "Use the reset password link."}} =
+             Workflows.get_step_run_by_name(run.id, "help_me")
+  end
+
+  test "failed transcription is audited and never invokes HelpMe" do
+    credential =
+      TranscriptionFixture.configure!(
+        fn _conn, _body -> {401, %{error: %{message: "PRIVATE"}}} end,
+        self()
+      )
+
+    scope = "failed-transcription-#{Ecto.UUID.generate()}"
+    agent = IntegrationAgent.create!(credential.endpoint, scope, "HelpMe: help the user", [])
+    {:ok, workflow} = Workflows.create_workflow(definition(agent.id))
+    {record, _context} = TranscriptionFixture.disk_record!()
+
+    assert {:ok, run} = Workflows.create_and_start_run(workflow, source_event(record))
+    assert run.status == "failed"
+    assert %{status: "failed"} = Workflows.get_step_run_by_name(run.id, "transcribe")
+    assert Workflows.get_step_run_by_name(run.id, "help_me") == nil
+    refute_received {:openai_request, "POST", "/v1/responses", _, _}
+  end
+
+  defp definition(agent_id) do
+    fixture = @fixture |> File.read!() |> Jason.decode!()
+    [transcribe, help_me] = fixture["nodes"]
+    help_me = put_in(help_me, ["params", "agent_id"], agent_id)
+    %{fixture | "nodes" => [transcribe, help_me]}
+  end
+
+  defp source_event(record) do
+    {:ok, person} = People.create_person(%{full_name: "Workflow reader #{Ecto.UUID.generate()}"})
+
+    {:ok, _} =
+      Storage.grant_document_access(record.id, %{person_id: person.id, access_rights: ["read"]})
+
+    Event.new(%{}, :engine, actor: %{person: %{id: person.id}})
+    |> Map.put(:assigns, %{input: %{record: record}})
+  end
+end

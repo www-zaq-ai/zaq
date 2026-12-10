@@ -17,6 +17,7 @@ defmodule Zaq.Agent.ProviderSpec do
   alias Zaq.Agent.ProviderSpec.Registry
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.System
+  alias Zaq.System.OperationModelConfig
   alias Zaq.Utils.Map, as: MapUtils
   require Logger
 
@@ -86,10 +87,10 @@ defmodule Zaq.Agent.ProviderSpec do
   uses the selected model's chat capability and configured-agent compatibility
   rules, not a provider-wide executable flag.
   """
-  @spec operation_runtime(map(), :generation | :reranking | :evaluation) ::
+  @spec operation_runtime(map(), :generation | :reranking | :evaluation | :transcription) ::
           {:ok, map(), keyword()} | {:error, term()}
   def operation_runtime(config, operation)
-      when operation in [:generation, :reranking, :evaluation] do
+      when operation in [:generation, :reranking, :evaluation, :transcription] do
     with id when is_integer(id) <- config.credential_id,
          model when is_binary(model) and model != "" <- config.model,
          credential when not is_nil(credential) <- System.get_ai_provider_credential(id),
@@ -114,7 +115,8 @@ defmodule Zaq.Agent.ProviderSpec do
 
   defp operation_spec(:generation, agent), do: build(agent)
 
-  defp operation_spec(:evaluation, %ConfiguredAgent{credential: credential, model: id}) do
+  defp operation_spec(operation, %ConfiguredAgent{credential: credential, model: id})
+       when operation in [:evaluation, :transcription] do
     with {:ok, provider} <- LLMDB.Spec.parse_provider(credential.provider),
          {:ok, model} <- LLMDB.model(provider, id) do
       {:ok, put_base_url(Map.from_struct(model), model.provider, credential)}
@@ -140,11 +142,30 @@ defmodule Zaq.Agent.ProviderSpec do
     end
   end
 
+  defp operation_options(:transcription, spec, opts) do
+    with {:ok, model} <- ReqLLM.model(spec),
+         true <- transcription_model_supported?(model) do
+      {:ok, model, Keyword.drop(opts, [:temperature, :top_p])}
+    else
+      false -> {:error, :model_not_supported}
+      {:error, _} = error -> error
+    end
+  end
+
   defp operation_options(:reranking, spec, opts) do
     with {:ok, model} <- ReqLLM.Rerank.validate_model(spec) do
       {:ok, model, Keyword.drop(opts, [:temperature, :top_p])}
     end
   end
+
+  @doc "Checks catalog transcription metadata and the installed adapter without resolving authentication."
+  @spec transcription_model_supported?(term()) :: boolean()
+  def transcription_model_supported?(%LLMDB.Model{} = model) do
+    OperationModelConfig.supports?(model, :transcription) and
+      match?({:ok, _}, Adapter.resolve(model, :transcription))
+  end
+
+  def transcription_model_supported?(_model), do: false
 
   @doc """
   Builds a ReqLLM model spec map.

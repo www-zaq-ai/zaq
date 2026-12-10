@@ -611,10 +611,28 @@ defmodule Zaq.Storage do
          {:ok, %Entry{} = entry} <- file_info(volume_name, path, opts),
          :ok <- authorize_entry(entry, :read, opts),
          {:ok, absolute_path} <- resolve_path(volume_name, entry.relative_path, opts),
-         {:ok, binary} <- File.read(absolute_path) do
+         {:ok, binary} <-
+           read_document(
+             absolute_path,
+             MapUtils.present_value(request, :materialization_max_bytes)
+           ) do
       {:ok, content_answer(entry, binary, request, opts)}
     end
   end
+
+  defp read_document(path, nil), do: File.read(path)
+
+  defp read_document(path, max_bytes) when is_integer(max_bytes) and max_bytes > 0 do
+    case File.open(path, [:read, :binary, :raw], &:file.read(&1, max_bytes + 1)) do
+      {:ok, {:ok, bytes}} when byte_size(bytes) <= max_bytes -> {:ok, bytes}
+      {:ok, {:ok, _bytes}} -> {:error, :file_too_large}
+      {:ok, :eof} -> {:ok, <<>>}
+      {:ok, {:error, _reason} = error} -> error
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp read_document(_path, _max_bytes), do: {:error, :invalid_materialization_limit}
 
   defp disk_config_opts(request, opts) do
     cond do
