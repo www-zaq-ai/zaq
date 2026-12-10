@@ -910,11 +910,14 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   # One decision keeps overlapping patterns from repeating response processing.
   defp message_eligible?(config, thread, incoming, patterns) do
+    thread_reply? = thread_reply?(incoming)
+    allow_patterns? = not thread_reply? or provider_atom_from_config(config) != {:ok, :mattermost}
+
     reply_to_bot?(incoming, config) or
       non_dm_thread_reply_for_bot?(config, thread, incoming) or
-      (not thread_reply?(incoming) and
+      (not thread_reply? and
          (incoming.was_mentioned or structured_bot_mention?(config, incoming))) or
-      Enum.any?(patterns, &Regex.match?(&1, incoming.text || ""))
+      (allow_patterns? and Enum.any?(patterns, &Regex.match?(&1, incoming.text || "")))
   end
 
   defp capture_unaddressed_message(config, thread, %Chat.Incoming{} = incoming, normalized) do

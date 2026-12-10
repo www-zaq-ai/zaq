@@ -5132,6 +5132,12 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     test "unmentioned reply in a thread rooted by another user is ignored" do
       Process.put(:thread_root_author_id, "alice-id")
+      channels = Application.fetch_env!(:zaq, :channels)
+      on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+
+      Application.put_env(:zaq, :channels, %{
+        mattermost: %{bridge: JidoChatBridge, adapter: StubThreadRootAdapter}
+      })
 
       config = put_in(@config, [:settings, "jido_chat", "bot_user_id"], "bot-1")
 
@@ -5161,6 +5167,46 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       assert_received {:fetch_thread_root, "chan-1", "root-post-id"}
       refute_received {:pipeline_run, _, _}
+
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      thread_id = "mattermost:chan-1:root-post-id"
+      subscribed_chat = Chat.subscribe(chat, thread_id)
+      matching_reply = %{reply | text: "deploy tomorrow", external_message_id: "reply-deploy"}
+
+      actions =
+        for ingress <- [:registered, :registered_subscribed, :legacy] do
+          case ingress do
+            :registered ->
+              Chat.process_message(chat, :mattermost, thread_id, matching_reply, [])
+
+            :registered_subscribed ->
+              Chat.process_message(subscribed_chat, :mattermost, thread_id, matching_reply, [])
+
+            :legacy ->
+              JidoChatBridge.handle_from_listener(config, matching_reply, [])
+          end
+
+          assert_received {:fetch_thread_root, "chan-1", "root-post-id"}
+
+          if ingress != :registered do
+            assert_received {:reply_received,
+                             %{root_id: "root-post-id", message: "deploy tomorrow"}}
+          end
+
+          refute_received {:reply_received, _}
+
+          assert_received {:passive_history_event,
+                           %Zaq.Event{request: %Incoming{message_id: "reply-deploy"}} = event}
+
+          refute_received {:passive_history_event, _}
+          {ingress, event.opts[:action]}
+        end
+
+      assert actions == [
+               registered: :receive_incoming_message,
+               registered_subscribed: :receive_incoming_message,
+               legacy: :receive_incoming_message
+             ]
     end
 
     test "thread root lookup failure fails closed while DM handling stays unchanged" do
