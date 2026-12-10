@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.20.0](https://github.com/www-zaq-ai/zaq/compare/v0.19.2...v0.20.0) (2026-12-10)
+
+
+### Features
+
+* **agent:** add shared audio transcription ([#996](https://github.com/www-zaq-ai/zaq/issues/996)) ([50004a2](https://github.com/www-zaq-ai/zaq/commit/50004a2567feafc0e930927a5dda3a27b7dfa773))
+* **agent:** expose person notifications with JSON-compatible schemas ([#995](https://github.com/www-zaq-ai/zaq/issues/995)) ([d082d75](https://github.com/www-zaq-ai/zaq/commit/d082d755b44c5cc1ec98aa7e2f80f8356160ee60))
+* **agent:** forward Record attachments to workflow agents ([#980](https://github.com/www-zaq-ai/zaq/issues/980)) ([4cce835](https://github.com/www-zaq-ai/zaq/commit/4cce8355d260ef25c3f159e3ddf2ef29f7316d24))
+* **agent:** granular token budget ([#992](https://github.com/www-zaq-ai/zaq/issues/992)) ([7902315](https://github.com/www-zaq-ai/zaq/commit/79023150c0b43ebeb0eb912e410564a888e8083a))
+* **channels:** expose email and web widget capabilities in back office ([#956](https://github.com/www-zaq-ai/zaq/issues/956)) ([f736652](https://github.com/www-zaq-ai/zaq/commit/f736652a1a982bf08e2ac8773f24921329d59d26))
+* **extension:** add Back Office Gateway enrollment ([#985](https://github.com/www-zaq-ai/zaq/issues/985)) ([bcfddd1](https://github.com/www-zaq-ai/zaq/commit/bcfddd1d3087274d6b0cabdf1bb7c1841ca228f6))
+* **extension:** add gateway health and negotiated Action exchange ([#941](https://github.com/www-zaq-ai/zaq/issues/941)) ([f764393](https://github.com/www-zaq-ai/zaq/commit/f764393307fbe5295cd22d40f80860918e80ef33))
+* **extension:** expose gateway configuration and private settings ([#979](https://github.com/www-zaq-ai/zaq/issues/979)) ([970b3d2](https://github.com/www-zaq-ai/zaq/commit/970b3d2750a43ad6b09109fd95e271446c114765))
+* **extension:** support custom HTTP authorization ([#982](https://github.com/www-zaq-ai/zaq/issues/982)) ([2f0a914](https://github.com/www-zaq-ai/zaq/commit/2f0a914fbb4b5d87783ccad8563d3dd2ef7206d4))
+* **extension:** support manual gateway enrollment ([#986](https://github.com/www-zaq-ai/zaq/issues/986)) ([7a40033](https://github.com/www-zaq-ai/zaq/commit/7a40033f0541cd49479231a142ab7ad5b6dd8781))
+* **extension:** use managed Gateway TLS and show version on Add-ons ([#974](https://github.com/www-zaq-ai/zaq/issues/974)) ([e67eaec](https://github.com/www-zaq-ai/zaq/commit/e67eaecd91e1647ea450a89200c7f323d6c71cb2))
+* http action raw response ([#942](https://github.com/www-zaq-ai/zaq/issues/942)) ([bf0b55a](https://github.com/www-zaq-ai/zaq/commit/bf0b55a997f515c75edc3f0bad68a00d690f8067))
+* **ingestion:** add chunking and embedding actions ([#966](https://github.com/www-zaq-ai/zaq/issues/966)) ([f30bab9](https://github.com/www-zaq-ai/zaq/commit/f30bab97cd4a1d14c0120f7c1b7e55a69ce2b0a3))
+* **ingestion:** convert downloaded documents to Markdown ([#965](https://github.com/www-zaq-ai/zaq/issues/965)) ([e5a075b](https://github.com/www-zaq-ai/zaq/commit/e5a075b311eacb1e54f433d6e5a91273135cfd82))
+* **ingestion:** store embedded chunks with refresh fencing ([#967](https://github.com/www-zaq-ai/zaq/issues/967)) ([5fc5599](https://github.com/www-zaq-ai/zaq/commit/5fc5599e72d8a466635c89556272dc98fcbd2e0f))
+* issue 960 agent tools execution actor ([#961](https://github.com/www-zaq-ai/zaq/issues/961)) ([6e910e4](https://github.com/www-zaq-ai/zaq/commit/6e910e4ed2c64f8be3159951e631854e101ccdd3))
+* **portal:** show username and live password guidance during connect ([#963](https://github.com/www-zaq-ai/zaq/issues/963)) ([8389c00](https://github.com/www-zaq-ai/zaq/commit/8389c00d94c718fc073a1f4d0917e35a644c3be4))
+* **workflows:** support workflow context window ([#958](https://github.com/www-zaq-ai/zaq/issues/958)) ([ea75357](https://github.com/www-zaq-ai/zaq/commit/ea753571a793e6a9d70174655d6756fb20f943ae))
+
+
+### Bug Fixes
+
+* **bo:** support dark mode across back-office surfaces ([#989](https://github.com/www-zaq-ai/zaq/issues/989)) ([8867a31](https://github.com/www-zaq-ai/zaq/commit/8867a3193334be981e3b0c84b52ca3e7c32417f8))
+* **system:** enforce command timeouts despite output activity ([#997](https://github.com/www-zaq-ai/zaq/issues/997)) ([277d904](https://github.com/www-zaq-ai/zaq/commit/277d9048db970bf284b5f17f458551d52f40c727))
+* **workflows:** preserve settled approval snapshots ([#952](https://github.com/www-zaq-ai/zaq/issues/952)) ([c4261c2](https://github.com/www-zaq-ai/zaq/commit/c4261c2e667e14445e144a04edc467bb01f55008))
+
 ## [0.19.2](https://github.com/www-zaq-ai/zaq/compare/v0.19.1...v0.19.2) (2026-11-18)
 
 
