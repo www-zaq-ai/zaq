@@ -6,3 +6,9 @@ defmodule Zaq.TestSupport.AgentConfig do
 
   def get(app, key, default, _opts), do: Zaq.Config.get(app, key, default)
 end
+
+defmodule Zaq.TestSupport.ColdAgentConfig do
+  @moduledoc false
+
+  defdelegate get(app, key, default, opts), to: Zaq.TestSupport.AgentConfig
+end

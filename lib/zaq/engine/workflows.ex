@@ -80,7 +80,7 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec start_run(WorkflowRun.t(), keyword()) :: {:ok, WorkflowRun.t()} | {:error, term()}
   def start_run(%WorkflowRun{status: "pending"} = run, opts) do
-    with {:ok, run} <- ensure_prepared_dag(run) do
+    with {:ok, run} <- ensure_prepared_dag(run, Keyword.get(opts, :config)) do
       dispatch_async("workflow:#{run.workflow_id}", {:run_started, run})
       WorkflowRunAgent.execute(run, opts)
     end
@@ -136,21 +136,26 @@ defmodule Zaq.Engine.Workflows do
   Guarantees the run carries an executable `prepared_dag`, so the agent only has
   to *run* it (it never builds a DAG).
 
-  Reuses an already-prepared DAG when present (e.g. the in-memory DAG
-  `create_run/4` attaches); otherwise builds it from `steps_snapshot`. A reload
-  from the DB drops the virtual `prepared_dag`, so the resume/start paths rebuild
-  here. On a build failure — only reachable via **code drift**, since save-time
-  validation rejects unrunnable workflows — the run is marked `failed`, a
-  `run.failed` lifecycle event is dispatched, and `{:error, reason}` is returned.
+  Reuses the in-memory DAG prepared for the requested configuration provider.
+  Start and resume rebuild from `steps_snapshot` when the requested provider
+  differs or when a reloaded run has no prepared DAG. Save-time validation
+  rejects unrunnable workflows, so build failures indicate code drift. A build
+  failure marks the run `failed`, dispatches `run.failed`, and returns `{:error, reason}`.
   """
   @spec ensure_prepared_dag(WorkflowRun.t()) :: {:ok, WorkflowRun.t()} | {:error, term()}
-  def ensure_prepared_dag(%WorkflowRun{prepared_dag: dag} = run) when not is_nil(dag),
-    do: {:ok, run}
+  def ensure_prepared_dag(%WorkflowRun{} = run), do: ensure_prepared_dag(run, nil)
 
-  def ensure_prepared_dag(%WorkflowRun{} = run) do
-    case DagBuilder.build(run.steps_snapshot, run_id: run.id) do
-      {:ok, dag} ->
-        {:ok, %{run | prepared_dag: dag}}
+  defp ensure_prepared_dag(
+         %WorkflowRun{prepared_dag: dag, prepared_dag_config: config} = run,
+         config
+       )
+       when not is_nil(dag),
+       do: {:ok, run}
+
+  defp ensure_prepared_dag(%WorkflowRun{} = run, config) do
+    case prepare_dag(run, config) do
+      {:ok, run} ->
+        {:ok, run}
 
       {:error, reason} ->
         Logger.error("[workflow] run failed to start",
@@ -281,7 +286,7 @@ defmodule Zaq.Engine.Workflows do
   def resume_run(%WorkflowRun{} = run, opts \\ []) do
     case run.status do
       "paused" ->
-        with {:ok, run} <- ensure_prepared_dag(run) do
+        with {:ok, run} <- ensure_prepared_dag(run, Keyword.get(opts, :config)) do
           WorkflowRunAgent.execute(run, opts)
         end
 
@@ -589,7 +594,7 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec create_run(Workflow.t(), map(), map(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, Ecto.Changeset.t()}
-  def create_run(%Workflow{} = workflow, source_event, _context \\ %{}, _opts \\ []) do
+  def create_run(%Workflow{} = workflow, source_event, _context \\ %{}, opts \\ []) do
     result =
       %WorkflowRun{}
       |> WorkflowRun.changeset(%{
@@ -603,7 +608,12 @@ defmodule Zaq.Engine.Workflows do
 
     case result do
       {:ok, run} ->
-        run = %{run | prepared_dag: prepare_dag(run)}
+        run =
+          case prepare_dag(run, Keyword.get(opts, :config)) do
+            {:ok, prepared_run} -> prepared_run
+            {:error, _reason} -> run
+          end
+
         dispatch_async("workflow:#{run.workflow_id}", {:run_created, run})
         {:ok, run}
 
@@ -661,13 +671,9 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  # Assembles the run's DAG in-memory (closures — never persisted). Best-effort:
-  # returns nil when the snapshot cannot be built so a pending run is still
-  # created and the build error surfaces at start time.
-  defp prepare_dag(%WorkflowRun{} = run) do
-    case DagBuilder.build(run.steps_snapshot, run_id: run.id) do
-      {:ok, dag} -> dag
-      {:error, _reason} -> nil
+  defp prepare_dag(%WorkflowRun{} = run, config) do
+    with {:ok, dag} <- DagBuilder.build(run.steps_snapshot, run_id: run.id, config: config) do
+      {:ok, %{run | prepared_dag: dag, prepared_dag_config: config}}
     end
   end
 
