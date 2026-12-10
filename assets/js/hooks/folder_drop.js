@@ -1,5 +1,22 @@
 // FolderDrop — LiveView hook that intercepts folder drags onto the upload drop zone.
 //
+// Supported extensions intentionally match DocumentProcessor.@supported_extensions.
+// Note: .txt is deliberately excluded here to avoid accepting files that pass upload
+// but fail ingestion (pre-existing mismatch between @allowed_extensions and DocumentProcessor
+// — tracked separately, out of scope for this feature).
+// If you add an extension here, also verify DocumentProcessor supports it server-side.
+const SUPPORTED_EXTENSIONS = [
+  ".md",
+  ".pdf",
+  ".docx",
+  ".pptx",
+  ".xlsx",
+  ".csv",
+  ".png",
+  ".jpg",
+  ".jpeg",
+]
+
 // Must match allow_upload max_entries: 10 in IngestionLive.mount/3.
 // Change both together.
 const BATCH_SIZE = 10
@@ -126,15 +143,10 @@ const FolderDrop = {
             resolveFiles(allFileEntries, (files) => {
               const supported = []
               const skipped = []
-              const accept = this.el.querySelector("input[type=file]")?.accept || ""
-              // Folder drops already skip .txt because DocumentProcessor cannot ingest it.
-              const extensions = accept.split(",").map((extension) => extension.trim()).filter(
-                (extension) => extension.startsWith(".") && extension !== ".txt"
-              )
 
               for (const file of files) {
                 const ext = extname(file.name)
-                if (extensions.includes(ext)) {
+                if (SUPPORTED_EXTENSIONS.includes(ext)) {
                   supported.push(file)
                 } else {
                   skipped.push({

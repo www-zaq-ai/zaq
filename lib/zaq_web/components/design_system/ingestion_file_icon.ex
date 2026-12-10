@@ -5,8 +5,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileIcon do
 
   use Phoenix.Component
 
-  import ZaqWeb.CoreComponents, only: [icon: 1]
-
   @doc "Renders a file-type icon based on the file extension."
   attr :name, :string, required: true
   attr :class, :string, default: "w-4 h-4"
@@ -188,8 +186,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileIcon do
             MD
           </text>
         </svg>
-      <% audio_extension?(@ext) -> %>
-        <.icon name="hero-musical-note" class={@class} />
       <% true -> %>
         <%!-- Generic document icon --%>
         <svg class={@class} fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
@@ -202,31 +198,13 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileIcon do
 
   def file_icon_color(name) do
     case Path.extname(name) |> String.downcase() do
-      ".pdf" ->
-        "text-red-400"
-
-      ".md" ->
-        "zaq-text-accent"
-
-      ".xlsx" ->
-        "text-emerald-500"
-
-      ".csv" ->
-        "text-emerald-400"
-
-      ".docx" ->
-        "text-blue-400"
-
-      ".pptx" ->
-        "text-orange-400"
-
-      extension ->
-        if audio_extension?(extension),
-          do: "text-[color:var(--zaq-icon-color-accent)]",
-          else: "text-black/30"
+      ".pdf" -> "text-red-400"
+      ".md" -> "zaq-text-accent"
+      ".xlsx" -> "text-emerald-500"
+      ".csv" -> "text-emerald-400"
+      ".docx" -> "text-blue-400"
+      ".pptx" -> "text-orange-400"
+      _ -> "text-black/30"
     end
   end
-
-  defp audio_extension?("." <> extension), do: match?("audio/" <> _, MIME.type(extension))
-  defp audio_extension?(_extension), do: false
 end

@@ -2,7 +2,7 @@ defmodule Storybook.Ingestion.IngestionFileIcon do
   use PhoenixStorybook.Story, :page
   use Phoenix.Component
 
-  import ZaqWeb.Components.DesignSystem.IngestionFileIcon, only: [file_icon: 1, file_icon_color: 1]
+  import ZaqWeb.Components.DesignSystem.IngestionFileIcon, only: [file_icon: 1]
 
   def description, do: "Extension-based file icons for ingestion file browser."
 
@@ -13,7 +13,6 @@ defmodule Storybook.Ingestion.IngestionFileIcon do
       <.file_icon name="b.md" />
       <.file_icon name="c.xlsx" />
       <.file_icon name="d.zip" />
-      <.file_icon name="recording.ogg" class={"zaq-icon-sm #{file_icon_color("recording.ogg")}"} />
     </div>
     """
   end

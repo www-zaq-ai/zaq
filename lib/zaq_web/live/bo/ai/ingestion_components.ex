@@ -201,8 +201,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   # ── Modal: Upload ─────────────────────────────────────────────────────────
 
   attr :uploads, :any, required: true
-  attr :input_accept, :string, default: nil
-  attr :hint, :string, default: nil
   attr :embedding_ready, :boolean, default: true
   attr :folder_drop_skipped, :list, default: []
 
