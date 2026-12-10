@@ -11,6 +11,11 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
 
   alias Ecto.Adapters.SQL.Sandbox
 
+  alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, GenerateEmbeddings}
+  alias Zaq.Embedding.Client
+  alias Zaq.Ingestion
+
   alias Zaq.Ingestion.{
     Chunk,
     Document,
@@ -199,5 +204,142 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     assert %{language: "french"} = Chunk.get_by_index(document.id, failed_index)
     assert DocumentIngestionSummary.current(Repo.get!(Document, document.id)) == nil
     refute Repo.exists?(IngestJob)
+  end
+
+  test "processing Actions and both ingestion paths agree across a queued partial retry" do
+    fixture = Path.join(@fixture_dir, "english_french.md")
+    markdown = File.read!(fixture)
+
+    assert {:ok, %{chunks: [first, second] = prepared}} =
+             Jido.Exec.run(ChunkContent, %{content: markdown}, %{})
+
+    inputs = Enum.map(prepared, & &1.embedding_input)
+    responses = %{first.embedding_input => 0.125, second.embedding_input => 0.25}
+    stub_recorded_embeddings(responses)
+
+    assert {:ok, %{results: [%{index: 1, status: "ok"}, %{index: 2, status: "ok"}] = vectors}} =
+             Jido.Exec.run(GenerateEmbeddings, %{texts: inputs}, %{})
+
+    assert_received {:embedded, input} when input == first.embedding_input
+    assert_received {:embedded, input} when input == second.embedding_input
+    refute_received {:embedded, _input}
+
+    {:ok, %{id: document_id}} =
+      DocumentProcessor.store_document("Older content", Path.basename(fixture))
+
+    {:ok, reader} = People.create_person(%{full_name: "Ingestion parity reader"})
+
+    assert {:ok, %{id: grant_id}} =
+             Ingestion.set_document_permission(document_id, :person, reader.id, ["read"])
+
+    assert {:ok, %{id: ^document_id}, %{ingested_chunks: 2}} =
+             DocumentProcessor.process_single_file_with_report(fixture)
+
+    assert_received {:embedded, input} when input == first.embedding_input
+    assert_received {:embedded, input} when input == second.embedding_input
+    refute_received {:embedded, _input}
+
+    assert [%{id: ^grant_id}] = Ingestion.list_document_permissions(document_id)
+    inline_chunks = list_chunks_by_document(document_id)
+
+    for {stored, chunk, vector} <- Enum.zip([inline_chunks, prepared, vectors]) do
+      assert stored.chunk_index == chunk.chunk_index
+      assert stored.content == chunk.content
+      assert stored.section_path == chunk.section_path
+      assert is_binary(stored.metadata["section_id"])
+
+      assert Map.drop(stored.metadata, ["search_configuration", "section_id"]) ==
+               json_metadata(Map.delete(chunk.metadata, :section_id))
+
+      assert stored.embedding == Pgvector.HalfVector.new(vector.vector)
+    end
+
+    job =
+      %IngestJob{}
+      |> IngestJob.changeset(%{file_path: fixture, mode: "async", status: "pending"})
+      |> Repo.insert!()
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert :ok =
+               IngestWorker.perform(%Oban.Job{
+                 args: %{"job_id" => job.id},
+                 attempt: 1,
+                 max_attempts: 3
+               })
+
+      assert %{document_id: ^document_id, total_chunks: 2} = Repo.get!(IngestJob, job.id)
+      assert [%{id: ^grant_id}] = Ingestion.list_document_permissions(document_id)
+      refute_received {:embedded, _input}
+
+      stub_recorded_embeddings(Map.put(responses, second.embedding_input, :reject))
+      assert :ok = perform_chunk(job.id, first.chunk_index, 1)
+      assert :ok = perform_chunk(job.id, second.chunk_index, 5)
+      assert_received {:embedded, input} when input == first.embedding_input
+      assert_received {:embedded, input} when input == second.embedding_input
+      refute_received {:embedded, _input}
+
+      assert %{status: "completed_with_errors", ingested_chunks: 1, failed_chunks: 1} =
+               Repo.get!(IngestJob, job.id)
+
+      assert [successful_chunk] = list_chunks_by_document(document_id)
+      assert {:ok, _grant} = Ingestion.delete_document_permission(grant_id)
+      assert {:ok, _job} = Ingestion.retry_job(job.id)
+
+      assert [%Oban.Job{args: %{"retry_failed_chunks" => true}} = retry_job] =
+               Oban.Testing.all_enqueued(
+                 repo: Repo,
+                 worker: IngestWorker,
+                 args: %{"job_id" => job.id}
+               )
+
+      stub_recorded_embeddings(Map.take(responses, [second.embedding_input]))
+      assert :ok = IngestWorker.perform(%{retry_job | attempt: 1})
+      refute_received {:embedded, _input}
+
+      assert :ok = perform_chunk(job.id, second.chunk_index, 1)
+      assert_received {:embedded, input} when input == second.embedding_input
+      refute_received {:embedded, _input}
+
+      assert %{status: "completed", ingested_chunks: 2, failed_chunks: 0} =
+               Repo.get!(IngestJob, job.id)
+
+      assert [stored_first, _stored_second] = queued_chunks = list_chunks_by_document(document_id)
+      assert stored_first.id == successful_chunk.id
+      assert Enum.map(queued_chunks, &chunk_fields/1) == Enum.map(inline_chunks, &chunk_fields/1)
+      assert Ingestion.list_document_permissions(document_id) == []
+    end)
+  end
+
+  defp stub_recorded_embeddings(responses) do
+    test = self()
+
+    Req.Test.stub(Client, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      input = Jason.decode!(body)["input"]
+      send(test, {:embedded, input})
+
+      case Map.fetch!(responses, input) do
+        :reject -> Plug.Conn.send_resp(conn, 400, "embedding rejected")
+        value -> Req.Test.json(conn, OpenAIStub.embedding_response(@dimension, value))
+      end
+    end)
+  end
+
+  defp perform_chunk(job_id, index, attempt) do
+    chunk_job = Repo.get_by!(IngestChunkJob, ingest_job_id: job_id, chunk_index: index)
+
+    IngestChunkWorker.perform(%Oban.Job{
+      args: %{"job_id" => job_id, "chunk_job_id" => chunk_job.id},
+      attempt: attempt,
+      max_attempts: 5
+    })
+  end
+
+  defp json_metadata(metadata), do: metadata |> Jason.encode!() |> Jason.decode!()
+
+  defp chunk_fields(chunk) do
+    chunk
+    |> Map.take([:chunk_index, :content, :section_path, :metadata, :language, :embedding])
+    |> Map.update!(:metadata, &Map.delete(&1, "section_id"))
   end
 end

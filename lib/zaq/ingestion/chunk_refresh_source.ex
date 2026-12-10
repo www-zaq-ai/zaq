@@ -1,6 +1,6 @@
 defmodule Zaq.Ingestion.ChunkRefreshSource do
   @moduledoc """
-  Verifies the source identity and metadata for an index refresh.
+  Verifies the source identity and ancestry for an index refresh.
   Only the Ingestion role can use a revalidated Back Office super admin to
   refresh the index. A signed Record establishes identity, not write authority.
   """
@@ -24,17 +24,16 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
     end
   end
 
-  @doc "Derives the source and metadata from authenticated Record claims."
+  @doc "Combines authenticated source identity and ancestry with descriptive Record fields."
   @spec identity(map()) :: {:ok, identity()} | {:error, :invalid_source_record}
   def identity(record) when is_map(record) do
     case verified_source(record) do
-      {:ok, source, %{"source_metadata" => metadata}} when is_map(metadata) ->
+      {:ok, source} ->
         source = %{
           source
-          | name: metadata["name"],
-            mime_type: metadata["mime_type"],
-            url: metadata["url"],
-            parent_ids: metadata["parent_ids"] || []
+          | name: display_field(record, :name),
+            mime_type: display_field(record, :mime_type),
+            url: display_field(record, :url)
         }
 
         {:ok,
@@ -53,7 +52,7 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
   @doc "Returns the canonical key from a signed file Record, before content or grants are loaded."
   @spec source_key(map()) :: {:ok, String.t()} | {:error, :invalid_source_record}
   def source_key(record) do
-    with {:ok, source, _claims} <- verified_source(record),
+    with {:ok, source} <- verified_source(record),
          do: {:ok, ExternalSource.source(source)}
   end
 
@@ -65,7 +64,8 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
             "provider" => provider,
             "config_id" => config_id,
             "provider_record_id" => file_id,
-            "kind" => "file"
+            "kind" => "file",
+            "parent_ids" => parent_ids
           } = claims} <- Provenance.verify_ref(ref),
          true <- is_binary(provider) and provider not in ["", "local"],
          true <- is_integer(config_id) or (is_binary(config_id) and config_id != ""),
@@ -74,14 +74,22 @@ defmodule Zaq.Ingestion.ChunkRefreshSource do
         id: file_id,
         kind: :file,
         parent_id: claims["parent_id"],
+        parent_ids: parent_ids,
         attributes: %{"provider" => provider, "config_id" => config_id}
       }
 
-      {:ok, source, claims}
+      {:ok, source}
     else
       _ -> {:error, :invalid_source_record}
     end
   end
 
   defp verified_source(_record), do: {:error, :invalid_source_record}
+
+  defp display_field(record, key) do
+    case Map.get(record, key) || Map.get(record, Atom.to_string(key)) do
+      value when is_binary(value) -> value
+      _ -> nil
+    end
+  end
 end

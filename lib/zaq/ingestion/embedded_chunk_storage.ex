@@ -12,8 +12,8 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
   @metadata_keys ~w(section_id section_type section_level position tokens start end figure_title)
 
   @doc "Defines the shared input contract for the Action and the Ingestion boundary."
-  @spec schema() :: Zoi.Type.t()
-  def schema do
+  @spec schema(Zoi.Type.t()) :: Zoi.Type.t()
+  def schema(vector_schema \\ Zoi.list() |> Zoi.max(4000)) do
     chunk =
       Zoi.object(%{
         chunk_index: chunk_index_schema(),
@@ -27,7 +27,7 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
         chunk_index: chunk_index_schema(),
         model: Zoi.string(),
         dimension: Zoi.integer(),
-        vector: Zoi.list() |> Zoi.max(4000)
+        vector: vector_schema
       })
 
     Zoi.object(
@@ -42,7 +42,8 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
             coerce: true,
             unrecognized_keys: :preserve,
             metadata: [zaq_semantic_type: Record.semantic_type()],
-            description: "DownloadDocument Record with signed source metadata; required on start"
+            description:
+              "DownloadDocument Record with verified source provenance; required on start"
           )
           |> Zoi.optional(),
         markdown:
@@ -71,12 +72,21 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
     with :ok <- validate_indices(items),
          {:ok, _user} <- ChunkRefreshSource.authorize(context[:actor]),
          context <- attach_configuration(context),
-         {:ok, document} <- prepare(params, context) do
+         {:ok, document} <- prepare(params, context),
+         :ok <- check_markdown(document, context[:index_markdown_digest]) do
       results =
         Enum.map(items, &store_item(&1, attempt_id, context, context.embedding_configuration))
 
       {:ok, %{document_id: document.id, attempt_id: attempt_id, results: results}}
     end
+  end
+
+  defp check_markdown(_document, nil), do: :ok
+
+  defp check_markdown(document, expected) do
+    if :crypto.hash(:sha256, document.content) == expected,
+      do: :ok,
+      else: {:error, :index_markdown_changed}
   end
 
   defp attach_configuration(context) do

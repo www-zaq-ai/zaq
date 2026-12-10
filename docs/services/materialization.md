@@ -68,17 +68,17 @@ The handler always dispatches `:data_source_download_document` to the Channels r
 trusted context to data-source file callbacks as a separate argument rather than embedding
 identity or permission flags in provider parameters.
 
-With `include_indexing_metadata: true` in trusted Action context, `DownloadDocument`
-requests the canonical fields required for indexing. Channels reuses fields
-available with the bytes and asks the configured bridge only for missing data.
-An absent optional URL does not require another request once the bridge has
-looked it up. The snapshot signs source identity, title, URL, MIME type, and
-parent IDs. This download does not request permissions. Indexed grants are
-reconciled separately from the source.
-The downloaded representation may have a different MIME type, for example when
-exporting a spreadsheet to CSV. See [Store embedded chunks](ingestion.md#store-embedded-chunks).
-If a source cannot supply an indexable snapshot, the content is still available
-for download and conversion; storage rejects the incomplete Record.
+Pass the complete `GetDocument.record` to `DownloadDocument` to retain its
+metadata while fetching content. The materializer verifies the Record and
+matches its signed provider, configuration and file identity to the handle.
+The result retains the provenance and ancestry without retrieving metadata
+again. The downloaded MIME type may describe a different representation,
+such as a spreadsheet exported to CSV. Names, URLs and MIME types are
+descriptive. Index grants are reconciled separately from the source.
+
+Record references without a signed `parent_ids` claim are rejected, including
+references persisted by earlier workflow runs. Restart such a run to acquire
+fresh Records rather than resuming it from the old reference.
 
 Back Office previews and queued ingestion resolve source coordinates to a fresh
 Record before materializing it. They do not redeem handles persisted by earlier

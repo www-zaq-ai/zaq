@@ -168,10 +168,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
     with {:ok, content} <- DocumentConversion.read_file(file_path, opts),
          {:ok, source} <- extract_source(content, file_path, opts),
-         chunks =
-           content
-           |> DocumentChunker.parse_layout(format: :markdown)
-           |> DocumentChunker.chunk_sections(),
+         indexed_chunks = DocumentChunker.indexed_chunks(content, :markdown),
          {:ok, document} <-
            store_document(
              content,
@@ -179,12 +176,10 @@ defmodule Zaq.Ingestion.DocumentProcessor do
              source_metadata(opts),
              document_title(opts),
              requested_at,
-             Keyword.get(opts, :reset_chunks, false) and chunks != []
+             Keyword.get(opts, :reset_chunks, false) and indexed_chunks != []
            ) do
       indexed_payloads =
-        chunks
-        |> Enum.with_index(1)
-        |> Enum.map(fn {chunk, index} -> {chunk_to_payload(chunk), index} end)
+        Enum.map(indexed_chunks, fn {chunk, index} -> {chunk_to_payload(chunk), index} end)
 
       {:ok, document, indexed_payloads}
     else
@@ -332,12 +327,13 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
   defp store_chunks_report(content, document_id, opts, reset_chunks?, requested_at) do
     retry_chunk_indices = Keyword.get(opts, :retry_chunk_indices)
-    sections = DocumentChunker.parse_layout(content, format: :markdown)
-    chunks = DocumentChunker.chunk_sections(sections)
+    indexed_chunks = DocumentChunker.indexed_chunks(content, :markdown)
 
-    Logger.info("Created #{length(chunks)} layout-aware chunks for document_id: #{document_id}")
+    Logger.info(
+      "Created #{length(indexed_chunks)} layout-aware chunks for document_id: #{document_id}"
+    )
 
-    selected_chunks = select_chunks(chunks, retry_chunk_indices)
+    selected_chunks = select_chunks(indexed_chunks, retry_chunk_indices)
 
     results =
       selected_chunks
@@ -386,7 +382,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
         {:ok,
          %{
            results: normalized_results,
-           total_chunks: length(chunks),
+           total_chunks: length(indexed_chunks),
            ingested_chunks: ingested_chunks,
            failed_chunks: length(failed_chunk_indices),
            failed_chunk_indices: failed_chunk_indices
@@ -401,15 +397,13 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     end
   end
 
-  defp select_chunks(chunks, retry_chunk_indices) when is_list(retry_chunk_indices) do
+  defp select_chunks(indexed_chunks, retry_chunk_indices) when is_list(retry_chunk_indices) do
     retry_set = MapSet.new(retry_chunk_indices)
 
-    chunks
-    |> Enum.with_index(1)
-    |> Enum.filter(fn {_chunk, index} -> MapSet.member?(retry_set, index) end)
+    Enum.filter(indexed_chunks, fn {_chunk, index} -> MapSet.member?(retry_set, index) end)
   end
 
-  defp select_chunks(chunks, _retry_chunk_indices), do: Enum.with_index(chunks, 1)
+  defp select_chunks(indexed_chunks, _retry_chunk_indices), do: indexed_chunks
 
   defp reset_pipeline_chunks(false, _document_id, _requested_at), do: :ok
 

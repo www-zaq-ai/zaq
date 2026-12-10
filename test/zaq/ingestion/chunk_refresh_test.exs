@@ -89,7 +89,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, _doc} = ChunkRefresh.start(id, source, "Valid", context, id)
   end
 
-  test "reserves from signed identity before the source snapshot is available" do
+  test "reserves and starts from verified provenance without signed source metadata" do
     source = source_record()
     context = context(super_admin())
     id = Ecto.UUID.generate()
@@ -100,9 +100,16 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
                "config_id" => 7
              })
 
+    assert {:ok, %{"parent_ids" => []} = claims} = Provenance.verify(locator)
+    refute Map.has_key?(claims, "source_metadata")
+
     assert {:ok, ^id} = ChunkRefresh.reserve(id, locator, context)
-    assert {:error, :invalid_source_record} = ChunkRefresh.start(id, locator, "Text", context, id)
-    assert {:ok, _doc} = ChunkRefresh.start(id, source, "Text", context, id)
+
+    assert {:ok,
+            %{id: document_id, source: "data_source/google_drive/7/file", title: "original.pdf"}} =
+             ChunkRefresh.start(id, locator, "Text", context, id)
+
+    assert {:ok, %{id: ^document_id}} = ChunkRefresh.start(id, source, "Text", context, id)
   end
 
   test "a pending reservation cannot recreate a deleted indexed document" do

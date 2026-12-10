@@ -47,26 +47,24 @@ defmodule Zaq.Embedding.Client do
     model = Keyword.get(opts, :model, cfg.model)
 
     case request(text, cfg, model, []) do
-      {:ok, %Req.Response{status: 200, body: %{"data" => [%{"embedding" => embedding} | _]}}} ->
+      {:ok, %{"data" => [%{"embedding" => embedding} | _]}} ->
         {:ok, embedding}
 
-      {:ok, %Req.Response{status: 200, body: response_body}} ->
+      {:ok, response_body} ->
         {:error, "Unexpected response format: #{inspect(response_body)}"}
 
-      {:ok, %Req.Response{status: 429, headers: response_headers, body: response_body}} ->
-        delay_seconds = rate_limit_delay_seconds(response_headers)
-
+      {:error, {:rate_limited, delay_seconds, %{body: response_body}} = reason} ->
         Logger.warning(
           "Embedding API rate limited (429). Retrying in #{delay_seconds}s. Body: #{inspect(response_body)}"
         )
 
-        {:error, {:rate_limited, delay_seconds, %{status: 429, body: response_body}}}
+        {:error, reason}
 
-      {:ok, %Req.Response{status: status, body: response_body}} ->
+      {:error, {:provider_error, status, response_body}} ->
         Logger.error("Embedding API error (#{status}): #{inspect(response_body)}")
         {:error, "API error (#{status}): #{inspect(response_body)}"}
 
-      {:error, reason} ->
+      {:error, {:transport_error, reason}} ->
         Logger.error("Embedding HTTP request failed: #{inspect(reason)}")
         {:error, "HTTP request failed: #{inspect(reason)}"}
     end
@@ -128,7 +126,19 @@ defmodule Zaq.Embedding.Client do
       |> Keyword.merge(req_options())
       |> Keyword.merge(overrides)
 
-    Req.post(opts)
+    case Req.post(opts) do
+      {:ok, %Req.Response{status: 200, body: body}} ->
+        {:ok, body}
+
+      {:ok, %Req.Response{status: 429, headers: headers, body: body}} ->
+        {:error, {:rate_limited, rate_limit_delay_seconds(headers), %{status: 429, body: body}}}
+
+      {:ok, %Req.Response{status: status, body: body}} ->
+        {:error, {:provider_error, status, body}}
+
+      {:error, reason} ->
+        {:error, {:transport_error, reason}}
+    end
   end
 
   defp embed_batch_item({_text, index}, delay, _cfg) when is_integer(delay) do
@@ -151,7 +161,7 @@ defmodule Zaq.Embedding.Client do
     end
   end
 
-  defp batch_response({:ok, %Req.Response{status: 200, body: body}}, cfg) do
+  defp batch_response({:ok, body}, cfg) do
     with %{"data" => [%{"embedding" => vector} = row]} <- body,
          true <- Map.get(row, "index", 0) === 0,
          model when is_binary(model) <- Map.get(body, "model", cfg.model),
@@ -163,19 +173,20 @@ defmodule Zaq.Embedding.Client do
     end
   end
 
-  defp batch_response({:ok, %Req.Response{status: 429, headers: headers}}, _cfg) do
+  defp batch_response({:error, {:rate_limited, delay, %{status: status}}}, _cfg) do
     {:error,
      %{
        error: "rate_limited",
-       http_status: 429,
-       retry_after_seconds: rate_limit_delay_seconds(headers)
+       http_status: status,
+       retry_after_seconds: delay
      }}
   end
 
-  defp batch_response({:ok, %Req.Response{status: status}}, _cfg),
+  defp batch_response({:error, {:provider_error, status, _body}}, _cfg),
     do: {:error, %{error: "provider_error", http_status: status}}
 
-  defp batch_response({:error, _reason}, _cfg), do: {:error, %{error: "transport_error"}}
+  defp batch_response({:error, {:transport_error, _reason}}, _cfg),
+    do: {:error, %{error: "transport_error"}}
 
   defp validate_vector(vector, model, dimension) do
     if dimension > 0 and length(vector) == dimension do

@@ -12,6 +12,7 @@ defmodule Zaq.Ingestion.Api do
 
   alias Zaq.Ingestion.{
     ChunkLanguages,
+    ChunkRefresh,
     Document,
     DocumentConversion,
     DocumentIngestionSummary,
@@ -38,7 +39,23 @@ defmodule Zaq.Ingestion.Api do
   end
 
   def handle_event(%Event{request: input} = event, :store_embedded_chunks, _context) do
-    %{event | response: EmbeddedChunkStorage.store(input, %{actor: event.actor})}
+    context = %{actor: event.actor, index_markdown_digest: event.opts[:index_markdown_digest]}
+    %{event | response: EmbeddedChunkStorage.store(input, context)}
+  end
+
+  def handle_event(
+        %Event{request: %{attempt_id: _} = input, opts: opts} = event,
+        :prepare_chunk_indexing,
+        _context
+      ) do
+    response =
+      if opts[:confidential] do
+        ChunkRefresh.indexing_state(input, %{actor: event.actor})
+      else
+        {:error, :confidential_dispatch_required}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{request: request} = event, :process_data_source_changes, _context)
