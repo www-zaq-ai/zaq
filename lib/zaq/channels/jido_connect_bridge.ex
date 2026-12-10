@@ -272,6 +272,49 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
+  @doc "Delegates formatting to the connector and projects its normalized spreadsheet summary."
+  @spec sheet_format_range(map(), map()) :: {:ok, map()} | {:error, term()}
+  @impl true
+  def sheet_format_range(config, params) when is_map(config) and is_map(params) do
+    connector_params =
+      Enum.reduce([:spreadsheet_id, :range, :format, :source_range], %{}, fn key, allowed ->
+        if Map.has_key?(params, key) or Map.has_key?(params, Atom.to_string(key)),
+          do: Map.put(allowed, Atom.to_string(key), param_get(params, key)),
+          else: allowed
+      end)
+
+    with {:ok, payload} <- invoke_intent(config, :sheet_format_range, connector_params),
+         summary when is_map(summary) <- param_get(payload, :formatting),
+         true <- param_get(summary, :spreadsheet_id) == param_get(params, :spreadsheet_id),
+         {:ok, attributes} <- formatting_attributes(summary) do
+      record =
+        build_spreadsheet_record(summary, connector_params,
+          content: nil,
+          extra_attributes: attributes
+        )
+
+      {:ok, %{status: "formatted", record: record}}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_sheet_format_response}
+    end
+  end
+
+  defp formatting_attributes(summary) do
+    range = param_get(summary, :range)
+    fields = param_get(summary, :applied_fields)
+    source_range = param_get(summary, :source_range)
+
+    if is_binary(range) and range != "" and is_list(fields) and fields != [] and
+         Enum.all?(fields, &is_binary/1) and (is_nil(source_range) or is_binary(source_range)) do
+      {:ok,
+       %{"subtype" => "spreadsheet", "range" => range, "applied_fields" => fields}
+       |> maybe_put_attr("source_range", source_range)}
+    else
+      {:error, :invalid_sheet_format_response}
+    end
+  end
+
   @impl true
   def sheet_append_values(config, params) when is_map(config) and is_map(params) do
     with {:ok, payload} <- invoke_intent(config, :sheet_append_values, params) do
@@ -1754,7 +1797,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
     with {:ok, runtime} <- runtime_ctx(config),
          {:ok, action} <- resolve_action(config.provider, intent, params) do
       runtime = normalize_runtime_profile(runtime, action)
-      normalized_params = FieldNormalization.normalize_all(config.provider, action.id, params)
+      connector_params = Map.drop(params, [:config_id, "config_id"])
+
+      normalized_params =
+        FieldNormalization.normalize_all(config.provider, action.id, connector_params)
 
       opts = [
         context: %{
@@ -3062,6 +3108,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp resolve_action_spec(tools, :sheet_append_values, provider),
     do: resolve_action_by_candidates(tools, provider, :sheet_append_values)
+
+  defp resolve_action_spec(tools, :sheet_format_range, provider),
+    do: resolve_action_by_candidates(tools, provider, :sheet_format_range)
 
   defp resolve_action_spec(tools, :sheet_clear_values, provider),
     do: resolve_action_by_candidates(tools, provider, :sheet_clear_values)

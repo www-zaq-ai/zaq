@@ -3,6 +3,13 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalizationTest do
 
   alias Zaq.Channels.JidoConnectBridge.FieldNormalization
 
+  test "formatting semantic parameters pass through without compilation" do
+    params = %{"spreadsheet_id" => "s1", "range" => "S!B4", "format" => %{"bold" => false}}
+
+    assert FieldNormalization.normalize_all("google_sheets", "google.sheets.range.format", params) ==
+             params
+  end
+
   test "normalize_all keeps values when no specific rule matches" do
     params = %{"query" => "invoice", "page_size" => 10}
 

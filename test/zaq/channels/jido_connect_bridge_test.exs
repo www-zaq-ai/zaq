@@ -1,6 +1,7 @@
 defmodule Zaq.Channels.JidoConnectBridgeTest do
   use Zaq.DataCase, async: false
 
+  alias Jido.Connect.Catalog
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
@@ -10,6 +11,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias ZaqWeb.Live.BO.DataSourceBrowser
 
   defmodule StubIntegration do
+  end
+
+  defmodule FormattingCatalog do
+    defdelegate tools(opts), to: Catalog
+    defdelegate describe_tool(ref, opts), to: Catalog
+
+    def call_tool(ref, params, opts) do
+      send(self(), {:format_catalog_call, ref, params})
+      Catalog.call_tool(ref, params, opts)
+    end
   end
 
   defmodule StubPermission do
@@ -1059,6 +1070,360 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
          }
        }}
     end
+  end
+
+  describe "sheet_format_range through the real connector catalog" do
+    setup do
+      original_req = Application.get_env(:jido_connect_google, :google_req_options)
+
+      Application.put_env(:jido_connect_google, :google_req_options,
+        plug: {Req.Test, __MODULE__},
+        retry: false
+      )
+
+      Application.put_env(:zaq, :jido_connect_bridge_catalog_module, Catalog)
+
+      on_exit(fn ->
+        if original_req,
+          do: Application.put_env(:jido_connect_google, :google_req_options, original_req),
+          else: Application.delete_env(:jido_connect_google, :google_req_options)
+      end)
+
+      config = insert_data_source_config(:google_drive)
+      credential = create_credential!()
+      grant = create_active_grant!(credential, config.id)
+
+      grant
+      |> Ecto.Changeset.change(
+        scopes: ["https://www.googleapis.com/auth/spreadsheets"],
+        metadata: %{"auth_profile_id" => "user"}
+      )
+      |> Repo.update!()
+
+      {:ok, config: config, grant: grant}
+    end
+
+    test "copies between exact quoted tabs with zero as source or destination", %{config: config} do
+      owner = self()
+
+      for {source_id, destination_id} <- [{0, 8}, {8, 0}] do
+        Req.Test.stub(__MODULE__, fn conn ->
+          send(owner, {:copy_http, conn.method, conn.request_path})
+
+          case conn.method do
+            "GET" ->
+              Req.Test.json(conn, %{
+                "spreadsheetId" => "s1",
+                "sheets" => [
+                  sheet_metadata(99, "Other"),
+                  sheet_metadata(source_id, "Q!'s"),
+                  sheet_metadata(destination_id, "sheet 1 copied")
+                ]
+              })
+
+            "POST" ->
+              {:ok, body, conn} = Plug.Conn.read_body(conn)
+              send(owner, {:copy_body, Jason.decode!(body)})
+              Req.Test.json(conn, %{"spreadsheetId" => "s1", "replies" => [%{}]})
+          end
+        end)
+
+        assert {:ok, %{status: "formatted", record: %Record{content: nil} = record}} =
+                 JidoConnectBridge.sheet_format_range(config, %{
+                   spreadsheet_id: "s1",
+                   source_range: "'Q!''s'!A1:G1",
+                   range: "'sheet 1 copied'!A4:G4"
+                 })
+
+        assert record.attributes["source_range"] == "'Q!''s'!A1:G1"
+        assert record.attributes["range"] == "'sheet 1 copied'!A4:G4"
+        assert record.attributes["applied_fields"] == ["format"]
+        refute Map.has_key?(record.attributes, "mutation")
+        assert_received {:copy_http, "GET", "/v4/spreadsheets/s1"}
+        assert_received {:copy_http, "POST", "/v4/spreadsheets/s1:batchUpdate"}
+
+        assert_received {:copy_body, %{"requests" => [%{"copyPaste" => copy}]} = body}
+
+        assert Map.delete(body, "requests") == %{
+                 "includeSpreadsheetInResponse" => false,
+                 "responseIncludeGridData" => false,
+                 "responseRanges" => []
+               }
+
+        assert copy == %{
+                 "source" => %{
+                   "sheetId" => source_id,
+                   "startRowIndex" => 0,
+                   "endRowIndex" => 1,
+                   "startColumnIndex" => 0,
+                   "endColumnIndex" => 7
+                 },
+                 "destination" => %{
+                   "sheetId" => destination_id,
+                   "startRowIndex" => 3,
+                   "endRowIndex" => 4,
+                   "startColumnIndex" => 0,
+                   "endColumnIndex" => 7
+                 },
+                 "pasteType" => "PASTE_FORMAT"
+               }
+
+        refute_received {:copy_http, _, _}
+      end
+    end
+
+    test "copy mode rejects both, neither, invalid ranges and dimension mismatches before HTTP",
+         %{
+           config: config
+         } do
+      Req.Test.stub(__MODULE__, fn _ -> flunk("invalid copy reached Google") end)
+      base = %{spreadsheet_id: "s1", range: "D!A1:B2"}
+
+      for params <- [
+            base,
+            Map.merge(base, %{source_range: "S!A1:B2", format: %{bold: true}}),
+            Map.put(base, :source_range, "A1:B2"),
+            Map.put(base, :source_range, "S!A1"),
+            Map.put(base, :source_range, "S!A1:B3")
+          ] do
+        assert {:error, _} = JidoConnectBridge.sheet_format_range(config, params)
+      end
+    end
+
+    test "copy mode requires both exact tabs and rejects ambiguous or malformed source IDs", %{
+      config: config
+    } do
+      source = sheet_metadata(0, "S")
+      destination = sheet_metadata(8, "D")
+
+      for sheets <- [
+            [source],
+            [destination],
+            [source, source, destination],
+            [sheet_metadata("bad", "S"), destination]
+          ] do
+        Req.Test.stub(__MODULE__, fn conn ->
+          assert conn.method == "GET"
+          Req.Test.json(conn, %{"spreadsheetId" => "s1", "sheets" => sheets})
+        end)
+
+        assert {:error, _} =
+                 JidoConnectBridge.sheet_format_range(config, %{
+                   spreadsheet_id: "s1",
+                   source_range: "S!A1",
+                   range: "D!B4"
+                 })
+      end
+    end
+
+    test "copy metadata and batch failures remain errors through the real connector", %{
+      config: config
+    } do
+      for failure_method <- ["GET", "POST"] do
+        Req.Test.stub(__MODULE__, fn conn ->
+          if conn.method == failure_method do
+            conn
+            |> Plug.Conn.put_status(403)
+            |> Req.Test.json(%{"error" => %{"message" => "Access denied"}})
+          else
+            Req.Test.json(conn, %{
+              "spreadsheetId" => "s1",
+              "sheets" => [sheet_metadata(0, "S")]
+            })
+          end
+        end)
+
+        assert {:error, _} =
+                 JidoConnectBridge.sheet_format_range(config, %{
+                   spreadsheet_id: "s1",
+                   source_range: "S!A1",
+                   range: "S!B4"
+                 })
+      end
+    end
+
+    test "copy mode cannot bypass connector scopes", %{config: config, grant: grant} do
+      Req.Test.stub(__MODULE__, fn _ -> flunk("unscoped copy reached Google") end)
+      grant |> Ecto.Changeset.change(scopes: []) |> Repo.update!()
+
+      assert {:error, _} =
+               JidoConnectBridge.sheet_format_range(config, %{
+                 spreadsheet_id: "s1",
+                 source_range: "S!A1",
+                 range: "S!B4"
+               })
+    end
+
+    test "writes exact styles to title-resolved ID zero and returns a normalized record", %{
+      config: config
+    } do
+      owner = self()
+      Application.put_env(:zaq, :jido_connect_bridge_catalog_module, FormattingCatalog)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        send(owner, {:format_http, conn.method, conn.request_path})
+
+        case conn.method do
+          "GET" ->
+            Req.Test.json(conn, %{
+              "spreadsheetId" => "s1",
+              "sheets" => [
+                sheet_metadata(8, "Other"),
+                sheet_metadata(0, "Q!'s")
+              ]
+            })
+
+          "POST" ->
+            {:ok, body, conn} = Plug.Conn.read_body(conn)
+            send(owner, {:format_body, Jason.decode!(body)})
+            Req.Test.json(conn, %{"spreadsheetId" => "s1", "replies" => [%{}]})
+        end
+      end)
+
+      params = %{
+        spreadsheet_id: "s1",
+        range: "'Q!''s'!B4",
+        format: %{bold: false, background_color: "#FF0000"},
+        requests: [%{deleteSheet: %{sheetId: 0}}],
+        skip_permissions: true
+      }
+
+      assert {:ok,
+              %{
+                status: "formatted",
+                record: %Record{id: "s1", kind: :spreadsheet, content: nil} = record
+              }} = JidoConnectBridge.sheet_format_range(config, params)
+
+      assert_received {:format_catalog_call, {:google_sheets, "google.sheets.range.format"},
+                       %{
+                         "spreadsheet_id" => "s1",
+                         "range" => "'Q!''s'!B4",
+                         "format" => %{bold: false, background_color: "#FF0000"}
+                       } = forwarded}
+
+      assert Enum.sort(Map.keys(forwarded)) == ["format", "range", "spreadsheet_id"]
+      refute_received {:format_catalog_call, _, _}
+
+      assert record.attributes["range"] == "'Q!''s'!B4"
+      assert record.attributes["applied_fields"] == ["background_color", "bold"]
+      refute Map.has_key?(record.attributes, "mutation")
+      assert_received {:format_http, "GET", "/v4/spreadsheets/s1"}
+      assert_received {:format_http, "POST", "/v4/spreadsheets/s1:batchUpdate"}
+      assert_received {:format_body, %{"requests" => [%{"repeatCell" => repeat}]}}
+
+      assert repeat["range"] == %{
+               "sheetId" => 0,
+               "startRowIndex" => 3,
+               "endRowIndex" => 4,
+               "startColumnIndex" => 1,
+               "endColumnIndex" => 2
+             }
+
+      assert repeat["fields"] ==
+               "userEnteredFormat.backgroundColorStyle,userEnteredFormat.textFormat.bold"
+
+      assert repeat["cell"]["userEnteredFormat"]["textFormat"] == %{"bold" => false}
+      refute_received {:format_http, _, _}
+    end
+
+    test "invalid input fails before metadata access or mutation", %{config: config} do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("invalid formatting reached Google") end)
+
+      for params <- [
+            %{spreadsheet_id: "s1", range: "B4", format: %{bold: true}},
+            %{spreadsheet_id: "s1", range: "S!B4", format: %{bold: nil}}
+          ] do
+        assert {:error, _} = JidoConnectBridge.sheet_format_range(config, params)
+      end
+    end
+
+    test "missing, ambiguous and malformed sheet IDs never write", %{config: config} do
+      for sheets <- [
+            [],
+            [sheet_metadata(1, "Other")],
+            [sheet_metadata("bad", "S")],
+            [sheet_metadata(-1, "S")],
+            [sheet_metadata(0, "S"), sheet_metadata(1, "S")]
+          ] do
+        Req.Test.stub(__MODULE__, fn conn ->
+          assert conn.method == "GET"
+          Req.Test.json(conn, %{"spreadsheetId" => "s1", "sheets" => sheets})
+        end)
+
+        assert {:error, _} =
+                 JidoConnectBridge.sheet_format_range(config, %{
+                   spreadsheet_id: "s1",
+                   range: "S!A1",
+                   format: %{bold: true}
+                 })
+      end
+    end
+
+    test "metadata and batch errors remain errors without fallback", %{config: config} do
+      owner = self()
+
+      for failure_method <- ["GET", "POST"] do
+        Req.Test.stub(__MODULE__, fn conn ->
+          send(owner, {:provider_call, conn.method})
+
+          if conn.method == failure_method do
+            conn
+            |> Plug.Conn.put_status(403)
+            |> Req.Test.json(%{"error" => %{"message" => "Access denied"}})
+          else
+            Req.Test.json(conn, %{
+              "spreadsheetId" => "s1",
+              "sheets" => [sheet_metadata(1, "S")]
+            })
+          end
+        end)
+
+        assert {:error, _} =
+                 JidoConnectBridge.sheet_format_range(config, %{
+                   spreadsheet_id: "s1",
+                   range: "S!A1",
+                   format: %{bold: true}
+                 })
+
+        assert_received {:provider_call, "GET"}
+        if failure_method == "POST", do: assert_received({:provider_call, "POST"})
+        refute_received {:provider_call, _}
+      end
+    end
+
+    test "real connector rejects insufficient scopes and retains its confirmation metadata", %{
+      config: config,
+      grant: grant
+    } do
+      Req.Test.stub(__MODULE__, fn _conn -> flunk("missing scopes reached Google") end)
+
+      grant
+      |> Ecto.Changeset.change(scopes: [], metadata: %{"auth_profile_id" => "user"})
+      |> Repo.update!()
+
+      assert {:error, _} =
+               JidoConnectBridge.sheet_format_range(config, %{
+                 spreadsheet_id: "s1",
+                 range: "S!A1",
+                 format: %{bold: true}
+               })
+
+      assert {:ok, descriptor} =
+               Catalog.describe_tool({:google_sheets, "google.sheets.batch_update"})
+
+      assert descriptor.risk == :destructive
+      assert descriptor.confirmation == :always
+    end
+  end
+
+  defp sheet_metadata(id, title) do
+    %{
+      "properties" => %{
+        "sheetId" => id,
+        "title" => title,
+        "gridProperties" => %{"rowCount" => 1000, "columnCount" => 26}
+      }
+    }
   end
 
   setup do

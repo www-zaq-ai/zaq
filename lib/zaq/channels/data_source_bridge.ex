@@ -106,6 +106,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   @callback sheet_create(map(), map()) :: {:ok, map()} | {:error, term()}
   @callback sheet_add_tab(map(), map()) :: {:ok, map()} | {:error, term()}
   @callback sheet_update_values(map(), map()) :: {:ok, map()} | {:error, term()}
+  @callback sheet_format_range(map(), map()) :: {:ok, map()} | {:error, term()}
   @callback sheet_append_values(map(), map()) :: {:ok, map()} | {:error, term()}
   @callback sheet_clear_values(map(), map()) :: {:ok, map()} | {:error, term()}
   @callback sheet_delete_tab(map(), map()) :: {:ok, map()} | {:error, term()}
@@ -151,6 +152,7 @@ defmodule Zaq.Channels.DataSourceBridge do
                       sheet_create: 2,
                       sheet_add_tab: 2,
                       sheet_update_values: 2,
+                      sheet_format_range: 2,
                       sheet_append_values: 2,
                       sheet_clear_values: 2,
                       sheet_delete_tab: 2,
@@ -174,6 +176,7 @@ defmodule Zaq.Channels.DataSourceBridge do
     :sheet_create,
     :sheet_add_tab,
     :sheet_update_values,
+    :sheet_format_range,
     :sheet_append_values,
     :sheet_clear_values,
     :sheet_delete_tab,
@@ -199,6 +202,7 @@ defmodule Zaq.Channels.DataSourceBridge do
     sheet_create: "Create a spreadsheet",
     sheet_add_tab: "Add a tab in a spreadsheet",
     sheet_update_values: "Update a sheet range",
+    sheet_format_range: "Format a sheet range",
     sheet_append_values: "Append rows to a sheet",
     sheet_clear_values: "Clear a sheet range",
     sheet_delete_tab: "Delete a tab in a spreadsheet",
@@ -854,6 +858,17 @@ defmodule Zaq.Channels.DataSourceBridge do
          {:ok, config} <- resolve_data_source_config(provider, params),
          true <- supports_callback?(bridge, :sheet_update_values, 2) || {:error, :unsupported} do
       bridge.sheet_update_values(config, params)
+      |> seal_response(config)
+    end
+  end
+
+  @doc "Formats explicit styles in a qualified range, preserving values and omitted styles."
+  @spec sheet_format_range(atom() | String.t(), map()) :: {:ok, map()} | {:error, term()}
+  def sheet_format_range(provider, params \\ %{}) when is_map(params) do
+    with {:ok, bridge} <- Bridge.resolve_bridge(provider),
+         {:ok, config} <- resolve_data_source_config(provider, params),
+         true <- supports_callback?(bridge, :sheet_format_range, 2) || {:error, :unsupported} do
+      bridge.sheet_format_range(config, params)
       |> seal_response(config)
     end
   end

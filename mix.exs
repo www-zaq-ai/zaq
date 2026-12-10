@@ -174,7 +174,7 @@ defmodule Zaq.MixProject do
       #  override: true},
       {:jido_connect,
        github: "agentjido/jido_connect",
-       branch: "main",
+       ref: "6a2b08cb7cf5eac04884dc1873f2ae67d2ea5c83",
        sparse: "apps/jido_connect",
        override: true},
       {:jido_connect_google,
@@ -194,7 +194,7 @@ defmodule Zaq.MixProject do
       },
       {:jido_connect_google_sheets,
        github: "agentjido/jido_connect",
-       branch: "main",
+       ref: "6a2b08cb7cf5eac04884dc1873f2ae67d2ea5c83",
        sparse: "apps/jido_connect_google_sheets",
        override: true},
 

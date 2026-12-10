@@ -227,6 +227,13 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Tools.Sheets.UpdateSheetValues
     },
     %{
+      key: "data_source.format_sheet_range",
+      label: "Format sheet range",
+      description:
+        "Apply explicit cell styles or copy formatting from a matching range in the same spreadsheet, preserving values and formulas",
+      module: Zaq.Agent.Tools.Sheets.FormatSheetRange
+    },
+    %{
       key: "data_source.append_sheet_values",
       label: "Append sheet values",
       description: "Append rows to a spreadsheet range on a specific datasource provider",
