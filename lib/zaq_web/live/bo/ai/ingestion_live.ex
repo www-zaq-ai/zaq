@@ -6,7 +6,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   import ZaqWeb.Live.BO.AI.IngestionComponents
 
   import ZaqWeb.Components.DesignSystem.IngestionFileStatus,
-    only: [file_ingestion_status: 2, record_folder?: 1, record_path: 1]
+    only: [file_ingestion_status: 2, record_folder?: 1, record_icon_url: 1, record_path: 1]
 
   alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.DataSource.CreateDocument
@@ -108,8 +108,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        share_modal_all_targets: build_share_targets_options(),
        share_modal_targets_options: build_share_targets_options(),
        share_modal_pending: [],
+       share_modal_search: "",
+       share_modal_expanded_target: nil,
        share_modal_read_only: false,
        share_modal_notice: nil,
+       share_modal_bulk_targets: nil,
+       share_modal_bulk_access: nil,
+       share_modal_public_change: :keep,
        # View mode
        view_mode: "list",
        # Modal state
@@ -147,6 +152,26 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   # Permission sharing (share modal)
 
+  def handle_event("share_selected", _params, socket) do
+    targets =
+      socket.assigns.selected
+      |> Enum.sort()
+      |> Enum.map(fn path -> {path, Map.get(socket.assigns.records_by_path, path)} end)
+
+    cond do
+      not socket.assigns.action_capabilities.share ->
+        {:noreply,
+         put_flash(socket, :error, "This data source does not support permission updates.")}
+
+      Enum.any?(targets, fn {_path, record} -> is_nil(record) end) ->
+        {:noreply, put_flash(socket, :error, "Selection is stale. Select the files again.")}
+
+      true ->
+        files = Enum.filter(targets, fn {_path, record} -> record.kind == :file end)
+        open_bulk_share_modal(socket, files)
+    end
+  end
+
   def handle_event("share_item", %{"path" => path, "type" => "directory"}, socket) do
     open_source_share_modal(socket, path, true)
   end
@@ -162,6 +187,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       {:noreply,
        assign(socket,
          modal: :share,
+         share_modal_search: "",
+         share_modal_expanded_target: nil,
          modal_path: path,
          modal_name: record.name || path,
          modal_error: nil,
@@ -174,6 +201,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          share_modal_pending: [],
          share_modal_targets_options: [],
          share_modal_read_only: true,
+         share_modal_bulk_targets: nil,
+         share_modal_bulk_access: nil,
+         share_modal_public_change: :keep,
          share_modal_notice:
            "Permissions are imported from #{provider_label(socket.assigns.provider)} and must be managed in the data source. Refresh ingestion to update this list."
        )}
@@ -202,9 +232,94 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       ),
       do: {:noreply, socket}
 
+  def handle_event(
+        "toggle_public",
+        _params,
+        %{assigns: %{share_modal_bulk_access: %{state: :unknown}}} = socket
+      ),
+      do:
+        {:noreply,
+         assign(socket, modal_error: "Refresh permissions before changing public access.")}
+
   def handle_event("toggle_public", _params, socket) do
-    {:noreply, assign(socket, share_modal_is_public: not socket.assigns.share_modal_is_public)}
+    public? = not socket.assigns.share_modal_is_public
+
+    socket = assign(socket, share_modal_is_public: public?)
+
+    socket =
+      if is_list(socket.assigns.share_modal_bulk_targets) do
+        change =
+          cond do
+            public? == socket.assigns.share_modal_original_is_public -> :keep
+            public? -> :make_public
+            true -> :remove_public
+          end
+
+        assign(socket, share_modal_public_change: change)
+      else
+        socket
+      end
+
+    {:noreply, socket}
   end
+
+  def handle_event(
+        "set_bulk_public_access",
+        %{"value" => value},
+        %{
+          assigns: %{
+            modal: :share,
+            share_modal_read_only: false,
+            share_modal_bulk_targets: targets
+          }
+        } = socket
+      )
+      when is_list(targets) do
+    change =
+      Map.get(
+        %{"keep" => :keep, "make_public" => :make_public, "remove_public" => :remove_public},
+        value
+      )
+
+    cond do
+      is_nil(change) ->
+        {:noreply, socket}
+
+      socket.assigns.share_modal_bulk_access.state == :unknown and change != :keep ->
+        {:noreply,
+         assign(socket, modal_error: "Refresh permissions before changing public access.")}
+
+      true ->
+        public? =
+          change == :make_public or
+            (change == :keep and socket.assigns.share_modal_original_is_public)
+
+        {:noreply,
+         assign(socket, share_modal_public_change: change, share_modal_is_public: public?)}
+    end
+  end
+
+  def handle_event("set_bulk_public_access", _params, socket), do: {:noreply, socket}
+
+  def handle_event(
+        "refresh_bulk_permissions",
+        _params,
+        %{
+          assigns: %{
+            modal: :share,
+            share_modal_read_only: false,
+            share_modal_bulk_targets: targets
+          }
+        } = socket
+      )
+      when is_list(targets) do
+    {:noreply,
+     socket
+     |> assign(modal_error: nil)
+     |> assign_bulk_access(targets, socket.assigns.share_modal_public_change)}
+  end
+
+  def handle_event("refresh_bulk_permissions", _params, socket), do: {:noreply, socket}
 
   def handle_event(
         "add_permission_target",
@@ -213,8 +328,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       ),
       do: {:noreply, socket}
 
-  def handle_event("add_permission_target", %{"value" => value}, socket) do
-    case parse_share_target(value, socket.assigns.share_modal_targets_options) do
+  def handle_event("add_permission_target", %{"value" => value} = params, socket) do
+    entry =
+      if params["edit"] == "true" and is_list(socket.assigns.share_modal_bulk_targets) do
+        (socket.assigns.share_modal_bulk_access.sharing ++ socket.assigns.share_modal_pending)
+        |> Enum.find(&("#{&1.type}:#{&1.id}" == value))
+        |> case do
+          nil -> nil
+          principal -> Map.take(principal, [:type, :id, :name]) |> Map.put(:access_rights, [])
+        end
+      else
+        parse_share_target(value, socket.assigns.share_modal_targets_options)
+      end
+
+    case entry do
       nil ->
         {:noreply, socket}
 
@@ -226,12 +353,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
         {:noreply,
          if already_pending? do
-           socket
+           assign(socket, share_modal_expanded_target: "#{new_entry.type}:#{new_entry.id}")
          else
            new_pending = pending ++ [new_entry]
 
            assign(socket,
              share_modal_pending: new_pending,
+             share_modal_expanded_target: "#{new_entry.type}:#{new_entry.id}",
              share_modal_targets_options:
                filtered_targets(
                  socket.assigns.share_modal_all_targets,
@@ -242,6 +370,75 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          end}
     end
   end
+
+  def handle_event(
+        "set_bulk_permission_right",
+        %{"index" => index, "right" => right, "value" => mode} = params,
+        %{
+          assigns: %{
+            modal: :share,
+            share_modal_bulk_targets: targets,
+            share_modal_read_only: false
+          }
+        } =
+          socket
+      )
+      when is_list(targets) and is_binary(index) and right in ~w(read write update delete) and
+             mode in ~w(keep add remove) do
+    case Integer.parse(index) do
+      {index, ""} when index >= 0 ->
+        index = pending_recipient_index(socket.assigns.share_modal_pending, index, params)
+
+        pending =
+          if is_nil(index),
+            do: socket.assigns.share_modal_pending,
+            else:
+              List.update_at(
+                socket.assigns.share_modal_pending,
+                index,
+                &set_pending_permission_right(&1, right, mode)
+              )
+
+        {:noreply, assign(socket, share_modal_pending: pending)}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("set_bulk_permission_right", _params, socket), do: {:noreply, socket}
+
+  def handle_event(
+        "search_share_permissions",
+        %{"query" => query},
+        %{assigns: %{modal: :share}} = socket
+      )
+      when is_binary(query) do
+    {:noreply, assign(socket, share_modal_search: query)}
+  end
+
+  def handle_event("search_share_permissions", _params, socket), do: {:noreply, socket}
+
+  def handle_event(
+        "close_permission_editor",
+        _params,
+        %{assigns: %{modal: :share, share_modal_bulk_targets: targets}} = socket
+      )
+      when is_list(targets) do
+    index =
+      Enum.find_index(socket.assigns.share_modal_pending, fn entry ->
+        "#{entry.type}:#{entry.id}" == socket.assigns.share_modal_expanded_target and
+          entry.access_rights == [] and Map.get(entry, :remove_rights, []) == []
+      end)
+
+    socket = assign(socket, share_modal_expanded_target: nil)
+
+    if is_nil(index),
+      do: {:noreply, socket},
+      else: handle_event("remove_pending", %{"index" => to_string(index)}, socket)
+  end
+
+  def handle_event("close_permission_editor", _params, socket), do: {:noreply, socket}
 
   def handle_event(
         "toggle_permission_right",
@@ -261,7 +458,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         updated_rights =
           if right in rights, do: List.delete(rights, right), else: rights ++ [right]
 
-        %{entry | access_rights: updated_rights}
+        entry
+        |> Map.put(:access_rights, updated_rights)
+        |> Map.put(:remove_rights, List.delete(Map.get(entry, :remove_rights, []), right))
       end)
 
     {:noreply, assign(socket, share_modal_pending: updated)}
@@ -274,20 +473,36 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       ),
       do: {:noreply, socket}
 
-  def handle_event("remove_pending", %{"index" => idx_str}, socket) do
-    idx = String.to_integer(idx_str)
-    updated = List.delete_at(socket.assigns.share_modal_pending, idx)
+  def handle_event("remove_pending", %{"index" => idx_str} = params, socket) do
+    idx =
+      pending_recipient_index(
+        socket.assigns.share_modal_pending,
+        String.to_integer(idx_str),
+        params
+      )
 
-    {:noreply,
-     assign(socket,
-       share_modal_pending: updated,
-       share_modal_targets_options:
-         filtered_targets(
-           socket.assigns.share_modal_all_targets,
-           socket.assigns.share_modal_permissions,
-           updated
-         )
-     )}
+    if is_nil(idx) do
+      {:noreply, socket}
+    else
+      removed = Enum.at(socket.assigns.share_modal_pending, idx)
+      updated = List.delete_at(socket.assigns.share_modal_pending, idx)
+      expanded = socket.assigns.share_modal_expanded_target
+
+      expanded =
+        if removed && "#{removed.type}:#{removed.id}" == expanded, do: nil, else: expanded
+
+      {:noreply,
+       assign(socket,
+         share_modal_pending: updated,
+         share_modal_expanded_target: expanded,
+         share_modal_targets_options:
+           filtered_targets(
+             socket.assigns.share_modal_all_targets,
+             socket.assigns.share_modal_permissions,
+             updated
+           )
+       )}
+    end
   end
 
   def handle_event(
@@ -295,6 +510,14 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         _params,
         %{assigns: %{share_modal_read_only: true}} = socket
       ),
+      do: {:noreply, socket}
+
+  def handle_event(
+        "remove_permission",
+        _params,
+        %{assigns: %{share_modal_bulk_targets: targets}} = socket
+      )
+      when is_list(targets),
       do: {:noreply, socket}
 
   def handle_event("remove_permission", %{"id" => id_str}, socket) do
@@ -324,6 +547,19 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   def handle_event("confirm_share", _params, %{assigns: %{share_modal_read_only: true}} = socket),
     do: {:noreply, socket}
+
+  def handle_event("confirm_share", _params, %{assigns: %{modal: modal}} = socket)
+      when modal != :share,
+      do: {:noreply, socket}
+
+  def handle_event(
+        "confirm_share",
+        _params,
+        %{assigns: %{modal: :share, share_modal_bulk_targets: targets}} = socket
+      )
+      when is_list(targets) do
+    confirm_bulk_share(socket, targets)
+  end
 
   def handle_event("confirm_share", _params, socket) do
     pending = socket.assigns.share_modal_pending
@@ -660,7 +896,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   # Modal: Close
 
   def handle_event("close_modal", _params, socket) do
-    {:noreply, close_watch_error_modal(socket)}
+    {:noreply,
+     socket
+     |> close_watch_error_modal()
+     |> assign_bulk_access([], :keep)
+     |> assign(share_modal_search: "", share_modal_expanded_target: nil)}
   end
 
   def handle_event("open_preview", %{"path" => path, "filename" => filename}, socket) do
@@ -1536,6 +1776,314 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp records_by_path(entries), do: Map.new(entries, &{record_path(&1), &1})
 
+  defp open_bulk_share_modal(socket, []) do
+    {:noreply, put_flash(socket, :error, "Select at least one file. Folders are excluded.")}
+  end
+
+  defp open_bulk_share_modal(socket, files) do
+    targets =
+      Enum.map(files, fn {path, record} ->
+        %{
+          path: path,
+          file_id: record.id,
+          name: record.name || Path.basename(path),
+          icon: record_icon_url(record),
+          provider: data_source_provider(socket),
+          config_id: data_source_config_id(socket)
+        }
+      end)
+
+    {:noreply,
+     socket
+     |> assign(
+       modal: :share,
+       share_modal_search: "",
+       share_modal_expanded_target: nil,
+       modal_name: "#{length(targets)} selected file(s)",
+       modal_error: nil,
+       share_modal_bulk_targets: targets,
+       share_modal_is_folder: false,
+       share_modal_is_public: false,
+       share_modal_original_is_public: false,
+       share_modal_public_inherited?: false,
+       share_modal_removed?: false,
+       share_modal_source_file_id: nil,
+       share_modal_document_id: nil,
+       share_modal_folder_path: nil,
+       share_modal_permissions: [],
+       share_modal_pending: [],
+       share_modal_targets_options: socket.assigns.share_modal_all_targets,
+       share_modal_read_only: false,
+       share_modal_notice: "Folders are excluded."
+     )
+     |> assign_bulk_access(targets, :keep)}
+  end
+
+  defp assign_bulk_access(socket, [], _change) do
+    assign(socket,
+      share_modal_bulk_targets: nil,
+      share_modal_bulk_access: nil,
+      share_modal_public_change: :keep
+    )
+  end
+
+  defp assign_bulk_access(socket, targets, change) do
+    targets = Enum.map(targets, &Map.put(&1, :access, bulk_target_access(socket, &1)))
+    known = Enum.reject(targets, &Map.has_key?(&1.access, :error))
+    public_count = Enum.count(known, & &1.access.public?)
+    direct_count = Enum.count(known, & &1.access.direct_public?)
+    inherited_count = Enum.count(known, & &1.access.inherited_public?)
+    unknown_count = length(targets) - length(known)
+
+    state =
+      cond do
+        unknown_count > 0 -> :unknown
+        public_count == length(targets) -> :public
+        public_count == 0 -> :restricted
+        true -> :mixed
+      end
+
+    public? = change == :make_public or (change == :keep and state == :public)
+
+    assign(socket,
+      share_modal_bulk_targets: targets,
+      share_modal_bulk_access: %{
+        state: state,
+        total: length(targets),
+        public_count: public_count,
+        direct_count: direct_count,
+        inherited_count: inherited_count,
+        unknown_count: unknown_count,
+        sharing: bulk_sharing_summary(known)
+      },
+      share_modal_original_is_public: state == :public,
+      share_modal_is_public: public?,
+      share_modal_public_inherited?: state == :public and direct_count == 0,
+      share_modal_public_change: change
+    )
+  end
+
+  defp bulk_target_access(socket, target) do
+    with {:ok, file_id} <- bulk_share_file_id(socket, target),
+         {:ok, permissions, direct?, inherited?} <-
+           source_permissions(socket, file_id, require_complete: true) do
+      %{
+        public?: direct? or inherited?,
+        direct_public?: direct?,
+        inherited_public?: inherited?,
+        permissions: permissions
+      }
+    else
+      {:error, reason} -> %{error: reason}
+    end
+  end
+
+  defp confirm_bulk_share(socket, targets) do
+    changes? =
+      Enum.any?(socket.assigns.share_modal_pending, fn entry ->
+        entry.access_rights != [] or Map.get(entry, :remove_rights, []) != []
+      end)
+
+    if not changes? and socket.assigns.share_modal_public_change == :keep do
+      {:noreply, assign(socket, modal_error: "Add a person, team, or public access first.")}
+    else
+      save_bulk_share(socket, targets)
+    end
+  end
+
+  defp save_bulk_share(socket, targets) do
+    failures =
+      Enum.flat_map(targets, fn target ->
+        case apply_bulk_share(socket, target) do
+          {:ok, _result} -> []
+          {:error, reason} -> [{target, reason}]
+        end
+      end)
+
+    remaining = Enum.map(failures, &elem(&1, 0))
+    saved = length(targets) - length(remaining)
+    message = "Permissions saved for #{saved} of #{length(targets)} files."
+
+    socket =
+      socket
+      |> load_entries()
+      |> assign(
+        selected: MapSet.new(remaining, & &1.path),
+        modal: if(remaining == [], do: nil, else: :share),
+        modal_name: "#{length(remaining)} selected file(s)",
+        modal_error:
+          if(failures == [],
+            do: nil,
+            else:
+              message <>
+                " Retry failed files: " <>
+                Enum.map_join(failures, "; ", fn {target, reason} ->
+                  "#{target.path}: #{inspect(reason)}"
+                end)
+          )
+      )
+      |> assign_bulk_access(remaining, socket.assigns.share_modal_public_change)
+      |> put_flash(if(failures == [], do: :info, else: :error), message)
+
+    {:noreply, socket}
+  end
+
+  defp bulk_share_file_id(socket, target) do
+    with true <- socket.assigns.action_capabilities.share || {:error, :unsupported},
+         true <-
+           (target.provider == data_source_provider(socket) and
+              target.config_id == data_source_config_id(socket)) || {:error, :stale_selection},
+         {:ok, record} <- share_record(socket, target.path),
+         true <-
+           (record.kind == :file and record.id == target.file_id and
+              record.lifecycle_state not in [:deleted, :removed]) || {:error, :stale_selection} do
+      source_file_id(socket, target.path, record, false)
+    end
+  end
+
+  defp apply_bulk_share(socket, target) do
+    with {:ok, file_id} <- bulk_share_file_id(socket, target),
+         {:ok, permissions, public?, inherited?} <-
+           source_permissions(socket, file_id, require_complete: true) do
+      public? =
+        case socket.assigns.share_modal_public_change do
+          :keep -> public?
+          :make_public -> public? or not inherited?
+          :remove_public -> false
+        end
+
+      {permissions, additions} =
+        bulk_permission_changes(permissions, socket.assigns.share_modal_pending)
+
+      grants =
+        source_share_grants(
+          permissions,
+          additions,
+          public?
+        )
+        |> Enum.group_by(&Map.take(&1, ["type", "target_id"]))
+        |> Enum.map(fn {principal, grants} ->
+          Map.put(
+            principal,
+            "access_rights",
+            Enum.flat_map(grants, & &1["access_rights"]) |> Enum.uniq()
+          )
+        end)
+
+      dispatch_source_permission_sync(socket, %{
+        "config_id" => target.config_id,
+        "file_id" => file_id,
+        "grants" => grants
+      })
+    end
+  end
+
+  defp bulk_sharing_summary(targets) do
+    targets
+    |> Enum.flat_map(& &1.access.permissions)
+    |> Enum.group_by(&permission_principal_key/1)
+    |> Enum.map(fn {{type, id} = key, permissions} ->
+      permission = hd(permissions)
+      principal = permission.person || permission.team
+
+      rights =
+        (~w(read write update delete) ++ Enum.flat_map(permissions, & &1.access_rights))
+        |> Enum.uniq()
+        |> Enum.map(&bulk_right_summary(targets, key, &1))
+
+      %{
+        type: if(type == "person", do: :person, else: :team),
+        id: String.to_integer(id),
+        name:
+          if(type == "person",
+            do: "#{principal.full_name} (#{principal.email})",
+            else: "team: #{principal.name}"
+          ),
+        file_count:
+          Enum.count(targets, fn target ->
+            Enum.any?(target.access.permissions, &(permission_principal_key(&1) == key))
+          end),
+        rights: rights
+      }
+    end)
+    |> Enum.sort_by(&{&1.type, &1.name, &1.id})
+  end
+
+  defp bulk_right_summary(targets, key, right) do
+    counts =
+      Enum.reduce(targets, %{count: 0, direct_count: 0, inherited_count: 0}, fn target, counts ->
+        matching =
+          Enum.filter(target.access.permissions, fn permission ->
+            permission_principal_key(permission) == key and right in permission.access_rights
+          end)
+
+        direct? = Enum.any?(matching, &(not Map.get(&1, :inherited?, false)))
+        inherited? = Enum.any?(matching, &Map.get(&1, :inherited?, false))
+
+        %{
+          count: counts.count + if(matching != [], do: 1, else: 0),
+          direct_count: counts.direct_count + if(direct?, do: 1, else: 0),
+          inherited_count: counts.inherited_count + if(inherited?, do: 1, else: 0)
+        }
+      end)
+
+    Map.put(counts, :right, right)
+  end
+
+  defp pending_recipient_index(pending, _index, %{"target" => target}) do
+    Enum.find_index(pending, &("#{&1.type}:#{&1.id}" == target))
+  end
+
+  defp pending_recipient_index(_pending, index, _params), do: index
+
+  defp set_pending_permission_right(entry, right, mode) do
+    entry =
+      entry
+      |> Map.put(:access_rights, List.delete(entry.access_rights, right))
+      |> Map.put(:remove_rights, List.delete(Map.get(entry, :remove_rights, []), right))
+
+    case mode do
+      "add" -> Map.update!(entry, :access_rights, &(&1 ++ [right]))
+      "remove" -> Map.update!(entry, :remove_rights, &(&1 ++ [right]))
+      "keep" -> entry
+    end
+  end
+
+  defp bulk_permission_changes(permissions, pending) do
+    current =
+      Enum.flat_map(permissions, fn permission ->
+        change =
+          Enum.find(pending, fn entry ->
+            {to_string(entry.type), to_string(entry.id)} == permission_principal_key(permission)
+          end)
+
+        rights =
+          if change && not Map.get(permission, :inherited?, false) do
+            Enum.reject(permission.access_rights, &(&1 in Map.get(change, :remove_rights, [])))
+          else
+            permission.access_rights
+          end
+
+        if rights == [], do: [], else: [%{permission | access_rights: rights}]
+      end)
+
+    additions =
+      Enum.flat_map(pending, fn entry ->
+        inherited_rights =
+          permissions
+          |> Enum.filter(fn permission ->
+            Map.get(permission, :inherited?, false) and
+              permission_principal_key(permission) == {to_string(entry.type), to_string(entry.id)}
+          end)
+          |> Enum.flat_map(& &1.access_rights)
+
+        rights = entry.access_rights -- Enum.uniq(inherited_rights)
+        if rights == [], do: [], else: [%{entry | access_rights: rights}]
+      end)
+
+    {current, additions}
+  end
+
   defp open_source_share_modal(socket, path, folder?) do
     with {:ok, record} <- share_record(socket, path),
          {:ok, source_file_id} <- source_file_id(socket, path, record, folder?),
@@ -1546,6 +2094,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       {:noreply,
        assign(socket,
          modal: :share,
+         share_modal_search: "",
+         share_modal_expanded_target: nil,
          modal_path: path,
          modal_name: record.name || Path.basename(path),
          modal_error: nil,
@@ -1561,6 +2111,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          share_modal_pending: [],
          share_modal_targets_options: filtered_targets(all_targets, permissions, []),
          share_modal_read_only: false,
+         share_modal_bulk_targets: nil,
+         share_modal_bulk_access: nil,
+         share_modal_public_change: :keep,
          share_modal_notice: nil
        )}
     else
@@ -1574,7 +2127,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   defp remote_source_file_id(%{id: id}) when is_binary(id) and id != "", do: {:ok, id}
   defp remote_source_file_id(_record), do: {:error, :missing_source_file_id}
 
-  defp source_permissions(socket, file_id) do
+  defp source_permissions(socket, file_id, opts \\ []) do
     params = %{"config_id" => data_source_config_id(socket), "file_id" => file_id}
 
     case dispatch_data_source_action(
@@ -1584,17 +2137,62 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
            socket
          ) do
       {:ok, %{records: records} = page} ->
-        public? = Map.get(page, :public?, Enum.any?(records, &public_permission_record?/1))
-        public_inherited? = Enum.any?(records, &public_permission_inherited?/1)
+        public? =
+          if Keyword.get(opts, :require_complete, false),
+            do:
+              Enum.any?(
+                records,
+                &(public_permission_record?(&1) and not public_permission_inherited?(&1))
+              ),
+            else: Map.get(page, :public?, Enum.any?(records, &public_permission_record?/1))
 
-        {:ok, Enum.map(records, &modal_permission/1) |> Enum.reject(&is_nil/1), public?,
-         public_inherited?}
+        if Keyword.get(opts, :require_complete, false) and not preservable_permission_page?(page) do
+          {:error, :permissions_cannot_be_preserved}
+        else
+          public_inherited? = Enum.any?(records, &public_permission_inherited?/1)
+
+          {:ok, Enum.map(records, &modal_permission/1) |> Enum.reject(&is_nil/1), public?,
+           public_inherited?}
+        end
 
       {:error, reason} ->
         {:error, reason}
 
       other ->
         {:error, other}
+    end
+  end
+
+  defp preservable_permission_page?(page) do
+    pagination = Map.get(page, :pagination, %{})
+
+    not Map.get(pagination, :has_more?, false) and
+      not Map.get(pagination, :truncated?, false) and
+      Enum.all?(page.records, &preservable_permission?/1)
+  end
+
+  defp preservable_permission?(record) do
+    case record do
+      %Record{attributes: %{"type" => "public", "access_rights" => ["read"]}} ->
+        true
+
+      %Record{
+        id: id,
+        attributes: %{"type" => type, "target_id" => target_id, "access_rights" => rights}
+      } = record
+      when type in ["person", "team"] and is_list(rights) ->
+        valid_id? = fn value ->
+          Regex.match?(~r/^\d+$/, to_string(value))
+        end
+
+        valid_id?.(id) and valid_id?.(target_id) and
+          case modal_permission(record) do
+            %{person: nil, team: nil} -> false
+            _ -> true
+          end
+
+      _ ->
+        false
     end
   end
 
@@ -1747,6 +2345,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     do:
       permission_attr(permission, :inherited?) == true or
         permission_attr(permission, :inherited) == true
+
+  defp permission_principal_key(%{person: %{id: id}}), do: {"person", to_string(id)}
+  defp permission_principal_key(%{team: %{id: id}}), do: {"team", to_string(id)}
 
   defp permission_principal_key(permission) do
     case {permission_attr(permission, :type),

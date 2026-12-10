@@ -32,6 +32,14 @@ defmodule ZaqWeb.Components.SearchableSelect do
   attr :label, :string, default: nil
   attr :label_position, :string, default: "inline"
 
+  attr :trigger_class, :any,
+    default: nil,
+    doc: "Custom classes for the trigger; defaults to the shared form control."
+
+  attr :rest, :global
+
+  slot :trigger, doc: "Optional trigger content; selection and dropdown behavior stay shared."
+
   @doc "Renders a searchable select dropdown with optional create action."
   def searchable_select(assigns) do
     assigns =
@@ -83,26 +91,36 @@ defmodule ZaqWeb.Components.SearchableSelect do
       phx-hook="SearchableSelect"
       data-server-search={@on_search}
       class="zaq-searchable-select-root"
+      {@rest}
     >
       <input type="hidden" name={@name} value={@value} data-select-value />
       <button
         type="button"
         id={"#{@id}-trigger"}
         data-select-trigger
-        class={[
-          "zaq-control-combobox-trigger transition-colors",
-          if(@compact, do: "zaq-control-combobox-trigger--compact")
-        ]}
+        aria-haspopup="listbox"
+        aria-controls={"#{@id}-panel"}
+        aria-expanded="false"
+        class={
+          @trigger_class ||
+            [
+              "zaq-control-combobox-trigger transition-colors",
+              if(@compact, do: "zaq-control-combobox-trigger--compact")
+            ]
+        }
       >
         <span
           data-select-label
-          class={@compact && "zaq-text-body-sm truncate min-w-0"}
+          class={
+            if @trigger != [], do: "sr-only", else: @compact && "zaq-text-body-sm truncate min-w-0"
+          }
         >
           {Enum.find_value(@options, @empty_label, fn option ->
             {label, val, _suffix, _disabled?} = normalize_option(option)
             if to_string(val) == to_string(@value || ""), do: label
           end)}
         </span>
+        {render_slot(@trigger)}
         <svg
           class="h-4 w-4 shrink-0"
           fill="none"
@@ -114,6 +132,7 @@ defmodule ZaqWeb.Components.SearchableSelect do
         </svg>
       </button>
       <div
+        id={"#{@id}-panel"}
         data-select-panel
         class="zaq-searchable-select-panel absolute z-50 mt-1 hidden w-full overflow-hidden"
       >
@@ -128,12 +147,16 @@ defmodule ZaqWeb.Components.SearchableSelect do
             ]}
           />
         </div>
-        <ul data-select-list class="max-h-52 overflow-y-auto">
+        <ul data-select-list role="listbox" class="max-h-52 overflow-y-auto">
           <li
             :for={{label, value, suffix, disabled?} <- Enum.map(@options, &normalize_option/1)}
             data-select-option={label}
             data-select-value={value}
             data-select-disabled={if disabled?, do: "true", else: "false"}
+            role="option"
+            tabindex={if disabled?, do: "-1", else: "0"}
+            aria-selected={to_string(to_string(value) == to_string(@value))}
+            aria-disabled={to_string(disabled?)}
             class={[
               "zaq-text-body-sm zaq-dropdown-menu-item zaq-dropdown-menu-item--padded",
               disabled? && "opacity-50 cursor-not-allowed"
