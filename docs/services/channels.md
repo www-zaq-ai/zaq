@@ -1033,13 +1033,13 @@ data-source connector refreshes also update capability data and failure state.
 
 Both ingress modes converge on the handlers registered in `register_handlers/3`: webhook-mode providers (Telegram) reach them through `Chat.handle_webhook_request/4`, listener-mode providers (Mattermost, Discord) through `Chat.route_event/4`. Reaction normalization belongs to the adapter and `Jido.Chat.EventNormalizer` — never to ZAQ.
 
-Non-DM thread replies are admitted according to the thread root: replies to a
-ZAQ-authored root do not require another mention, while replies to roots authored by
-other users require an explicit ZAQ mention. Root authorship is compared with the
-configured bot user ID through the adapter's message-fetch contract. Missing bot
-identity, unsupported lookup, inaccessible/deleted roots, and lookup failures fail
-closed to mention-only handling. ZAQ participating later in another user's thread
-does not change that policy. DM handling remains independent of root authorship.
+For non-DM thread replies, a ZAQ-authored root is an independent admission trigger.
+Root authorship is compared with the configured bot user ID through the adapter's
+message-fetch contract. Missing bot identity, unsupported lookup, inaccessible
+roots, and lookup failures leave admission to the other triggers. Those triggers
+include an explicit mention, a configured pattern, or a verified exact reply. ZAQ
+participating later in someone else's thread does not establish root ownership.
+DM handling remains independent of root authorship.
 
 ### Reaction flow
 
@@ -1122,25 +1122,24 @@ plain acknowledgement. Widget no-answer acknowledgements keep their own protocol
 
 ## Telegram direct replies (#987)
 
-A verified Telegram reply adds response eligibility without requiring a mention.
+A verified exact reply adds response eligibility without requiring a mention.
 DMs, mentions and configured patterns remain independent: a reply to Bot A can
 also qualify Bot B through B's own triggers. One message callback evaluates all
-patterns and invokes processing at most once per connector. Discord reply
-activation remains deferred; GitHub #987 stays open for that work.
+patterns and invokes processing at most once per connector.
 
-`JidoChatBridge.reply_identity/1` is the private Telegram rollout boundary. It uses
-`ConnectorConfig.Settings.jido_chat_bot_user_id/1`. Shared admission consumes the
-adapter's normalized `Jido.Chat.Incoming`, `ReplyContext` and `Author` before
-canonical conversion. It requires an identified sender, nonempty target/context
+Both ingress paths use the same private verifier over the normalized
+`Jido.Chat.Incoming`, `ReplyContext` and `Author`. It requires the incoming adapter
+to match the connector, an identified sender, nonempty target and quoted message
 IDs that agree, and a quoted author ID exactly matching the configured bot.
 Integer IDs normalize to strings; empty, padded, invalid UTF-8 and unsupported
 values fail closed. Missing or contradictory evidence adds no eligibility.
+Discord requires adapter-side normalization of these fields. Correct normalized
+Discord evidence qualifies with the existing ZAQ code and connector configuration.
 
 The Telegram adapter owns provider parsing, including `sender_chat` precedence
 and forum topic metadata. Topic IDs remain delivery thread IDs, separate from
 quoted target IDs. There is no Telegram message fetch, name-based ownership
-inference, ownership store or fallback lookup. Existing thread-root admission for
-other providers remains in place.
+inference, ownership store or fallback lookup.
 
 Subscribed callbacks dispatch `:reply_received` before admission. The bridge
 reuses `handle_unaddressed_message` for a single decision,
@@ -1149,14 +1148,12 @@ for passive history delivery. `response_patterns` compiles configured regexes
 separately at registration and per stateless legacy call. It preserves individual
 regex semantics and the supplied Chat's mention name, which can differ from the
 configured name used by `explicit_bot_mention?` in existing thread-root admission.
-`is_me` and the configured Telegram bot's own author ID suppress self responses.
+`is_me` and the configured connector bot's own author ID suppress self responses.
 Ignored room messages retain passive Engine history capture.
 
-For providers outside reply activation, subscribed callbacks retain the base
-`non_dm_thread_reply_for_bot?` policy. A subscribed Mattermost DM dispatches the
-reply hook and captures history without requesting an agent response. Ordinary
-unsubscribed DMs still respond; non-DM thread-root and mention admission is
-unchanged. Both legacy and registered ingress reuse the same subscribed handler.
+Both ingress paths reuse the same subscribed handler. A subscribed DM with no
+verified exact reply dispatches the hook and captures history. Ordinary
+unsubscribed DMs qualify independently.
 
 Legacy `handle_from_listener/3` returns processing errors through the existing
 `handle_message_event`, `CommunicationBridge.route_incoming_message/4` and
@@ -1203,7 +1200,8 @@ separate unmentioned reply to the quoted bot. Both scenarios retain connector,
 room and topic identity checks and connector-local dedupe assertions.
 
 Quality-gate and final combined-review evidence is recorded in Beadwork
-`zaq-fze.11`. Missing-target acquisition and Discord activation remain deferred.
+`zaq-fze.11`. Missing-target acquisition and real Discord adapter ingress
+validation remain deferred.
 
 ## Jido Chat Bridge State
 

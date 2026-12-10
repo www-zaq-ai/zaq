@@ -309,17 +309,16 @@ defmodule Zaq.Channels.JidoChatBridge do
   """
   def register_handlers(%Chat{} = chat, config, _handler_opts \\ %{}) do
     patterns = response_patterns(config, chat.user_name)
-    identity = reply_identity(config)
 
     chat
     |> Chat.on_new_mention(fn thread, incoming ->
-      handle_mention_event(config, thread, incoming, identity, patterns)
+      handle_mention_event(config, thread, incoming, patterns)
     end)
     |> Chat.on_subscribed_message(fn thread, incoming ->
-      handle_subscribed_message(config, thread, incoming, identity, patterns)
+      handle_subscribed_message(config, thread, incoming, patterns)
     end)
     |> Chat.on_new_message(~r/[\s\S]*/, fn thread, incoming ->
-      handle_unaddressed_message(config, thread, incoming, identity, patterns)
+      handle_unaddressed_message(config, thread, incoming, patterns)
     end)
     |> Chat.on_reaction(fn _thread, reaction ->
       handle_reaction_event(config, reaction)
@@ -434,22 +433,17 @@ defmodule Zaq.Channels.JidoChatBridge do
     normalized =
       to_internal(incoming, %{provider: thread.adapter_name, id: config_value(config, :id)})
 
-    identity = reply_identity(config)
     patterns = response_patterns(config, Settings.jido_chat_bot_name(config) || "zaq")
 
     cond do
       thread_reply?(incoming) ->
-        handle_subscribed_message(config, thread, incoming, identity, patterns, normalized)
+        handle_subscribed_message(config, thread, incoming, patterns, normalized)
 
-      not is_nil(identity) ->
-        handle_unaddressed_message(config, thread, incoming, identity, patterns, normalized)
-
-      normalized.routing_context.conversation_type == :room and
-        not incoming.was_mentioned and not explicit_bot_mention?(config, incoming) ->
-        handle_unaddressed_message(config, thread, incoming, identity, patterns, normalized)
+      unclassified_message_without_reply_context?(incoming, normalized) ->
+        handle_message_event(config, thread, incoming, normalized)
 
       true ->
-        handle_message_event(config, thread, incoming, normalized)
+        handle_unaddressed_message(config, thread, incoming, patterns, normalized)
     end
   end
 
@@ -846,23 +840,36 @@ defmodule Zaq.Channels.JidoChatBridge do
   # Private
   # ---------------------------------------------------------------------------
 
-  defp handle_mention_event(config, thread, incoming, identity, patterns) do
-    if is_nil(identity) and thread_reply?(incoming) do
-      handle_unaddressed_message(config, thread, incoming, identity, patterns)
-    else
-      handle_message_event(config, thread, incoming, nil, identity)
+  defp unclassified_message_without_reply_context?(
+         %Chat.Incoming{
+           external_reply_to_id: nil,
+           reply_context: nil,
+           channel_meta: channel_meta
+         },
+         %Incoming{routing_context: %{conversation_type: nil}}
+       ) do
+    case channel_meta do
+      %Chat.ChannelMeta{adapter_name: adapter} -> is_nil(adapter)
+      _ -> true
     end
   end
 
-  defp handle_subscribed_message(config, thread, incoming, identity, patterns, normalized \\ nil)
+  defp unclassified_message_without_reply_context?(_incoming, _normalized), do: false
+
+  defp handle_mention_event(config, thread, incoming, patterns) do
+    if thread_reply?(incoming) do
+      handle_unaddressed_message(config, thread, incoming, patterns)
+    else
+      handle_message_event(config, thread, incoming, nil)
+    end
+  end
 
   defp handle_subscribed_message(
          config,
          thread,
          %Chat.Incoming{} = incoming,
-         identity,
          patterns,
-         normalized
+         normalized \\ nil
        ) do
     post = %{
       root_id: incoming.external_thread_id,
@@ -872,11 +879,28 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     hooks_module().dispatch_sync(:reply_received, post, %{})
 
-    cond do
-      not is_nil(identity) ->
-        handle_unaddressed_message(config, thread, incoming, identity, patterns, normalized)
+    if incoming.channel_meta.is_dm and not reply_to_bot?(incoming, config) do
+      capture_unaddressed_message(config, thread, incoming, normalized)
+    else
+      handle_unaddressed_message(config, thread, incoming, patterns, normalized)
+    end
+  end
 
-      non_dm_thread_reply_for_bot?(config, thread, incoming) ->
+  defp handle_unaddressed_message(
+         config,
+         thread,
+         %Chat.Incoming{} = incoming,
+         patterns,
+         normalized \\ nil
+       ) do
+    cond do
+      incoming.author && incoming.author.is_me ->
+        :ok
+
+      incoming.channel_meta.is_dm ->
+        handle_message_event(config, thread, incoming, normalized)
+
+      message_eligible?(config, thread, incoming, patterns) ->
         handle_message_event(config, thread, incoming, normalized)
 
       true ->
@@ -884,39 +908,13 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
-  defp handle_unaddressed_message(config, thread, incoming, identity, patterns, normalized \\ nil)
-
-  defp handle_unaddressed_message(
-         config,
-         thread,
-         %Chat.Incoming{} = incoming,
-         identity,
-         patterns,
-         normalized
-       ) do
-    cond do
-      incoming.author && incoming.author.is_me ->
-        :ok
-
-      incoming.channel_meta.is_dm ->
-        handle_message_event(config, thread, incoming, normalized, identity)
-
-      message_eligible?(config, thread, incoming, identity, patterns) ->
-        handle_message_event(config, thread, incoming, normalized, identity)
-
-      true ->
-        capture_unaddressed_message(config, thread, incoming, normalized)
-    end
-  end
-
   # One decision keeps overlapping patterns from repeating response processing.
-  defp message_eligible?(config, thread, incoming, identity, patterns) do
-    if is_nil(identity) and thread_reply?(incoming) do
-      non_dm_thread_reply_for_bot?(config, thread, incoming)
-    else
-      incoming.was_mentioned or reply_to_bot?(incoming, identity) or
-        Enum.any?(patterns, &Regex.match?(&1, incoming.text || ""))
-    end
+  defp message_eligible?(config, thread, incoming, patterns) do
+    reply_to_bot?(incoming, config) or
+      non_dm_thread_reply_for_bot?(config, thread, incoming) or
+      (not thread_reply?(incoming) and
+         (incoming.was_mentioned or structured_bot_mention?(config, incoming))) or
+      Enum.any?(patterns, &Regex.match?(&1, incoming.text || ""))
   end
 
   defp capture_unaddressed_message(config, thread, %Chat.Incoming{} = incoming, normalized) do
@@ -941,16 +939,6 @@ defmodule Zaq.Channels.JidoChatBridge do
     ]
   end
 
-  defp reply_identity(config) do
-    case provider_atom_from_config(config) do
-      {:ok, :telegram} ->
-        {:telegram, normalize_reply_id(Settings.jido_chat_bot_user_id(config))}
-
-      _ ->
-        nil
-    end
-  end
-
   defp reply_to_bot?(
          %Chat.Incoming{
            author: %Chat.Author{user_id: sender_id},
@@ -961,10 +949,13 @@ defmodule Zaq.Channels.JidoChatBridge do
              author: %Chat.Author{user_id: author_id}
            }
          },
-         {adapter_name, bot_id}
+         config
        )
-       when is_binary(bot_id) do
-    with sender_id when is_binary(sender_id) <- normalize_reply_id(sender_id),
+       when not is_nil(adapter_name) do
+    with {:ok, ^adapter_name} <- provider_atom_from_config(config),
+         bot_id when is_binary(bot_id) <-
+           normalize_reply_id(Settings.jido_chat_bot_user_id(config)),
+         sender_id when is_binary(sender_id) <- normalize_reply_id(sender_id),
          target_id when is_binary(target_id) <- normalize_reply_id(target_id),
          ^target_id <- normalize_reply_id(context_id),
          ^bot_id <- normalize_reply_id(author_id) do
@@ -974,7 +965,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
-  defp reply_to_bot?(_incoming, _identity), do: false
+  defp reply_to_bot?(_incoming, _config), do: false
 
   # Accept provider ID representations without coercing arbitrary values or repairing IDs.
   defp normalize_reply_id(id) when is_integer(id), do: Integer.to_string(id)
@@ -994,12 +985,21 @@ defmodule Zaq.Channels.JidoChatBridge do
     bot_name = Settings.jido_chat_bot_name(config)
     bot_user_id = Settings.jido_chat_bot_user_id(config)
 
-    Enum.any?(incoming.mentions, fn mention ->
-      mention.is_self or mention.user_id == bot_user_id or mention.username == bot_name
-    end) or
+    structured_bot_mention?(config, incoming) or
       (is_binary(bot_name) and is_binary(incoming.text) and
          Regex.match?(~r/(^|\s)@#{Regex.escape(bot_name)}\b/i, incoming.text)) or
       (incoming.was_mentioned and is_nil(bot_name) and is_nil(bot_user_id))
+  end
+
+  defp structured_bot_mention?(config, %Chat.Incoming{} = incoming) do
+    bot_user_id = Settings.jido_chat_bot_user_id(config)
+    bot_name = Settings.jido_chat_bot_name(config)
+
+    Enum.any?(incoming.mentions, fn mention ->
+      mention.is_self or
+        (present_reference?(bot_user_id) and mention.user_id == bot_user_id) or
+        (is_binary(bot_name) and bot_name != "" and mention.username == bot_name)
+    end)
   end
 
   defp thread_root_authored_by_bot?(config, %Thread{} = thread) do
@@ -1031,21 +1031,18 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp message_author_id(%{"raw" => raw}) when is_map(raw), do: message_author_id(raw)
   defp message_author_id(_message), do: nil
 
-  defp handle_message_event(config, thread, incoming, normalized, identity \\ nil)
-
   defp handle_message_event(
          _config,
          _thread,
          %Chat.Incoming{author: %{is_me: true}},
-         _normalized,
-         _identity
+         _normalized
        ),
        do: :ok
 
-  defp handle_message_event(config, thread, %Chat.Incoming{} = incoming, normalized, identity) do
-    bot_id = if identity, do: elem(identity, 1)
+  defp handle_message_event(config, thread, %Chat.Incoming{} = incoming, normalized) do
+    bot_id = normalize_reply_id(Settings.jido_chat_bot_user_id(config))
 
-    if not is_nil(bot_id) and
+    if is_binary(bot_id) and
          normalize_reply_id(incoming.author && incoming.author.user_id) == bot_id do
       :ok
     else

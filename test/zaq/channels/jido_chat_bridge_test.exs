@@ -8,6 +8,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   alias Jido.Chat.ChannelMeta
   alias Jido.Chat.Incoming, as: ChatIncoming
   alias Jido.Chat.Media
+  alias Jido.Chat.Mention
   alias Jido.Chat.ReplyContext
   alias Jido.Chat.Telegram.Adapter, as: TelegramAdapter
   alias Zaq.Agent.{MCP, ServerManager}
@@ -3499,6 +3500,47 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   describe "Telegram reply callback integration" do
     @describetag :telegram_reply
 
+    test "listener admits a structured mention only for the addressed connector" do
+      incoming = %{
+        telegram_reply()
+        | text: "Operations Bot, can you help?",
+          was_mentioned: false,
+          mentions: [%Mention{user_id: "bot-1"}],
+          external_reply_to_id: nil,
+          reply_context: nil,
+          raw: %{"chat" => %{"id" => "group-1", "type" => "supergroup"}},
+          channel_meta: %ChannelMeta{
+            adapter_name: :telegram,
+            external_room_id: "group-1",
+            chat_type: :supergroup,
+            is_dm: false
+          }
+      }
+
+      config_a = put_in(telegram_reply_config(), [:settings, "jido_chat", "bot_name"], nil)
+      config_b = put_in(config_a, [:settings, "jido_chat", "bot_user_id"], "bot-2")
+
+      assert :ok = JidoChatBridge.handle_from_listener(config_a, incoming, [])
+      assert_received {:pipeline_run, "Operations Bot, can you help?", _opts}
+      refute_received {:pipeline_run, _, _}
+
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+
+      assert :ok = JidoChatBridge.handle_from_listener(config_b, incoming, [])
+
+      assert_received {:passive_history_event,
+                       %Zaq.Event{
+                         request: %Incoming{
+                           content: "Operations Bot, can you help?",
+                           routing_context: %{conversation_type: :room}
+                         }
+                       } = event}
+
+      assert event.opts[:action] == :receive_incoming_message
+      refute_received {:passive_history_event, _}
+      refute_received {:pipeline_run, _, _}
+    end
+
     @tag :telegram_review
     test "another connector matching two independent patterns invokes its pipeline once" do
       config =
@@ -3832,6 +3874,35 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:pipeline_run, _, _}
     end
 
+    test "a quoted bot and a separately mentioned bot each process a subscribed reply once" do
+      incoming = %{
+        telegram_reply()
+        | external_thread_id: "topic-17",
+          was_mentioned: false,
+          mentions: [%Mention{user_id: "bot-2"}]
+      }
+
+      config_a =
+        put_in(telegram_reply_config(), [:settings, "jido_chat", "message_patterns"], [
+          "follow",
+          "question"
+        ])
+
+      config_b = telegram_reply_config("bot-2")
+
+      for ingress <- [:registered, :listener], config <- [config_a, config_b] do
+        case ingress do
+          :registered -> process_telegram_reply(incoming, config, subscribed: true)
+          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+        end
+
+        assert_received {:reply_received, %{root_id: "topic-17"}}
+        assert_received {:pipeline_run, "follow-up question", _opts}
+        refute_received {:reply_received, _}
+        refute_received {:pipeline_run, _, _}
+      end
+    end
+
     test "self messages are ignored in every callback even without the adapter is_me flag" do
       for is_me <- [true, false], delivery <- [:message, :mention, :subscribed] do
         incoming = telegram_reply()
@@ -3850,7 +3921,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:pipeline_run, _, _}
     end
 
-    test "Discord remains inactive for normalized reply evidence" do
+    test "valid normalized Discord reply evidence qualifies through both ingress paths" do
       config = %{telegram_reply_config() | provider: "discord"}
 
       incoming = %{
@@ -3858,9 +3929,57 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         | channel_meta: %ChannelMeta{adapter_name: :discord, is_dm: false}
       }
 
-      process_telegram_reply(incoming, config)
+      for ingress <- [:registered, :listener], thread_id <- [nil, "thread-17"] do
+        message = %{incoming | external_thread_id: thread_id}
 
-      refute_received {:pipeline_run, _, _}
+        case ingress do
+          :registered -> process_telegram_reply(message, config, subscribed: thread_id != nil)
+          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
+        end
+
+        if thread_id do
+          assert_receive first
+          assert {:reply_received, %{root_id: ^thread_id}} = first
+        end
+
+        assert_received {:pipeline_run, "follow-up question", _opts}
+        refute_received {:pipeline_run, _, _}
+        refute_received {:reply_received, _}
+      end
+    end
+
+    test "missing or inconsistent Discord reply evidence adds no eligibility" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      config = %{telegram_reply_config() | provider: "discord"}
+      channel_meta = %ChannelMeta{adapter_name: :discord, is_dm: false}
+      incoming = %{telegram_reply() | channel_meta: channel_meta}
+
+      quoted_human = %{
+        incoming.reply_context
+        | author: %{incoming.reply_context.author | user_id: "human"}
+      }
+
+      for ingress <- [:registered, :listener],
+          message <- [
+            %{incoming | external_reply_to_id: nil, reply_context: nil},
+            %{incoming | author: nil},
+            %{incoming | reply_context: nil},
+            %{incoming | external_reply_to_id: nil},
+            %{incoming | external_reply_to_id: "another-message"},
+            %{incoming | reply_context: quoted_human},
+            %{incoming | channel_meta: %{channel_meta | adapter_name: nil}},
+            %{incoming | channel_meta: %{channel_meta | adapter_name: :telegram}}
+          ] do
+        case ingress do
+          :registered -> process_telegram_reply(message, config)
+          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
+        end
+
+        assert_received {:passive_history_event, %Zaq.Event{opts: opts}}
+        assert opts[:action] == :receive_incoming_message
+        refute_received {:passive_history_event, _}
+        refute_received {:pipeline_run, _, _}
+      end
     end
 
     test "legacy normalized ingress uses the same Telegram eligibility and hooks" do
