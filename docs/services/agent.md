@@ -872,6 +872,10 @@ hierarchy/origin metadata, never a native ID prefix or a tool-name guess.
   ReqLLM evaluation adapter; it never uses generation-provider fallback. Generation-only
   sampling options are omitted. ZAQRouter declares runtime and operation metadata and
   delegates decision and reranking execution to ReqLLM's shared catalog gateway.
+- Dedicated transcription uses the global transcription pair and requires a catalog
+  execution contract plus a ReqLLM transcription adapter. It retains the configured
+  provider and endpoint and omits generation sampling. Unknown models fail without
+  falling back to a chat model or another provider.
 - Dedicated reranking resolves catalog models before generation-provider fallback,
   retaining provider identity, aliases and execution contracts for ReqLLM's shared
   adapters. Generation rejects catalog models explicitly marked non-chat; native
@@ -922,6 +926,26 @@ retry is a separate potentially billable invocation. Trusted callers can bound
 HTTP execution with a monotonic `decision_deadline`; normal Jido execution owns
 the outer timeout and cancellation. See [system configuration](system-config.md)
 for model ownership and migration.
+
+### Audio transcription (`Zaq.Agent.Actions.TranscribeAudio`)
+
+Transcribes one canonical file Record carrying a signed materialization handle.
+Agent use requires explicit enablement of `general.transcribe_audio`; registration
+does not enable it by default. Runtime Record aliases resolve through the existing
+semantic Record pipeline before invoking the same Action used by workflows.
+Source handlers authorize redemption using trusted caller context; the Action
+never reads paths or retrieves source files itself. It decodes base64 when the
+materializer declares it and validates the filename, audio MIME type, container
+signature, nonempty bytes and a 25 MiB limit (or a smaller artifact limit).
+Inline bytes cannot bypass source authorization.
+
+The global transcription pair and ProviderSpec resolve the runtime. ReqLLM owns
+transcription requests, with no automatic retries and a 30-second deadline that
+trusted callers can shorten. Jido and StepRunner retain execution ownership.
+The Action declares a 60-second agent-tool budget for source materialization and
+inference; Factory discovers it through the shared per-tool timeout contract.
+Success returns only `%{text: transcript}`; empty transcripts and failures return
+bounded `transcription_*` codes without provider payloads or audio.
 
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition

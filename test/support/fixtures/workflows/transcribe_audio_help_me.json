@@ -1,0 +1,27 @@
+{
+  "name": "Voice Note → HelpMe",
+  "status": "active",
+  "nodes": [
+    {
+      "name": "transcribe",
+      "type": "action",
+      "module": "Zaq.Agent.Actions.TranscribeAudio",
+      "index": 0,
+      "params": {}
+    },
+    {
+      "name": "help_me",
+      "type": "action",
+      "module": "Zaq.Agent.Tools.Workflow.RunAgent",
+      "index": 1,
+      "params": {"agent_id": 0, "input": "{{transcript}}"}
+    }
+  ],
+  "edges": [
+    {
+      "from": "transcribe",
+      "to": "help_me",
+      "mapping": {"transcript": "transcribe.text"}
+    }
+  ]
+}

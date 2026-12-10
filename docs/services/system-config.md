@@ -121,6 +121,18 @@ must serve the declared decision route; catalog compatibility is not evidence of
 endpoint availability.
 
 `OperationModelConfig` validates all dedicated credential/model selections.
+The global transcription pair uses `global.transcription.credential_id` and
+`global.transcription.model`, exposed by `get_transcription_model_config/0` and
+`save_transcription_model_config/1`. Catalog selections require explicit
+`execution.transcription.supported: true`, even when modalities are absent.
+Persistence, runtime and the selector share ProviderSpec's installed-adapter
+compatibility check. Catalog-free custom/manual transcription models are rejected;
+custom endpoints can still use supported catalog provider/model selections.
+Transcription stores no generation sampling parameters, and referenced credentials
+cannot be deleted until the pair is cleared.
+System Config's **Global → Transcription model** panel reuses the shared AI model
+selector. Changing credentials clears the selected model. Saves cross the
+confidential Engine boundary with a current admin or super-admin BO actor.
 Decision and reranking changesets accept only the pair; sampling parameters are
 accepted and persisted only for generation selections. Provider availability in
 the credential selector includes executable catalog contracts, not just native

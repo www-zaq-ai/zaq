@@ -43,6 +43,20 @@ defmodule Zaq.Agent.ProviderSpec.Providers.DefaultTest do
     end
   end
 
+  property "only explicit anonymous credentials select anonymous authentication" do
+    check all(key <- one_of([constant(nil), string(:alphanumeric, min_length: 1)])) do
+      context = %{auth_kind: "api_key", authentication: %{api_key: key}, endpoint: nil}
+      opts = Default.put_credential_opts([], context)
+      refute Keyword.has_key?(opts, :auth_mode)
+      assert opts[:api_key] == key
+
+      anonymous = %{context | auth_kind: "none"}
+
+      assert Default.put_credential_opts([api_key: "old", access_token: "old"], anonymous) ==
+               [auth_mode: :none]
+    end
+  end
+
   defp non_atom_or_binary do
     one_of([
       integer(),

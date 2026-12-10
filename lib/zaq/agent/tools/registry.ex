@@ -67,6 +67,13 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Actions.EvaluateDecisions
     },
     %{
+      key: "general.transcribe_audio",
+      label: "Transcribe audio",
+      description:
+        "Transcribe an authorized audio Record using the global transcription model, returning text",
+      module: Zaq.Agent.Actions.TranscribeAudio
+    },
+    %{
       key: "general.decode_base64",
       label: "Decode Base64",
       description:

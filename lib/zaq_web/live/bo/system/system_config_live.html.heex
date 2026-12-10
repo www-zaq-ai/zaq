@@ -126,55 +126,85 @@
         grpc_limit_form={@grpc_limit_form}
         grpc_limit_error={@grpc_limit_error}
       />
-      <div
-        :if={@active_tab == :global}
-        id="global-model-row"
-        class="mt-5 grid grid-cols-1 xl:grid-cols-2 gap-5"
-      >
-        <ZaqWeb.Components.DesignSystem.CardShell.card_shell id="small-model-section">
-          <div class="space-y-4">
+      <div :if={@active_tab == :global} class="zaq-layout-stack zaq-layout-section-gap">
+        <div
+          id="global-model-row"
+          class="mt-5 grid grid-cols-1 xl:grid-cols-2 gap-5"
+        >
+          <ZaqWeb.Components.DesignSystem.CardShell.card_shell id="small-model-section">
+            <div class="space-y-4">
+              <header>
+                <h2 class="zaq-text-h3" style="color: var(--zaq-text-color-body-default)">
+                  Small model
+                </h2>
+                <p class="zaq-text-caption" style="color: var(--zaq-text-color-body-secondary)">
+                  Used for conversation titles. Without a selection, titles are derived from the first message.
+                </p>
+              </header>
+              <ZaqWeb.Live.BO.System.SystemConfig.OperationModelFields.selection_form
+                kind={:small}
+                title="Small Model"
+                form={@operation_model_forms[:small]}
+                options={@operation_model_options[:small]}
+                manual_model={@operation_model_manual[:small]}
+                model_catalogs={@model_catalogs}
+                credential_options={@model_credential_options}
+                stacked={true}
+              />
+            </div>
+          </ZaqWeb.Components.DesignSystem.CardShell.card_shell>
+          <ZaqWeb.Components.DesignSystem.CardShell.card_shell id="decision-model-section">
+            <div class="space-y-4">
+              <header>
+                <h2 class="zaq-text-h3" style="color: var(--zaq-text-color-body-default)">
+                  Decision model
+                </h2>
+                <p class="zaq-text-caption" style="color: var(--zaq-text-color-body-secondary)">
+                  Used by workflows and enabled agent tools for choices, boolean judgments and scores.
+                  Without a selection, decision calls report a configuration error.
+                </p>
+              </header>
+              <ZaqWeb.Live.BO.System.SystemConfig.OperationModelFields.selection_form
+                kind={:decision}
+                title="Decision Model"
+                form={@operation_model_forms[:decision]}
+                options={@operation_model_options[:decision]}
+                manual_model={@operation_model_manual[:decision]}
+                model_catalogs={@model_catalogs}
+                credential_options={@model_credential_options}
+                change_event="validate_decision_model"
+                save_event="save_decision_model"
+                model_kind="decision"
+                stacked={true}
+              />
+            </div>
+          </ZaqWeb.Components.DesignSystem.CardShell.card_shell>
+        </div>
+        <ZaqWeb.Components.DesignSystem.CardShell.card_shell
+          :if={@active_tab == :global}
+          id="transcription-model-section"
+        >
+          <div class="zaq-layout-stack">
             <header>
               <h2 class="zaq-text-h3" style="color: var(--zaq-text-color-body-default)">
-                Small model
+                Transcription model
               </h2>
               <p class="zaq-text-caption" style="color: var(--zaq-text-color-body-secondary)">
-                Used for conversation titles. Without a selection, titles are derived from the first message.
+                Used by workflows and enabled agent tools to turn audio into text.
+                Select a transcription model before using audio transcription.
               </p>
             </header>
             <ZaqWeb.Live.BO.System.SystemConfig.OperationModelFields.selection_form
-              kind={:small}
-              title="Small Model"
-              form={@operation_model_forms[:small]}
-              options={@operation_model_options[:small]}
-              manual_model={@operation_model_manual[:small]}
+              kind={:transcription}
+              title="Transcription Model"
+              form={@operation_model_forms[:transcription]}
+              options={@operation_model_options[:transcription]}
+              manual_model={@operation_model_manual[:transcription]}
               model_catalogs={@model_catalogs}
               credential_options={@model_credential_options}
-              stacked={true}
-            />
-          </div>
-        </ZaqWeb.Components.DesignSystem.CardShell.card_shell>
-        <ZaqWeb.Components.DesignSystem.CardShell.card_shell id="decision-model-section">
-          <div class="space-y-4">
-            <header>
-              <h2 class="zaq-text-h3" style="color: var(--zaq-text-color-body-default)">
-                Decision model
-              </h2>
-              <p class="zaq-text-caption" style="color: var(--zaq-text-color-body-secondary)">
-                Used by workflows and enabled agent tools for choices, boolean judgments and scores.
-                Without a selection, decision calls report a configuration error.
-              </p>
-            </header>
-            <ZaqWeb.Live.BO.System.SystemConfig.OperationModelFields.selection_form
-              kind={:decision}
-              title="Decision Model"
-              form={@operation_model_forms[:decision]}
-              options={@operation_model_options[:decision]}
-              manual_model={@operation_model_manual[:decision]}
-              model_catalogs={@model_catalogs}
-              credential_options={@model_credential_options}
-              change_event="validate_decision_model"
-              save_event="save_decision_model"
-              model_kind="decision"
+              change_event="validate_transcription_model"
+              save_event="save_transcription_model"
+              model_kind="transcription"
               stacked={true}
             />
           </div>

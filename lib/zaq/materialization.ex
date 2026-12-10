@@ -17,7 +17,9 @@ defmodule Zaq.Materialization do
   @doc "Returns the shared request-time MIME option names for document materializers."
   def document_mime_options, do: @document_mime_options
 
-  @spec materialize(String.t(), map(), String.t(), map()) :: {:ok, map()} | {:error, String.t()}
+  @doc "Redeems a signed handle. Trusted callers can set `:materialization_max_bytes` for Disk reads."
+  @spec materialize(String.t(), map(), String.t(), map()) ::
+          {:ok, map()} | {:error, String.t() | :file_too_large}
   def materialize(
         handle,
         context \\ %{},
@@ -106,6 +108,7 @@ defmodule Zaq.Materialization do
       {:ok, handler, locator, options} ->
         case materialize_with_handler(handler, locator, context, options) do
           {:ok, payload} -> normalize_payload(payload, context, error_prefix, depth)
+          {:error, :file_too_large} = error -> error
           {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
           other -> {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
         end

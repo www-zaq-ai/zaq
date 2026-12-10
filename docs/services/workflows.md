@@ -163,6 +163,22 @@ awkward to express in a dotted path. Scores may be fractional rubric indices.
 Refusals and incomplete answers fail the step, not a successful partial result.
 See the [Agent decision contract](agent.md#decision-evaluation-zaqagentactionsevaluatedecisions).
 
+`Zaq.Agent.Actions.TranscribeAudio` turns a canonical audio `record` with a signed
+source handle into `%{text: transcript}` using the global transcription model.
+For a two-step voice-note workflow, use `TranscribeAudio` followed by `RunAgent`
+with the configured HelpMe agent. Map `transcript` from `transcribe.text` and use
+`{{transcript}}` as HelpMe's input. Pass the Record in the initial workflow fact
+or the transcription node's params; source identity and trusted actor context
+survive the run snapshot. Source denial or transcription failure fails the first
+step and prevents HelpMe from running. No ingestion index is required.
+
+The portable example in
+`test/support/fixtures/workflows/transcribe_audio_help_me.json` leaves the source
+Record to the caller and uses agent ID `0` as a placeholder. Replace that ID with
+the configured HelpMe agent before running it. See the
+[audio contract](agent.md#audio-transcription-zaqagentactionstranscribeaudio) for
+input validation and failure behavior.
+
 ---
 
 ## Nested Action evidence
