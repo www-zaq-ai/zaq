@@ -29,7 +29,10 @@ defmodule Zaq.Agent.ProviderSpecTest do
         assert {:ok, model, opts} = ProviderSpec.operation_runtime(config, :reranking)
         assert model.provider == :albert
         assert model.id == "bge-reranker-v2-m3"
-        assert model.provider_model_id == "openweight-rerank"
+
+        assert (model.execution.rerank[:provider_model_id] || model.provider_model_id ||
+                  model.id) == "bge-reranker-v2-m3"
+
         assert model.execution.rerank.supported
         assert opts[:api_key] == "test-albert-key"
         refute Keyword.has_key?(opts, :temperature)

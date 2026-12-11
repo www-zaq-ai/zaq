@@ -2,10 +2,11 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   @moduledoc """
   Transcribes an authorized audio Record using the global transcription model.
 
-  Workflows and explicitly enabled agent tools share this Action. The Record must
-  carry a signed materialization handle; source handlers redeem it under trusted
-  caller identity and permissions. Inline content and paths cannot bypass source
-  authorization. ReqLLM owns provider routing, multipart encoding and decoding.
+  Workflows and explicitly enabled agent tools share this Action. Lazy Records
+  and standalone signed handles are redeemed through `DownloadDocument` under
+  the caller's trusted identity and permissions. Trusted in-memory file Records
+  can supply already materialized bytes. Serialized content is not trusted.
+  ReqLLM owns provider routing, multipart encoding and decoding.
 
   Returns only `%{text: transcript}`. Errors contain fixed diagnostic codes, never
   audio, credentials or provider payloads. Inference has no automatic retries.
@@ -17,24 +18,54 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   alias Jido.Action.Error, as: ActionError
   alias Jido.Action.Tool
   alias Zaq.Agent.{ErrorMessage, ProviderSpec}
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.DataSource.DownloadDocument
   alias Zaq.Contracts.Record
-  alias Zaq.Materialization
+  alias Zaq.Materialization.Handle
   alias Zaq.System
+  alias Zaq.Utils.Map, as: MapUtils
 
   @max_audio_bytes 25 * 1024 * 1024
   @audio_types ~w(audio/mp4 audio/x-m4a audio/m4a audio/mpeg audio/mp3 audio/wav audio/x-wav audio/ogg audio/opus audio/flac audio/webm)
+  @download_context_keys [
+    :actor,
+    :skip_permissions,
+    :node_router,
+    :config,
+    :event_opts,
+    :data_source_bridge_module,
+    :communication_bridge_module,
+    :materialization_handle_opts,
+    :tool_call_id,
+    :tool_invocation_path,
+    :on_tool_event,
+    :tool_event_sink,
+    :request_id,
+    :run_id
+  ]
+  @lazy_record_schema Record.zoi_type(verify_provenance: false, allow_handle_only: true)
 
   use Zaq.Engine.Workflows.Action,
     name: "transcribe_audio",
     description: """
     Transcribe one canonical audio Record using the globally configured model.
-    Supply the Record or its opaque runtime reference, including its signed
-    materialization handle. Source permissions are checked before inference.
-    Accepts M4A, MP3, WAV, OGG/Opus, FLAC and WebM up to 25 MiB. Returns text.
+    Pass `record: {materialization_handle: ...}` with a signed handle or its
+    opaque alias, or pass the lazy file Record. A workflow can also pass a
+    trusted materialized file Record from an earlier step.
+    Accepts M4A, MP3, WAV, OGG/Opus, FLAC and WebM up to 25 MiB, or a lower
+    upload limit set by the source or model. Returns text.
     """,
     schema:
       Zoi.object(%{
-        record: Record.zoi_type(verify_provenance: false, allow_handle_only: true)
+        record:
+          Zoi.union([
+            Zoi.object(%{materialization_handle: Handle.zoi_type()},
+              coerce: true,
+              unrecognized_keys: :error
+            ),
+            Zoi.any(metadata: [zaq_semantic_type: Record.semantic_type()])
+            |> Zoi.transform({__MODULE__, :parse_record_input, []})
+          ])
       }),
     output_schema: Zoi.object(%{text: Zoi.string()})
 
@@ -48,6 +79,22 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
 
   def on_before_validate_params(params), do: {:ok, params}
 
+  @doc false
+  def parse_record_input(%Record{} = record, _opts), do: {:ok, record}
+
+  def parse_record_input(%{} = input, _opts) do
+    # Provenance authenticates Record identity, not bytes supplied in JSON.
+    with nil <- Map.get(input, "content"),
+         nil <- Map.get(input, :content),
+         {:ok, record} <- Zoi.parse(@lazy_record_schema, input) do
+      {:ok, record}
+    else
+      _ -> {:error, "expected a lazy file Record or a signed materialization handle"}
+    end
+  end
+
+  def parse_record_input(_input, _opts), do: {:error, "expected a file Record"}
+
   @impl Jido.Action
   def run(params, context) do
     with {:ok, %{record: record}} <- validate_params(params) do
@@ -56,14 +103,13 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   end
 
   defp transcribe(record, context) do
-    max_bytes = max_audio_bytes(context)
-
     with {:runtime, {:ok, model, opts}} <-
            {:runtime,
             ProviderSpec.operation_runtime(
               System.get_transcription_model_config(),
               :transcription
             )},
+         max_bytes = max_audio_bytes(model, context),
          {:materialization, {:ok, materialized}} <-
            {:materialization, materialize(record, context, max_bytes)},
          {:audio, {:ok, audio, mime_type}} <-
@@ -89,22 +135,49 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     _ -> error("transcription_request_failed")
   end
 
-  defp materialize(%Record{kind: :file, materialization_handle: handle}, context, max_bytes)
-       when is_binary(handle) and handle != "" do
-    context = Map.put(context, :materialization_max_bytes, max_bytes)
+  defp materialize(%Record{kind: :file, content: content} = record, _context, _max_bytes)
+       when not is_nil(content),
+       do: {:ok, record}
 
-    case Materialization.materialize(handle, context) do
-      {:ok, %{record: %Record{} = record}} -> {:ok, record}
-      {:error, :file_too_large} = error -> error
-      _ -> {:error, :unavailable_record}
-    end
-  end
+  defp materialize(%Record{kind: :file, materialization_handle: handle}, context, max_bytes),
+    do: download(handle, context, max_bytes)
+
+  defp materialize(%{materialization_handle: handle} = input, context, max_bytes)
+       when map_size(input) == 1,
+       do: download(handle, context, max_bytes)
 
   defp materialize(_record, _context, _max_bytes), do: {:error, :invalid_record}
 
+  defp download(handle, context, max_bytes) when is_binary(handle) and handle != "" do
+    action_context =
+      context
+      |> Map.take(@download_context_keys)
+      |> Map.put(:materialization_max_bytes, max_bytes)
+
+    case ActionContract.execute(
+           DownloadDocument,
+           %{materialization_handle: handle},
+           action_context,
+           timeout: 0,
+           max_retries: 0,
+           trace_payload: false
+         ) do
+      {:ok, %{record: %Record{kind: :file} = record}} ->
+        {:ok, record}
+
+      {:error, %ActionError.ExecutionFailureError{details: %{reason: :file_too_large}}} ->
+        {:error, :file_too_large}
+
+      _ ->
+        {:error, :unavailable_record}
+    end
+  end
+
+  defp download(_handle, _context, _max_bytes), do: {:error, :unavailable_record}
+
   defp audio_input(original, materialized, max_bytes) do
-    mime_type = materialized.mime_type || original.mime_type
-    name = materialized.name || original.name
+    mime_type = materialized.mime_type || Map.get(original, :mime_type)
+    name = materialized.name || Map.get(original, :name)
 
     with true <- is_binary(name) and name != "",
          true <- mime_type in @audio_types,
@@ -118,10 +191,19 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     end
   end
 
-  defp max_audio_bytes(context) do
+  defp max_audio_bytes(%LLMDB.Model{extra: extra}, context) do
     opts = if context[:config], do: [config: context.config], else: []
-    limit = Zaq.Config.get(:zaq, :message_trace_artifact_max_bytes, @max_audio_bytes, opts)
-    if is_integer(limit) and limit > 0, do: min(limit, @max_audio_bytes), else: @max_audio_bytes
+
+    artifact_limit =
+      Zaq.Config.get(:zaq, :message_trace_artifact_max_bytes, @max_audio_bytes, opts)
+
+    model_limit_mb = MapUtils.metadata_value(extra, :max_audio_file_size_mb)
+    model_limit = if is_integer(model_limit_mb), do: model_limit_mb * 1_000_000
+
+    Enum.reduce([artifact_limit, model_limit], @max_audio_bytes, fn
+      limit, max_bytes when is_integer(limit) and limit > 0 -> min(limit, max_bytes)
+      _limit, max_bytes -> max_bytes
+    end)
   end
 
   defp decode_audio(%Record{content: content, attributes: attrs}, limit)

@@ -45,18 +45,19 @@ defmodule Zaq.TestSupport.TranscriptionFixture do
     {record, context}
   end
 
-  def configure!(handler, test_pid) do
+  def configure!(handler, test_pid, selection \\ {"openai", "whisper-1"}) do
+    {provider, model} = selection
     {_pid, endpoint} = OpenAIStub.start!(handler, test_pid)
 
     credential =
       SystemConfigFixtures.ai_credential_fixture(%{
-        provider: "openai",
+        provider: provider,
         endpoint: endpoint,
         api_key: "test-transcription-key"
       })
 
     {:ok, _} =
-      System.save_transcription_model_config(%{credential_id: credential.id, model: "whisper-1"})
+      System.save_transcription_model_config(%{credential_id: credential.id, model: model})
 
     credential
   end

@@ -28,6 +28,13 @@ extension_settings =
 
 config :zaq, Zaq.Engine.Extension.Client, extension_settings
 
+# To keep only when changing llm_db catalog
+config :llm_db,
+  snapshot_source:
+    {:github_releases,
+     repo: "www-zaq-ai/llmdb",
+     ref: "59368b20393e6a5064f43a7b820e18d5dcb5f61b941cfd42fd56924707812f30"}
+
 llm_pool_size =
   System.get_env("REQ_LLM_POOL_SIZE") || System.get_env("REQ_LLM_POOL_COUNT") || "50"
 

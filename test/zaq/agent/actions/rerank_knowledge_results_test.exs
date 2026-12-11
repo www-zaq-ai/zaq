@@ -368,7 +368,7 @@ defmodule Zaq.Agent.Actions.RerankKnowledgeResultsTest do
       assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-albert-key"]
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       request = Jason.decode!(body)
-      assert request["model"] == "openweight-rerank"
+      assert request["model"] == "bge-reranker-v2-m3"
       refute Map.has_key?(request, "temperature")
       refute Map.has_key?(request, "top_p")
 

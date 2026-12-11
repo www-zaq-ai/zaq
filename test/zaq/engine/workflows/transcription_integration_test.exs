@@ -58,6 +58,48 @@ defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
              Workflows.get_step_run_by_name(run.id, "help_me")
   end
 
+  test "transcription reuses a workflow download's materialized Record" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "Voice note"}} end, self())
+    {record, _context} = TranscriptionFixture.disk_record!()
+    [transcribe | _] = (@fixture |> File.read!() |> Jason.decode!())["nodes"]
+
+    download = %{
+      "name" => "download",
+      "type" => "action",
+      "module" => "Zaq.Agent.Tools.DataSource.DownloadDocument",
+      "index" => 0,
+      "params" => %{}
+    }
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        "name" => "Download and transcribe",
+        "status" => "active",
+        "nodes" => [download, %{transcribe | "index" => 1}],
+        "edges" => [
+          %{
+            "from" => "download",
+            "to" => "transcribe",
+            "mapping" => %{"record" => "download.record"}
+          }
+        ]
+      })
+
+    event = %{
+      source_event(record)
+      | assigns: %{input: %{materialization_handle: record.materialization_handle}}
+    }
+
+    assert {:ok, run} = Workflows.create_and_start_run(workflow, event)
+    assert run.status == "completed"
+
+    assert %{status: "completed", results: %{"text" => "Voice note"}, trace_events: []} =
+             Workflows.get_step_run_by_name(run.id, "transcribe")
+
+    assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", _}
+    refute_received {:openai_request, _, _, _, _}
+  end
+
   test "failed transcription is audited and never invokes HelpMe" do
     credential =
       TranscriptionFixture.configure!(
