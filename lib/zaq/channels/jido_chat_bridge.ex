@@ -910,14 +910,14 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   # One decision keeps overlapping patterns from repeating response processing.
   defp message_eligible?(config, thread, incoming, patterns) do
-    thread_reply? = thread_reply?(incoming)
-    allow_patterns? = not thread_reply? or provider_atom_from_config(config) != {:ok, :mattermost}
+    text = incoming.text || ""
 
     reply_to_bot?(incoming, config) or
+      Regex.match?(patterns.mention, text) or
       non_dm_thread_reply_for_bot?(config, thread, incoming) or
-      (not thread_reply? and
-         (incoming.was_mentioned or structured_bot_mention?(config, incoming))) or
-      (allow_patterns? and Enum.any?(patterns, &Regex.match?(&1, incoming.text || "")))
+      (not thread_reply?(incoming) and
+         (incoming.was_mentioned or structured_bot_mention?(config, incoming) or
+            Enum.any?(patterns.configured, &Regex.match?(&1, text))))
   end
 
   defp capture_unaddressed_message(config, thread, %Chat.Incoming{} = incoming, normalized) do
@@ -936,10 +936,10 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   # Chat's supplied mention name can differ from the configured bot name.
   defp response_patterns(config, bot_name) do
-    [
-      ~r/(^|\s)@#{Regex.escape(bot_name)}\b/i
-      | Enum.map(normalized_message_patterns(config), &Regex.compile!/1)
-    ]
+    %{
+      mention: ~r/(^|\s)@#{Regex.escape(bot_name)}\b/i,
+      configured: Enum.map(normalized_message_patterns(config), &Regex.compile!/1)
+    }
   end
 
   defp reply_to_bot?(

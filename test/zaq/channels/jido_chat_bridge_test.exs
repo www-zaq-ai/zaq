@@ -3634,6 +3634,16 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     @tag :telegram_review
     test "overlapping patterns preserve mention, DM and subscribed callback priority for both bots" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        if event.opts[:action] == :receive_incoming_message do
+          PassiveCaptureRouter.dispatch(event)
+        else
+          StubNodeRouter.dispatch(event)
+        end
+      end)
+
       for bot_id <- ["bot-1", "other-bot"] do
         config =
           put_in(telegram_reply_config(bot_id), [:settings, "jido_chat", "message_patterns"], [
@@ -3660,7 +3670,15 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         assert_receive first
         assert {:reply_received, %{root_id: "topic-17"}} = first
 
-        assert_received {:pipeline_run, "follow-up question", _opts}
+        if bot_id == "bot-1" do
+          assert_received {:pipeline_run, "follow-up question", _opts}
+        else
+          assert_received {:passive_history_event,
+                           %{request: %Incoming{message_id: "reply-1", thread_id: "topic-17"}}}
+        end
+
+        refute_received {:reply_received, _}
+        refute_received {:passive_history_event, _}
         refute_received {:pipeline_run, _, _}
       end
     end
@@ -4055,6 +4073,33 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:telegram_reply_routed, _}
     end
 
+    test "mentioning Bot B in a forum reply to Bot A requests an answer from each bot once" do
+      bot_a = Map.put(telegram_reply_config(101), :id, 10_101)
+
+      bot_b =
+        telegram_reply_config(202)
+        |> put_in([:settings, "jido_chat", "bot_name"], "helper_bot")
+        |> Map.put(:id, 10_202)
+
+      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      process_telegram_webhook(bot_b, reply)
+      refute_received {:telegram_reply_routed, _}
+
+      mention =
+        reply
+        |> put_in(["message", "message_id"], 1002)
+        |> put_in(["message", "text"], "yes @helper_bot")
+
+      for config <- [bot_a, bot_b] do
+        process_telegram_webhook(config, mention)
+        assert_received {:telegram_reply_routed, %{request: request}}
+        assert request.routing_context.channel_config_id == config.id
+        assert request.message_id == "1002"
+        assert request.thread_id == "17"
+        refute_received {:telegram_reply_routed, _}
+      end
+    end
+
     @tag :telegram_review
     test "two State connectors process reply and independent overlapping patterns once each" do
       states =
@@ -4365,6 +4410,35 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:telegram_reply_routed, event}
       assert event.request.thread_id == "17"
       assert event.request.message_id == "1001"
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    test "a Telegram forum reply qualifies by its quoted author while a keyword alone stays silent" do
+      config =
+        put_in(telegram_reply_config(101), [:settings, "jido_chat", "message_patterns"], [
+          "deploy"
+        ])
+
+      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      process_telegram_webhook(config, reply)
+
+      assert_received {:telegram_reply_routed,
+                       %{request: %Incoming{content: "yes", thread_id: "17"}}}
+
+      refute_received {:telegram_reply_routed, _}
+
+      topic_post =
+        telegram_reply_update(%{
+          "message_thread_id" => 17,
+          "message_id" => 1002,
+          "text" => "deploy tomorrow"
+        })
+
+      process_telegram_webhook(
+        config,
+        update_in(topic_post["message"], &Map.delete(&1, "reply_to_message"))
+      )
+
       refute_received {:telegram_reply_routed, _}
     end
 
@@ -5136,7 +5210,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
 
       Application.put_env(:zaq, :channels, %{
-        mattermost: %{bridge: JidoChatBridge, adapter: StubThreadRootAdapter}
+        mattermost: %{bridge: JidoChatBridge, adapter: StubThreadRootAdapter},
+        discord: %{bridge: JidoChatBridge, adapter: StubThreadRootAdapter}
       })
 
       config = put_in(@config, [:settings, "jido_chat", "bot_user_id"], "bot-1")
@@ -5169,18 +5244,32 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:pipeline_run, _, _}
 
       Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
-      thread_id = "mattermost:chan-1:root-post-id"
-      subscribed_chat = Chat.subscribe(chat, thread_id)
-      matching_reply = %{reply | text: "deploy tomorrow", external_message_id: "reply-deploy"}
 
       actions =
-        for ingress <- [:registered, :registered_subscribed, :legacy] do
+        for provider <- [:mattermost, :discord],
+            ingress <- [:registered, :registered_subscribed, :legacy] do
+          config = %{config | provider: Atom.to_string(provider)}
+
+          chat =
+            Chat.new(user_name: "zaq", adapters: %{provider => StubThreadRootAdapter})
+            |> JidoChatBridge.register_handlers(config)
+
+          thread_id = "#{provider}:chan-1:root-post-id"
+
+          matching_reply = %{
+            reply
+            | text: "deploy tomorrow",
+              external_message_id: "reply-deploy",
+              channel_meta: %{reply.channel_meta | adapter_name: provider}
+          }
+
           case ingress do
             :registered ->
-              Chat.process_message(chat, :mattermost, thread_id, matching_reply, [])
+              Chat.process_message(chat, provider, thread_id, matching_reply, [])
 
             :registered_subscribed ->
-              Chat.process_message(subscribed_chat, :mattermost, thread_id, matching_reply, [])
+              subscribed_chat = Chat.subscribe(chat, thread_id)
+              Chat.process_message(subscribed_chat, provider, thread_id, matching_reply, [])
 
             :legacy ->
               JidoChatBridge.handle_from_listener(config, matching_reply, [])
@@ -5199,14 +5288,12 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
                            %Zaq.Event{request: %Incoming{message_id: "reply-deploy"}} = event}
 
           refute_received {:passive_history_event, _}
-          {ingress, event.opts[:action]}
+          {{provider, ingress}, event.opts[:action]}
         end
 
-      assert actions == [
-               registered: :receive_incoming_message,
-               registered_subscribed: :receive_incoming_message,
-               legacy: :receive_incoming_message
-             ]
+      assert Enum.reject(actions, fn {_delivery, action} ->
+               action == :receive_incoming_message
+             end) == []
     end
 
     test "thread root lookup failure fails closed while DM handling stays unchanged" do

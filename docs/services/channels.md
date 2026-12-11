@@ -1036,9 +1036,10 @@ Both ingress modes converge on the handlers registered in `register_handlers/3`:
 For non-DM thread replies, a ZAQ-authored root is an independent admission trigger.
 Root authorship is compared with the configured bot user ID through the adapter's
 message-fetch contract. Missing bot identity, unsupported lookup, inaccessible
-roots, and lookup failures leave admission to the other triggers. Those triggers
-include an explicit mention, a configured pattern, or a verified exact reply. ZAQ
-participating later in someone else's thread does not establish root ownership.
+roots, and lookup failures leave admission to an explicit bot mention or a
+verified exact reply. Configured message patterns apply only to messages without
+a thread ID. ZAQ participating later in someone else's thread does not establish
+root ownership.
 DM handling remains independent of root authorship.
 
 ### Reaction flow
