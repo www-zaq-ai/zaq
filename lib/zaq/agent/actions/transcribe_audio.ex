@@ -210,14 +210,14 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
        when is_binary(content) do
     encoding = Map.get(attrs || %{}, "encoding") || Map.get(attrs || %{}, :encoding)
 
-    case encoding do
-      "base64" when byte_size(content) <= div(limit + 2, 3) * 4 ->
+    case {encoding, byte_size(content) <= limit} do
+      {"base64", _} when byte_size(content) <= div(limit + 2, 3) * 4 ->
         case Base.decode64(content) do
           {:ok, audio} when byte_size(audio) <= limit -> {:ok, audio}
           _ -> {:error, :invalid_audio_encoding}
         end
 
-      nil when byte_size(content) <= limit ->
+      {raw_encoding, true} when raw_encoding in [nil, "binary"] ->
         {:ok, content}
 
       _ ->
