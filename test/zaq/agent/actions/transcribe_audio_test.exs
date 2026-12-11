@@ -3,9 +3,12 @@ defmodule Zaq.Agent.Actions.TranscribeAudioTest do
   use ExUnitProperties
 
   alias Zaq.Agent.Actions.TranscribeAudio
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.DataSource.DownloadDocument
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Channels.Materializers.CommunicationMedia
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Event
@@ -37,6 +40,171 @@ defmodule Zaq.Agent.Actions.TranscribeAudioTest do
     assert body =~ "ftypM4A"
     refute body =~ "temperature"
     refute body =~ "top_p"
+  end
+
+  test "handle-only and serialized lazy inputs trace a child download without exposing its payload" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "Voice note"}} end, self())
+    {record, context} = TranscriptionFixture.disk_record!()
+    owner = self()
+
+    context =
+      Map.merge(context, %{
+        tool_call_id: "transcribe",
+        on_tool_event: &send(owner, {:child_trace, &1})
+      })
+
+    for input <- [
+          %{"materialization_handle" => record.materialization_handle},
+          record |> Jason.encode!() |> Jason.decode!()
+        ] do
+      assert {:ok, %{text: "Voice note"}} =
+               Jido.Exec.run(TranscribeAudio, %{"record" => input}, context)
+
+      assert_received {:child_trace,
+                       %{
+                         kind: :tool_started,
+                         tool_name: "download_document",
+                         tool_call_id: child_id,
+                         data:
+                           %{parent_id: "transcribe", invocation_path: ["transcribe", _]} =
+                             started
+                       }}
+
+      assert_received {:child_trace,
+                       %{
+                         kind: :tool_completed,
+                         tool_call_id: ^child_id,
+                         data: %{outcome: "succeeded"} = completed
+                       }}
+
+      refute Map.has_key?(started, :arguments)
+      refute Map.has_key?(completed, :result)
+      assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", _}
+    end
+  end
+
+  test "trusted materialized file bytes do not need a second download" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "Already downloaded"}} end, self())
+    {lazy, context} = TranscriptionFixture.disk_record!()
+
+    assert {:ok, %{record: %Record{materialization_handle: nil} = record}} =
+             ActionContract.execute(
+               DownloadDocument,
+               %{materialization_handle: lazy.materialization_handle},
+               context
+             )
+
+    owner = self()
+
+    context = %{
+      node_router: Zaq.NodeRouterMock,
+      tool_call_id: "transcribe",
+      on_tool_event: &send(owner, {:child_trace, &1})
+    }
+
+    assert {:ok, %{text: "Already downloaded"}} =
+             Jido.Exec.run(TranscribeAudio, %{record: record}, context)
+
+    assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", body}
+    assert body =~ "ftypM4A"
+    refute_received {:child_trace, %{tool_name: "download_document"}}
+
+    for invalid <- [
+          %{record | mime_type: "text/plain"},
+          %{record | content: Base.encode64("")},
+          %{record | content: Base.encode64("not audio")},
+          %{record | content: Base.encode64(<<0, 0, 0, 20, "ftypM4A ", 255, 254>>)}
+        ] do
+      assert {:error, error} =
+               Jido.Exec.run(
+                 TranscribeAudio,
+                 %{record: invalid},
+                 Map.put(context, :config, SmallAudioConfig)
+               )
+
+      assert Exception.message(error) == "transcription_audio_invalid"
+      refute_received {:openai_request, _, _, _, _}
+      refute_received {:child_trace, %{tool_name: "download_document"}}
+    end
+  end
+
+  test "a signed Record identity cannot make serialized inline audio trusted" do
+    TranscriptionFixture.configure!(fn _, _ -> raise "must not infer" end, self())
+    {lazy, context} = TranscriptionFixture.disk_record!()
+    {:ok, signed} = Provenance.seal(lazy)
+
+    inline =
+      %{signed | content: Base.encode64(<<0, 0, 0, 20, "ftypM4A ">>)}
+      |> Jason.encode!()
+      |> Jason.decode!()
+
+    assert {:ok, %Record{content: content}} = Record.from_map(inline)
+    assert is_binary(content)
+
+    for input <- [
+          inline,
+          Map.take(inline, ["materialization_handle", "content"])
+        ] do
+      assert {:error, _} = Jido.Exec.run(TranscribeAudio, %{"record" => input}, context)
+      refute_received {:openai_request, _, _, _, _}
+    end
+  end
+
+  test "handle-only input fails closed for invalid handles and denied actors" do
+    TranscriptionFixture.configure!(fn _, _ -> raise "must not infer" end, self())
+    {record, context} = TranscriptionFixture.disk_record!()
+    context = Map.delete(context, :skip_permissions)
+
+    for handle <- [record.materialization_handle <> "invalid", record.materialization_handle] do
+      assert {:error, error} =
+               Jido.Exec.run(
+                 TranscribeAudio,
+                 %{record: %{materialization_handle: handle}},
+                 context
+               )
+
+      assert Exception.message(error) == "transcription_record_unavailable"
+      refute_received {:openai_request, _, _, _, _}
+    end
+  end
+
+  test "Albert uses the saved endpoint and credential with its canonical multipart model ID" do
+    TranscriptionFixture.configure!(
+      fn conn, _body ->
+        assert Plug.Conn.get_req_header(conn, "authorization") == [
+                 "Bearer test-transcription-key"
+               ]
+
+        {200, %{text: "Bonjour"}}
+      end,
+      self(),
+      {"albert", "whisper-large-v3"}
+    )
+
+    {record, context} = TranscriptionFixture.disk_record!()
+
+    assert {:ok, %{text: "Bonjour"}} =
+             Jido.Exec.run(TranscribeAudio, %{record: record}, context)
+
+    assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", body}
+    assert body =~ "name=\"model\"\r\n\r\nwhisper-large-v3\r\n"
+    assert body =~ "ftypM4A"
+  end
+
+  test "rejects audio above Albert's catalog limit before inference" do
+    TranscriptionFixture.configure!(
+      fn _, _ -> raise "must not infer" end,
+      self(),
+      {"albert", "whisper-large-v3"}
+    )
+
+    header = <<0, 0, 0, 20, "ftypM4A ">>
+    audio = header <> :binary.copy(<<0>>, 20_000_001 - byte_size(header))
+    {record, context} = TranscriptionFixture.disk_record!(audio)
+
+    assert {:error, error} = TranscribeAudio.run(%{record: record}, context)
+    assert Exception.message(error) == "transcription_audio_invalid"
+    refute_received {:openai_request, _, _, _, _}
   end
 
   test "Disk OGG, OGA and FLAC recordings reach transcription with their original bytes" do

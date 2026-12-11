@@ -914,15 +914,18 @@ for model ownership and migration.
 
 ### Audio transcription (`Zaq.Agent.Actions.TranscribeAudio`)
 
-Transcribes one canonical file Record carrying a signed materialization handle.
-Agent use requires explicit enablement of `general.transcribe_audio`; registration
-does not enable it by default. Runtime Record aliases resolve through the existing
-semantic Record pipeline before invoking the same Action used by workflows.
-Source handlers authorize redemption using trusted caller context; the Action
-never reads paths or retrieves source files itself. It decodes base64 when the
-materializer declares it and validates the filename, audio MIME type, container
-signature, nonempty bytes and a 25 MiB limit (or a smaller artifact limit).
-Inline bytes cannot bypass source authorization.
+Accepts `record: {materialization_handle: ...}` or a lazy file Record. Agent use
+requires explicit enablement of `general.transcribe_audio`; the semantic Record
+pipeline resolves opaque aliases. The Action invokes `DownloadDocument` as a
+nested Action for lazy inputs. Source handlers apply their normal authorization
+using trusted caller context. Nested traces record the lifecycle without the
+handle or audio bytes.
+
+A trusted, in-memory file Record from an earlier workflow step can supply its
+materialized bytes directly. JSON-supplied content is rejected because Record
+provenance does not sign the bytes. Both paths decode declared base64 and check
+filename, audio MIME type, container signature, nonempty bytes and a 25 MiB limit
+(or a smaller artifact or catalog-declared model upload limit).
 
 The global transcription pair and ProviderSpec resolve the runtime. ReqLLM owns
 transcription requests, with no automatic retries and a 30-second deadline that
