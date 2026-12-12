@@ -516,6 +516,72 @@ defmodule Zaq.E2EPw.AgentsTest do
     Expect.to_have_value!(context_window, model_default)
   end
 
+  test "previews, validates, and persists the agent token budget", %{page: page} do
+    login_to_back_office(page)
+
+    credential =
+      create_e2e_ai_credential(page, %{
+        name: "E2E Token Budget Credential",
+        provider: "Anthropic",
+        endpoint: "https://api.anthropic.com",
+        api_key: "e2e-token-budget-key"
+      })
+
+    name = "E2E Agent Token Budget"
+    open_new_agent_form(page, name)
+    select_agent_credential(page, credential["name"])
+    select_model_from_picker(page, "claude-sonnet-4-6")
+    advanced_options = Page.locator(page, "#agent-advanced-options summary")
+    Locator.click!(advanced_options)
+
+    budget = Page.get_by_role(page, :group, name: "Token budget")
+    context = Locator.get_by_role(budget, :spinbutton, name: "Model context window (tokens)")
+
+    generation =
+      Locator.get_by_role(budget, :spinbutton, name: "Generation reservation (tokens)")
+
+    slider = Locator.get_by_role(budget, :slider, name: "Generation reservation (tokens) slider")
+    effort = Locator.get_by_label(budget, "Reasoning effort")
+    capacity = Locator.locator(budget, "#agent-token-budget-capacity")
+
+    Expect.to_have_value!(generation, "4096")
+    Locator.fill!(context, "128000")
+    Expect.to_contain_text!(capacity, "117,708 input capacity")
+    Locator.press!(slider, "ArrowRight")
+    Expect.to_have_value!(generation, "4097")
+    Expect.to_contain_text!(capacity, "4,097 generation")
+
+    Locator.fill!(generation, "128000")
+    budget |> Locator.get_by_text("must leave room for model input") |> Expect.to_be_visible!()
+    Expect.to_have_value!(generation, "128000")
+
+    Locator.fill!(generation, "6000")
+    Expect.to_have_value!(slider, "6000")
+    Expect.to_contain_text!(capacity, "115,900 input capacity")
+    Locator.select_option!(effort, "medium")
+    wait_for_live_view_settled(page)
+    page |> Page.locator("#save-agent-button") |> Locator.click!()
+
+    row = page |> Page.locator("#agents-table tr") |> Locator.filter(has_text: name)
+    Expect.to_be_visible!(row)
+    row |> Locator.locator("td") |> Locator.first() |> Locator.click!()
+    Locator.click!(advanced_options)
+    Expect.to_have_value!(generation, "6000")
+    Expect.to_have_value!(effort, "medium")
+
+    Locator.fill!(generation, "7000")
+    Expect.to_contain_text!(capacity, "114,950 input capacity")
+    page |> Page.locator("#save-agent-button") |> Locator.click!()
+    page |> Page.get_by_text("Agent updated") |> Expect.to_be_visible!()
+
+    goto_back_office_live(page, @agents_path)
+    row |> Locator.locator("td") |> Locator.first() |> Locator.click!()
+    Locator.click!(advanced_options)
+    Expect.to_have_value!(context, "128000")
+    Expect.to_have_value!(generation, "7000")
+    Expect.to_have_value!(effort, "medium")
+  end
+
   test "add tools and MCP endpoint for a tool-capable model", %{page: page, browser: browser} do
     req = new_request(browser)
     credential = get_zaq_router_credential(req)

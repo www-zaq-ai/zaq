@@ -369,6 +369,7 @@ defmodule Zaq.E2EPw.PeopleTest do
                "ZaqWeb.Components.DesignSystem.Checkbox.MixedCheckbox",
                "ZaqWeb.Components.DesignSystem.ModelModalities.ModalityTooltips",
                "ZaqWeb.Components.DesignSystem.PersonProfile.ProfileFocus",
+               "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange",
                "liveViewHooks"
              ])
 

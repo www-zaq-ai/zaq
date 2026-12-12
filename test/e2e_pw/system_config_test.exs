@@ -8,7 +8,7 @@ defmodule Zaq.E2EPw.SystemConfigTest.Shared do
   other files' modules run between these ones and reset the database.
   """
 
-  alias Playwright.{APIRequest, APIRequestContext, Expect, Locator, Page, Promise}
+  alias Playwright.{APIRequest, APIRequestContext, Expect, Locator, Page}
   alias Playwright.Test.BrowserPool
   import Zaq.E2EPw.BO
 
@@ -87,14 +87,10 @@ defmodule Zaq.E2EPw.SystemConfigTest.Shared do
   def expect_either_visible(a, b, opts \\ []) do
     timeout = opts[:timeout] || 10_000
 
-    [a, b]
-    |> Enum.map(fn locator ->
-      Promise.async(fn ->
-        locator |> Locator.first() |> Locator.wait_for!(state: :visible, timeout: timeout)
-      end)
-    end)
-    |> Promise.race()
-    |> Promise.await!()
+    a
+    |> Locator.or_(b)
+    |> Locator.first()
+    |> Locator.wait_for!(state: :visible, timeout: timeout)
   end
 
   def switch_system_config_tab(page, tab_selector, url_pattern, target_locator) do
@@ -219,6 +215,92 @@ defmodule Zaq.E2EPw.SystemConfigTest do
     end
   end
 
+  test "custom Authorization schemes and provider selection persist across reloads", %{
+    page: page
+  } do
+    path = "#{config_path()}?tab=outbound_http"
+    scheme = "GatewayEnrollment"
+    provider_name = "E2E enrollment provider #{System.system_time(:millisecond)}"
+    goto_back_office_live(page, path)
+
+    schemes =
+      Page.get_by_role(page, :textbox, name: "Permitted custom Authorization schemes")
+
+    save_policy = Page.get_by_role(page, :button, name: "Save policy")
+    original_schemes = Locator.input_value!(schemes)
+    provider = page |> Page.get_by_role(:row) |> Locator.filter(has_text: provider_name)
+
+    try do
+      Locator.fill!(schemes, "#{scheme}\n#{String.downcase(scheme)}")
+      Locator.click!(save_policy)
+
+      page
+      |> Page.get_by_text("must contain up to 32 unique custom HTTP scheme names")
+      |> Expect.to_be_visible!()
+
+      Locator.fill!(schemes, scheme)
+
+      expect_flash_during_action(page, "Outbound HTTP policy saved.", fn ->
+        Locator.click!(save_policy)
+      end)
+
+      goto_back_office_live(page, path)
+      Expect.to_have_value!(schemes, scheme)
+
+      page |> Page.get_by_role(:button, name: "New provider") |> Locator.click!()
+      dialog = Page.get_by_role(page, :dialog, name: "New HTTP Provider")
+
+      dialog
+      |> Locator.get_by_role(:textbox, name: "Name", exact: true)
+      |> Locator.fill!(provider_name)
+
+      dialog
+      |> Locator.locator(~s|select[name="http_credential_provider[auth_kind]"]|)
+      |> Locator.select_option!("custom")
+
+      dialog
+      |> Locator.get_by_role(:textbox, name: "Custom Authorization scheme")
+      |> Locator.fill!(scheme)
+
+      dialog
+      |> Locator.get_by_role(:textbox, name: "Host patterns")
+      |> Locator.fill!("portal.example.com")
+
+      expect_flash_during_action(page, "HTTP credential provider saved.", fn ->
+        dialog |> Locator.get_by_role(:button, name: "Save provider") |> Locator.click!()
+      end)
+
+      goto_back_office_live(page, path)
+      Expect.to_contain_text!(provider, "custom · authorization · #{scheme}")
+
+      Locator.fill!(schemes, "")
+
+      expect_flash_during_action(page, "Outbound HTTP policy saved.", fn ->
+        Locator.click!(save_policy)
+      end)
+
+      goto_back_office_live(page, path)
+      Expect.to_have_value!(schemes, "")
+      Expect.to_contain_text!(provider, "custom · authorization · #{scheme}")
+    after
+      goto_back_office_live(page, path)
+
+      if Locator.count!(provider) > 0 do
+        expect_flash_during_action(page, "HTTP credential provider deleted.", fn ->
+          provider |> Locator.get_by_role(:button, name: "Delete") |> Locator.click!()
+        end)
+      end
+
+      if Locator.input_value!(schemes) != original_schemes do
+        Locator.fill!(schemes, original_schemes)
+
+        expect_flash_during_action(page, "Outbound HTTP policy saved.", fn ->
+          Locator.click!(save_policy)
+        end)
+      end
+    end
+  end
+
   describe "RAG configuration" do
     test "specialized models filter by purpose, persist independently, reset and clear", %{
       page: page,
@@ -240,7 +322,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
           title: "Re-ranking",
           model: "cohere/rerank-v3.5",
           label: "Cohere: Rerank v3.5",
-          excluded: "liquid/d1"
+          excluded: "liquid/d1.2"
         }
       ]
 
@@ -295,7 +377,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
       # A forged selection must be rejected by the server, not merely hidden by the dropdown.
       page
       |> Page.locator("#rag-reranking-model-select input[data-select-value]")
-      |> Locator.evaluate!(~s|input => { input.value = "liquid/d1" }|)
+      |> Locator.evaluate!(~s|input => { input.value = "liquid/d1.2" }|)
 
       page
       |> Page.locator("#rag-reranking-form")
@@ -531,7 +613,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
     pick_searchable_select(page, "#decision-credential-select", credential["name"])
 
     page
-    |> Page.locator(~s|#decision-model-select li[data-select-value="liquid/d1"]|)
+    |> Page.locator(~s|#decision-model-select li[data-select-value="liquid/d1.2"]|)
     |> Expect.to_have_count!(1)
 
     page
@@ -542,7 +624,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
     |> Page.locator(~s|#decision-model-select li[data-select-value="openai/gpt-4o"]|)
     |> Expect.to_have_count!(0)
 
-    pick_searchable_select(page, "#decision-model-select", "LiquidAI: d1")
+    pick_searchable_select(page, "#decision-model-select", "LiquidAI: d1.2")
 
     section
     |> Locator.get_by_role(:button, name: "Save Decision Model Settings")
@@ -557,7 +639,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
 
     page
     |> Page.locator("#decision-model-select input[data-select-value]")
-    |> Expect.to_have_value!("liquid/d1")
+    |> Expect.to_have_value!("liquid/d1.2")
 
     page
     |> Page.locator("#decision-model-select input[data-select-value]")
@@ -575,7 +657,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
 
     page
     |> Page.locator("#decision-model-select input[data-select-value]")
-    |> Expect.to_have_value!("liquid/d1")
+    |> Expect.to_have_value!("liquid/d1.2")
 
     small_model =
       page
@@ -1556,6 +1638,39 @@ defmodule Zaq.E2EPw.SystemConfigGlobalTest do
       Expect.to_have_url!(page, ~r/tab=global/)
       page |> Page.get_by_role(:heading, name: "Global") |> Expect.to_be_visible!()
       :ok
+    end
+
+    test "gRPC limit defaults to 64 MiB, rejects invalid values, and persists with a restart hint",
+         %{page: page} do
+      input = Page.locator(page, "#global-grpc-limit-input")
+      save = Page.locator(page, "#global-grpc-limit-form button[type='submit']")
+      hint = Page.locator(page, "#global-grpc-limit-hint")
+
+      Expect.to_have_value!(input, "64")
+      Expect.to_contain_text!(hint, "Engine restart required")
+
+      Locator.fill!(input, "0")
+      Locator.click!(save)
+
+      Expect.poll!(
+        fn -> Locator.evaluate!(input, "element => element.validity.rangeUnderflow") end,
+        &assert(&1 == true)
+      )
+
+      goto_back_office_live(page, "#{config_path()}?tab=global")
+      Expect.to_have_value!(input, "64")
+
+      Locator.fill!(input, "32")
+
+      expect_flash_during_action(
+        page,
+        "gRPC message size saved. Restart each Engine node to apply it.",
+        fn -> Locator.click!(save) end
+      )
+
+      goto_back_office_live(page, "#{config_path()}?tab=global")
+      Expect.to_have_value!(input, "32")
+      Expect.to_contain_text!(hint, "Engine restart required")
     end
 
     test "renders Language and TimeZone fields", %{page: page} do

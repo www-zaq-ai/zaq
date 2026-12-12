@@ -18,7 +18,7 @@ defmodule Zaq.E2EPw.MultilingualIngestionTest do
     )
   end
 
-  test "shows detected languages, ParadeDB default indexing, extracted Markdown and a repaired summary",
+  test "shows detected languages, language-neutral indexing, extracted Markdown and repaired progress",
        %{page: page} do
     name = "multilingual-#{System.system_time(:millisecond)}.md"
 
@@ -56,8 +56,10 @@ defmodule Zaq.E2EPw.MultilingualIngestionTest do
         )
 
       assert APIResponse.ok(response)
+      %{"analyzer" => analyzer} = APIResponse.json!(response)
       goto_back_office_live(page, "/bo/ingestion")
       wait_for_live_view_settled(page)
+      analyzer
     end
 
     open_details = fn ->
@@ -72,14 +74,22 @@ defmodule Zaq.E2EPw.MultilingualIngestionTest do
       modal
     end
 
-    set_summary.("partial")
+    analyzer = set_summary.("partial")
     row_after_partial = file_row(page, name)
-    row_after_partial |> Expect.not_() |> Expect.to_contain_text!("default analyzer")
+    row_after_partial |> Expect.not_() |> Expect.to_contain_text!(analyzer)
+
+    page |> Page.get_by_title("Grid view", exact: true) |> Locator.click!()
+
+    page
+    |> Page.locator("#ingestion-file-grid .zaq-ingestion-progress__language")
+    |> Expect.to_have_text!(["Arabic", "English", "French"])
+
+    page |> Page.get_by_title("List view", exact: true) |> Locator.click!()
 
     modal = open_details.()
     modal |> Locator.get_by_role(:progressbar) |> Expect.to_have_attribute!("aria-valuenow", "2")
     Expect.to_contain_text!(modal, "0 language-specific")
-    Expect.to_contain_text!(modal, "2 default analyzer")
+    Expect.to_contain_text!(modal, "2 #{analyzer}")
     Expect.to_contain_text!(modal, "1 unindexed")
 
     modal
@@ -101,13 +111,13 @@ defmodule Zaq.E2EPw.MultilingualIngestionTest do
 
     modal |> Locator.locator(".md-content") |> Expect.to_contain_text!("يراجع الفريق المعدات")
 
-    page |> Page.keyboard() |> Playwright.Keyboard.press!("Escape")
+    page |> Page.keyboard() |> Keyboard.press!("Escape")
     Expect.to_be_hidden!(modal)
 
     set_summary.("recovered")
     modal = open_details.()
     modal |> Locator.get_by_role(:progressbar) |> Expect.to_have_attribute!("aria-valuenow", "3")
-    Expect.to_contain_text!(modal, "3 default analyzer")
+    Expect.to_contain_text!(modal, "3 #{analyzer}")
     Expect.to_contain_text!(modal, "0 unindexed")
     modal |> Locator.locator(".zaq-ingestion-progress__errors") |> Expect.to_have_count!(0)
     modal |> Locator.get_by_role(:button, name: "Close dialog") |> Locator.click!()
