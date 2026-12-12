@@ -1,0 +1,19 @@
+{
+  "assignee": "",
+  "blocked_by": [
+    "zaq-ccp.3"
+  ],
+  "blocks": [
+    "zaq-ccp.5"
+  ],
+  "created": "2026-12-10T16:45:05Z",
+  "description": "Blocking human gate after the BO flow is available. Walk through empty/unavailable, past/current/upcoming states, clear current versus upcoming status including accessibility, inspect-only entitlement detail, Upload/Fetch success, duplicate/no-change, rejected and uncertain results, with no offers, purchase controls or activation. Record the approved baseline and user decision here before authoring new feature E2E. Inventory any existing test expectations affected (including BO navigation and enrollment); record current and proposed behavior and obtain separate explicit human approval before changing any existing test behavior. Do not weaken existing assertions. The approved 2026-12-10 product contract does not by itself approve the rendered UX or changed tests. Action reuse assessment: not applicable, human review of existing planned operations only.\n\n## Licensing v1 decisions — 2026-12-12\nSource: https://gl.eweev.com/eweev/zaq/user_portal/-/issues/21 · Gateway #2 · user_por-sy7 / commercial-gw-tls / zaq-ccp.\n\n- Extension BO: 20 compact history summaries per page, separate details. Distinguish selected entitlements from effective authorization, active/upcoming/expired/blocked/awaiting-online, conflicts and per-file results. BO only inspects and delegates; no commerce or activation. Keep older records.\n",
+  "id": "zaq-ccp.4",
+  "labels": [],
+  "parent": "zaq-ccp",
+  "priority": 2,
+  "status": "open",
+  "title": "[zaq-ccp.4] Obtain human approval for the BO licensing baseline UX",
+  "type": "task",
+  "updated_at": "2026-12-12T16:20:46Z"
+}

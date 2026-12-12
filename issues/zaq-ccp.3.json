@@ -1,0 +1,19 @@
+{
+  "assignee": "",
+  "blocked_by": [
+    "zaq-ccp.1"
+  ],
+  "blocks": [
+    "zaq-ccp.4"
+  ],
+  "created": "2026-12-10T16:45:00Z",
+  "description": "Implement the authorized BO license surface via Engine/Extension only. Start from the empty ZaqWeb BO System LicenseLive placeholder and the current header settings link (currently routes to Add-ons); preserve Add-ons and enrollment behavior/access, and confirm the licensed BO route/access with the baseline UX reviewer. Use shared BOLayout/design components. Show only Gateway-loaded past/current/upcoming rows, with visually and accessibly distinct current/upcoming statuses and at most one current. Row selection shows Gateway-returned entitlement details/effective period and performs no activation or other mutation. Keep the two operator commands: Upload license (opaque artifact bytes, online-only or offline) and Fetch licenses (Gateway imports Portal applicable current and issued upcoming). Display intelligible empty/unavailable, duplicate/no change, rejected, and uncertain states; re-read Gateway state after operations as appropriate. Never render remote offers/purchasable models or initiate purchase, issuance, payment or renewal purchases.\n\nAction reuse assessment: reuse the Engine/Extension operation contract from the sibling issue and existing BO authorization and LiveView layout/state patterns; this projection is local UI, no parallel Action/Portal client/persistence or policy logic. Storage/HTTP interoperability can be validated independently of this UI against the same contract; browser acceptance will need both branches. Cover permission checks, projection, inspect-only row selection, upload/fetch routing and stable rendering on failure in focused LiveView/Engine tests before browser E2E authoring. External coordination: Portal eweev/zaq/user_portal#29 owns authorized artifact downloads; #33 owns Portal model UI; Gateway licensing epic owns loaded state and activation.\n\n## Licensing v1 decisions — 2026-12-12\nSource: https://gl.eweev.com/eweev/zaq/user_portal/-/issues/21 · Gateway #2 · user_por-sy7 / commercial-gw-tls / zaq-ccp.\n\n- Extension BO: 20 compact history summaries per page, separate details. Distinguish selected entitlements from effective authorization, active/upcoming/expired/blocked/awaiting-online, conflicts and per-file results. BO only inspects and delegates; no commerce or activation. Keep older records.\n- Enabled binding defaults to separately revocable delivery for its own installation only. Signed manifest for current + at most one issued upcoming license, then retrieve missing immutable files by verified ID/digest. Omission never deletes or revokes. Reject invalid outer responses; accept independently valid files from trusted manifests, report per-item failures. Exact ID/bytes duplicate is a no-op; conflicting bytes under one ID never overwrite. Serialize upload/fetch commits through ZAQ storage Actions and report success only after durable restart-safe persistence. Preserve active state on failure.\n",
+  "id": "zaq-ccp.3",
+  "labels": [],
+  "parent": "zaq-ccp",
+  "priority": 2,
+  "status": "open",
+  "title": "[zaq-ccp.3] Show loaded Gateway licenses in BO with Upload and Fetch",
+  "type": "task",
+  "updated_at": "2026-12-12T16:20:46Z"
+}

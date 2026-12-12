@@ -1,0 +1,18 @@
+{
+  "assignee": "",
+  "blocked_by": [],
+  "blocks": [
+    "zaq-ccp.2",
+    "zaq-ccp.3"
+  ],
+  "created": "2026-12-10T16:44:51Z",
+  "description": "External contract gate: Portal eweev/zaq/user_portal#21 and the Gateway licensing epic (ID pending). Agree on version/capability negotiation, bounded payload sizes and error/outcome semantics, and use the shared contract through the existing authenticated Extension stream. Define or consume Gateway operations for listing loaded-license state and details, uploading immutable artifact bytes, and fetching applicable current and issued upcoming licenses. No catalog, purchase, issuance, payment, renewal purchase, activate, or remote-history operation on the ZAQ/BO contract. ZAQ transports artifacts opaquely; only Gateway verifies the pure ML-DSA-65 profile, artifact and installation binding. Distinguish unsupported, unavailable, rejected, duplicate/no change, and uncertain transport outcomes; refresh loaded state before showing success when the effect is uncertain. Avoid logging/exposing artifacts, credentials, identity signatures and internal errors.\n\nAction reuse assessment: extend the existing mTLS Extension stream/negotiation and confidential Engine event boundary; Zaq.Engine.Extension.Enrollment and the :extension_enrollment handler in Zaq.Engine.API are precedents for correlated control, capability check and BO actor authorization, not license operations to overload. Route BO via NodeRouter.dispatch/1 and %Zaq.Event{} with server-side BO permission checks; bind request/response to the correct installation. License operations are Gateway-owned local protocol handlers, not ZAQ Jido, agent, or workflow Actions. Verify authenticated and unauthorized dispatch, version/unsupported behavior, framing/byte limits, disconnect/timeout and reply correlation using existing Extension fixtures plus the agreed Gateway revision. Document exact local contract and blockers in the issue before execution.\n\n## Licensing v1 decisions — 2026-12-12\nSource: https://gl.eweev.com/eweev/zaq/user_portal/-/issues/21 · Gateway #2 · user_por-sy7 / commercial-gw-tls / zaq-ccp.\n\n- Enabled binding defaults to separately revocable delivery for its own installation only. Signed manifest for current + at most one issued upcoming license, then retrieve missing immutable files by verified ID/digest. Omission never deletes or revokes. Reject invalid outer responses; accept independently valid files from trusted manifests, report per-item failures. Exact ID/bytes duplicate is a no-op; conflicting bytes under one ID never overwrite. Serialize upload/fetch commits through ZAQ storage Actions and report success only after durable restart-safe persistence. Preserve active state on failure.\n- Extension BO: 20 compact history summaries per page, separate details. Distinguish selected entitlements from effective authorization, active/upcoming/expired/blocked/awaiting-online, conflicts and per-file results. BO only inspects and delegates; no commerce or activation. Keep older records.\n- v1 delivery baseline: 32 KiB exact compact signed file, 16 KiB per signed control message excluding files. Validate full wrapped sizes. Coalesce to one fetch per Gateway with up to two concurrent file transfers when supported. 10 s/call within 30 s total including retries. 30 signed delivery requests/minute per authenticated installation (manifest and each file count), separate runtime/recovery capacity. Validate negotiated limits and partial results.\n",
+  "id": "zaq-ccp.1",
+  "labels": [],
+  "parent": "zaq-ccp",
+  "priority": 2,
+  "status": "open",
+  "title": "[zaq-ccp.1] Integrate loaded-license operations over the existing Gateway Extension",
+  "type": "task",
+  "updated_at": "2026-12-12T16:20:46Z"
+}
