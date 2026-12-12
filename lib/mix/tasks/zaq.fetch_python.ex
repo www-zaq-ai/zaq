@@ -25,7 +25,9 @@ defmodule Mix.Tasks.Zaq.Python.Fetch do
     docx_to_md.py
     pptx_to_md.py
     xlsx_to_md.py
+    xlsx_tables.py
     office_images.py
+    office_paths.py
     office_pipeline.py
     markdown_images.py
     image_dedup.py
