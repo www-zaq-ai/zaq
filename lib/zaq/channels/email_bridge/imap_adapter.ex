@@ -150,6 +150,7 @@ defmodule Zaq.Channels.EmailBridge.ImapAdapter do
           {:error, reason} -> {:error, reason}
         end
       after
+        Process.unlink(client)
         disconnect(client)
       end
     end
