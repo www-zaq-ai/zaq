@@ -1146,6 +1146,58 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     end
   end
 
+  test "card Enable explains a retained override above the current transport limit", %{conn: conn} do
+    configure_adapter()
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      put_in(channels, [:web_widget, :bridge], DeclaredFileBridge)
+    )
+
+    assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+    create(view, "Other widget")
+    other = Repo.get_by!(ChannelConfig, name: "Other widget")
+    view |> element("#new-widget-config") |> render_click()
+    create(view, "Files widget")
+    view |> element("#generate-widget-key") |> render_click()
+    config = Repo.get_by!(ChannelConfig, name: "Files widget")
+
+    config =
+      config
+      |> Ecto.Changeset.change(
+        settings:
+          Map.merge(config.settings, %{
+            "declared_limit" => 4_000_000,
+            "file_delivery" => %{"max_attachment_bytes" => 4_000_000}
+          })
+      )
+      |> Repo.update!()
+
+    config =
+      config
+      |> Ecto.Changeset.change(settings: Map.put(config.settings, "declared_limit", 1_000_000))
+      |> Repo.update!()
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+    sync = {DeclaredFileBridge, :sync_runtime, 2}
+    :erlang.trace_pattern(sync, true, [:call_count])
+    on_exit(fn -> :erlang.trace_pattern(sync, false, [:call_count]) end)
+
+    view |> element("#toggle-widget-#{config.id}:not([disabled])", "Enable") |> render_click()
+
+    assert has_element?(view, "#flash-error[role=alert]", config.name)
+    assert has_element?(view, "#flash-error", "Must not exceed the transport limit")
+    assert has_element?(view, "#flash-error", "Advanced → File delivery")
+    refute has_element?(view, "#widget-config-modal")
+    assert has_element?(view, "#toggle-widget-#{config.id}", "Enable")
+    assert Repo.reload!(config) == config
+    assert Repo.reload!(other) == other
+    assert :erlang.trace_info(sync, :call_count) == {:call_count, 0}
+  end
+
   test "banner toggles only the target connector and allows disabling without prerequisites", %{
     conn: conn
   } do

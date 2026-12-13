@@ -1734,12 +1734,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   defp ensure_global_base_url_for_oauth2(_), do: :ok
 
   defp load_capabilities(socket, config_id \\ :provider) do
-    request =
-      case config_id do
-        :provider -> %{provider: socket.assigns.provider, scope: :provider}
-        nil -> %{provider: socket.assigns.provider, scope: :provider}
-        id -> %{provider: socket.assigns.provider, scope: :configuration, config_id: id}
-      end
+    request = CapabilitySnapshot.request(socket.assigns.provider, config_id)
 
     socket
     |> CapabilitySnapshot.load(request)

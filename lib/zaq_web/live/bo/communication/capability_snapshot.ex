@@ -12,6 +12,13 @@ defmodule ZaqWeb.Live.BO.Communication.CapabilitySnapshot do
   alias Zaq.Event
   alias Zaq.NodeRouter
 
+  @doc "Builds a lookup request and passes exact IDs unchanged to Channels for validation."
+  def request(provider, config_id) when config_id in [nil, :new, :provider],
+    do: %{provider: provider, scope: :provider}
+
+  def request(provider, config_id),
+    do: %{provider: provider, scope: :configuration, config_id: config_id}
+
   def load(socket, request) do
     event = Event.new(request, :channels, opts: [action: :channel_capability_snapshot])
     apply_result(socket, NodeRouter.dispatch(event).response)

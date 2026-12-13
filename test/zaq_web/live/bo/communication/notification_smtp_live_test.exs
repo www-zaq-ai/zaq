@@ -114,6 +114,22 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     end
   end
 
+  defmodule RequiredSmtpFileLimitBridge do
+    def capability_snapshot(config) do
+      {:ok, snapshot} = FixedSmtpBridge.capability_snapshot(config)
+
+      {:ok,
+       snapshot
+       |> put_in([:resolved, :file], :native)
+       |> put_in([:file_delivery, :limits, :max_encoded_message_bytes, :required], false)
+       |> put_in([:file_delivery, :limits, :max_attachments_per_message], %{
+         value: :unresolved,
+         configurable: true,
+         required: true
+       })}
+    end
+  end
+
   defmodule UnavailableSmtpCapabilitiesBridge do
     def capability_snapshot(_config), do: {:error, :unavailable}
 
@@ -1348,6 +1364,86 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     view |> element("button[phx-click='activate']") |> render_click()
 
     assert has_element?(view, "#save-status-error")
+  end
+
+  test "Activate reveals a newly required file limit and preserves the SMTP draft", %{conn: conn} do
+    config = insert_smtp_channel(%{})
+    channels = remove_capability_bridge(:email)
+    Application.put_env(:zaq, :channels, put_in(channels, [:email, :bridge], FixedSmtpBridge))
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/email/smtp")
+    limit = "#smtp-file-delivery-max_attachments_per_message"
+    refute has_element?(view, limit)
+
+    params =
+      Map.merge(tabbed_smtp_params(), %{
+        "connector_name" => "Unsaved SMTP name",
+        "transport_mode" => "ssl",
+        "tls_verify" => "verify_none"
+      })
+
+    render_change(view, "validate", %{"email_config" => params})
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      put_in(channels, [:email, :bridge], RequiredSmtpFileLimitBridge)
+    )
+
+    view |> element("button[phx-click='activate']", "Activate") |> render_click()
+
+    assert has_element?(view, "#smtp-settings-panel-advanced:not([hidden])")
+    assert has_element?(view, limit <> "[aria-required=true][aria-invalid=true]")
+    assert has_element?(view, limit <> "-error", "Required for file delivery")
+    assert has_element?(view, "#smtp-connector-name[value='Unsaved SMTP name']")
+    assert has_element?(view, "input[name='email_config[relay]'][value='draft.example.com']")
+    assert has_element?(view, "#smtp-password[value='draft-password']")
+    assert has_element?(view, "#smtp-transport-mode option[value=ssl][selected]")
+    assert has_element?(view, "#smtp-tls-verify option[value=verify_none][selected]")
+    assert has_element?(view, "#smtp-ca-cert-path[value='/tmp/draft-ca.pem']")
+    assert has_element?(view, "#smtp-file-delivery-max_attachment_mb[value='1.000001']")
+    assert has_element?(view, "#smtp-file-delivery-send_on_file_failure:not([checked])")
+    assert has_element?(view, "#smtp-warning-ssl-port")
+    assert has_element?(view, "#smtp-connector-#{config.id} [aria-current=true]")
+    assert has_element?(view, "button[phx-click='activate']", "Activate")
+    saved = Repo.reload!(config)
+    refute saved.enabled
+    assert saved.settings == config.settings
+    assert saved.name == config.name
+
+    render_change(view, "validate", %{"email_config" => Map.put(params, "from_email", "invalid")})
+    view |> element("button[phx-click='activate']", "Activate") |> render_click()
+
+    assert has_element?(
+             view,
+             "#smtp-settings-panel-main:not([hidden])",
+             "must be a valid email address"
+           )
+
+    assert has_element?(view, limit <> "-error", "Required for file delivery")
+    assert has_element?(view, "#save-status-error", "file_delivery Required for file delivery")
+    refute has_element?(view, "#save-status-error", "must be a valid email address")
+
+    view |> element("button[phx-click='activate']", "Activate") |> render_click()
+    assert {:error, "file_delivery Required for file delivery"} == current_save_status(view)
+
+    corrected = put_in(params, ["file_delivery", "max_attachments_per_message"], "2")
+    observe_capability_lookups()
+    render_change(view, "validate", %{"email_config" => corrected})
+    assert has_element?(view, limit <> "[value='2'][aria-invalid=false]")
+    refute has_element?(view, limit <> "-error", "Required for file delivery")
+    assert capability_lookup_count() == 0
+
+    view |> element("button[phx-click='activate']", "Activate") |> render_click()
+
+    refute has_element?(view, limit <> "-error", "Required for file delivery")
+    assert has_element?(view, limit <> "[value='2'][aria-invalid=false]")
+    assert has_element?(view, "#save-status-error", "file_delivery Required for file delivery")
+    assert has_element?(view, "#save-status-error", "Save your changes before activating.")
+    assert has_element?(view, "#smtp-connector-#{config.id} [aria-current=true]")
+    assert has_element?(view, "button[phx-click='activate']", "Activate")
+    assert Repo.reload!(config) == saved
+    assert capability_lookup_count() == 1
   end
 
   test "activate reports an archived selected connector", %{conn: conn} do

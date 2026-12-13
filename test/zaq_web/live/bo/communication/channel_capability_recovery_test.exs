@@ -7,7 +7,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
   import Zaq.AccountsFixtures
   import Zaq.ChannelCapabilityFixtures
 
-  alias ZaqWeb.Live.BO.Communication.ChannelsLive
+  alias ZaqWeb.Live.BO.Communication.{CapabilitySnapshot, ChannelsLive}
 
   setup %{conn: conn} do
     stub(Zaq.NodeRouterMock, :find_node, fn _ -> :channels@localhost end)
@@ -39,6 +39,25 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
       refute has_element?(view, "#capabilities-modal", "Capabilities unavailable")
       assert has_element?(view, "#capabilities-modal li")
       assert capability_lookup_count() == initial_count + 2
+    end
+  end
+
+  property "capability requests preserve provider scope and pass exact IDs through for validation" do
+    check all(
+            provider <- member_of(["mattermost", "email:smtp", "web_widget"]),
+            scope <- member_of([nil, :new, :provider]),
+            id <- one_of([integer(), string(:alphanumeric), constant(:invalid)])
+          ) do
+      assert CapabilitySnapshot.request(provider, scope) == %{
+               provider: provider,
+               scope: :provider
+             }
+
+      assert CapabilitySnapshot.request(provider, id) == %{
+               provider: provider,
+               scope: :configuration,
+               config_id: id
+             }
     end
   end
 

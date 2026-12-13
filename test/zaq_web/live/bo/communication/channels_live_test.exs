@@ -1332,7 +1332,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
     html = view |> element("#toggle-config-#{config.id}", "Enable") |> render_click()
     assert html =~ "Must not exceed the transport limit"
+    assert has_element?(view, "#flash-error[role=alert]", "Must not exceed the transport limit")
+    assert has_element?(view, "#toggle-config-#{config.id}", "Enable")
     refute Repo.reload!(config).enabled
+    assert Repo.reload!(config).settings == config.settings
     assert BridgeFake.calls(:sync_runtime) == []
 
     file_tab_capabilities()

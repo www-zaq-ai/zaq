@@ -79,7 +79,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
         _ -> nil
       end
 
-    request = capability_scope(config_id)
+    request = CapabilitySnapshot.request("web_widget", config_id)
 
     socket =
       if socket.assigns[:capabilities_error] != false or
@@ -297,49 +297,77 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
         saved(socket, result, message)
 
       {:error, {:validation, errors}} ->
-        socket = recover_capabilities(socket, errors, request.id)
-        file_errors = Map.get(errors, :file_delivery, %{})
-
-        errors =
-          errors
-          |> Map.drop([:file_delivery, :capabilities])
-          |> Map.drop(Map.keys(socket.assigns.live_update_errors))
-
-        advanced? =
-          file_settings_visible?(
-            socket.assigns.capabilities_snapshot,
-            socket.assigns.selected,
-            socket.assigns.capabilities_error
-          )
-
-        policy_errors? = socket.assigns.live_update_errors != %{}
-
-        socket
-        |> clear_key()
-        |> assign(:errors, errors)
-        |> assign(:file_errors, file_errors)
-        |> assign(
-          :settings_tab,
-          ConnectionSettings.tab_for_errors(socket.assigns.settings_tab, %{
-            main: errors != %{} || (!advanced? && policy_errors?),
-            advanced: file_errors != %{} || (advanced? && policy_errors?)
-          })
-        )
+        show_validation_errors(socket, errors, request.id)
 
       {:error, reason} ->
         failure(socket, reason)
     end
   end
 
+  defp show_validation_errors(
+         %{assigns: %{modal_open: false, selected: config}} = socket,
+         errors,
+         _id
+       ) do
+    {file_errors, field_errors} = Map.pop(errors, :file_delivery, %{})
+    fields = Map.delete(field_errors, :capabilities)
+
+    messages =
+      for value <- Map.values(file_errors) ++ Map.values(fields),
+          message <- List.wrap(value),
+          is_binary(message),
+          String.trim(message) != "",
+          do: message
+
+    guidance =
+      if file_errors == %{},
+        do: "Open Edit to review the configuration.",
+        else: "Open Edit and review Advanced → File delivery."
+
+    name = if config, do: config.name, else: "widget configuration"
+
+    put_flash(
+      socket,
+      :error,
+      Enum.join(["Could not update #{name}." | messages] ++ [guidance], " ")
+    )
+  end
+
+  defp show_validation_errors(socket, errors, id) do
+    socket = recover_capabilities(socket, errors, id)
+    file_errors = Map.get(errors, :file_delivery, %{})
+
+    errors =
+      errors
+      |> Map.drop([:file_delivery, :capabilities])
+      |> Map.drop(Map.keys(socket.assigns.live_update_errors))
+
+    advanced? =
+      file_settings_visible?(
+        socket.assigns.capabilities_snapshot,
+        socket.assigns.selected,
+        socket.assigns.capabilities_error
+      )
+
+    policy_errors? = socket.assigns.live_update_errors != %{}
+
+    socket
+    |> clear_key()
+    |> assign(:errors, errors)
+    |> assign(:file_errors, file_errors)
+    |> assign(
+      :settings_tab,
+      ConnectionSettings.tab_for_errors(socket.assigns.settings_tab, %{
+        main: errors != %{} || (!advanced? && policy_errors?),
+        advanced: file_errors != %{} || (advanced? && policy_errors?)
+      })
+    )
+  end
+
   defp file_settings_visible?(snapshot, selected, capabilities_error) do
     stored_settings = if selected, do: selected.file_delivery, else: %{}
     FileSettings.visible?(snapshot, stored_settings) || capabilities_error
   end
-
-  defp capability_scope(id) when is_integer(id),
-    do: %{provider: "web_widget", scope: :configuration, config_id: id}
-
-  defp capability_scope(_id), do: %{provider: "web_widget", scope: :provider}
 
   defp assign_capabilities(socket, capabilities, scope) do
     socket
@@ -349,8 +377,11 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   defp recover_capabilities(socket, errors, id) do
     case FileSettings.validation_capabilities(errors) do
-      nil -> socket
-      capabilities -> assign_capabilities(socket, capabilities, capability_scope(id))
+      nil ->
+        socket
+
+      capabilities ->
+        assign_capabilities(socket, capabilities, CapabilitySnapshot.request("web_widget", id))
     end
   end
 
