@@ -4274,7 +4274,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:reply_received, _}
     end
 
-    test "subscribed group replies preserve hooks before routing without inventing a thread" do
+    test "group replies route only to the quoted and mentioned bot, with hooks only for subscribers" do
       config = telegram_reply_config(101)
       process_telegram_webhook(config, telegram_reply_update(), subscribed: "telegram:-1001")
 
@@ -4301,6 +4301,12 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:telegram_reply_routed, _}
       refute_received {:reply_received, _}
 
+      process_telegram_webhook(first, update)
+      assert_received {:telegram_reply_routed, unsubscribed_route}
+      assert unsubscribed_route.request.routing_context.channel_config_id == first.id
+      refute_received {:telegram_reply_routed, _}
+      refute_received {:reply_received, _}
+
       Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
       process_telegram_webhook(second, update, subscribed: "telegram:-1001")
       assert_receive hook
@@ -4309,6 +4315,15 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert captured.opts[:action] == :receive_incoming_message
       assert captured.request.message_id == "1002"
       assert captured.request.routing_context.channel_config_id == second.id
+      refute_received {:passive_history_event, _}
+      refute_received {:reply_received, _}
+      refute_received {:telegram_reply_routed, _}
+
+      process_telegram_webhook(second, update)
+      assert_received {:passive_history_event, unsubscribed_capture}
+      assert unsubscribed_capture.opts[:action] == :receive_incoming_message
+      assert unsubscribed_capture.request.message_id == "1002"
+      assert unsubscribed_capture.request.routing_context.channel_config_id == second.id
       refute_received {:passive_history_event, _}
       refute_received {:reply_received, _}
       refute_received {:telegram_reply_routed, _}

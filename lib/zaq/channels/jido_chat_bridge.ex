@@ -308,18 +308,24 @@ defmodule Zaq.Channels.JidoChatBridge do
   Registers Jido.Chat handlers for a bridge runtime.
   """
   def register_handlers(%Chat{} = chat, config, _handler_opts \\ %{}) do
-    patterns = response_patterns(config, chat.user_name)
+    registered_name = chat.user_name
+    patterns = response_patterns(config, registered_name)
+
+    current_patterns = fn
+      %{user_name: ^registered_name} -> patterns
+      %{user_name: name} -> %{patterns | mention: bot_mention_pattern(name)}
+    end
+
+    handle_message = fn current_chat, thread, incoming ->
+      handle_unaddressed_message(config, thread, incoming, current_patterns.(current_chat))
+    end
 
     chat
-    |> Chat.on_new_mention(fn thread, incoming ->
-      handle_mention_event(config, thread, incoming, patterns)
+    |> Chat.on_new_mention(handle_message)
+    |> Chat.on_subscribed_message(fn current_chat, thread, incoming ->
+      handle_subscribed_message(config, thread, incoming, current_patterns.(current_chat))
     end)
-    |> Chat.on_subscribed_message(fn thread, incoming ->
-      handle_subscribed_message(config, thread, incoming, patterns)
-    end)
-    |> Chat.on_new_message(~r/[\s\S]*/, fn thread, incoming ->
-      handle_unaddressed_message(config, thread, incoming, patterns)
-    end)
+    |> Chat.on_new_message(~r/[\s\S]*/, handle_message)
     |> Chat.on_reaction(fn _thread, reaction ->
       handle_reaction_event(config, reaction)
     end)
@@ -855,14 +861,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   end
 
   defp unclassified_message_without_reply_context?(_incoming, _normalized), do: false
-
-  defp handle_mention_event(config, thread, incoming, patterns) do
-    if thread_reply?(incoming) do
-      handle_unaddressed_message(config, thread, incoming, patterns)
-    else
-      handle_message_event(config, thread, incoming, nil)
-    end
-  end
 
   defp handle_subscribed_message(
          config,
