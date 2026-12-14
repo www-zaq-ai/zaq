@@ -952,8 +952,10 @@ one restored from a completed step. Serialized inline bytes are rejected.
 
 The Action accepts PNG, JPEG, GIF, and WebP up to 25 MiB, subject to lower source
 and provider limits. Inference has a 30-second deadline and is not retried.
-Success returns `%{text: text}`; failures return `image_transcription_*` codes
-without image bytes, credentials, or provider payloads.
+Success returns `%{text: text}`. The Action rejects responses marked as incomplete
+or refused, even if they contain text. Invalid Action parameters return Jido
+input validation errors. Execution failures return `image_transcription_*`
+codes without image bytes, credentials, or provider payloads.
 
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition

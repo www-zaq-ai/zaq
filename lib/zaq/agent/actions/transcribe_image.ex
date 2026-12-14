@@ -123,11 +123,13 @@ defmodule Zaq.Agent.Actions.TranscribeImage do
   end
 
   defp response_text(response) do
-    text = Response.text(response)
-
-    if is_binary(text) and String.valid?(text) and String.trim(text) != "",
-      do: {:ok, text},
-      else: {:error, :invalid_text}
+    with reason when reason in [:stop, nil, :unknown] <- Response.finish_reason(response),
+         text when is_binary(text) <- Response.text(response),
+         true <- String.valid?(text) and String.trim(text) != "" do
+      {:ok, text}
+    else
+      _ -> {:error, :invalid_text}
+    end
   end
 
   defp failure(:runtime, :model_not_configured),

@@ -18,14 +18,24 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
   alias Zaq.TestSupport.{IntegrationAgent, OpenAIStub, ToolCallingLLMStub, TranscriptionFixture}
 
   @png Base.decode64!(
-         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII="
+         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
        )
+  @jpeg Base.decode64!(
+          "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+        )
+  @gif87a Base.decode64!("R0lGODdhAQABAIABAAAAAP///ywAAAAAAQABAAACAkQBADs=")
+  @gif89a Base.decode64!("R0lGODlhAQABAPAAAP///wAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==")
+  @webp Base.decode64!("UklGRiQAAABXRUJQVlA4IBgAAAAwAQCdASoBAAEAAgA0JaQAA3AA/vuUAAA=")
   @prompt " Extract only visible text.\nPreserve line breaks. "
   @model "gpt-4.1-mini"
 
   defmodule SmallImageConfig do
     def get(:zaq, :message_trace_artifact_max_bytes, _default), do: 67
     def get(app, key, default), do: Application.get_env(app, key, default)
+  end
+
+  defmodule ExactImageLimitConfig do
+    def get(:zaq, :message_trace_artifact_max_bytes, _default), do: 68
   end
 
   test "the registered tool redeems a lazy Record and sends the exact prompt and image" do
@@ -78,6 +88,51 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
       assert_received {:openai_request, "POST", "/v1/responses", "", body}
       assert body =~ Base.encode64(@png)
     end
+  end
+
+  test "sends each supported image format with its original bytes and MIME type" do
+    configure_vision!("A small image")
+
+    for {name, mime_type, bytes} <- [
+          {"note.png", "image/png", @png},
+          {"note.jpg", "image/jpeg", @jpeg},
+          {"note-87a.gif", "image/gif", @gif87a},
+          {"note-89a.gif", "image/gif", @gif89a},
+          {"note.webp", "image/webp", @webp}
+        ] do
+      record = %{image_record() | name: name, mime_type: mime_type, content: bytes}
+
+      assert {:ok, %{text: "A small image"}} =
+               Jido.Exec.run(TranscribeImage, %{record: record, prompt: @prompt}, %{})
+
+      assert_received {:openai_request, "POST", "/v1/responses", "", body}
+
+      assert %{
+               "input" => [
+                 %{
+                   "content" => [
+                     %{"type" => "input_text", "text" => @prompt},
+                     %{"type" => "input_image", "image_url" => data_url}
+                   ]
+                 }
+               ]
+             } = Jason.decode!(body)
+
+      assert data_url == "data:#{mime_type};base64,#{Base.encode64(bytes)}"
+    end
+  end
+
+  test "rejects mismatched and unsupported MIME types without requesting inference" do
+    configure_vision!("Do not send")
+
+    for mime_type <- ["image/jpeg", "image/svg+xml"] do
+      record = %{image_record() | mime_type: mime_type}
+
+      assert {:error, %{message: "image_transcription_image_invalid"}} =
+               Jido.Exec.run(TranscribeImage, %{record: record, prompt: @prompt}, %{})
+    end
+
+    refute_received {:openai_request, _, _, _, _}
   end
 
   test "an enabled agent can transcribe an attachment using its opaque handle alias" do
@@ -252,6 +307,21 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
     refute_received {:openai_request, _, _, _, _}
   end
 
+  test "accepts an image exactly at the configured byte limit" do
+    configure_vision!("A small image")
+    assert byte_size(@png) == 68
+    encoded = Base.encode64(@png)
+    record = %{image_record() | content: encoded, attributes: %{"encoding" => "base64"}}
+
+    assert {:ok, %{text: "A small image"}} =
+             Jido.Exec.run(TranscribeImage, %{record: record, prompt: @prompt}, %{
+               config: ExactImageLimitConfig
+             })
+
+    assert_received {:openai_request, "POST", "/v1/responses", "", body}
+    assert body =~ encoded
+  end
+
   test "reports missing vision configuration before requesting the image" do
     assert {:error, %{message: "image_transcription_model_not_configured"}} =
              Jido.Exec.run(TranscribeImage, %{record: image_record(), prompt: @prompt}, %{})
@@ -272,6 +342,26 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
 
     assert {:error, %{message: "image_transcription_response_invalid"}} =
              Jido.Exec.run(TranscribeImage, %{record: image_record(), prompt: @prompt}, %{})
+  end
+
+  test "truncated text and model refusals fail the Action" do
+    for {content, overrides} <- [
+          {%{type: "output_text", text: "Partial text"},
+           %{status: "incomplete", incomplete_details: %{reason: "max_output_tokens"}}},
+          {%{type: "refusal", refusal: "Private refusal text"}, %{}}
+        ] do
+      start_vision(fn _, _ -> {200, vision_response(content, overrides)} end)
+
+      assert {:error,
+              %Jido.Action.Error.ExecutionFailureError{
+                message: "image_transcription_response_invalid",
+                details: details
+              }} = Jido.Exec.run(TranscribeImage, %{record: image_record(), prompt: @prompt}, %{})
+
+      assert details == %{retry: false}
+      assert_received {:openai_request, _, _, _, _}
+      refute_received {:openai_request, _, _, _, _}
+    end
   end
 
   property "arbitrary paths cannot stand in for canonical image Records" do
@@ -298,17 +388,21 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
     start_vision(fn conn, _body ->
       assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-vision-key"]
 
-      {200,
-       %{
-         id: "resp_image",
-         model: @model,
-         object: "response",
-         status: "completed",
-         output: [
-           %{type: "message", role: "assistant", content: [%{type: "output_text", text: text}]}
-         ]
-       }}
+      {200, vision_response(%{type: "output_text", text: text})}
     end)
+  end
+
+  defp vision_response(content, overrides \\ %{}) do
+    Map.merge(
+      %{
+        id: "resp_image",
+        model: @model,
+        object: "response",
+        status: "completed",
+        output: [%{type: "message", role: "assistant", content: [content]}]
+      },
+      overrides
+    )
   end
 
   defp start_vision(handler) do
