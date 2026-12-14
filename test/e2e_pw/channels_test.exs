@@ -1,5 +1,5 @@
 defmodule Zaq.E2EPw.ChannelsTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
@@ -11,8 +11,7 @@ defmodule Zaq.E2EPw.ChannelsTest do
   @data_source_preview ["disk", "google_drive", "sharepoint"]
 
   # Channels index & provider UI
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
+  setup %{page: page} do
     login_to_back_office(page)
     :ok
   end

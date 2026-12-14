@@ -221,8 +221,8 @@ Persisted on `users.portal_consent`:
 
 - Base URL: `Application.fetch_env!(:zaq, :user_portal_base_url)`.
 - Client resolution: `Application.get_env(:zaq, :user_portal_client, Zaq.UserPortal.Client)`.
-- In e2e, `ZaqWeb.E2EController` provides a loopback portal stub (`/e2e/portal/*`)
-  pointed at by `user_portal_base_url` in `config/test.exs`.
+- In e2e (`E2E=1`), the real client runs against a per-test `Req.Test` stub,
+  `Zaq.E2E.PortalStub` (`req_options` in `config/test.exs`).
 
 ## Account Sync
 

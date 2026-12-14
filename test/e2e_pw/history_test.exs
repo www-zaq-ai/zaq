@@ -1,5 +1,5 @@
 defmodule Zaq.E2EPw.HistoryTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
@@ -15,8 +15,8 @@ defmodule Zaq.E2EPw.HistoryTest do
   defp row(page, text), do: page |> Page.locator("tr") |> Locator.filter(has_text: text)
 
   # BO History page
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
+  setup %{page: page, admin: admin} do
+    unsupported_source_conversation!(admin)
     login_to_back_office(page)
     :ok
   end
@@ -40,10 +40,10 @@ defmodule Zaq.E2EPw.HistoryTest do
     row(page, "E2E Unsupported Source Conversation") |> Expect.to_be_visible!()
   end
 
-  test "archived status lists archived conversations only", %{page: page, request: request} do
+  test "archived status lists archived conversations only", %{page: page, admin: admin} do
     archived_title = "E2E History Archived #{System.system_time(:millisecond)}"
 
-    create_e2e_conversation(request, %{
+    conversation!(admin, %{
       title: archived_title,
       channel_type: "bo",
       status: "archived"
@@ -64,10 +64,10 @@ defmodule Zaq.E2EPw.HistoryTest do
     row(page, archived_title) |> Expect.not_() |> Expect.to_be_visible!()
   end
 
-  test "channel filter narrows rows by channel_type", %{page: page, request: request} do
+  test "channel filter narrows rows by channel_type", %{page: page, admin: admin} do
     mm_title = "E2E History Mattermost #{System.system_time(:millisecond)}"
 
-    create_e2e_conversation(request, %{
+    conversation!(admin, %{
       title: mm_title,
       channel_type: "mattermost",
       channel_user_id: "e2e_mm_user"
@@ -82,11 +82,11 @@ defmodule Zaq.E2EPw.HistoryTest do
     row(page, "E2E Unsupported Source Conversation") |> Expect.not_() |> Expect.to_be_visible!()
   end
 
-  test "bulk selection bar and select-all", %{page: page, request: request} do
+  test "bulk selection bar and select-all", %{page: page, admin: admin} do
     one = "E2E History Bulk One #{System.system_time(:millisecond)}"
     two = "E2E History Bulk Two #{System.system_time(:millisecond)}"
-    create_e2e_conversation(request, %{title: one, channel_type: "bo"})
-    create_e2e_conversation(request, %{title: two, channel_type: "bo"})
+    conversation!(admin, %{title: one, channel_type: "bo"})
+    conversation!(admin, %{title: two, channel_type: "bo"})
 
     goto_back_office_live(page, @history_path)
     pick_history_select(page, "channel_type", "BO")

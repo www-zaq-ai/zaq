@@ -1,11 +1,10 @@
 defmodule Zaq.E2EPw.StreamedUpdatesTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   # Connector streamed-update preferences
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
+  setup %{page: page} do
     login_to_back_office(page)
     :ok
   end

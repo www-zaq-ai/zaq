@@ -117,8 +117,8 @@ Run E2E tests when your change touches any of these areas:
 mix e2e
 ```
 
-This bootstraps a fresh E2E database on port `4002` and runs the full Playwright suite
-(`test/e2e_pw`, see [E2E testing](e2e-testing.md)).
+This migrates the E2E database and runs the full Playwright suite (`test/e2e_pw`, see
+[E2E testing](e2e-testing.md)), with the server on port `4002` in the test VM.
 
 #### Reproducing failures with ProcessorState
 
@@ -126,15 +126,12 @@ If you need to test ingestion failure scenarios, use `Zaq.E2E.ProcessorState` to
 controlled failures into the fake processor:
 
 ```elixir
-# Make the processor fail N consecutive times
-Zaq.E2E.ProcessorState.set_fail(3)
-
-# Reset to normal behavior
-Zaq.E2E.ProcessorState.reset()
+# Make the processor fail the file's next N ingestions
+Zaq.E2E.ProcessorState.fail_next("report.pdf", 3)
 ```
 
-This is only available in `MIX_ENV=test` with `E2E=1`. Use it in `test/support/e2e/bootstrap.exs`
-or directly in a test's `setup` via the E2E controller.
+This is only available in `MIX_ENV=test` with `E2E=1`. Call it from the test, with the name
+of a file the test owns.
 
 #### E2E test coverage
 

@@ -13,8 +13,6 @@ defmodule Zaq.TestSupport.PeopleAuthPeer do
     Application.put_all_env([{:swoosh, swoosh_config}], persistent: true)
     Application.put_env(:zaq, :roles, roles)
     Application.put_env(:zaq, :channels, %{})
-    Application.put_env(:zaq, :e2e, false)
-    Application.put_env(:zaq, :e2e_routes, false)
     Application.put_env(:zaq, :node_router, Zaq.NodeRouter)
 
     Application.put_env(

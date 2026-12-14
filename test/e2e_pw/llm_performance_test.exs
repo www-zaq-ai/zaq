@@ -1,12 +1,11 @@
 defmodule Zaq.E2EPw.LlmPerformanceTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   # BO LLM performance
-  setup %{request: request} do
-    reset_e2e_state(request)
-    seed_e2e_llm_performance(request)
+  setup do
+    llm_performance!()
     :ok
   end
 
@@ -94,11 +93,8 @@ defmodule Zaq.E2EPw.LlmPerformanceTest do
     Expect.to_have_text!(global_tokens, tokens_before)
   end
 
-  test "renders safe empty states when attributed telemetry is unavailable", %{
-    page: page,
-    request: request
-  } do
-    seed_e2e_llm_performance(request, "clear")
+  test "renders safe empty states when attributed telemetry is unavailable", %{page: page} do
+    llm_performance!(:clear)
     login_to_back_office(page)
     goto_back_office_live(page, "/bo/dashboard/llm-performance")
 

@@ -14,11 +14,10 @@ tests, and the `node --test` units in `support/*.test.cjs`). See `docs/e2e-testi
 ## Shared BO Helper
 
 Use `Zaq.E2EPw.BO` (`test/support/e2e_pw/bo.ex`) in BO journeys to keep setup consistent
-across modules. With the global setup (`test/support/e2e_pw/global_setup.ex`) it:
+across modules. With `Zaq.E2EPw.Case`, which logs each test's own admin in:
 
-- checks required frontend assets are served (`/assets/js/app.js`, `/assets/css/app.css`)
-- logs into BO with the E2E admin user
-- waits for LiveView to be connected before interacting with the UI
+- `test/test_helper.exs` checks the required frontend assets are built
+- `goto_back_office_live` waits for LiveView to be connected before interacting with the UI
 
 This prevents false failures where selectors never appear because LiveView JS was not connected.
 
@@ -31,15 +30,13 @@ mix e2e
 
 `npm --prefix test/e2e install` is only needed for the JS parts above.
 
-## What Bootstrap Does
+## Test Data
 
-`mix e2e` runs a bootstrap step that:
-
-- migrates the isolated E2E test database (`zaq_test_e2e`)
-- creates an E2E admin user (`e2e_admin` / `StrongPass1!` by default)
-- resets `tmp/e2e_documents`
-- seeds prompt templates required by journeys
-- pre-indexes source files through the E2E fake document processor
+`mix e2e` migrates the isolated E2E test database (`zaq_test_e2e`). When the suite starts,
+`Zaq.E2EPw.Baseline` resets `tmp/e2e_documents`, pre-indexes its source files through the
+E2E fake document processor and seeds the prompt templates and embedding configuration. Each
+test runs in its own SQL sandbox and creates its data in `setup` (`Zaq.E2EPw.Fixtures`), such
+as its admin user.
 
 ## CI
 

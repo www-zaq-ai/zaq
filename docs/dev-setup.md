@@ -103,15 +103,17 @@ from plain `mix test`. The Phoenix server runs inside the test VM on port `4002`
 `MIX_ENV=test E2E=1`. See [E2E testing](e2e-testing.md).
 
 ```bash
-mix e2e                                  # bootstrap + full suite
-mix e2e test/e2e_pw/agents_test.exs      # bootstrap + one module
+mix e2e                                  # full suite
+mix e2e test/e2e_pw/agents_test.exs      # one module
 SLOW=1 mix e2e test/e2e_pw/agents_test.exs  # headed browser, 1 s slow-mo (visual debugging)
 ```
 
-`mix e2e` bootstraps before running the tests. It:
+Before running the tests, `mix e2e`:
 - Builds assets for the E2E environment
 - Creates and migrates the E2E database
-- Seeds it via `test/support/e2e/bootstrap.exs`
+
+Each test runs in its own SQL sandbox and creates its data in `setup`; `test/test_helper.exs`
+commits the shared baseline (`Zaq.E2EPw.Baseline`) when the suite starts.
 
 #### E2E Test Coverage
 
@@ -124,15 +126,14 @@ SLOW=1 mix e2e test/e2e_pw/agents_test.exs  # headed browser, 1 s slow-mo (visua
 #### ProcessorState — Controlled Failure Injection
 
 `Zaq.E2E.ProcessorState` is an OTP Agent that lets tests inject controlled failures
-into the ingestion processor. Only available in `MIX_ENV=test` with `E2E=1`.
+into the fake ingestion processor, per file. Only available in `MIX_ENV=test` with `E2E=1`.
 
 ```elixir
-Zaq.E2E.ProcessorState.set_fail(3)  # fail next 3 processing attempts
-Zaq.E2E.ProcessorState.reset()      # restore normal behavior
+Zaq.E2E.ProcessorState.fail_next("report.pdf", 3)  # fail the file's next 3 ingestions
 ```
 
-Use it in `test/support/e2e/bootstrap.exs` or via the E2E controller from a test's
-`setup` to simulate failure scenarios without touching production code.
+Call it from a test to simulate failure scenarios without touching production code. Files
+are named per test, so journeys running at once don't fail each other's.
 
 #### Prerequisites
 - Playwright driver and browser installed: `mix playwright.install chromium` (`firefox`,

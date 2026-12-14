@@ -1,13 +1,12 @@
 defmodule Zaq.E2EPw.UsersTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   @new_user_path "/bo/users/new"
 
   # BO user form
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
+  setup %{page: page} do
     login_to_back_office(page)
     :ok
   end

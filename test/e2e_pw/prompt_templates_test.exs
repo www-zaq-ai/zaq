@@ -1,14 +1,11 @@
 defmodule Zaq.E2EPw.PromptTemplatesTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   # Prompt template defaults
-  setup %{page: page, request: request} do
-    # Not in the spec, which relied on an earlier file's reset (the files ran in a fixed order):
-    # tests run in random order, and onboarding's bootstrap admin deletes e2e_admin.
-    reset_e2e_state(request)
-    templates = seed_e2e_prompt_template_defaults(request)
+  setup %{page: page} do
+    templates = prompt_template_defaults!()
     login_to_back_office(page, return_to: "/bo/prompt-templates")
     %{templates: templates}
   end
@@ -17,7 +14,6 @@ defmodule Zaq.E2EPw.PromptTemplatesTest do
 
   test "edited bodies persist across upgrades; restore uses latest default and opts back in", %{
     page: page,
-    request: request,
     templates: templates
   } do
     slug = "e2e_default_following"
@@ -28,7 +24,7 @@ defmodule Zaq.E2EPw.PromptTemplatesTest do
     page |> Page.locator("#save-template-#{id}") |> Locator.click!()
     wait_for_live_view_settled(page)
 
-    publish_e2e_prompt_template_defaults(request, "Release default v2")
+    publish_prompt_template_defaults!("Release default v2")
     body = open_prompt_template(page, slug)
     Expect.to_have_value!(body, "My edited image extraction instructions")
 
@@ -44,14 +40,13 @@ defmodule Zaq.E2EPw.PromptTemplatesTest do
     Expect.to_have_value!(body, "Release default v2")
     Expect.to_have_value!(name_input(page), slug)
 
-    publish_e2e_prompt_template_defaults(request, "Release default v3")
+    publish_prompt_template_defaults!("Release default v3")
     body = open_prompt_template(page, slug)
     Expect.to_have_value!(body, "Release default v3")
   end
 
   test "metadata edits preserve automatic updates while existing customization is retained", %{
     page: page,
-    request: request,
     templates: templates
   } do
     slug = "e2e_default_following"
@@ -59,7 +54,7 @@ defmodule Zaq.E2EPw.PromptTemplatesTest do
     Locator.fill!(name_input(page), "Renamed only")
     page |> Page.locator("#save-template-#{templates[slug]}") |> Locator.click!()
     wait_for_live_view_settled(page)
-    publish_e2e_prompt_template_defaults(request, "Release default v2")
+    publish_prompt_template_defaults!("Release default v2")
 
     following = open_prompt_template(page, slug)
     Expect.to_have_value!(following, "Release default v2")

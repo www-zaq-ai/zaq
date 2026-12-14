@@ -1,23 +1,15 @@
 defmodule Zaq.E2EPw.DashboardTest do
-  use Zaq.E2EPw.Case
+  # The add-ons test loads a package into the node-wide Zaq.Addons.FeatureStore.
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
 
   # BO Dashboard
-  setup_all %{browser: browser} do
-    request = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-
-    reset_e2e_state(request)
-    APIRequestContext.dispose!(request)
-    :ok
-  end
-
   defp expect_href(page, selector, href) do
     page |> Page.locator(selector) |> Expect.to_have_attribute!("href", href)
   end
 
-  test "KPI metric links, cards, and sub-metric CTAs", %{page: page, request: request} do
-    reset_e2e_state(request)
+  test "KPI metric links, cards, and sub-metric CTAs", %{page: page} do
     login_to_back_office(page)
     goto_back_office_live(page, "/bo/dashboard")
 
@@ -57,8 +49,7 @@ defmodule Zaq.E2EPw.DashboardTest do
     )
   end
 
-  test "services table lists core services with a status pill", %{page: page, request: request} do
-    reset_e2e_state(request)
+  test "services table lists core services with a status pill", %{page: page} do
     login_to_back_office(page)
     goto_back_office_live(page, "/bo/dashboard")
 
@@ -82,8 +73,7 @@ defmodule Zaq.E2EPw.DashboardTest do
     |> Expect.to_contain_text!("Running")
   end
 
-  test "add-ons empty state", %{page: page, request: request} do
-    reset_e2e_state(request)
+  test "add-ons empty state", %{page: page} do
     login_to_back_office(page)
     goto_back_office_live(page, "/bo/dashboard")
     wait_for_live_view_settled(page)
@@ -98,12 +88,10 @@ defmodule Zaq.E2EPw.DashboardTest do
     Expect.to_have_attribute!(empty_cta, "href", "/bo/addons")
   end
 
-  test "add-ons loaded state", %{page: page, request: request} do
-    reset_e2e_state(request)
-
+  test "add-ons loaded state", %{page: page} do
     future = DateTime.utc_now() |> DateTime.add(45 * 86_400, :second) |> DateTime.to_iso8601()
 
-    create_e2e_addon_package(request, %{
+    addon_package!(%{
       company_name: "E2E Addon Co",
       license_key: "lic-e2e-dashboard",
       expires_at: future,

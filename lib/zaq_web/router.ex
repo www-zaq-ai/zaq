@@ -6,6 +6,12 @@ defmodule ZaqWeb.Router do
   import JidoStudio.Router
   import WebWidget.Router
 
+  # The browser journeys' sandbox (E2E=1) comes before the hooks that query the database.
+  # LiveViews outside a live_session get it from `use ZaqWeb, :live_view`.
+  @sandbox_hooks if Application.compile_env(:zaq, :sql_sandbox, false),
+                   do: [Zaq.E2E.Sandbox],
+                   else: []
+
   pipeline :browser do
     plug :accepts, ["html"]
     plug :fetch_session
@@ -74,7 +80,8 @@ defmodule ZaqWeb.Router do
     post "/session", PersonSessionController, :create
     delete "/session", PersonSessionController, :delete
 
-    live_session :people_login, on_mount: {ZaqWeb.Live.People.AuthHook, :public} do
+    live_session :people_login,
+      on_mount: @sandbox_hooks ++ [{ZaqWeb.Live.People.AuthHook, :public}] do
       live "/login", Live.People.LoginLive
     end
   end
@@ -90,7 +97,8 @@ defmodule ZaqWeb.Router do
         PersonConversationResourceController,
         :show
 
-    live_session :people, on_mount: {ZaqWeb.Live.People.AuthHook, :default} do
+    live_session :people,
+      on_mount: @sandbox_hooks ++ [{ZaqWeb.Live.People.AuthHook, :default}] do
       live "/profile", Live.People.ProfileLive
       live "/credentials", Live.People.CredentialsLive
       live "/history", Live.People.HistoryLive
@@ -123,7 +131,7 @@ defmodule ZaqWeb.Router do
     get "/trace-artifacts/:id", MessageTraceArtifactController, :show
     get "/gateway-enrollment/:operation_id/request", GatewayEnrollmentFileController, :show
 
-    live_session :bo, on_mount: {ZaqWeb.Live.BO.AuthHook, :default} do
+    live_session :bo, on_mount: @sandbox_hooks ++ [{ZaqWeb.Live.BO.AuthHook, :default}] do
       live "/connect/status/:job_id", Live.BO.System.PortalConnectStatusLive
       live "/dashboard", Live.BO.DashboardLive
       live "/dashboard/llm-performance", Live.BO.LLMPerformanceLive
@@ -186,10 +194,12 @@ defmodule ZaqWeb.Router do
     end
 
     live_session :bo_workflows,
-      on_mount: [
-        {ZaqWeb.Live.BO.AuthHook, :default},
-        {ZaqWeb.Live.BO.WorkflowGuard, :require_workflows}
-      ] do
+      on_mount:
+        @sandbox_hooks ++
+          [
+            {ZaqWeb.Live.BO.AuthHook, :default},
+            {ZaqWeb.Live.BO.WorkflowGuard, :require_workflows}
+          ] do
       live "/workflows", Live.BO.AI.WorkflowsLive, :index
       live "/workflows/:id", Live.BO.AI.WorkflowDetailLive, :show
       live "/workflows/:id/runs/:run_id", Live.BO.AI.WorkflowRunLive, :show
@@ -200,10 +210,12 @@ defmodule ZaqWeb.Router do
     pipe_through [:browser, :bo_node_only, :bo_auth, :studio_enabled]
 
     jido_studio("/studio",
-      on_mount: [
-        {ZaqWeb.Live.BO.AuthHook, :default},
-        {ZaqWeb.Live.BO.StudioGuard, :require_running}
-      ]
+      on_mount:
+        @sandbox_hooks ++
+          [
+            {ZaqWeb.Live.BO.AuthHook, :default},
+            {ZaqWeb.Live.BO.StudioGuard, :require_running}
+          ]
     )
   end
 
@@ -214,69 +226,6 @@ defmodule ZaqWeb.Router do
     get "/oauth2/:provider/redirect", ChannelsController, :oauth2_redirect
     post "/webhook/:type/:provider", ChannelsController, :webhook
     post "/webhook/:type/:provider/:config_id", ChannelsController, :webhook
-  end
-
-  if Application.compile_env(:zaq, :e2e_routes, false) do
-    scope "/e2e", ZaqWeb do
-      pipe_through [:browser, :bo_node_only, :bo_auth]
-
-      post "/ai-credentials", E2EController, :create_ai_credential
-    end
-
-    scope "/e2e", ZaqWeb do
-      pipe_through :api
-
-      get "/processor/fail", E2EController, :fail
-      get "/processor/reset", E2EController, :reset
-      get "/llm/pending", E2EController, :llm_pending
-      post "/llm/release", E2EController, :llm_release
-
-      # Describe-level teardown and filesystem helpers. Documented in
-      # docs/exec-plans/active/2026-04-20-fix-e2e-flakiness.md.
-      post "/reset", E2EController, :reset_all
-      post "/telemetry/llm-performance", E2EController, :seed_llm_performance
-      post "/addon-package", E2EController, :seed_addon_package
-      post "/system-config", E2EController, :set_system_config
-      post "/mcp-endpoints", E2EController, :create_mcp_endpoint
-      post "/agents", E2EController, :create_agent
-      post "/conversations", E2EController, :create_conversation
-      post "/channel-history", E2EController, :seed_channel_history
-      post "/prompt-template-defaults", E2EController, :seed_prompt_template_defaults
-      post "/prompt-template-defaults/publish", E2EController, :publish_prompt_template_defaults
-      post "/people-connectors", E2EController, :seed_people_connectors
-      post "/ingestion/touch_file", E2EController, :touch_file
-      post "/ingestion/write_file", E2EController, :write_file
-      post "/ingestion/multilingual_summary", E2EController, :multilingual_summary
-      post "/bootstrap-admin", E2EController, :create_bootstrap_admin
-      post "/onboarding-user", E2EController, :create_onboarding_user
-
-      # Loopback stub for the user portal — the real Zaq.UserPortal.Client points
-      # its base_url here in e2e (see config/test.exs) so portal calls are
-      # deterministic and never leave the box.
-      get "/portal/onboarding/:slug", E2EController, :portal_onboarding_metadata
-      post "/portal/onboarding", E2EController, :portal_onboard
-      post "/portal/conflicts", E2EController, :register_portal_conflict
-      post "/portal/offline", E2EController, :set_portal_offline
-      post "/declined-portal-user", E2EController, :create_declined_portal_user
-      get "/zaq-router-credential", E2EController, :get_zaq_router_credential
-    end
-
-    scope "/e2e", ZaqWeb do
-      pipe_through :api_stream
-
-      post "/llm/v1/chat/completions", E2EController, :fake_llm
-      post "/llm/v1/systemone", E2EController, :fake_decisions
-    end
-  end
-
-  if Application.compile_env(:zaq, :e2e, false) do
-    scope "/e2e", ZaqWeb do
-      pipe_through :api
-
-      get "/health", E2EController, :health
-      get "/telemetry/points", E2EController, :telemetry_points
-      get "/logs/recent", E2EController, :logs_recent
-    end
   end
 
   if Application.compile_env(:zaq, :dev_routes, false) do

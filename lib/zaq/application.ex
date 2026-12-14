@@ -43,20 +43,6 @@ defmodule Zaq.Application do
       )
       |> maybe_add_web_endpoint(roles)
 
-    children =
-      if Application.get_env(:zaq, :e2e_routes, false) do
-        children ++ [Zaq.E2E.ProcessorState, Zaq.E2E.PortalState]
-      else
-        children
-      end
-
-    children =
-      if Application.get_env(:zaq, :e2e, false) do
-        children ++ [Zaq.E2E.LogCollector]
-      else
-        children
-      end
-
     opts = [strategy: :one_for_one, name: Zaq.Supervisor]
 
     case Supervisor.start_link(children, opts) do

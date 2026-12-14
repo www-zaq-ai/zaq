@@ -337,8 +337,8 @@ defmodule Zaq.MixProject do
     Mix.Task.run("zaq.python.fetch")
   end
 
-  # mix e2e [mix test args]: builds the assets, bootstraps the E2E database, then runs the
-  # browser suite (test/e2e_pw, or the test/ paths given) against the E2E server on :4002.
+  # mix e2e [mix test args]: builds the assets, migrates the E2E database, then runs the browser
+  # suite (test/e2e_pw, or the test/ paths given) with the server in the test VM on :4002.
   defp e2e(args) do
     env = [
       {"PORT", "4002"},
@@ -353,7 +353,6 @@ defmodule Zaq.MixProject do
       ["ecto.create", "--quiet"],
       ["db.extensions", "--quiet"],
       ["ecto.migrate", "--quiet"],
-      ["run", "test/support/e2e/bootstrap.exs"],
       # No --only e2e: it would override a path's :line filter. test/e2e_pw holds only :e2e tests.
       [
         "test"

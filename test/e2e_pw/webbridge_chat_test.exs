@@ -1,44 +1,16 @@
 defmodule Zaq.E2EPw.WebbridgeChatTest do
-  use Zaq.E2EPw.Case
+  # The chat's agents run under the node-wide Zaq.Agent.ServerManager.
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
 
+  alias Zaq.E2E.FakeLLM
+
   # Shared WebBridge BO chat
 
-  # `let agent` of the spec: shared by the module's tests, created by the first one that runs.
-  setup_all %{browser: browser} do
-    request = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-
-    try do
-      reset_e2e_state(request)
-    after
-      APIRequestContext.dispose!(request)
-    end
-
-    {:ok, agent_store} = Agent.start(fn -> nil end)
-    on_exit(fn -> Agent.stop(agent_store) end)
-    %{agent_store: agent_store}
-  end
-
-  setup %{page: page, agent_store: store} do
+  setup %{page: page} do
+    agent = answering_agent!()
     login_to_back_office(page, return_to: "/bo/chat")
-
-    {agent, created?} =
-      Agent.get_and_update(store, fn
-        nil ->
-          agent = create_e2e_answering_agent(page)
-          {{agent, true}, agent}
-
-        agent ->
-          {{agent, false}, agent}
-      end)
-
-    # The first test to run reloads after creating the agent.
-    if created? do
-      Page.reload!(page)
-      wait_for_live_view_settled(page)
-    end
-
     %{agent: agent}
   end
 
@@ -130,16 +102,15 @@ defmodule Zaq.E2EPw.WebbridgeChatTest do
   test "configured decision tool returns typed answers and alternative probabilities through real BO chat",
        %{page: page} do
     decision_credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Decision #{System.system_time(:millisecond)}",
         provider: "zaq_router",
-        endpoint: "http://127.0.0.1:4002/e2e/llm/v1",
+        endpoint: fake_llm_url("/v1"),
         api_key: "decision-e2e-key"
       })
 
-    # createE2EAiCredential returns the API's JSON; the select lists it by name.
     goto_back_office_live(page, "/bo/system-config?tab=global")
-    pick_searchable_select(page, "#decision-credential-select", decision_credential["name"])
+    pick_searchable_select(page, "#decision-credential-select", decision_credential.name)
     pick_searchable_select(page, "#decision-model-select", "typesafe/jev-1.14")
 
     page
@@ -150,18 +121,18 @@ defmodule Zaq.E2EPw.WebbridgeChatTest do
     page |> Page.get_by_text("Decision model settings saved.") |> Expect.to_be_visible!()
 
     chat_credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Decision Chat #{System.system_time(:millisecond)}",
         provider: "custom",
-        endpoint: "http://127.0.0.1:4002/e2e/llm/v1",
+        endpoint: fake_llm_url("/v1"),
         api_key: "e2e-fake-key"
       })
 
     classifier =
-      create_e2e_agent(Page.request(page), %{
+      agent!(%{
         name: "E2E Classifier #{System.system_time(:millisecond)}",
         job: "E2E_DECISION_FLOW: use the decision tool and report its actual result.",
-        credential_id: chat_credential["id"],
+        credential_id: chat_credential.id,
         model: "e2e-fake",
         model_max_context_tokens: 128_000,
         enabled_tool_keys: ["general.evaluate_decisions"],
@@ -215,27 +186,12 @@ defmodule Zaq.E2EPw.WebbridgeChatTest do
     question = "E2E_DELAYED_WEBBRIDGE #{System.system_time(:millisecond)}"
     page |> Page.locator("#chat-input") |> Locator.fill!(question)
     history = BrowserContext.new_page!(context)
-    base = normalize_base_url()
-    api = Page.request(page)
-
-    release = fn ->
-      APIRequestContext.post!(api, base <> "/e2e/llm/release", data: %{token: question})
-    end
 
     conversation_id =
       try do
         page |> Page.locator("#chat-form button[type='submit']") |> Locator.click!()
 
-        Expect.poll!(
-          fn ->
-            response =
-              APIRequestContext.get!(api, base <> "/e2e/llm/pending", params: %{token: question})
-
-            assert APIResponse.ok(response)
-            APIResponse.json!(response)["pending"]
-          end,
-          &assert(&1 == true)
-        )
+        Expect.poll!(fn -> FakeLLM.pending?(question) end, &assert(&1 == true))
 
         page |> Page.locator("#chat-messages") |> Expect.to_contain_text!(question)
         page |> Page.locator(~s|[data-testid="source-chip"]|) |> Expect.to_have_count!(0)
@@ -250,12 +206,11 @@ defmodule Zaq.E2EPw.WebbridgeChatTest do
         conversation_id = Locator.get_attribute!(pending_conversation, "phx-value-id")
         Locator.click!(pending_conversation)
         history |> Page.locator("#chat-messages") |> Expect.to_contain_text!(question)
-        released = release.()
-        assert APIResponse.ok(released)
+        assert FakeLLM.release(question) == :ok
         conversation_id
       after
-        # Also release on assertion failure; the fixture has a bounded timeout as a backstop.
-        release.()
+        # Also release on assertion failure; the fake has a bounded timeout as a backstop.
+        FakeLLM.release(question)
       end
 
     # Observe actual finalization from another LiveView, rather than sleeping and allowing a

@@ -1,19 +1,10 @@
 defmodule Zaq.E2EPw.OntologyFeatureGateTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   # Ontology feature gate
-  setup_all %{browser: browser} do
-    request = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-
-    reset_e2e_state(request)
-    APIRequestContext.dispose!(request)
-    :ok
-  end
-
-  test "shows add-on upsell when ontology feature is not loaded", %{page: page, request: request} do
-    reset_e2e_state(request)
+  test "shows add-on upsell when ontology feature is not loaded", %{page: page} do
     login_to_back_office(page)
     goto_back_office_live(page, "/bo/ontology")
 

@@ -3,24 +3,23 @@ defmodule Zaq.E2EPw.SystemConfigTest.Shared do
   The spec's "System Config" describe: its helpers, and its hooks for the modules of its nested
   describes (`use Zaq.E2EPw.SystemConfigTest.Shared`).
 
-  The nested describes with hooks of their own are one module each. Each module resets in
-  `setup_all` and seeds its own credential, where the spec reset and seeded once for the file:
-  other files' modules run between these ones and reset the database.
+  The nested describes with hooks of their own are one module each. They save app-wide
+  settings, so they are `async: false`: two tests saving the same setting at once would wait
+  on each other's sandbox.
   """
 
-  alias Playwright.{APIRequest, APIRequestContext, Expect, Locator, Page}
-  alias Playwright.Test.BrowserPool
+  alias Playwright.{Expect, Locator, Page}
+  alias Zaq.E2EPw.Fixtures
   import Zaq.E2EPw.BO
 
   defmacro __using__(_opts) do
     quote do
-      use Zaq.E2EPw.Case
+      use Zaq.E2EPw.Case, async: false
 
       import Zaq.E2EPw.BO
       import Zaq.E2EPw.SystemConfigTest.Shared
 
-      setup_all %{browser: browser}, do: before_all(browser)
-      setup %{page: page, seeded_store: store}, do: before_each(page, store)
+      setup %{page: page}, do: before_each(page)
     end
   end
 
@@ -45,39 +44,18 @@ defmodule Zaq.E2EPw.SystemConfigTest.Shared do
   def sel(:cancel_save), do: ~s|button[phx-click="cancel_save_embedding"]|
   def sel(:confirm_save), do: ~s|[phx-click="confirm_save_embedding"]|
 
-  # `let seededCredential` of the spec: created by the first test of the module that runs.
-  def before_all(browser) do
-    req = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-    reset_e2e_state(req)
-    APIRequestContext.dispose!(req)
-    {:ok, seeded_store} = Agent.start(fn -> nil end)
-    ExUnit.Callbacks.on_exit(fn -> Agent.stop(seeded_store) end)
-    %{seeded_store: seeded_store}
-  end
-
-  def before_each(page, store) do
-    login_to_back_office(page, return_to: config_path())
-
+  # `let seededCredential` of the spec.
+  def before_each(page) do
     seeded_credential =
-      case Agent.get(store, & &1) do
-        nil ->
-          credential =
-            create_e2e_ai_credential(page, %{
-              name: "E2E System Config #{System.system_time(:millisecond)}",
-              provider: "Custom",
-              endpoint: e2e_endpoint(),
-              api_key: "e2e-key-#{System.system_time(:millisecond)}",
-              description: "System Config prerequisite"
-            })
+      Fixtures.ai_credential!(%{
+        name: "E2E System Config #{System.unique_integer([:positive])}",
+        provider: "custom",
+        endpoint: e2e_endpoint(),
+        api_key: "e2e-key-#{System.unique_integer([:positive])}",
+        description: "System Config prerequisite"
+      })
 
-          Agent.update(store, fn _ -> credential end)
-          goto_back_office_live(page, config_path())
-          credential
-
-        credential ->
-          credential
-      end
-
+    login_to_back_office(page, return_to: config_path())
     %{seeded_credential: seeded_credential}
   end
 
@@ -307,10 +285,10 @@ defmodule Zaq.E2EPw.SystemConfigTest do
       seeded_credential: seeded_credential
     } do
       credential =
-        create_e2e_ai_credential(page, %{
+        ai_credential!(%{
           name: "RAG catalog #{System.system_time(:millisecond)}",
           provider: "openrouter",
-          endpoint: "http://127.0.0.1:4002/e2e/llm",
+          endpoint: fake_llm_url(),
           auth_kind: "none"
         })
 
@@ -334,7 +312,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
         |> Expect.to_contain_text!("Not active in the RAG pipeline.")
 
         page |> Page.locator("#{prefix}-section") |> Locator.scroll_into_view_if_needed!()
-        pick_searchable_select(page, "#{prefix}-credential-select", credential["name"])
+        pick_searchable_select(page, "#{prefix}-credential-select", credential.name)
         wait_for_live_view_settled(page)
 
         page
@@ -367,7 +345,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
       for selection <- selections do
         page
         |> Page.locator("#rag-#{selection.kind}-credential-select input[data-select-value]")
-        |> Expect.to_have_value!(to_string(credential["id"]))
+        |> Expect.to_have_value!(to_string(credential.id))
 
         page
         |> Page.locator("#rag-#{selection.kind}-model-select input[data-select-value]")
@@ -395,7 +373,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
       |> Expect.to_have_value!("cohere/rerank-v3.5")
 
       page |> Page.locator("#rag-reranking-section") |> Locator.scroll_into_view_if_needed!()
-      pick_searchable_select(page, "#rag-reranking-credential-select", seeded_credential["name"])
+      pick_searchable_select(page, "#rag-reranking-credential-select", seeded_credential.name)
 
       page
       |> Page.locator(~s|#rag-reranking-form input[type="text"][name="rag_model_config[model]"]|)
@@ -546,6 +524,12 @@ defmodule Zaq.E2EPw.SystemConfigTest do
           goto_back_office_live(page, "#{config_path()}?tab=global")
           page |> Page.locator("#decision-model-section") |> Expect.to_be_visible!()
 
+          # The LiveView's join renders the sidebar expanded until `phx:page-loading-stop`
+          # restores the collapsed one (app.js).
+          if width == 390 do
+            page |> Page.locator("#bo-main") |> Expect.to_have_css!("margin-left", "60px")
+          end
+
           global_layout =
             page
             |> Page.locator("#global-model-row")
@@ -600,17 +584,17 @@ defmodule Zaq.E2EPw.SystemConfigTest do
   test "Global decision models filter, persist, reject forged models, reset and clear independently",
        %{page: page, seeded_credential: seeded_credential} do
     credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "Decision catalog #{System.system_time(:millisecond)}",
         provider: "openrouter",
-        endpoint: "http://127.0.0.1:4002/e2e/llm",
+        endpoint: fake_llm_url(),
         auth_kind: "none"
       })
 
     goto_back_office_live(page, "#{config_path()}?tab=global")
     section = Page.locator(page, "#decision-model-section")
     Expect.to_contain_text!(section, "Used by workflows and enabled agent tools")
-    pick_searchable_select(page, "#decision-credential-select", credential["name"])
+    pick_searchable_select(page, "#decision-credential-select", credential.name)
 
     page
     |> Page.locator(~s|#decision-model-select li[data-select-value="liquid/d1.2"]|)
@@ -635,7 +619,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
 
     page
     |> Page.locator("#decision-credential-select input[data-select-value]")
-    |> Expect.to_have_value!(to_string(credential["id"]))
+    |> Expect.to_have_value!(to_string(credential.id))
 
     page
     |> Page.locator("#decision-model-select input[data-select-value]")
@@ -664,7 +648,7 @@ defmodule Zaq.E2EPw.SystemConfigTest do
       |> Page.locator(~s|#small-model-section input[name="operation_model_config[model]"]|)
       |> Locator.input_value!()
 
-    pick_searchable_select(page, "#decision-credential-select", seeded_credential["name"])
+    pick_searchable_select(page, "#decision-credential-select", seeded_credential.name)
 
     page
     |> Page.locator(~s|input[name="decision_model_config[model]"]|)
@@ -904,7 +888,7 @@ defmodule Zaq.E2EPw.SystemConfigEmbeddingTest do
       page |> Page.locator(sel(:tab_embedding)) |> Locator.click!()
       page |> Page.locator(sel(:embedding_form)) |> Expect.to_be_visible!()
       wait_for_live_view_settled(page)
-      pick_searchable_select(page, "#embedding-credential-select", seeded_credential["name"])
+      pick_searchable_select(page, "#embedding-credential-select", seeded_credential.name)
       wait_for_live_view_settled(page, timeout: if(ci?(), do: 20_000, else: 10_000))
       :ok
     end
@@ -934,11 +918,11 @@ defmodule Zaq.E2EPw.SystemConfigEmbeddingTest do
       page |> Page.locator(sel(:tab_embedding)) |> Locator.click!()
       page |> Page.locator(sel(:embedding_form)) |> Expect.to_be_visible!()
 
-      pick_searchable_select(page, "#embedding-credential-select", seeded_credential["name"])
+      pick_searchable_select(page, "#embedding-credential-select", seeded_credential.name)
 
       page
       |> Page.locator("#embedding-credential-select [data-select-label]")
-      |> Expect.to_contain_text!(seeded_credential["name"])
+      |> Expect.to_contain_text!(seeded_credential.name)
     end
 
     # Lock / Unlock
@@ -1198,7 +1182,7 @@ defmodule Zaq.E2EPw.SystemConfigEmbeddingTest do
       seeded_credential: seeded_credential
     } do
       page |> Page.locator(sel(:tab_embedding)) |> Locator.click!()
-      pick_searchable_select(page, "#embedding-credential-select", seeded_credential["name"])
+      pick_searchable_select(page, "#embedding-credential-select", seeded_credential.name)
 
       expect_flash_during_action(page, "Embedding settings saved.", fn ->
         page |> Page.get_by_role(:button, name: "Save Embedding Settings") |> Locator.click!()
@@ -1210,7 +1194,7 @@ defmodule Zaq.E2EPw.SystemConfigEmbeddingTest do
 
       page
       |> Page.locator("#embedding-credential-select [data-select-label]")
-      |> Expect.to_contain_text!(seeded_credential["name"])
+      |> Expect.to_contain_text!(seeded_credential.name)
     end
   end
 end
@@ -1223,7 +1207,7 @@ defmodule Zaq.E2EPw.SystemConfigImageToTextTest do
       page |> Page.locator(sel(:tab_image_to_text)) |> Locator.click!()
       page |> Page.locator(sel(:image_to_text_form)) |> Expect.to_be_visible!()
       wait_for_live_view_settled(page)
-      pick_searchable_select(page, "#image-to-text-credential-select", seeded_credential["name"])
+      pick_searchable_select(page, "#image-to-text-credential-select", seeded_credential.name)
       wait_for_live_view_settled(page, timeout: if(ci?(), do: 20_000, else: 10_000))
       :ok
     end
@@ -1248,12 +1232,12 @@ defmodule Zaq.E2EPw.SystemConfigImageToTextTest do
       pick_searchable_select(
         page,
         "#image-to-text-credential-select",
-        seeded_credential["name"]
+        seeded_credential.name
       )
 
       page
       |> Page.locator("#image-to-text-credential-select [data-select-label]")
-      |> Expect.to_contain_text!(seeded_credential["name"])
+      |> Expect.to_contain_text!(seeded_credential.name)
     end
 
     test "successful save shows flash message", %{
@@ -1265,7 +1249,7 @@ defmodule Zaq.E2EPw.SystemConfigImageToTextTest do
       pick_searchable_select(
         page,
         "#image-to-text-credential-select",
-        seeded_credential["name"]
+        seeded_credential.name
       )
 
       expect_flash_during_action(page, "Image-to-Text settings saved.", fn ->
@@ -1290,7 +1274,7 @@ defmodule Zaq.E2EPw.SystemConfigImageToTextTest do
       pick_searchable_select(
         page,
         "#image-to-text-credential-select",
-        seeded_credential["name"]
+        seeded_credential.name
       )
 
       expect_flash_during_action(page, "Image-to-Text settings saved.", fn ->
@@ -1303,7 +1287,7 @@ defmodule Zaq.E2EPw.SystemConfigImageToTextTest do
 
       page
       |> Page.locator("#image-to-text-credential-select [data-select-label]")
-      |> Expect.to_contain_text!(seeded_credential["name"])
+      |> Expect.to_contain_text!(seeded_credential.name)
     end
   end
 end

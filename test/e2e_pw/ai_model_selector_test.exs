@@ -1,5 +1,6 @@
 defmodule Zaq.E2EPw.AiModelSelectorTest do
-  use Zaq.E2EPw.Case
+  # It saves app-wide model settings, as the system config journeys do.
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
 
@@ -13,8 +14,7 @@ defmodule Zaq.E2EPw.AiModelSelectorTest do
   ]
 
   # Shared AI model selector
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
+  setup %{page: page} do
     login_to_back_office(page)
     :ok
   end
@@ -63,26 +63,20 @@ defmodule Zaq.E2EPw.AiModelSelectorTest do
 
     @tag timeout: 90_000
     test "#{selection.id} supports manual custom models, inline modalities and save/reload", %{
-      page: page,
-      request: request
+      page: page
     } do
       selection = @selection
 
       credential =
-        create_e2e_ai_credential(page, %{
+        ai_credential!(%{
           name: "Shared selector #{selection.id}",
           provider: "Custom",
           endpoint: "http://localhost:11434/v1",
           api_key: "e2e-selector-key"
         })
 
-      set_e2e_system_config(
-        request,
-        "#{selection.key}.credential_id",
-        to_string(credential["id"])
-      )
-
-      set_e2e_system_config(request, "#{selection.key}.model", "private/original")
+      system_config!("#{selection.key}.credential_id", to_string(credential.id))
+      system_config!("#{selection.key}.model", "private/original")
       goto_back_office_live(page, "/bo/system-config?tab=#{selection.tab}")
 
       form = Page.locator(page, "##{selection.form}")
@@ -145,37 +139,36 @@ defmodule Zaq.E2EPw.AiModelSelectorTest do
   end
 
   test "agent switches between catalog and custom selection without stale modalities", %{
-    page: page,
-    request: request
+    page: page
   } do
     custom =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "Shared selector agent custom",
         provider: "Custom",
         endpoint: "http://localhost:11434/v1",
         api_key: "e2e-selector-key"
       })
 
-    catalog = get_e2e_zaq_router_credential(request, with_api_key: true)
+    catalog = zaq_router_credential!(with_api_key: true)
 
     agent =
-      create_e2e_agent(request, %{
+      agent!(%{
         name: "Shared selector agent",
         job: "Answer questions.",
-        credential_id: custom["id"],
+        credential_id: custom.id,
         model: "private/original"
       })
 
     goto_back_office_live(page, "/bo/agents")
 
     page
-    |> Page.locator("#agent-row-#{agent["id"]}")
-    |> Locator.get_by_text(agent["name"], exact: true)
+    |> Page.locator("#agent-row-#{agent.id}")
+    |> Locator.get_by_text(agent.name, exact: true)
     |> Locator.click!()
 
     selector = Page.locator(page, "#configured-agent-form .zaq-ai-model-selector")
     provider = Locator.locator(selector, ~s|select[name="configured_agent[credential_id]"]|)
-    Locator.select_option!(provider, to_string(catalog["id"]))
+    Locator.select_option!(provider, to_string(catalog.id))
 
     pick_searchable_select(
       page,
@@ -187,7 +180,7 @@ defmodule Zaq.E2EPw.AiModelSelectorTest do
     |> Locator.get_by_role(:button, name: "Input: Image", exact: true)
     |> Expect.to_be_visible!()
 
-    Locator.select_option!(provider, to_string(custom["id"]))
+    Locator.select_option!(provider, to_string(custom.id))
     model = Page.locator(page, "#configured-agent-model-input")
     Expect.to_be_visible!(model)
 
@@ -210,8 +203,8 @@ defmodule Zaq.E2EPw.AiModelSelectorTest do
     goto_back_office_live(page, "/bo/agents")
 
     page
-    |> Page.locator("#agent-row-#{agent["id"]}")
-    |> Locator.get_by_text(agent["name"], exact: true)
+    |> Page.locator("#agent-row-#{agent.id}")
+    |> Locator.get_by_text(agent.name, exact: true)
     |> Locator.click!()
 
     page

@@ -1,5 +1,5 @@
 defmodule Zaq.E2EPw.AgentsTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
@@ -22,11 +22,6 @@ defmodule Zaq.E2EPw.AgentsTest do
     secret_headers: %{},
     settings: %{}
   }
-
-  # The spec's `apiRequest.newContext()`.
-  defp new_request(browser) do
-    APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-  end
 
   # Clicks `click_selector` and waits for `reveal_selector` to appear, retrying the
   # click if it lands before the LiveView channel is bound (a known connection
@@ -88,11 +83,10 @@ defmodule Zaq.E2EPw.AgentsTest do
     options |> Locator.first() |> Locator.click!()
   end
 
-  defp get_zaq_router_credential(req) do
-    credential = get_e2e_zaq_router_credential(req, with_api_key: true)
-    assert credential["found"]
-    assert credential["name"] == "ZAQ Router"
-    assert credential["has_api_key"]
+  defp get_zaq_router_credential do
+    credential = zaq_router_credential!(with_api_key: true)
+    assert credential.name == "ZAQ Router"
+    assert credential.api_key not in [nil, ""]
     credential
   end
 
@@ -117,13 +111,6 @@ defmodule Zaq.E2EPw.AgentsTest do
   end
 
   # Agents
-  setup %{browser: browser} do
-    req = new_request(browser)
-    reset_e2e_state(req)
-    APIRequestContext.dispose!(req)
-    :ok
-  end
-
   test "agents page renders list and opens create drawer", %{page: page} do
     login_to_back_office(page)
     goto_back_office_live(page, @agents_path)
@@ -136,16 +123,13 @@ defmodule Zaq.E2EPw.AgentsTest do
   end
 
   test "model modalities update with the credential and model in the create form", %{
-    page: page,
-    browser: browser
+    page: page
   } do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     custom =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Custom Modalities",
         provider: "Custom",
         endpoint: "https://custom-endpoint.com",
@@ -156,7 +140,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     open_new_agent_form(page, agent_name)
     modalities = Page.locator(page, "#agent-form-modalities")
     Expect.to_have_text!(modalities, "Select a model to view modalities")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @vision_model)
 
     modalities |> modality("Input: Image") |> Expect.to_be_visible!()
@@ -193,12 +177,12 @@ defmodule Zaq.E2EPw.AgentsTest do
     select_model_from_picker(page, @vision_model)
     Expect.to_be_visible!(image)
 
-    select_agent_credential(page, custom["name"])
+    select_agent_credential(page, custom.name)
     modalities |> modality("Input: Unknown") |> Expect.to_be_visible!()
     modalities |> modality("Output: Unknown") |> Expect.to_be_visible!()
     modalities |> modality("Input: Image") |> Expect.to_have_count!(0)
 
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @vision_model)
     modalities |> modality("Input: Image") |> Expect.to_be_visible!()
     page |> Page.locator("#save-agent-button") |> Locator.click!()
@@ -210,34 +194,31 @@ defmodule Zaq.E2EPw.AgentsTest do
   end
 
   test "list modalities stay beside the model and tooltips do not select the row", %{
-    page: page,
-    browser: browser
+    page: page
   } do
     Page.set_viewport_size!(page, %{width: 1440, height: 1000})
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+    credential = get_zaq_router_credential()
 
     agent =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E Vision Modalities",
         job: "Answer with text.",
         model: @vision_model,
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
     unknown =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E Unknown Modalities",
         job: "Unknown catalog entry.",
         model: "unlisted-custom-model",
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
-    APIRequestContext.dispose!(req)
     login_to_back_office(page)
     goto_back_office_live(page, @agents_path)
 
-    row = Page.locator(page, "#agent-row-#{agent["id"]}")
+    row = Page.locator(page, "#agent-row-#{agent.id}")
     modalities = Locator.locator(row, ".zaq-model-modalities")
     image = modality(modalities, "Input: Image")
     tooltip = Page.locator(page, ~s|[id="#{Locator.get_attribute!(image, "aria-describedby")}"]|)
@@ -257,11 +238,11 @@ defmodule Zaq.E2EPw.AgentsTest do
 
     assert abs(icons_box.y + icons_box.height / 2 - model_box.y - model_box.height / 2) < 2
 
-    unknown_modalities = Page.locator(page, "#agent-#{unknown["id"]}-modalities")
+    unknown_modalities = Page.locator(page, "#agent-#{unknown.id}-modalities")
     unknown_modalities |> modality("Input: Unknown") |> Expect.to_be_visible!()
     unknown_modalities |> modality("Output: Unknown") |> Expect.to_be_visible!()
 
-    row |> Locator.get_by_text(agent["name"], exact: true) |> Locator.click!()
+    row |> Locator.get_by_text(agent.name, exact: true) |> Locator.click!()
 
     page
     |> Page.locator("#agent-form-modalities")
@@ -269,9 +250,9 @@ defmodule Zaq.E2EPw.AgentsTest do
     |> Expect.to_be_visible!()
 
     page |> Page.locator("#close-agent-detail") |> Locator.click!()
-    page |> Page.locator(~s|input[name="filters[name]"]|) |> Locator.fill!(agent["name"])
+    page |> Page.locator(~s|input[name="filters[name]"]|) |> Locator.fill!(agent.name)
     wait_for_live_view_settled(page)
-    page |> Page.locator("#agent-row-#{unknown["id"]}") |> Expect.to_have_count!(0)
+    page |> Page.locator("#agent-row-#{unknown.id}") |> Expect.to_have_count!(0)
     Expect.to_be_visible!(image)
   end
 
@@ -279,25 +260,22 @@ defmodule Zaq.E2EPw.AgentsTest do
     @describetag Test.use(has_touch: true, viewport: %{width: 1440, height: 1100})
 
     test "equal-width desktop fields stack on mobile and icons respond to taps", %{
-      page: page,
-      browser: browser
+      page: page
     } do
-      req = new_request(browser)
-      credential = get_zaq_router_credential(req)
+      credential = get_zaq_router_credential()
 
       agent =
-        create_e2e_agent(req, %{
+        agent!(%{
           name: "E2E Touch Modalities",
           job: "Answer with text.",
           model: @vision_model,
-          credential_id: credential["id"]
+          credential_id: credential.id
         })
 
-      APIRequestContext.dispose!(req)
       login_to_back_office(page)
       goto_back_office_live(page, @agents_path)
 
-      row = Page.locator(page, "#agent-row-#{agent["id"]}")
+      row = Page.locator(page, "#agent-row-#{agent.id}")
       list_icon = modality(row, "Input: Image")
       Locator.tap!(list_icon)
       row |> Locator.locator(~s|[role="tooltip"]:visible|) |> Expect.to_have_text!("Input: Image")
@@ -306,7 +284,7 @@ defmodule Zaq.E2EPw.AgentsTest do
       page |> Page.locator("#agent-form-drawer") |> Expect.to_have_count!(0)
       row |> Locator.locator(~s|[role="tooltip"]:visible|) |> Expect.to_have_text!("Input: Image")
 
-      row |> Locator.get_by_text(agent["name"], exact: true) |> Locator.click!()
+      row |> Locator.get_by_text(agent.name, exact: true) |> Locator.click!()
       page |> Page.locator("#agent-form-modalities") |> Expect.to_be_visible!()
       credential_field = Page.locator(page, ~s|select[name="configured_agent[credential_id]"]|)
       model_field = Page.locator(page, "#configured-agent-model-select")
@@ -347,25 +325,23 @@ defmodule Zaq.E2EPw.AgentsTest do
     end
 
     test "tooltips follow partially visible icons and hide beyond drawer and horizontal clipping",
-         %{page: page, browser: browser} do
-      req = new_request(browser)
-      credential = get_zaq_router_credential(req)
+         %{page: page} do
+      credential = get_zaq_router_credential()
 
       agent =
-        create_e2e_agent(req, %{
+        agent!(%{
           name: "E2E Clipped Modalities",
           job: "Answer with text.",
           model: @vision_model,
-          credential_id: credential["id"]
+          credential_id: credential.id
         })
 
-      APIRequestContext.dispose!(req)
       login_to_back_office(page)
       goto_back_office_live(page, @agents_path)
 
       page
-      |> Page.locator("#agent-row-#{agent["id"]}")
-      |> Locator.get_by_text(agent["name"], exact: true)
+      |> Page.locator("#agent-row-#{agent.id}")
+      |> Locator.get_by_text(agent.name, exact: true)
       |> Locator.click!()
 
       Page.set_viewport_size!(page, %{width: 390, height: 844})
@@ -460,15 +436,13 @@ defmodule Zaq.E2EPw.AgentsTest do
 
   # ─── Existing tests (with model-picker fix applied) ───────────────────────
 
-  test "create an agent with AI credentials", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "create an agent with AI credentials", %{page: page} do
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     agent_name = "E2E Agent #{System.system_time(:millisecond)}"
     open_new_agent_form(page, agent_name)
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
 
     page |> Page.locator("#save-agent-button") |> Locator.click!()
@@ -481,7 +455,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     login_to_back_office(page)
 
     credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E OpenAI Context #{System.system_time(:millisecond)}",
         provider: "OpenAI",
         endpoint: "https://api.openai.com/v1",
@@ -490,7 +464,7 @@ defmodule Zaq.E2EPw.AgentsTest do
       })
 
     open_new_agent_form(page, "E2E Agent Context Window #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, "gpt-4.1-mini")
 
     context_window =
@@ -520,7 +494,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     login_to_back_office(page)
 
     credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Token Budget Credential",
         provider: "Anthropic",
         endpoint: "https://api.anthropic.com",
@@ -529,7 +503,7 @@ defmodule Zaq.E2EPw.AgentsTest do
 
     name = "E2E Agent Token Budget"
     open_new_agent_form(page, name)
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, "claude-sonnet-4-6")
     advanced_options = Page.locator(page, "#agent-advanced-options summary")
     Locator.click!(advanced_options)
@@ -582,16 +556,14 @@ defmodule Zaq.E2EPw.AgentsTest do
     Expect.to_have_value!(effort, "medium")
   end
 
-  test "add tools and MCP endpoint for a tool-capable model", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+  test "add tools and MCP endpoint for a tool-capable model", %{page: page} do
+    credential = get_zaq_router_credential()
     mcp_name = "E2E MCP #{System.system_time(:millisecond)}-#{:rand.uniform(10_000) - 1}"
-    mcp = create_e2e_mcp_endpoint(req, Map.put(@mcp_endpoint_attrs, :name, mcp_name))
-    APIRequestContext.dispose!(req)
+    mcp = mcp_endpoint!(Map.put(@mcp_endpoint_attrs, :name, mcp_name))
     login_to_back_office(page)
 
     open_new_agent_form(page, "E2E Agent Tools MCP #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
     wait_for_live_view_settled(page)
 
@@ -615,7 +587,7 @@ defmodule Zaq.E2EPw.AgentsTest do
 
     page |> Page.locator("#add-mcp-button") |> Locator.click!()
     page |> Page.locator("#agent-mcp-picker-modal") |> Expect.to_be_visible!()
-    pick_searchable_select(page, "#agent-mcp-picker-select", "#{mcp["name"]} (##{mcp["id"]})")
+    pick_searchable_select(page, "#agent-mcp-picker-select", "#{mcp.name} (##{mcp.id})")
     wait_for_live_view_settled(page)
 
     page
@@ -627,7 +599,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.locator("#agent-mcp-picker-modal") |> Expect.not_() |> Expect.to_be_visible!()
 
     page
-    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp["id"]}"]|)
+    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp.id}"]|)
     |> Expect.to_be_visible!()
   end
 
@@ -637,7 +609,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     login_to_back_office(page)
 
     credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Custom #{System.system_time(:millisecond)}",
         provider: "Custom",
         endpoint: "https://custom-endpoint.com",
@@ -646,7 +618,7 @@ defmodule Zaq.E2EPw.AgentsTest do
       })
 
     open_new_agent_form(page, "E2E Agent Custom #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
 
     page |> Page.locator("#configured-agent-model-select") |> Expect.to_have_count!(0)
     model_input = Page.locator(page, ~s|input[type="text"][name="configured_agent[model]"]|)
@@ -675,7 +647,7 @@ defmodule Zaq.E2EPw.AgentsTest do
     login_to_back_office(page)
 
     credential =
-      create_e2e_ai_credential(page, %{
+      ai_credential!(%{
         name: "E2E Unsupported #{System.system_time(:millisecond)}",
         provider: "OpenAI",
         endpoint: "https://api.openai.com/v1",
@@ -684,7 +656,7 @@ defmodule Zaq.E2EPw.AgentsTest do
       })
 
     open_new_agent_form(page, "E2E Agent Unsupported #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, "gpt-5.1-2025-11-13")
     wait_for_live_view_settled(page)
 
@@ -700,10 +672,8 @@ defmodule Zaq.E2EPw.AgentsTest do
 
   # ─── Phase 1: CRUD ────────────────────────────────────────────────────────
 
-  test "cancel agent form discards changes", %{page: page, browser: browser} do
-    req = new_request(browser)
-    get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "cancel agent form discards changes", %{page: page} do
+    get_zaq_router_credential()
     login_to_back_office(page)
 
     goto_back_office_live(page, @agents_path)
@@ -720,26 +690,24 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.get_by_text("Should Not Be Saved") |> Expect.not_() |> Expect.to_be_visible!()
   end
 
-  test "edit an existing agent and save updates", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+  test "edit an existing agent and save updates", %{page: page} do
+    credential = get_zaq_router_credential()
 
     agent =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E Agent To Edit",
         job: "Original job description.",
         model: @tool_model,
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
-    APIRequestContext.dispose!(req)
     login_to_back_office(page)
 
     goto_back_office_live(page, @agents_path)
 
     click_until_visible(
       page,
-      "#agent-row-#{agent["id"]} td:first-child",
+      "#agent-row-#{agent.id} td:first-child",
       "#configured-agent-form"
     )
 
@@ -754,68 +722,64 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.get_by_text(updated_name) |> Expect.to_be_visible!()
   end
 
-  test "delete an agent removes it from the list", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+  test "delete an agent removes it from the list", %{page: page} do
+    credential = get_zaq_router_credential()
 
     agent =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E Agent To Delete",
         job: "Will be deleted.",
         model: @tool_model,
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
-    APIRequestContext.dispose!(req)
     login_to_back_office(page)
 
     goto_back_office_live(page, @agents_path)
-    page |> Page.get_by_text(agent["name"]) |> Expect.to_be_visible!()
+    page |> Page.get_by_text(agent.name) |> Expect.to_be_visible!()
 
     # Selecting the row opens the detail form (where Delete lives); retry the
     # click until the delete button appears so a patch-race select doesn't leave
     # us clicking a button that isn't rendered yet.
     click_until_visible(
       page,
-      "#agent-row-#{agent["id"]} td:first-child",
-      ~s|[phx-click="delete_agent"][phx-value-id="#{agent["id"]}"]|
+      "#agent-row-#{agent.id} td:first-child",
+      ~s|[phx-click="delete_agent"][phx-value-id="#{agent.id}"]|
     )
 
     page
-    |> Page.locator(~s|[phx-click="delete_agent"][phx-value-id="#{agent["id"]}"]|)
+    |> Page.locator(~s|[phx-click="delete_agent"][phx-value-id="#{agent.id}"]|)
     |> Locator.click!()
 
     wait_for_live_view_settled(page)
 
-    page |> Page.get_by_text(agent["name"]) |> Expect.not_() |> Expect.to_be_visible!()
+    page |> Page.get_by_text(agent.name) |> Expect.not_() |> Expect.to_be_visible!()
   end
 
-  test "filter agents by name shows only matching agents", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+  test "filter agents by name shows only matching agents", %{page: page} do
+    credential = get_zaq_router_credential()
 
     agent_a =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E FilterAlpha",
         job: "First agent.",
         model: @tool_model,
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
     agent_b =
-      create_e2e_agent(req, %{
+      agent!(%{
         name: "E2E FilterBeta",
         job: "Second agent.",
         model: @tool_model,
-        credential_id: credential["id"]
+        credential_id: credential.id
       })
 
-    APIRequestContext.dispose!(req)
     login_to_back_office(page)
 
     goto_back_office_live(page, @agents_path)
-    page |> Page.get_by_text(agent_a["name"]) |> Expect.to_be_visible!()
-    page |> Page.get_by_text(agent_b["name"]) |> Expect.to_be_visible!()
+    page |> Page.get_by_text(agent_a.name) |> Expect.to_be_visible!()
+    page |> Page.get_by_text(agent_b.name) |> Expect.to_be_visible!()
 
     # Re-apply the filter until it takes: a bare `fill!` can fire its
     # phx-change while LiveView is mid-patch, dropping the event and leaving the
@@ -826,24 +790,22 @@ defmodule Zaq.E2EPw.AgentsTest do
       fn ->
         Locator.fill!(name_filter, "")
         Locator.fill!(name_filter, "FilterAlpha")
-        page |> Page.get_by_text(agent_b["name"]) |> Expect.to_have_count!(0, timeout: 2_000)
+        page |> Page.get_by_text(agent_b.name) |> Expect.to_have_count!(0, timeout: 2_000)
       end,
       timeout: 15_000
     )
 
-    page |> Page.get_by_text(agent_a["name"]) |> Expect.to_be_visible!()
+    page |> Page.get_by_text(agent_a.name) |> Expect.to_be_visible!()
   end
 
   # ─── Phase 2: Tools & MCP (remove / empty picker) ────────────────────────
 
-  test "remove a tool from the agent form", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "remove a tool from the agent form", %{page: page} do
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     open_new_agent_form(page, "E2E Agent Remove Tool #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
     wait_for_live_view_settled(page)
 
@@ -872,28 +834,25 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.locator("[data-selected-tool-key]") |> Expect.to_have_count!(0)
   end
 
-  test "remove an MCP endpoint from the agent form", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
+  test "remove an MCP endpoint from the agent form", %{page: page} do
+    credential = get_zaq_router_credential()
 
     mcp =
-      create_e2e_mcp_endpoint(
-        req,
+      mcp_endpoint!(
         Map.put(@mcp_endpoint_attrs, :name, "E2E MCP Remove #{System.system_time(:millisecond)}")
       )
 
-    APIRequestContext.dispose!(req)
     login_to_back_office(page)
 
     open_new_agent_form(page, "E2E Agent Remove MCP #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
     wait_for_live_view_settled(page)
 
     # Add MCP
     page |> Page.locator("#add-mcp-button") |> Locator.click!()
     page |> Page.locator("#agent-mcp-picker-modal") |> Expect.to_be_visible!()
-    pick_searchable_select(page, "#agent-mcp-picker-select", "#{mcp["name"]} (##{mcp["id"]})")
+    pick_searchable_select(page, "#agent-mcp-picker-select", "#{mcp.name} (##{mcp.id})")
 
     page
     |> Page.locator("#agent-mcp-picker-modal")
@@ -904,33 +863,31 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.locator("#agent-mcp-picker-modal") |> Expect.not_() |> Expect.to_be_visible!()
 
     page
-    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp["id"]}"]|)
+    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp.id}"]|)
     |> Expect.to_be_visible!()
 
     # Remove MCP
     page
-    |> Page.locator(~s|[phx-click="remove_mcp"][phx-value-id="#{mcp["id"]}"]|)
+    |> Page.locator(~s|[phx-click="remove_mcp"][phx-value-id="#{mcp.id}"]|)
     |> Locator.click!()
 
     wait_for_live_view_settled(page)
 
     page
-    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp["id"]}"]|)
+    |> Page.locator(~s|[data-selected-mcp-endpoint-id="#{mcp.id}"]|)
     |> Expect.not_()
     |> Expect.to_be_visible!()
   end
 
   # ─── Phase 3: Error handling & validation ─────────────────────────────────
 
-  test "save fails with inline error when name is blank", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "save fails with inline error when name is blank", %{page: page} do
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     goto_back_office_live(page, @agents_path)
     click_until_visible(page, ~s|[phx-click="new_agent"]|, "#configured-agent-form")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
 
     # Leave name blank and submit
     page |> Page.locator("#save-agent-button") |> Locator.click!()
@@ -957,14 +914,12 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.get_by_text(~r/can't be blank/i) |> Locator.first() |> Expect.to_be_visible!()
   end
 
-  test "invalid JSON in advanced options shows inline error", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "invalid JSON in advanced options shows inline error", %{page: page} do
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     open_new_agent_form(page, "E2E Agent JSON Error #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
     wait_for_live_view_settled(page)
 
@@ -981,14 +936,12 @@ defmodule Zaq.E2EPw.AgentsTest do
     page |> Page.get_by_text(~r/valid JSON/i) |> Locator.first() |> Expect.to_be_visible!()
   end
 
-  test "non-object JSON in advanced options shows inline error", %{page: page, browser: browser} do
-    req = new_request(browser)
-    credential = get_zaq_router_credential(req)
-    APIRequestContext.dispose!(req)
+  test "non-object JSON in advanced options shows inline error", %{page: page} do
+    credential = get_zaq_router_credential()
     login_to_back_office(page)
 
     open_new_agent_form(page, "E2E Agent JSON Object Error #{System.system_time(:millisecond)}")
-    select_agent_credential(page, credential["name"])
+    select_agent_credential(page, credential.name)
     select_model_from_picker(page, @tool_model)
     wait_for_live_view_settled(page)
 

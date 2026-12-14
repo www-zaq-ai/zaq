@@ -3,8 +3,8 @@
 # :real_browser runs explicitly with the pinned agent-browser CLI and Chromium.
 # :commercial_gateway is optional real-Rust interoperability, never a CI prerequisite.
 # :protobuf runs explicitly with the pinned protoc compiler.
-# :e2e is the browser suite (test/e2e_pw), run against the real server and a bootstrapped
-# database: see docs/e2e-testing.md.
+# :e2e is the browser suite (test/e2e_pw), run with E2E=1 against the endpoint in this VM:
+# see docs/e2e-testing.md.
 exclude = [
   :integration,
   :paradedb,
@@ -15,9 +15,19 @@ exclude = [
 ]
 
 if System.get_env("E2E") == "1" do
-  # The app runs for real (E2E=1: the server on :4002, no SQL sandbox), as Playwright Test's
-  # webServer did, and the modules share its state.
-  Zaq.E2EPw.GlobalSetup.run()
+  for asset <- ["priv/static/assets/js/app.js", "priv/static/assets/css/app.css"],
+      not File.exists?(asset) do
+    raise ~s|Missing #{asset}. Run "mix assets.setup && mix assets.build" before E2E.|
+  end
+
+  {:ok, _} = Zaq.E2E.ProcessorState.start_link()
+  {:ok, _} = Zaq.E2E.FakeLLM.start()
+  # Telemetry points of all journeys would mix in this node-wide buffer, which no test's sandbox
+  # can own. The journeys' dashboards read the rollups they seed.
+  :ok = Supervisor.terminate_child(Zaq.Engine.Telemetry.Supervisor, Zaq.Engine.Telemetry.Buffer)
+  # Committed before the tests' sandboxes exist: the state every journey starts from.
+  Zaq.E2EPw.Baseline.seed!()
+  Ecto.Adapters.SQL.Sandbox.mode(Zaq.Repo, :manual)
   # Playwright Test's 30 s test timeout, as the journeys had.
   ExUnit.start(exclude: exclude, timeout: 30_000)
 else

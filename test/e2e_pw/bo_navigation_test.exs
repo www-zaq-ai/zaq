@@ -1,7 +1,7 @@
 defmodule Zaq.E2EPw.BONavigationTest do
   # Port of test/e2e/support/bo-navigation.test.cjs for the suite's own `goto_back_office_live`.
   # The spec loops over the three browsers and CI picks the leg's; here the module runs on the
-  # leg's browser. It never reaches the server, so it runs alongside the journeys.
+  # leg's browser. Its page never reaches the server (routed), so it runs alongside the journeys.
   use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO

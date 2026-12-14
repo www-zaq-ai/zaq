@@ -1,7 +1,10 @@
 defmodule Zaq.E2EPw.IngestionTest do
-  use Zaq.E2EPw.Case
+  # Changing the embedding model recreates the chunks table, locking it until the test ends.
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
+
+  alias Zaq.E2E.ProcessorState
 
   @ingestion_path "/bo/ingestion"
   @config_path "/bo/system-config"
@@ -32,18 +35,9 @@ defmodule Zaq.E2EPw.IngestionTest do
 
   # Ingestion
   setup %{page: page} do
-    reset_e2e_state(Page.request(page))
+    run_queues([:ingestion, :ingestion_chunks])
     login_to_back_office(page)
-    # Reset processor state so no leftover fail count from a previous run affects this test.
-    processor(page, "/e2e/processor/reset")
-
-    # afterEach: reset the processor again (the page's contexts close after on_exit callbacks).
-    on_exit(fn -> processor(page, "/e2e/processor/reset") end)
     :ok
-  end
-
-  defp processor(page, path) do
-    APIRequestContext.get!(Page.request(page), normalize_base_url() <> path)
   end
 
   defp write_temp_pdf(filename) do
@@ -173,8 +167,8 @@ defmodule Zaq.E2EPw.IngestionTest do
     goto_back_office_live(page, @ingestion_path)
 
     warning = Page.locator(page, @warning_heading, has_text: "Embedding not configured")
-    # After /e2e/reset re-seeds the default embedding config, the chunks table exists and the
-    # warning does NOT appear. This test is a guard for the truly-fresh-DB case; upstream skips
+    # The baseline (Zaq.E2EPw.Baseline) seeds the embedding config, so the chunks table exists
+    # and the warning does NOT appear. This test is a guard for the truly-fresh-DB case; upstream skips
     # at runtime when the banner is absent (here: passes, ExUnit cannot skip a running test).
     visible = Locator.is_visible!(warning)
 
@@ -195,7 +189,7 @@ defmodule Zaq.E2EPw.IngestionTest do
        %{page: page} do
     pdf_filename = "e2e-ingestion-#{System.system_time(:millisecond)}.pdf"
 
-    # Reset seeded the embedding config, so there is no warning.
+    # The baseline seeded the embedding config, so there is no warning.
     goto_back_office_live(page, @ingestion_path)
     wait_for_live_view_settled(page)
 
@@ -224,7 +218,7 @@ defmodule Zaq.E2EPw.IngestionTest do
 
     # Fail a re-ingest while "ingested" is still in the DB: the failed job must
     # override the "ingested" badge.
-    processor(page, "/e2e/processor/fail?count=1")
+    ProcessorState.fail_next(pdf_filename)
     select_and_ingest(page, row, pdf_filename)
     wait_for_async_row_badge(page, pdf_filename, "failed")
 
@@ -282,7 +276,7 @@ defmodule Zaq.E2EPw.IngestionTest do
       |> Expect.to_be_visible!()
 
       # Ingest with simulated failure -> "failed" tag.
-      processor(page, "/e2e/processor/fail?count=1")
+      ProcessorState.fail_next(pdf_filename)
       select_and_ingest(page, row_after_reset, pdf_filename)
       wait_for_async_row_badge(page, pdf_filename, "failed")
 

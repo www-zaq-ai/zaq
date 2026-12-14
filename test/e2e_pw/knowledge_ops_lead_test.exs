@@ -1,33 +1,18 @@
 defmodule Zaq.E2EPw.KnowledgeOpsLeadTest do
-  use Zaq.E2EPw.Case
+  # It changes the documents volume (see Zaq.E2EPw.Case), and the chat's agents run under the
+  # node-wide Zaq.Agent.ServerManager.
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
 
+  alias Zaq.E2EPw.Baseline
+
   # Knowledge Ops Lead journeys
-  setup_all %{browser: browser} do
-    request = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-
-    reset_e2e_state(request)
-    APIRequestContext.dispose!(request)
-    {:ok, agent_store} = Agent.start(fn -> nil end)
-    on_exit(fn -> Agent.stop(agent_store) end)
-    %{agent_store: agent_store}
-  end
-
-  setup %{page: page, agent_store: store} do
+  setup %{page: page, admin: admin} do
+    run_queues([:ingestion, :ingestion_chunks])
+    unsupported_source_conversation!(admin)
     login_to_back_office(page)
-
-    agent =
-      Agent.get_and_update(store, fn
-        nil ->
-          agent = create_e2e_answering_agent(page)
-          {agent, agent}
-
-        agent ->
-          {agent, agent}
-      end)
-
-    %{agent: agent}
+    %{agent: answering_agent!()}
   end
 
   defp unique_id(prefix), do: "#{prefix}-#{System.system_time(:millisecond)}"
@@ -158,7 +143,7 @@ defmodule Zaq.E2EPw.KnowledgeOpsLeadTest do
     Expect.to_contain_text!(modal, query_token)
   end
 
-  test "Journey 2: maintain hierarchy and stale-document hygiene", %{page: page, request: request} do
+  test "Journey 2: maintain hierarchy and stale-document hygiene", %{page: page} do
     folder_name = unique_id("e2e-folder")
     file_base = unique_id("e2e-hygiene")
     file_name = "#{file_base}.md"
@@ -186,14 +171,10 @@ defmodule Zaq.E2EPw.KnowledgeOpsLeadTest do
     Expect.to_be_visible!(file_row(page, file_name))
 
     # Overwrite the file first, then bump mtime explicitly: File.write resets mtime to now and
-    # would clobber a pre-write bump.
-    write_e2e_file(
-      request,
-      "#{folder_name}/#{file_name}",
-      "# Hygiene v2\n\nUpdated content should mark file stale."
-    )
-
-    touch_e2e_file(request, "#{folder_name}/#{file_name}")
+    # would clobber a pre-write bump. One minute in the future beats any filesystem granularity.
+    path = Path.join([Baseline.documents_root(), folder_name, file_name])
+    File.write!(path, "# Hygiene v2\n\nUpdated content should mark file stale.")
+    File.touch!(path, System.os_time(:second) + 60)
 
     # Re-enter the folder so load_entries runs again and picks up the bumped mtime.
     goto_back_office_live(page, "/bo/ingestion")

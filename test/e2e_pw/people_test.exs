@@ -1,5 +1,5 @@
 defmodule Zaq.E2EPw.PeopleTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
@@ -48,37 +48,11 @@ defmodule Zaq.E2EPw.PeopleTest do
 
   # People
 
-  # `let connectorIds` of the spec, set by beforeAll (and by a test that resets, see setup).
-  setup_all %{browser: browser} do
-    req = APIRequest.new_context!(Playwright.request(BrowserPool.playwright(browser)))
-
-    connector_ids =
-      try do
-        if reset_state?(), do: reset_e2e_state(req)
-        seed_e2e_people_connectors(req)
-      after
-        APIRequestContext.dispose!(req)
-      end
-
-    {:ok, connector_store} = Agent.start(fn -> connector_ids end)
-    on_exit(fn -> Agent.stop(connector_store) end)
-    %{connector_store: connector_store}
+  setup %{page: page} do
+    connector_ids = people_connectors!()
+    login_to_back_office(page, return_to: @people_path)
+    %{connector_ids: connector_ids}
   end
-
-  setup %{page: page, request: request, connector_store: store} = context do
-    # Not in the JS, where a test tagged :reset_state ran first after beforeAll's reset: other
-    # tests add the teams and grants it expects absent.
-    if context[:reset_state] && reset_state?() do
-      reset_e2e_state(request)
-      Agent.update(store, fn _ -> seed_e2e_people_connectors(request) end)
-    end
-
-    login_to_back_office(page)
-    goto_back_office_live(page, @people_path)
-    %{connector_ids: Agent.get(store, & &1)}
-  end
-
-  defp reset_state?, do: System.get_env("E2E_PRESERVE_STATE") != "1"
 
   defp locator(page, key), do: Page.locator(page, Map.fetch!(@sel, key))
   defp click(page, key), do: page |> locator(key) |> Locator.click!()
@@ -91,11 +65,10 @@ defmodule Zaq.E2EPw.PeopleTest do
   # Navigation
 
   @tag timeout: 120_000
-  @tag :reset_state
   test "permissions persist independent global and team grants with keyboard and mobile scrolling",
        %{page: page} do
     page |> Page.locator(~s|[phx-value-tab="permissions"]|) |> Locator.click!()
-    # Reset leaves no user-created teams; the existing Everyone system team remains.
+    # The test starts without user-created teams; the existing Everyone system team remains.
     page
     |> Page.locator("#people-permissions-table thead th")
     |> Expect.to_have_text!(["Permission", "Everyone"])

@@ -3,7 +3,8 @@ defmodule Zaq.E2EPw.BO do
   Port of `test/e2e/support/bo.js`: back-office helpers for the Playwright journeys.
   """
 
-  alias Playwright.{APIRequestContext, APIResponse, BrowserContext, Expect, Locator, Page}
+  alias Playwright.{BrowserContext, Expect, Locator, Page}
+  alias Zaq.E2EPw.Fixtures
 
   @flash_observer_path Path.expand("../../e2e/support/flash-observer.js", __DIR__)
   @external_resource @flash_observer_path
@@ -13,15 +14,8 @@ defmodule Zaq.E2EPw.BO do
                      |> String.replace(~r/\nmodule\.exports.*\z/s, "\n")
                      |> then(&("(() => {" <> &1 <> " return installFlashObserver })()"))
 
-  defp default_base_url, do: System.get_env("E2E_BASE_URL") || "http://localhost:4002"
-  defp default_admin_username, do: System.get_env("E2E_ADMIN_USERNAME") || "e2e_admin"
-  defp default_admin_password, do: System.get_env("E2E_ADMIN_PASSWORD") || "StrongPass1!"
-
   def ci?, do: System.get_env("CI") not in [nil, "", "false"]
   def expect_timeout, do: if(ci?(), do: 20_000, else: 15_000)
-
-  def normalize_base_url(base_url \\ nil),
-    do: (base_url || default_base_url()) |> String.replace(~r/\/+$/, "")
 
   # --- flash observer -----------------------------------------------------------------------
 
@@ -119,52 +113,26 @@ defmodule Zaq.E2EPw.BO do
   # --- login ------------------------------------------------------------------------------------
 
   @doc """
-  Authenticates the page against the BO.
+  Opens `:return_to` (default `/bo/dashboard`) in the back office.
 
-  Every context starts from the storage state the global setup saved after logging in through
-  the form (`Zaq.E2EPw.GlobalSetup`). This just navigates to the requested BO route and falls
-  back to the real form if a destructive test invalidated the cached session.
-
-  The form is always used when the caller supplies a `:password` or sets `real_login: true`.
-  That keeps login/onboarding journeys under test and avoids cached e2e_admin auth leaking into
-  tests that intentionally log in as another user.
-
-  `:return_to` lands directly on the page under test.
+  Each test's context is signed in as its `admin` already (`Zaq.E2EPw.Case`). With a
+  `:username` and `:password` (or `real_login: true`), the page signs in through the form
+  instead, as another user: the login and onboarding journeys.
   """
   def login_to_back_office(page, opts \\ []) do
-    use_form = opts[:real_login] == true or is_binary(opts[:password])
-
-    if use_form do
+    if opts[:real_login] == true or is_binary(opts[:password]) do
       page |> Page.context() |> BrowserContext.clear_cookies!()
       login_via_form(page, opts)
     else
-      login_with_storage_state(page, opts)
+      goto_back_office_live(page, opts[:return_to] || "/bo/dashboard", opts)
     end
 
     :ok
   end
 
-  defp login_with_storage_state(page, opts) do
-    return_to = opts[:return_to] || "/bo/dashboard"
-    Page.goto!(page, return_to)
-
-    cond do
-      Regex.match?(~r{/bo/login(?:$|[?#])}, URI.parse(Page.url(page)).path || "") ->
-        login_via_form(page, Keyword.put(opts, :return_to, return_to))
-        auth_state_path = Playwright.Test.config()[:storage_state]
-        page |> Page.context() |> BrowserContext.storage_state!(path: auth_state_path)
-
-      Keyword.get(opts, :ensure_connected, true) ->
-        wait_for_live_view_connected(page, opts)
-
-      true ->
-        :ok
-    end
-  end
-
   def login_via_form(page, opts \\ []) do
-    username = opts[:username] || default_admin_username()
-    password = opts[:password] || default_admin_password()
+    username = Keyword.fetch!(opts, :username)
+    password = opts[:password] || Fixtures.password()
     max_attempts = opts[:max_attempts] || 4
 
     goto_back_office_live(page, "/bo/login", opts)
@@ -350,32 +318,7 @@ defmodule Zaq.E2EPw.BO do
     credential
   end
 
-  # --- /e2e/* seeding endpoints -------------------------------------------------------------------
-
-  defp ok!(response, path) do
-    unless APIResponse.ok(response) do
-      raise "#{path} returned #{APIResponse.status(response)} #{APIResponse.text!(response)}"
-    end
-
-    response
-  end
-
-  defp post_json!(request, path, data, opts) do
-    base = normalize_base_url(opts[:base_url])
-    post_opts = if data == nil, do: [], else: [data: data]
-    response = APIRequestContext.post!(request, base <> path, post_opts) |> ok!(path)
-    APIResponse.json!(response)
-  end
-
-  @doc "POST /e2e/reset: return the server to the baseline state."
-  def reset_e2e_state(request, opts \\ []) do
-    base = normalize_base_url(opts[:base_url])
-    APIRequestContext.post!(request, base <> "/e2e/reset") |> ok!("/e2e/reset")
-    :ok
-  end
-
-  def seed_e2e_people_connectors(request, opts \\ []),
-    do: post_json!(request, "/e2e/people-connectors", nil, opts)
+  # --- forms ----------------------------------------------------------------------------------
 
   def select_person_channel_connector(page, platform, connector_id) do
     page |> Page.locator(~s|select[name="channel[platform]"]|) |> Locator.select_option!(platform)
@@ -390,151 +333,9 @@ defmodule Zaq.E2EPw.BO do
     wait_for_live_view_settled(page)
   end
 
-  def seed_e2e_llm_performance(request, mode \\ "seed", opts \\ []),
-    do: post_json!(request, "/e2e/telemetry/llm-performance", %{mode: mode}, opts)
-
-  def create_e2e_addon_package(request, attrs, opts \\ []),
-    do: post_json!(request, "/e2e/addon-package", attrs, opts)
-
-  def set_e2e_system_config(request, key, value, opts \\ []) do
-    post_json!(request, "/e2e/system-config", %{key: key, value: value}, opts)
-    :ok
-  end
-
-  def touch_e2e_file(request, relative_path, opts \\ []) do
-    base = normalize_base_url(opts[:base_url])
-
-    APIRequestContext.post!(request, base <> "/e2e/ingestion/touch_file",
-      params: %{path: relative_path}
-    )
-    |> ok!("/e2e/ingestion/touch_file")
-
-    :ok
-  end
-
-  def write_e2e_file(request, relative_path, content, opts \\ []) do
-    post_json!(
-      request,
-      "/e2e/ingestion/write_file",
-      %{path: relative_path, content: content},
-      opts
-    )
-
-    :ok
-  end
-
-  # Requires a page that has already completed the BO login. page.request keeps the CSRF token
-  # and the Phoenix session cookie in one context.
-  def create_e2e_ai_credential(page, attrs, opts \\ []) do
-    base = normalize_base_url(opts[:base_url])
-
-    csrf =
-      page
-      |> Page.locator(~s|meta[name="csrf-token"]|)
-      |> Locator.get_attribute!("content")
-
-    unless csrf, do: raise("Authenticated BO page did not expose a CSRF token.")
-
-    response =
-      APIRequestContext.post!(Page.request(page), base <> "/e2e/ai-credentials",
-        data: attrs,
-        headers: %{"x-csrf-token" => csrf}
-      )
-      |> ok!("/e2e/ai-credentials")
-
-    APIResponse.json!(response)
-  end
-
-  def create_e2e_mcp_endpoint(request, attrs, opts \\ []),
-    do: post_json!(request, "/e2e/mcp-endpoints", attrs, opts)
-
-  def create_e2e_agent(request, attrs, opts \\ []),
-    do: post_json!(request, "/e2e/agents", attrs, opts)
-
-  # Answering journeys opt in explicitly; the reset baseline must remain unconfigured.
-  def create_e2e_answering_agent(page) do
-    credential =
-      create_e2e_ai_credential(page, %{
-        name: "E2E Chat Credential #{System.system_time(:millisecond)}",
-        provider: "custom",
-        endpoint: "#{normalize_base_url()}/e2e/llm/v1",
-        api_key: "e2e-fake-key"
-      })
-
-    create_e2e_agent(Page.request(page), %{
-      name: "E2E Chat Agent #{System.system_time(:millisecond)}",
-      job:
-        "Search the knowledge base before answering. Cite returned documents with [[source:path]].",
-      credential_id: credential["id"],
-      model: "e2e-fake",
-      model_max_context_tokens: 128_000,
-      enabled_tool_keys: ["answering.search_knowledge_base"],
-      conversation_enabled: true,
-      active: true,
-      advanced_options: %{stream: true}
-    })
-  end
-
   def select_e2e_chat_agent(page, agent) do
-    pick_searchable_select(page, "#chat-agent-select", agent["name"], searchable: false)
+    pick_searchable_select(page, "#chat-agent-select", agent.name, searchable: false)
     wait_for_live_view_settled(page)
-  end
-
-  def create_e2e_conversation(request, attrs, opts \\ []),
-    do: post_json!(request, "/e2e/conversations", attrs, opts)
-
-  def seed_e2e_channel_history(request, opts \\ []),
-    do: post_json!(request, "/e2e/channel-history", nil, opts)
-
-  def create_e2e_bootstrap_admin(request, opts \\ []) do
-    post_json!(request, "/e2e/bootstrap-admin", nil, opts)
-    :ok
-  end
-
-  def create_e2e_onboarding_user(request, attrs \\ %{}, opts \\ []),
-    do: post_json!(request, "/e2e/onboarding-user", attrs, opts)
-
-  def create_e2e_declined_portal_user(request, attrs \\ %{}, opts \\ []),
-    do: post_json!(request, "/e2e/declined-portal-user", attrs, opts)
-
-  def register_e2e_portal_conflict(request, attrs \\ %{}, opts \\ []),
-    do: post_json!(request, "/e2e/portal/conflicts", attrs, opts)
-
-  def set_e2e_portal_offline(request, offline \\ true, opts \\ []),
-    do: post_json!(request, "/e2e/portal/offline", %{offline: offline}, opts)
-
-  def get_e2e_zaq_router_credential(request, opts \\ []) do
-    base = normalize_base_url(opts[:base_url])
-    params = if opts[:with_api_key], do: %{with_api_key: "true"}, else: %{}
-
-    response =
-      APIRequestContext.get!(request, base <> "/e2e/zaq-router-credential", params: params)
-
-    if not APIResponse.ok(response) and APIResponse.status(response) != 404 do
-      raise "/e2e/zaq-router-credential returned #{APIResponse.status(response)} #{APIResponse.text!(response)}"
-    end
-
-    APIResponse.json!(response)
-  end
-
-  def seed_e2e_prompt_template_defaults(request) do
-    response =
-      APIRequestContext.post!(request, default_base_url() <> "/e2e/prompt-template-defaults")
-
-    unless APIResponse.ok(response), do: raise("prompt template defaults request failed")
-    APIResponse.json!(response)
-  end
-
-  def publish_e2e_prompt_template_defaults(request, body) do
-    response =
-      APIRequestContext.post!(
-        request,
-        default_base_url() <> "/e2e/prompt-template-defaults/publish",
-        data: %{body: body}
-      )
-
-    unless APIResponse.ok(response), do: raise("prompt template defaults request failed")
-    :ok
   end
 
   def open_prompt_template(page, slug) do

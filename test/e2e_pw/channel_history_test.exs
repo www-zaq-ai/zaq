@@ -1,12 +1,11 @@
 defmodule Zaq.E2EPw.ChannelHistoryTest do
-  use Zaq.E2EPw.Case
+  use Zaq.E2EPw.Case, async: true
 
   import Zaq.E2EPw.BO
 
   # BO Channel History
-  setup %{page: page, request: request} do
-    reset_e2e_state(request)
-    fixture = seed_e2e_channel_history(request)
+  setup %{page: page} do
+    fixture = channel_history!()
     login_to_back_office(page)
     %{fixture: fixture}
   end
@@ -17,11 +16,11 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
   } do
     goto_back_office_live(page, "/bo/channels/history")
 
-    room = Page.locator(page, "#transcript-#{fixture["shared_transcript_id"]}")
+    room = Page.locator(page, "#transcript-#{fixture.shared_transcript_id}")
     Expect.to_contain_text!(room, "E2E Engineering")
     Expect.to_contain_text!(room, "shared")
 
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["shared_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.shared_transcript_id}")
 
     page
     |> Page.get_by_text("Passive update retained without response")
@@ -29,18 +28,18 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
 
     page |> Page.locator("[data-testid='chat-assistant-bubble']") |> Expect.to_have_count!(0)
 
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["thread_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.thread_transcript_id}")
 
     page
     |> Page.locator("#thread-root-message")
     |> Expect.to_contain_text!("Passive update retained without response")
 
     page
-    |> Page.locator("#history-message-#{fixture["thread_message_id"]}")
+    |> Page.locator("#history-message-#{fixture.thread_message_id}")
     |> Expect.to_contain_text!("Thread follow-up")
 
     page
-    |> Page.locator("#history-message-#{fixture["thread_answer_id"]}")
+    |> Page.locator("#history-message-#{fixture.thread_answer_id}")
     |> Expect.to_contain_text!("Thread answer")
   end
 
@@ -48,10 +47,10 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
     page: page,
     fixture: fixture
   } do
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["shared_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.shared_transcript_id}")
     page |> Page.get_by_role(:button, name: "Manage channel access") |> Locator.click!()
 
-    person = "Person #{fixture["manual_person_id"]}"
+    person = "Person #{fixture.manual_person_id}"
     grants = Page.locator(page, "#channel-access-grants")
     Expect.to_contain_text!(grants, "channel_history:provider:e2e")
     Expect.to_contain_text!(grants, person)
@@ -73,14 +72,14 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
 
     page
     |> Page.locator("#channel-history-person")
-    |> Locator.fill!(to_string(fixture["manual_person_id"]))
+    |> Locator.fill!(to_string(fixture.manual_person_id))
 
     page |> Page.get_by_role(:button, name: "Grant read access") |> Locator.click!()
     wait_for_live_view_settled(page)
     Expect.to_contain_text!(grants, person)
     Expect.to_contain_text!(grants, "manual")
 
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["replicated_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.replicated_transcript_id}")
     page |> Page.get_by_role(:button, name: "Manage channel access") |> Locator.click!()
 
     page
@@ -92,10 +91,10 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
     page: page,
     fixture: fixture
   } do
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["replicated_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.replicated_transcript_id}")
 
     page
-    |> Page.get_by_text("Recipient: #{fixture["replica_owner_name"]}")
+    |> Page.get_by_text("Recipient: #{fixture.replica_owner_name}")
     |> Expect.to_be_visible!()
 
     page |> Page.get_by_text("Recipient-specific answer") |> Expect.to_be_visible!()
@@ -103,18 +102,18 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
 
     page
     |> Page.locator(
-      "#history-message-#{fixture["replicated_message_id"]} [data-reaction-type='positive']"
+      "#history-message-#{fixture.replicated_message_id} [data-reaction-type='positive']"
     )
     |> Expect.to_contain_text!("2")
 
-    goto_back_office_live(page, "/bo/channels/history/#{fixture["legacy_transcript_id"]}")
+    goto_back_office_live(page, "/bo/channels/history/#{fixture.legacy_transcript_id}")
     page |> Page.get_by_text(~r/Restricted legacy snapshot/) |> Expect.to_be_visible!()
     page |> Page.get_by_text("Legacy answer with preserved evidence") |> Expect.to_be_visible!()
     page |> Page.get_by_text("legacy-report.pdf") |> Expect.to_be_visible!()
 
     page
     |> Page.locator(
-      "#history-message-#{fixture["legacy_message_id"]} button[phx-click='open_message_info']"
+      "#history-message-#{fixture.legacy_message_id} button[phx-click='open_message_info']"
     )
     |> Locator.click!()
 
@@ -124,10 +123,10 @@ defmodule Zaq.E2EPw.ChannelHistoryTest do
 
   test "denies transcript inspection to a non-super-admin", %{page: page, fixture: fixture} do
     login_to_back_office(page,
-      username: fixture["viewer_username"],
-      password: fixture["viewer_password"],
+      username: fixture.viewer_username,
+      password: fixture.viewer_password,
       real_login: true,
-      return_to: "/bo/channels/history/#{fixture["shared_transcript_id"]}"
+      return_to: "/bo/channels/history/#{fixture.shared_transcript_id}"
     )
 
     page |> Page.get_by_text("Not authorized") |> Expect.to_be_visible!()

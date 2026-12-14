@@ -18,7 +18,7 @@ Each item is a self-contained implementation task that can be handed directly to
 | Context management (`AGENTS.md` lean TOC, `docs/` split) | 12/20 |
 | E2E suite (Playwright + `ProcessorState`) | +2 |
 | Persistent agent memory (`.swarm/memory.json`) | +2 |
-| E2E observability endpoints (`/e2e/health`, `/e2e/telemetry/points`, `/e2e/logs/recent`) | +4 |
+| E2E observability (server runs in the test VM: its logs in each failure's trace) | +4 |
 
 ---
 

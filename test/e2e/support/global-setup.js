@@ -30,8 +30,7 @@ function fileToUrl(filePath) {
 //   1) Verify compiled assets are available.
 //   2) Discover the stories for the storybook smoke specs.
 //
-// The browser journeys (test/e2e_pw) have their own global setup:
-// test/support/e2e_pw/global_setup.ex.
+// The browser journeys (test/e2e_pw) set up in test/test_helper.exs.
 module.exports = async () => {
   const ctx = await request.newContext({ baseURL: STORYBOOK_URL });
 

@@ -1,11 +1,12 @@
 defmodule Zaq.E2EPw.MultilingualIngestionTest do
-  use Zaq.E2EPw.Case
+  # It changes the documents volume (see Zaq.E2EPw.Case).
+  use Zaq.E2EPw.Case, async: false
 
   import Zaq.E2EPw.BO
 
   # Multilingual ingestion details
   setup %{page: page} do
-    reset_e2e_state(Page.request(page))
+    run_queues([:ingestion, :ingestion_chunks])
     login_to_back_office(page)
     :ok
   end
@@ -48,15 +49,7 @@ defmodule Zaq.E2EPw.MultilingualIngestionTest do
     Expect.to_contain_text!(row, "ingested", timeout: 60_000)
 
     set_summary = fn phase ->
-      response =
-        APIRequestContext.post!(
-          Page.request(page),
-          normalize_base_url() <> "/e2e/ingestion/multilingual_summary",
-          data: %{content: content, phase: phase}
-        )
-
-      assert APIResponse.ok(response)
-      %{"analyzer" => analyzer} = APIResponse.json!(response)
+      analyzer = multilingual_summary!(content, phase)
       goto_back_office_live(page, "/bo/ingestion")
       wait_for_live_view_settled(page)
       analyzer

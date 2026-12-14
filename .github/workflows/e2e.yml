@@ -12,10 +12,9 @@ jobs:
     permissions:
       contents: read
 
-    # One runner per browser. Each leg has its own Postgres and Phoenix, so
-    # POST /e2e/reset stays a whole-node reset within its
-    # leg and no test isolation work is needed. PRs require all three browsers;
-    # the merge queue revalidates Chromium only. fail-fast stays off for PR coverage.
+    # One runner per browser, each with its own Postgres; the journeys isolate their tests
+    # with the SQL sandbox. PRs require all three browsers; the merge queue revalidates
+    # Chromium only. fail-fast stays off for PR coverage.
     strategy:
       fail-fast: false
       matrix:
@@ -194,13 +193,12 @@ jobs:
       - name: Provision E2E database extensions as DBA
         run: mix run --no-start .github/scripts/provision-test-database.exs postgres
 
-      # Seeds the DB only: assets are built by the steps above.
-      - name: Bootstrap E2E database
+      # Assets are built by the steps above; the suite seeds its own data.
+      - name: Migrate E2E database
         run: |
           mix ecto.create --quiet
           mix db.extensions --quiet
           mix ecto.migrate --quiet
-          mix run test/support/e2e/bootstrap.exs
 
       - name: Run E2E suite (${{ matrix.browser }})
         run: mix test test/e2e_pw
