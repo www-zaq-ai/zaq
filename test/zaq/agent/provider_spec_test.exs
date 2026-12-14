@@ -31,7 +31,7 @@ defmodule Zaq.Agent.ProviderSpecTest do
         assert model.id == "bge-reranker-v2-m3"
 
         assert (model.execution.rerank[:provider_model_id] || model.provider_model_id ||
-                  model.id) == "bge-reranker-v2-m3"
+                  model.id) == "openweight-rerank"
 
         assert model.execution.rerank.supported
         assert opts[:api_key] == "test-albert-key"

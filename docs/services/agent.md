@@ -922,7 +922,9 @@ using trusted caller context. Nested traces record the lifecycle without the
 handle or audio bytes.
 
 A trusted, in-memory file Record from an earlier workflow step can supply its
-materialized bytes directly. JSON-supplied content is rejected because Record
+materialized bytes directly. This includes Records restored from a completed
+step's [workflow checkpoint](workflows.md#completed-step-replay).
+JSON-supplied content is rejected because Record
 provenance does not sign the bytes. Both paths decode declared base64 and check
 filename, audio MIME type, container signature, nonempty bytes and a 25 MiB limit
 (or a smaller artifact or catalog-declared model upload limit).

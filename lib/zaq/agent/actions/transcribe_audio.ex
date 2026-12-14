@@ -29,6 +29,7 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
   @audio_types ~w(audio/mp4 audio/x-m4a audio/m4a audio/mpeg audio/mp3 audio/wav audio/x-wav audio/ogg audio/opus audio/flac audio/webm)
   @download_context_keys [
     :actor,
+    :incoming,
     :skip_permissions,
     :node_router,
     :config,

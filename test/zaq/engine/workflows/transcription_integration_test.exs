@@ -100,6 +100,81 @@ defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
     refute_received {:openai_request, _, _, _, _}
   end
 
+  test "approval-backed resume transcribes the saved download after its source is deleted" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "Saved voice note"}} end, self())
+    audio = <<0, 0, 0, 20, "ftypM4A original recording">>
+    {record, _context} = TranscriptionFixture.disk_record!(audio)
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Approve and transcribe a download",
+        status: "active",
+        nodes: [
+          %{
+            name: "download",
+            type: "action",
+            module: "Zaq.Agent.Tools.DataSource.DownloadDocument",
+            index: 0,
+            params: %{}
+          },
+          approval_node("approve_download", 1),
+          %{
+            name: "transcribe",
+            type: "action",
+            module: "Zaq.Agent.Actions.TranscribeAudio",
+            index: 2,
+            params: %{}
+          },
+          approval_node("approve_transcript", 3)
+        ],
+        edges: [
+          %{from: "download", to: "approve_download"},
+          %{
+            from: "approve_download",
+            to: "transcribe",
+            mapping: %{"record" => "download.record"}
+          },
+          %{from: "transcribe", to: "approve_transcript"}
+        ]
+      })
+
+    event = %{
+      source_event(record)
+      | assigns: %{input: %{materialization_handle: record.materialization_handle}}
+    }
+
+    assert {:ok, %{status: "waiting", id: run_id}} =
+             Workflows.create_and_start_run(workflow, event)
+
+    assert %{status: "completed", id: download_id} =
+             Workflows.get_step_run_by_name(run_id, "download")
+
+    refute_received {:openai_request, _, _, _, _}
+
+    assert {:ok, %{status: "deleted"}} =
+             Storage.delete_document(
+               %{"file_id" => record.id, "config_id" => record.attributes["config_id"]},
+               skip_permissions: true
+             )
+
+    assert {:ok, %{status: "waiting"}} = approve_pending_step(run_id)
+
+    assert %{
+             id: transcribe_id,
+             status: "completed",
+             results: %{"text" => "Saved voice note"},
+             trace_events: []
+           } =
+             Workflows.get_step_run_by_name(run_id, "transcribe")
+
+    assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", body}
+    assert body =~ audio
+    assert {:ok, %{status: "completed"}} = approve_pending_step(run_id)
+    assert %{id: ^download_id} = Workflows.get_step_run_by_name(run_id, "download")
+    assert %{id: ^transcribe_id} = Workflows.get_step_run_by_name(run_id, "transcribe")
+    refute_received {:openai_request, _, _, _, _}
+  end
+
   test "failed transcription is audited and never invokes HelpMe" do
     credential =
       TranscriptionFixture.configure!(
@@ -117,6 +192,22 @@ defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
     assert %{status: "failed"} = Workflows.get_step_run_by_name(run.id, "transcribe")
     assert Workflows.get_step_run_by_name(run.id, "help_me") == nil
     refute_received {:openai_request, "POST", "/v1/responses", _, _}
+  end
+
+  defp approval_node(name, index) do
+    %{
+      name: name,
+      type: "action",
+      module: "Zaq.Engine.Workflows.Steps.HumanInTheLoop",
+      index: index,
+      params: %{}
+    }
+  end
+
+  defp approve_pending_step(run_id) do
+    run = Workflows.get_run!(run_id)
+    approval = Workflows.get_pending_approval(run_id)
+    Workflows.approve_step(run, approval, %{}, nil)
   end
 
   defp definition(agent_id) do

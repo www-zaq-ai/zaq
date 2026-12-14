@@ -132,11 +132,7 @@ defmodule Zaq.MixProject do
       {:sage, "~> 0.6.3"},
 
       # Jido Ecosystem
-      {:llm_db,
-       github: "www-zaq-ai/llmdb",
-       ref: "cf3124f21f559589001dba8b0a6595f72ae9b27c",
-       runtime: false,
-       override: true},
+      {:llm_db, github: "agentjido/llmdb", tag: "2026.12.1", runtime: false, override: true},
       {:jido, "~> 2.4"},
       {:jido_action, github: "agentjido/jido_action", branch: "main", override: true},
       {:lua, "~> 1.0.2"},
@@ -162,8 +158,7 @@ defmodule Zaq.MixProject do
       {:jido_runic, github: "agentjido/jido_runic", branch: "main"},
       {:gen_stage, "~> 1.2"},
       {:flow, "~> 1.2"},
-      {:req_llm,
-       github: "jfayad/req_llm", ref: "d9801aa5c58ad0755cc88f8c4bbb6572f4cd3121", override: true},
+      {:req_llm, github: "agentjido/req_llm", branch: "main", override: true},
       # {:jido_connect,
       #  path:
       #    "/Users/julien/Documents/Repos/Github/OSS/jido/connect/jido_connect/apps/jido_connect",

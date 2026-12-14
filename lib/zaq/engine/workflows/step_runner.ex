@@ -107,13 +107,13 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     check_pause!(run_id)
 
     case Workflows.get_terminal_step_run(run_id, step_name) do
-      %StepRun{status: "completed", results: results} ->
+      %StepRun{status: "completed"} = step ->
         Logger.debug("[workflow] step skipped — already completed on resume",
           run_id: run_id,
           step_name: step_name
         )
 
-        {:ok, results || %{}}
+        {:ok, StepRun.replay_results(step)}
 
       %StepRun{status: "failed_fatal"} ->
         Logger.debug("[workflow] step skipped — already failed in isolation",
