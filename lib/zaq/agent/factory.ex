@@ -50,6 +50,7 @@ defmodule Zaq.Agent.Factory do
     ConfiguredAgent,
     HistoryLoader,
     InputPrompt,
+    MCP,
     MediaResultTransformer,
     OpaqueAliases,
     ProviderModels,
@@ -136,7 +137,12 @@ defmodule Zaq.Agent.Factory do
     # from the live registry so hot-added/removed tools affect the next run only.
     config = Jido.AI.get_strategy_config(agent)
     default_timeout = Keyword.fetch!(strategy_opts(), :tool_timeout_ms)
-    timeout = max(tool_timeout_ms(config.tools) || default_timeout, default_timeout)
+    native_timeout = tool_timeout_ms(config.tools) || 0
+
+    mcp_timeout =
+      MCP.Runtime.live_tool_timeout_ms(agent.state[:mcp_server_ref], config.tools) || 0
+
+    timeout = max(default_timeout, max(native_timeout, mcp_timeout))
 
     agent =
       StrategyState.update(agent, fn state ->
@@ -487,8 +493,8 @@ defmodule Zaq.Agent.Factory do
   end
 
   @doc """
-  Per-tool react execution timeout (ms) required by `tools`, or `nil` to use
-  jido_ai's default (15s).
+  Largest native ReAct execution timeout (ms) declared by `tools`, or `nil`
+  when none declares one.
 
   A tool that needs longer than the default (e.g. browser automation, whose cold
   commands can exceed 15s and would otherwise abort the run) declares the minimum
@@ -496,9 +502,8 @@ defmodule Zaq.Agent.Factory do
   generically over the enabled tool modules and takes the maximum — Factory holds
   no per-tool knowledge; tools that declare nothing keep the responsive default.
 
-  Before each request, Factory applies this minimum to Jido's strategy config
-  using the live registered tools. Removing the last declaring tool restores the
-  inherited strategy default; ask options do not configure execution budgets.
+  The pre-request hook combines this value with the strategy floor and active MCP
+  endpoint budgets; ask options do not configure execution budgets.
   """
   @spec tool_timeout_ms([module()]) :: pos_integer() | nil
   def tool_timeout_ms(tools) when is_list(tools) do

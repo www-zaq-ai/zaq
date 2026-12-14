@@ -7,6 +7,9 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   No direct Jido.MCP API calls are made from ZAQ orchestration.
   """
 
+  alias Jido.MCP.Endpoint
+  alias Zaq.Agent.MCP.Runtime
+
   @default_timeout 15_000
 
   @doc """
@@ -107,10 +110,11 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   end
 
   @doc """
-  Dispatches an `mcp.endpoint.register` signal to register an MCP endpoint on the agent server.
+  Ensures the shared MCP client pool uses the supplied endpoint configuration.
 
   `endpoint_attrs` is the full endpoint attribute map built by `Runtime.build_endpoint_attrs/2`.
-  Returns `:ok` or `{:error, reason}`.
+  Unchanged definitions are reused. Changing a definition reconnects the client
+  without removing any agent's tool subscriptions.
 
   ## Examples
 
@@ -120,19 +124,60 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   """
   @spec register_endpoint(GenServer.server(), map(), keyword()) ::
           :ok | {:error, term()}
-  def register_endpoint(server_ref, endpoint_attrs, opts \\ []) do
-    signal =
-      Jido.Signal.new!("mcp.endpoint.register", endpoint_attrs, source: "/zaq/mcp")
+  def register_endpoint(server_ref, endpoint_attrs, opts \\ [])
 
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-
-    case Jido.AgentServer.call(server_ref, signal, timeout) do
-      {:ok, _agent} ->
-        :ok
-
-      {:error, reason} ->
-        {:error, reason}
+  def register_endpoint(server_ref, %{endpoint_id: id, endpoint: attrs}, opts)
+      when is_atom(id) and is_map(attrs) do
+    case Endpoint.new(id, attrs) do
+      {:ok, desired} -> ensure_registered(server_ref, desired, opts)
+      {:error, _reason} -> {:error, :invalid_endpoint_definition}
     end
+  end
+
+  def register_endpoint(server_ref, endpoint_attrs, opts) do
+    with {:ok, _agent} <- dispatch_registration(server_ref, endpoint_attrs, opts), do: :ok
+  end
+
+  defp ensure_registered(server_ref, desired, opts) do
+    case Runtime.fetch_endpoint(desired.id) do
+      {:ok, ^desired} -> :ok
+      {:ok, previous} -> replace_endpoint(server_ref, previous, desired, opts)
+      {:error, :unknown_endpoint} -> register_and_verify(server_ref, desired, opts)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp replace_endpoint(server_ref, previous, desired, opts) do
+    with :ok <- unregister_endpoint(server_ref, previous.id, opts) do
+      case register_and_verify(server_ref, desired, opts) do
+        :ok -> :ok
+        {:error, reason} -> restore_endpoint(server_ref, previous, opts, reason)
+      end
+    end
+  end
+
+  defp restore_endpoint(server_ref, previous, opts, reason) do
+    case register_and_verify(server_ref, previous, opts) do
+      :ok -> {:error, reason}
+      {:error, restore_reason} -> {:error, {:endpoint_restore_failed, reason, restore_reason}}
+    end
+  end
+
+  defp register_and_verify(server_ref, endpoint, opts) do
+    attrs = %{endpoint_id: endpoint.id, endpoint: Map.from_struct(endpoint)}
+
+    with {:ok, _agent} <- dispatch_registration(server_ref, attrs, opts) do
+      # Signal delivery can succeed even when the action did not update the pool.
+      case Runtime.fetch_endpoint(endpoint.id) do
+        {:ok, ^endpoint} -> :ok
+        _ -> {:error, :endpoint_registration_not_applied}
+      end
+    end
+  end
+
+  defp dispatch_registration(server_ref, attrs, opts) do
+    signal = Jido.Signal.new!("mcp.endpoint.register", attrs, source: "/zaq/mcp")
+    Jido.AgentServer.call(server_ref, signal, Keyword.get(opts, :timeout, @default_timeout))
   end
 
   @doc """

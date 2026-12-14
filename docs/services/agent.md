@@ -321,11 +321,13 @@ disclosure exists to preserve.
 **Runtime config boundary:** server state owns structural runtime config. The `runtime_config`
 stored in `Jido.AgentServer.status/1` is authoritative during asks for model/provider,
 credentials, LLM options, and context-window settings. Registered tools live in Jido's
-strategy config; Factory's pre-request hook derives the tool execution budget from those
-live modules' optional `tool_timeout_ms/0` declarations, with the inherited strategy
-default as a floor. It writes strategy config before Jido builds the worker runtime
-config: ask options are not a supported timeout override. Hot registration/removal
-affects the next request, and removing the last declaration restores the default.
+strategy config. Before each ReAct request, Factory uses the largest of the inherited
+strategy default, native tool `tool_timeout_ms/0` declarations, and each live MCP
+endpoint's request timeout plus 5 seconds. An endpoint contributes once, and only if
+at least one of its proxies is registered on that server. The margin gives the MCP
+client time to report its timeout; the client still uses the configured value.
+Factory writes the budget before Jido builds the worker config. Ask options do not
+override it. Successful hot updates and removals affect the next request.
 `Factory.ask_with_config/4` falls back to `Factory.runtime_config/1` only when a
 server has no stored runtime config, and propagates fallback errors.
 
@@ -448,28 +450,32 @@ the provider delete succeeds. Runtime resource listing never scans directories.
 - Owns runtime orchestration after configured-agent, MCP endpoint, and skill mutations.
 - Responsibilities:
   - configured agent create/update/delete runtime handling
-  - MCP endpoint update fanout to impacted configured agents
+  - MCP endpoint update fanout across all live sessions of agents using the endpoint
+    directly or through an active skill
   - skill update/delete fanout (tool re-sync) to impacted configured agents
   - hydration/sync of MCP assignments into running agent runtimes
-  - unsync of MCP assignments when endpoint is disabled/deleted
+  - unsync of disabled, deleted, or detached MCP assignments, preserving endpoints
+    still provided by another assignment
 - Exposes a single orchestration boundary so BO code dispatches events and does not call low-level runtime modules directly.
 
 ### MCP Context (`Zaq.Agent.MCP`)
 - Context boundary for MCP endpoint CRUD and related orchestration entrypoints
 - Works with RuntimeSync/MCP runtime modules instead of exposing low-level runtime operations to BO callers
 
-### MCP Runtime IDs + Signal Adapter (`Zaq.Agent.MCP.Runtime`)
+### MCP Runtime IDs and Budgets (`Zaq.Agent.MCP.Runtime`)
 - Owns deterministic runtime endpoint id mapping:
   - DB endpoint id `123` -> runtime id `:"mcp_123"`
   - runtime id `:"mcp_123"` -> DB endpoint id `123`
-- Owns runtime registration/sync/unsync adapters used by RuntimeSync.
-- Implements the MCP signal adapter pattern: BO/system-config changes produce one agent-domain event (`:mcp_endpoint_updated`) that RuntimeSync translates into runtime operations.
+- Resolves active tool budgets from the live proxy registrations and client pool.
 
 ### MCP Endpoint Schema (`Zaq.Agent.MCP.Endpoint`)
 - Ecto schema for persisted MCP endpoints and runtime linkage fields
 - Source of truth for endpoint records used by runtime sync
 
 ### MCP Signal Adapter (`Zaq.Agent.MCP.SignalAdapter`)
+- Reuses unchanged client registrations. An endpoint edit that changes the client
+  settings reconnects its shared MCP client without restarting agent sessions.
+  An MCP call already in progress may be interrupted by that reconnect.
 - Normalizes MCP update/delete signals before runtime sync orchestration
 - Keeps BO/system-config mutation payload contracts stable for agent-runtime consumers
 

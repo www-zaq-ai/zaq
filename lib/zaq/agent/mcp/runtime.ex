@@ -1,10 +1,11 @@
 defmodule Zaq.Agent.MCP.Runtime do
-  @moduledoc "Runtime helpers for MCP endpoint testing and registration."
+  @moduledoc "Runtime helpers for MCP endpoint testing, registration, and tool budgets."
 
   require Logger
 
   alias Anubis.MCP.Error, as: MCPError
   alias Jido.{MCP, MCP.Actions.ListTools, MCP.ClientPool}
+  alias Jido.MCP.JidoAI.ProxyRegistry
   alias Zaq.Agent.MCP, as: MCPContext
   alias Zaq.Agent.MCP.Endpoint
   alias Zaq.Types.EncryptedString
@@ -13,6 +14,44 @@ defmodule Zaq.Agent.MCP.Runtime do
   @runtime_endpoint_prefix "mcp_"
   @max_runtime_endpoints 2000
   @atom_usage_threshold 0.85
+  @react_timeout_headroom_ms 5_000
+
+  @doc """
+  Returns the largest live MCP request timeout plus ReAct headroom, or `nil`.
+
+  `server_ref` is the same reference used to sync proxies. Only endpoints with a
+  registered proxy still in `tools` on that server contribute.
+  """
+  @spec live_tool_timeout_ms(GenServer.server() | nil, [module()]) :: pos_integer() | nil
+  def live_tool_timeout_ms(nil, _tools), do: nil
+  def live_tool_timeout_ms(_server_ref, []), do: nil
+
+  def live_tool_timeout_ms(server_ref, tools) do
+    identity = ProxyRegistry.agent_identity(server_ref)
+    live_tools = MapSet.new(tools)
+
+    for {{^identity, endpoint_id}, proxies} <- proxy_entries(),
+        Enum.any?(proxies, &MapSet.member?(live_tools, &1)),
+        {:ok, %{timeouts: %{request_ms: timeout}}} <- [fetch_endpoint(endpoint_id)] do
+      timeout + @react_timeout_headroom_ms
+    end
+    |> Enum.max(fn -> nil end)
+  end
+
+  defp proxy_entries do
+    ProxyRegistry.entries()
+  catch
+    :exit, {:noproc, _call} -> %{}
+  end
+
+  @doc false
+  @spec fetch_endpoint(atom()) ::
+          {:ok, Jido.MCP.Endpoint.t()} | {:error, :unknown_endpoint | :client_pool_unavailable}
+  def fetch_endpoint(endpoint_id) do
+    ClientPool.fetch_endpoint(endpoint_id)
+  catch
+    :exit, {:noproc, _call} -> {:error, :client_pool_unavailable}
+  end
 
   @doc """
   Converts a DB endpoint integer ID to a stable runtime atom used by the Jido MCP registry.

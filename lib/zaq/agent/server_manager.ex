@@ -829,6 +829,7 @@ defmodule Zaq.Agent.ServerManager do
            spawn_server(server_id, configured_agent, %{
              model: model_spec,
              runtime_config: runtime_config,
+             mcp_server_ref: server_ref(server_id),
              execution_actor: actor,
              execution_scope: Keyword.get(opts, :execution_scope, server_id),
              history_binding: Keyword.get(opts, :history_binding),

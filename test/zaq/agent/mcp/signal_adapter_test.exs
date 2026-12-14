@@ -5,6 +5,7 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
 
   import Zaq.SystemConfigFixtures
 
+  alias Jido.MCP.ClientPool
   alias Zaq.Agent
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP
@@ -110,5 +111,37 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
 
     assert {:error, _reason} =
              SignalAdapter.unregister_endpoint(dead_ref, runtime_endpoint_id, timeout: 20)
+  end
+
+  test "reconciles an edited timeout in the shared client pool without restarting either agent" do
+    configured_agent = configured_agent_fixture()
+
+    [first, second] =
+      for scope <- ["first", "second"] do
+        {:ok, ref} =
+          ServerManager.ensure_server(configured_agent, "#{configured_agent.id}:#{scope}", nil,
+            actor: %{kind: :system, subject: "signal-adapter-test"}
+          )
+
+        ref
+      end
+
+    pids = Enum.map([first, second], &GenServer.whereis/1)
+    {id, attrs} = endpoint_attrs_fixture()
+    on_exit(fn -> ClientPool.unregister_endpoint(id) end)
+
+    assert :ok = SignalAdapter.register_endpoint(first, attrs)
+    assert :ok = SignalAdapter.register_endpoint(second, attrs)
+
+    for timeout <- [300_000, 20_000] do
+      updated = put_in(attrs, [:endpoint, :timeouts, :request_ms], timeout)
+      assert :ok = SignalAdapter.register_endpoint(second, updated)
+      assert {:ok, %{timeouts: %{request_ms: ^timeout}}} = ClientPool.fetch_endpoint(id)
+    end
+
+    invalid = put_in(attrs, [:endpoint, :timeouts, :request_ms], 0)
+    assert {:error, _} = SignalAdapter.register_endpoint(first, invalid)
+    assert {:ok, %{timeouts: %{request_ms: 20_000}}} = ClientPool.fetch_endpoint(id)
+    assert Enum.map([first, second], &GenServer.whereis/1) == pids
   end
 end

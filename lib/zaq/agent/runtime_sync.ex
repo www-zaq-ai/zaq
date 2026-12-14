@@ -241,10 +241,10 @@ defmodule Zaq.Agent.RuntimeSync do
   def agent_skill_updated(id, attrs, opts \\ []) when is_integer(id) and is_map(attrs) do
     skills_module = Keyword.get(opts, :skills_module, Skills)
     skill = skills_module.get_skill!(id)
-    previous_mcp_ids = skill.enabled_mcp_endpoint_ids || []
+    previous_mcp_ids = active_skill_endpoint_ids(skill)
 
     with {:ok, updated} <- skills_module.update_skill(skill, attrs),
-         removed_mcp_ids <- previous_mcp_ids -- (updated.enabled_mcp_endpoint_ids || []),
+         removed_mcp_ids <- previous_mcp_ids -- active_skill_endpoint_ids(updated),
          {:ok, runtime} <- patch_skill_runtime(updated.id, removed_mcp_ids, opts) do
       {:ok, %{skill: updated, runtime: runtime}}
     end
@@ -327,20 +327,11 @@ defmodule Zaq.Agent.RuntimeSync do
         {:ok, %{strategy: :drain_and_stop}}
 
       true ->
-        {added, removed_raw} = mcp_assignment_diff(previous, agent)
-        # Overlap-safe: never unsync an endpoint still provided by an attached skill.
-        removed = removed_raw -- still_effective_mcp_endpoint_ids(agent, opts)
+        {added, removed} = mcp_assignment_diff(previous, agent, opts)
 
         case server_manager.sync_runtime(agent) do
-          {:ok, %{server_ref: server_ref, runtime: runtime} = sync_result} ->
-            build_hot_runtime_patch_result(
-              server_ref,
-              runtime,
-              sync_result,
-              added,
-              removed,
-              opts
-            )
+          {:ok, %{server_ref: _, runtime: runtime} = sync_result} ->
+            build_hot_runtime_patch_result(runtime, sync_result, added, removed, opts)
 
           {:ok, %{runtime: %{strategy: :stopped_pending_lazy_restart}} = sync_result} ->
             {:ok,
@@ -368,8 +359,8 @@ defmodule Zaq.Agent.RuntimeSync do
     end
   end
 
-  defp build_hot_runtime_patch_result(server_ref, runtime, sync_result, added, removed, opts) do
-    with {:ok, unsync_results} <- unsync_removed_endpoints(server_ref, removed, opts) do
+  defp build_hot_runtime_patch_result(runtime, sync_result, added, removed, opts) do
+    with {:ok, unsync_results} <- unsync_removed_endpoints(sync_result, removed, opts) do
       {:ok,
        %{
          strategy: :hot_runtime_patch,
@@ -455,10 +446,11 @@ defmodule Zaq.Agent.RuntimeSync do
     end
   end
 
-  defp unsync_removed_endpoints(_server_ref, [], _opts), do: {:ok, []}
+  defp unsync_removed_endpoints(sync_result, endpoint_ids, opts) do
+    server_refs = synced_server_refs(sync_result)
 
-  defp unsync_removed_endpoints(server_ref, endpoint_ids, opts) do
-    Enum.reduce_while(endpoint_ids, {:ok, []}, fn endpoint_id, {:ok, acc} ->
+    for(server_ref <- server_refs, endpoint_id <- endpoint_ids, do: {server_ref, endpoint_id})
+    |> Enum.reduce_while({:ok, []}, fn {server_ref, endpoint_id}, {:ok, acc} ->
       case unsync_endpoint_for_agent(server_ref, endpoint_id, opts) do
         {:ok, result} -> {:cont, {:ok, [result | acc]}}
         {:error, reason} -> {:halt, {:error, reason}}
@@ -470,12 +462,16 @@ defmodule Zaq.Agent.RuntimeSync do
     end
   end
 
-  defp mcp_assignment_diff(nil, agent),
-    do: {agent.enabled_mcp_endpoint_ids || [], []}
+  defp synced_server_refs(%{server_ref: server_ref} = result) do
+    Enum.uniq([server_ref | Enum.map(Map.get(result, :synced_servers, []), & &1.server_ref)])
+  end
 
-  defp mcp_assignment_diff(previous, agent) do
-    previous_ids = previous.enabled_mcp_endpoint_ids || []
-    current_ids = agent.enabled_mcp_endpoint_ids || []
+  defp mcp_assignment_diff(nil, agent, opts),
+    do: {still_effective_mcp_endpoint_ids(agent, opts), []}
+
+  defp mcp_assignment_diff(previous, agent, opts) do
+    previous_ids = still_effective_mcp_endpoint_ids(previous, opts)
+    current_ids = still_effective_mcp_endpoint_ids(agent, opts)
     {current_ids -- previous_ids, previous_ids -- current_ids}
   end
 
@@ -484,6 +480,9 @@ defmodule Zaq.Agent.RuntimeSync do
     skills_module.provisioned_mcp_endpoint_ids(agent, skills_module.enabled_for_agent(agent))
   end
 
+  defp active_skill_endpoint_ids(%{active: true, enabled_mcp_endpoint_ids: ids}), do: ids || []
+  defp active_skill_endpoint_ids(_skill), do: []
+
   # Unsyncs the endpoints a skill stopped providing from an impacted agent's live server,
   # but only those no longer in that agent's effective set (still-provided endpoints — via the
   # agent itself or another attached skill — are left in place).
@@ -491,7 +490,7 @@ defmodule Zaq.Agent.RuntimeSync do
 
   defp unsync_skill_removed_endpoints(
          agent,
-         %{server_ref: server_ref},
+         %{server_ref: _} = sync_result,
          removed_ids,
          skills_module,
          opts
@@ -499,7 +498,7 @@ defmodule Zaq.Agent.RuntimeSync do
     still_effective =
       skills_module.provisioned_mcp_endpoint_ids(agent, skills_module.enabled_for_agent(agent))
 
-    unsync_removed_endpoints(server_ref, removed_ids -- still_effective, opts)
+    unsync_removed_endpoints(sync_result, removed_ids -- still_effective, opts)
   end
 
   defp unsync_skill_removed_endpoints(_agent, _result, _removed_ids, _skills_module, _opts),
@@ -532,11 +531,12 @@ defmodule Zaq.Agent.RuntimeSync do
     server_manager = Keyword.get(opts, :server_manager_module, ServerManager)
 
     case server_manager.sync_runtime(agent) do
-      {:ok, %{server_ref: server_ref, runtime: runtime}} ->
-        if status == "enabled" do
-          {:ok, endpoint_runtime_result(runtime, endpoint_id)}
-        else
-          unsync_endpoint_for_agent(server_ref, endpoint_id, opts)
+      {:ok, %{server_ref: _, runtime: runtime}} when status == "enabled" ->
+        {:ok, endpoint_runtime_result(runtime, endpoint_id)}
+
+      {:ok, %{server_ref: _} = sync_result} ->
+        with {:ok, [result | _]} <- unsync_removed_endpoints(sync_result, [endpoint_id], opts) do
+          {:ok, result}
         end
 
       {:ok,
@@ -601,23 +601,45 @@ defmodule Zaq.Agent.RuntimeSync do
     do: sync_endpoint_for_agent(server_ref, endpoint, opts)
 
   defp sync_endpoint_for_agent(server_ref, endpoint, opts) do
+    with {:ok, runtime_endpoint_id} <- Runtime.runtime_endpoint_id(endpoint.id, opts),
+         {:ok, endpoint_attrs} <- Runtime.build_endpoint_attrs(runtime_endpoint_id, endpoint) do
+      with_endpoint_lock(runtime_endpoint_id, fn ->
+        register_and_sync_tools(server_ref, endpoint.id, endpoint_attrs, opts)
+      end)
+    end
+  end
+
+  defp register_and_sync_tools(server_ref, endpoint_id, endpoint_attrs, opts) do
     signal_adapter = Keyword.get(opts, :signal_adapter_module, SignalAdapter)
 
-    with {:ok, runtime_endpoint_id} <- Runtime.runtime_endpoint_id(endpoint.id, opts),
-         {:ok, endpoint_attrs} <- Runtime.build_endpoint_attrs(runtime_endpoint_id, endpoint),
-         :ok <- signal_adapter.register_endpoint(server_ref, endpoint_attrs, opts),
-         {:ok, result} <- signal_adapter.sync_tools(server_ref, runtime_endpoint_id, opts) do
-      classify_sync_result(endpoint.id, result)
+    with :ok <- signal_adapter.register_endpoint(server_ref, endpoint_attrs, opts),
+         {:ok, result} <- signal_adapter.sync_tools(server_ref, endpoint_attrs.endpoint_id, opts) do
+      classify_sync_result(endpoint_id, result)
     end
   end
 
   defp unsync_endpoint_for_agent(server_ref, endpoint_id, opts) do
+    with {:ok, runtime_endpoint_id} <- Runtime.runtime_endpoint_id(endpoint_id, opts) do
+      with_endpoint_lock(runtime_endpoint_id, fn ->
+        unsync_registered_tools(server_ref, endpoint_id, runtime_endpoint_id, opts)
+      end)
+    end
+  end
+
+  defp unsync_registered_tools(server_ref, endpoint_id, runtime_endpoint_id, opts) do
     signal_adapter = Keyword.get(opts, :signal_adapter_module, SignalAdapter)
 
-    with {:ok, runtime_endpoint_id} <- Runtime.runtime_endpoint_id(endpoint_id, opts),
-         {:ok, result} <- signal_adapter.unsync_tools(server_ref, runtime_endpoint_id, opts) do
+    with {:ok, result} <- signal_adapter.unsync_tools(server_ref, runtime_endpoint_id, opts) do
       maybe_unregister_endpoint_globally(server_ref, runtime_endpoint_id, opts)
       classify_unsync_result(endpoint_id, result)
+    end
+  end
+
+  defp with_endpoint_lock(endpoint_id, sync) do
+    # The client pool is shared across servers on this node, as is the last-subscriber check.
+    case :global.trans({{__MODULE__, endpoint_id}, self()}, sync, [node()]) do
+      :aborted -> {:error, :endpoint_sync_lock_aborted}
+      result -> result
     end
   end
 

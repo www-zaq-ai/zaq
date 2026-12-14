@@ -1721,6 +1721,56 @@ defmodule Zaq.Agent.RuntimeSyncTest do
     def unregister_endpoint(_server_ref, _runtime_endpoint_id, _opts), do: :ok
   end
 
+  test "detaching a skill unsyncs its endpoint from every live session" do
+    defmodule AgentWithAttachedSkill do
+      def get_agent!(id) do
+        %ConfiguredAgent{id: id, active: true, enabled_skill_ids: [1]}
+      end
+
+      def update_agent(agent, %{enabled_skill_ids: []}),
+        do: {:ok, %{agent | enabled_skill_ids: []}}
+    end
+
+    defmodule AttachedSkillEndpoints do
+      def enabled_for_agent(agent), do: agent.enabled_skill_ids
+      def provisioned_mcp_endpoint_ids(_agent, [1]), do: [42]
+      def provisioned_mcp_endpoint_ids(_agent, []), do: []
+    end
+
+    defmodule TwoSyncedServers do
+      def sync_runtime(_agent) do
+        {:ok,
+         %{
+           server_ref: :first_session,
+           runtime: %{},
+           synced_servers: [%{server_ref: :first_session}, %{server_ref: :second_session}]
+         }}
+      end
+    end
+
+    defmodule RecordUnsyncedSession do
+      def unsync_tools(server_ref, id, _opts) do
+        send(self(), {:unsynced, server_ref, id})
+        {:ok, %{removed_count: 1}}
+      end
+
+      def unregister_endpoint(_server_ref, _id, _opts), do: :ok
+    end
+
+    assert {:ok, %{runtime: %{removed_mcp_endpoint_ids: [42], unsync_results: results}}} =
+             RuntimeSync.configured_agent_updated(1, %{enabled_skill_ids: []},
+               agent_module: AgentWithAttachedSkill,
+               skills_module: AttachedSkillEndpoints,
+               server_manager_module: TwoSyncedServers,
+               signal_adapter_module: RecordUnsyncedSession
+             )
+
+    assert length(results) == 2
+    assert_received {:unsynced, :first_session, :mcp_42}
+    assert_received {:unsynced, :second_session, :mcp_42}
+    refute_received {:unsynced, _, _}
+  end
+
   defmodule StubSignalAdapterNestedUnsyncOk do
     def unsync_tools(_server_ref, runtime_endpoint_id, _opts) do
       send(self(), {:unsync_tools_called, runtime_endpoint_id})
@@ -1809,6 +1859,27 @@ defmodule Zaq.Agent.RuntimeSyncTest do
     assert result.unsync_results == []
     assert_receive {:skill_sync_runtime_called, 91}
     refute_receive {:unsync_tools_called, _}
+  end
+
+  test "deactivating a skill unsyncs its MCP endpoints even when the skill retains their IDs" do
+    seed_endpoint!(66)
+
+    {:ok, skill} =
+      Skills.create_skill(%{
+        name: "mcp-deactivated-skill",
+        description: "Provides an MCP endpoint.",
+        body: "Use the endpoint tools.",
+        enabled_mcp_endpoint_ids: [66]
+      })
+
+    assert {:ok, %{skill: %{active: false, enabled_mcp_endpoint_ids: [66]}}} =
+             RuntimeSync.agent_skill_updated(skill.id, %{active: false},
+               agent_module: StubAgentWithSkillModule,
+               server_manager_module: StubServerManagerForSkillPatch,
+               signal_adapter_module: StubSignalAdapterSkillUnsync
+             )
+
+    assert_received {:unsync_tools_called, :mcp_66}
   end
 
   test "configured_agent_updated unwraps nested ok unsync payloads" do
