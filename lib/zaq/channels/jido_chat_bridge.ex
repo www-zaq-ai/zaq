@@ -307,9 +307,9 @@ defmodule Zaq.Channels.JidoChatBridge do
   @doc """
   Registers Jido.Chat handlers for a bridge runtime.
   """
-  def register_handlers(%Chat{} = chat, config, _handler_opts \\ %{}) do
+  def register_handlers(%Chat{} = chat, config, handler_opts \\ %{}) do
     registered_name = chat.user_name
-    patterns = response_patterns(config, registered_name)
+    patterns = response_patterns(config, Map.get(handler_opts, :mention_name, registered_name))
 
     current_patterns = fn
       %{user_name: ^registered_name} -> patterns
@@ -439,7 +439,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     normalized =
       to_internal(incoming, %{provider: thread.adapter_name, id: config_value(config, :id)})
 
-    patterns = response_patterns(config, Settings.jido_chat_bot_name(config) || "zaq")
+    patterns = response_patterns(config, Settings.jido_chat_bot_name(config))
 
     cond do
       thread_reply?(incoming) ->
@@ -877,10 +877,15 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     hooks_module().dispatch_sync(:reply_received, post, %{})
 
-    if incoming.channel_meta.is_dm and not reply_to_bot?(incoming, config) do
-      capture_unaddressed_message(config, thread, incoming, normalized)
-    else
-      handle_unaddressed_message(config, thread, incoming, patterns, normalized)
+    cond do
+      incoming.channel_meta.adapter_name == :mattermost and not thread_reply?(incoming) ->
+        capture_unaddressed_message(config, thread, incoming, normalized)
+
+      incoming.channel_meta.is_dm and not reply_to_bot?(incoming, config) ->
+        capture_unaddressed_message(config, thread, incoming, normalized)
+
+      true ->
+        handle_unaddressed_message(config, thread, incoming, patterns, normalized)
     end
   end
 

@@ -3432,6 +3432,34 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
   end
 
+  describe "subscribed Mattermost rooms" do
+    test "mentions of other users are captured once after the hook" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      config = %{telegram_reply_config() | provider: "mattermost"}
+
+      {:ok, incoming} =
+        Chat.Adapter.transform_incoming(Chat.Mattermost.Adapter, %{
+          "channel_type" => "O",
+          "post" => %{
+            "channel_id" => "room",
+            "id" => "post",
+            "user_id" => "alice",
+            "message" => "@other help",
+            "props" => %{"mentions" => ["other"]}
+          }
+        })
+
+      assert incoming.was_mentioned
+      process_telegram_reply(incoming, config, subscribed: true)
+      assert_receive hook
+      assert {:reply_received, %{root_id: nil, user_id: "alice"}} = hook
+      assert_received {:passive_history_event, event}
+      assert event.opts[:action] == :receive_incoming_message
+      refute_received {:passive_history_event, _}
+      refute_received {:reply_received, _}
+    end
+  end
+
   describe "subscribed DM admission" do
     @describetag :subscribed_dm_regression
 
@@ -4138,6 +4166,43 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
       end
 
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    @tag :telegram_review
+    test "removing the Telegram username does not turn @zaq into a mention" do
+      config = telegram_reply_config(202)
+
+      pid =
+        start_supervised!({State, bridge_id: "name_refresh", config: config, provider: :telegram})
+
+      allow(Zaq.NodeRouterMock, self(), pid)
+      assert :ok = State.subscribe_thread(pid, :telegram, "-1001", "17")
+      {_, unnamed} = pop_in(config, [:settings, "jido_chat", "bot_name"])
+      assert :ok = State.refresh_config(pid, unnamed)
+
+      for {topic, message_id} <- [{17, 1001}, {nil, 1002}] do
+        update =
+          telegram_reply_update(%{
+            "message_thread_id" => topic,
+            "message_id" => message_id,
+            "text" => "@zaq help"
+          })
+
+        assert {:ok, _} = State.process_webhook_request(pid, unnamed, %{"payload" => update})
+        if topic, do: assert_received({:reply_received, %{root_id: "17"}})
+        refute_received {:telegram_reply_routed, _}
+
+        assert {:ok, incoming} = TelegramAdapter.transform_incoming(update)
+        assert :ok = JidoChatBridge.handle_from_listener(unnamed, incoming, [])
+        if topic, do: assert_received({:reply_received, %{root_id: "17"}})
+        refute_received {:telegram_reply_routed, _}
+      end
+
+      update = telegram_reply_update(%{"message_id" => 1003})
+      own_reply = put_in(update, ["message", "reply_to_message", "from", "id"], 202)
+      assert {:ok, _} = State.process_webhook_request(pid, unnamed, %{"payload" => own_reply})
+      assert_received {:telegram_reply_routed, _}
       refute_received {:telegram_reply_routed, _}
     end
 
