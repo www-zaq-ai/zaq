@@ -280,6 +280,12 @@ defmodule Zaq.Agent.ErrorMessage do
   def diagnostic_for({:failed, :error, inner}), do: diagnostic_for(inner)
   def diagnostic_for({:request_transformer, inner}), do: diagnostic_for(inner)
 
+  def diagnostic_for(%ReqLLM.Error.API.Request{
+        status: nil,
+        cause: %Req.TransportError{reason: :timeout} = timeout
+      }),
+      do: diagnostic_for(timeout)
+
   def diagnostic_for(reason) do
     category = public_reason_for(reason)
     safe = if category in @diagnostic_reasons, do: category, else: :agent_execution_failed

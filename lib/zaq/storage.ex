@@ -125,7 +125,7 @@ defmodule Zaq.Storage do
     end
   end
 
-  @doc "Reads a storage file's bytes."
+  @doc "Reads an authorized storage file's bytes, encoding, filename, and MIME type."
   @spec materialize_document(map()) :: {:ok, map()} | {:error, term()}
   def materialize_document(request, opts \\ []) when is_map(request) do
     with {:ok, opts} <- disk_config_opts(request, opts),
@@ -704,16 +704,21 @@ defmodule Zaq.Storage do
       )
 
   defp content_answer(%Entry{} = entry, binary, request, opts) do
-    if base64?(entry, binary, request, opts) do
-      %{content: Base.encode64(binary), encoding: "base64"}
-    else
-      %{content: binary, encoding: nil}
-    end
+    mime_type = mime(opts).from_path(entry.name)
+
+    {content, encoding} =
+      if base64?(mime_type, binary, request) do
+        {Base.encode64(binary), "base64"}
+      else
+        {binary, nil}
+      end
+
+    %{content: content, encoding: encoding, name: entry.name, mime_type: mime_type}
   end
 
-  defp base64?(%Entry{name: name}, binary, request, opts) do
+  defp base64?(mime_type, binary, request) do
     MapUtils.present_value(request, "encoding") == "base64" or
-      not (textual_mime?(mime(opts).from_path(name)) and String.valid?(binary))
+      not (textual_mime?(mime_type) and String.valid?(binary))
   end
 
   defp textual_mime?(mime) when is_binary(mime),

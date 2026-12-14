@@ -1773,7 +1773,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     provider_id
     |> ProviderModels.models()
     |> Enum.any?(fn model ->
-      Enum.any?([:chat, :object, :rerank, :evaluate], fn operation ->
+      Enum.any?([:chat, :object, :rerank, :evaluate, :transcription], fn operation ->
         match?({:ok, _}, Adapter.resolve(model, operation))
       end)
     end)

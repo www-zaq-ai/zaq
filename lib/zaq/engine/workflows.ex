@@ -22,6 +22,7 @@ defmodule Zaq.Engine.Workflows do
     Composition,
     CronTriggerWorker,
     DagBuilder,
+    ResultCheckpoint,
     StepApproval,
     Trigger,
     Workflow,
@@ -1165,6 +1166,7 @@ defmodule Zaq.Engine.Workflows do
       logs: logs,
       finished_at: DateTime.utc_now(:second)
     })
+    |> Ecto.Changeset.put_change(:result_checkpoint, ResultCheckpoint.metadata(results))
     |> Repo.update()
     |> broadcast_step()
   end
@@ -1373,8 +1375,9 @@ defmodule Zaq.Engine.Workflows do
     )
     |> Repo.all()
     |> Enum.find_value(%{}, fn
-      %StepRun{results: r} when is_map(r) ->
-        Map.get(r, "__cascade__", Map.get(r, :__cascade__))
+      %StepRun{results: results} = step when is_map(results) ->
+        replayed = StepRun.replay_results(step)
+        Map.get(replayed, "__cascade__", Map.get(replayed, :__cascade__))
 
       _ ->
         nil

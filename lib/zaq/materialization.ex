@@ -93,21 +93,25 @@ defmodule Zaq.Materialization do
     do: normalize_record(record, context, prefix, depth)
 
   defp normalize_payload(%{content: content} = payload, _context, _prefix, _depth),
-    do:
-      {:ok,
-       %{
-         record: put_encoding(%Record{id: "materialized", kind: :file, content: content}, payload)
-       }}
+    do: normalize_content(content, payload)
 
   defp normalize_payload(%{"content" => content} = payload, _context, _prefix, _depth),
-    do:
-      {:ok,
-       %{
-         record: put_encoding(%Record{id: "materialized", kind: :file, content: content}, payload)
-       }}
+    do: normalize_content(content, payload)
 
   defp normalize_payload(other, _context, error_prefix, _depth),
     do: {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
+
+  defp normalize_content(content, payload) do
+    record = %Record{
+      id: "materialized",
+      kind: :file,
+      content: content,
+      name: MapUtils.fetch(payload, :name),
+      mime_type: MapUtils.fetch(payload, :mime_type)
+    }
+
+    {:ok, %{record: put_encoding(record, payload)}}
+  end
 
   defp normalize_record(
          %Record{content: nil, materialization_handle: handle} = record,
