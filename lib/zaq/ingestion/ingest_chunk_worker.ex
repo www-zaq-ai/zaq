@@ -5,7 +5,7 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
   This worker is the chunk-level execution unit for the async ingestion pipeline:
 
   - reads one `IngestChunkJob` payload,
-  - generates embedding + chunk insert via the configured document processor,
+  - generates embeddings and stores them through the shared ingestion Actions,
   - updates chunk-job status/retry state,
   - recomputes and updates parent `IngestJob` progress counters.
 
@@ -16,7 +16,12 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
   use Oban.Worker,
     queue: :ingestion_chunks,
     max_attempts: 5,
-    unique: [period: 120, fields: [:args]]
+    unique: [
+      period: :infinity,
+      fields: [:worker, :args],
+      keys: [:job_id, :chunk_job_id],
+      states: :all
+    ]
 
   import Ecto.Query
 
@@ -24,123 +29,176 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
   alias Zaq.Ingestion
 
   alias Zaq.Ingestion.{
+    Chunk,
     ChunkRefresh,
     DocumentChunker,
+    IndexRequest,
     IngestChunkJob,
     IngestJob,
-    JobLifecycle
+    JobLifecycle,
+    ProcessingActions
   }
 
+  alias Zaq.Oban.JobTracking
   alias Zaq.Repo
 
-  require Logger
+  @queue_version JobLifecycle.queue_version()
 
   @terminal_job_statuses ["completed", "completed_with_errors", "failed", "cancelled"]
   @aborted_job_statuses ["failed", "cancelled"]
 
   defguardp is_fatal_error(reason)
-            when reason == :dimension_mismatch or
+            when reason in [:dimension_mismatch, :unauthorized, :watch_no_longer_active] or
                    is_struct(reason, DBConnection.ConnectionError) or
                    is_struct(reason, Postgrex.Error)
 
+  @doc "Arguments for the current queue contract."
+  def args(%IngestChunkJob{} = chunk) do
+    %{"job_id" => chunk.ingest_job_id, "chunk_job_id" => chunk.id, "version" => @queue_version}
+  end
+
   @impl Oban.Worker
   def perform(%Oban.Job{
-        args: %{"chunk_job_id" => chunk_job_id, "job_id" => job_id},
+        args: %{"chunk_job_id" => chunk_job_id, "job_id" => job_id, "version" => @queue_version},
         attempt: attempt,
         max_attempts: max_attempts
       }) do
     with %IngestJob{status: status}
          when status not in @aborted_job_statuses <- Repo.get(IngestJob, job_id),
-         %IngestChunkJob{} = chunk_job <- Repo.get(IngestChunkJob, chunk_job_id),
+         %IngestChunkJob{ingest_job_id: ^job_id} = chunk_job <-
+           Repo.get(IngestChunkJob, chunk_job_id),
          %IngestJob{status: status} = ingest_job
          when status not in @aborted_job_statuses <- Repo.get(IngestJob, job_id) do
-      chunk_job = transition_chunk!(chunk_job, %{status: "processing", attempts: attempt})
+      if chunk_job.status == "completed" do
+        maybe_finalize_job(ingest_job)
+      else
+        chunk_job = transition_chunk!(chunk_job, %{status: "processing", attempts: attempt})
 
-      result = process_chunk(ingest_job, chunk_job)
-
-      case result do
-        :ok ->
-          finalize_chunk_success(ingest_job, chunk_job)
-
-        {:error, :stale_refresh} ->
-          Ingestion.abort_job(ingest_job, "Superseded by a newer document refresh.")
-          {:cancel, :stale_refresh}
-
-        {:error, {:rate_limited, delay_seconds, _details}} ->
-          transition_chunk!(chunk_job, %{status: "pending", error: "Rate limited (429), retrying"})
-
-          Telemetry.record("ingestion.chunk.retry.count", 1, %{
-            mode: ingest_job.mode,
-            volume: ingest_job.volume_name || "default"
-          })
-
-          {:snooze, delay_seconds}
-
-        {:error, reason} when attempt >= max_attempts ->
-          finalize_chunk_final_failure(ingest_job, chunk_job, reason)
-
-        {:error, reason} when is_fatal_error(reason) ->
-          Ingestion.abort_job(ingest_job, format_reason(reason))
-          {:cancel, :fatal_error}
-
-        {:error, reason} ->
-          transition_chunk!(chunk_job, %{status: "pending", error: format_reason(reason)})
-
-          Telemetry.record("ingestion.chunk.retry.count", 1, %{
-            mode: ingest_job.mode,
-            volume: ingest_job.volume_name || "default"
-          })
-
-          {:error, reason}
+        process_result(
+          process_chunk(ingest_job, chunk_job),
+          ingest_job,
+          chunk_job,
+          attempt,
+          max_attempts
+        )
       end
     else
-      %IngestJob{id: terminal_job_id} ->
-        Logger.warning(
-          "[IngestChunkWorker] Parent job #{terminal_job_id} is in terminal state, cancelling chunk"
-        )
-
-        {:cancel, :job_terminal}
-
-      nil ->
-        {:cancel, :not_found}
+      %IngestJob{} -> {:cancel, :job_terminal}
+      _ -> {:cancel, :not_found}
     end
   end
 
-  defp process_chunk(ingest_job, chunk_job) do
-    processor = Application.get_env(:zaq, :document_processor, Zaq.Ingestion.DocumentProcessor)
+  def perform(%Oban.Job{args: %{"job_id" => id}}) do
+    JobLifecycle.reject_obsolete_job(id)
+  end
 
-    payload = chunk_job.chunk_payload || %{}
-    content = Map.get(payload, "content", "")
-    section_path = Map.get(payload, "section_path", [])
+  def perform(%Oban.Job{}), do: {:cancel, :unsupported_job_version}
 
-    chunk =
-      struct(DocumentChunker.Chunk, %{
-        section_id: Map.get(payload, "section_id"),
-        content: content,
-        section_path: section_path,
-        tokens: Map.get(payload, "tokens", 0),
-        metadata: Map.get(payload, "metadata", %{}),
-        # Derived, not persisted: embedding_input is a pure function of two
-        # payload keys, so old and new payloads take the same path.
-        embedding_input: DocumentChunker.Chunk.embedding_input(content, section_path),
-        # Source locators; absent on payloads enqueued before locators
-        # existed, in which case the persisted metadata omits them.
-        start_page: Map.get(payload, "start_page"),
-        end_page: Map.get(payload, "end_page"),
-        start_line: Map.get(payload, "start_line"),
-        end_line: Map.get(payload, "end_line")
+  defp process_result({:ok, document_id}, ingest_job, chunk_job, _attempt, _max_attempts) do
+    record_indexed_document(ingest_job, chunk_job, document_id)
+    finalize_chunk_success(ingest_job, chunk_job)
+  end
+
+  defp process_result(:ok, ingest_job, chunk_job, _attempt, _max_attempts) do
+    finalize_chunk_success(ingest_job, chunk_job)
+  end
+
+  defp process_result(result, ingest_job, chunk_job, attempt, max_attempts) do
+    case result do
+      {:error, :stale_refresh} ->
+        Ingestion.abort_job(ingest_job, "Superseded by a newer document refresh.")
+        {:cancel, :stale_refresh}
+
+      {:error, {:rate_limited, delay_seconds, _details}} ->
+        transition_chunk!(chunk_job, %{status: "pending", error: "Rate limited (429), retrying"})
+
+        Telemetry.record("ingestion.chunk.retry.count", 1, %{
+          mode: ingest_job.mode,
+          volume: ingest_job.volume_name || "default"
+        })
+
+        {:snooze, delay_seconds}
+
+      {:error, reason} when attempt >= max_attempts ->
+        finalize_chunk_final_failure(ingest_job, chunk_job, reason)
+        {:error, reason}
+
+      {:error, reason} when is_fatal_error(reason) ->
+        Ingestion.abort_job(ingest_job, format_reason(reason))
+        {:cancel, :fatal_error}
+
+      {:error, reason} ->
+        transition_chunk!(chunk_job, %{status: "pending", error: format_reason(reason)})
+
+        Telemetry.record("ingestion.chunk.retry.count", 1, %{
+          mode: ingest_job.mode,
+          volume: ingest_job.volume_name || "default"
+        })
+
+        {:error, reason}
+    end
+  end
+
+  defp process_chunk(job, chunk_job) do
+    with {:ok, context} <- IndexRequest.worker_context(job) do
+      context = Map.put(context, :ingestion_input, true)
+      store_chunk(job, chunk_job, context, IndexRequest.read_input(job.root_job_id))
+    end
+  end
+
+  defp store_chunk(job, chunk_job, context, %{"record" => record, "markdown" => markdown}) do
+    with {:ok, _attempt} <- ChunkRefresh.reserve(job.id, record, context) do
+      ProcessingActions.store(job.id, prepared_chunk(chunk_job), context, %{
+        record: record,
+        markdown: markdown,
+        reservation_id: job.id
       })
-
-    case store_chunk(processor, chunk, ingest_job, chunk_job.chunk_index) do
-      {:ok, _chunk} -> :ok
-      {:error, reason} -> {:error, reason}
     end
   end
 
-  defp store_chunk(processor, chunk, job, index) do
-    with :ok <- ChunkRefresh.check_pipeline_write(job.document_id, job.inserted_at) do
-      processor.store_chunk_with_metadata(chunk, job.document_id, index, job.inserted_at)
+  defp store_chunk(job, chunk_job, context, nil), do: resume_chunk(job.id, chunk_job, context)
+
+  defp store_chunk(_job, _chunk_job, _context, _input),
+    do: {:error, :invalid_index_document_input}
+
+  defp resume_chunk(attempt_id, chunk_job, context) do
+    with {:ok, document} <- ChunkRefresh.resume(attempt_id, context, attempt_id) do
+      if Repo.get_by(Chunk, document_id: document.id, chunk_index: chunk_job.chunk_index) do
+        {:ok, document.id}
+      else
+        ProcessingActions.store(attempt_id, prepared_chunk(chunk_job), context)
+      end
     end
+  end
+
+  defp prepared_chunk(%IngestChunkJob{chunk_payload: payload, chunk_index: index}) do
+    content = payload["content"]
+    section_path = payload["section_path"] || []
+
+    %{
+      chunk_index: index,
+      content: content,
+      section_path: section_path,
+      metadata: payload["metadata"],
+      embedding_input: DocumentChunker.Chunk.embedding_input(content, section_path)
+    }
+  end
+
+  defp record_indexed_document(job, chunk_job, document_id) do
+    Repo.transaction(fn ->
+      locked_job = Repo.one!(from j in IngestJob, where: j.id == ^job.id, lock: "FOR UPDATE")
+
+      if is_nil(locked_job.document_id) do
+        locked_job
+        |> Ecto.Changeset.change(document_id: document_id)
+        |> Repo.update!()
+
+        IndexRequest.release_input(job.root_job_id)
+        JobTracking.put_result(job.root_job_id, %{"document_id" => document_id})
+      end
+
+      transition_chunk!(chunk_job, %{document_id: document_id})
+    end)
   end
 
   defp finalize_chunk_success(ingest_job, chunk_job) do

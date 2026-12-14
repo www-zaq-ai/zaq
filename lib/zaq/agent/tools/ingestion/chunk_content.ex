@@ -9,16 +9,18 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Ingestion.{DocumentChunker, DocumentProcessor}
-
-  @max_content_bytes 5 * 1024 * 1024
+  alias Zaq.Ingestion.{DocumentChunker, DocumentConversion, DocumentProcessor}
 
   use Zaq.Engine.Workflows.Action,
     name: "chunk_content",
     description: "Split Markdown or plain text into searchable chunks without indexing it.",
     schema:
       Zoi.object(%{
-        content: Zoi.string(description: "UTF-8 content, at most 5 MiB"),
+        content:
+          Zoi.string(
+            description: "UTF-8 content, at most 5 MiB, or a scoped Markdown content reference",
+            metadata: [zaq_semantic_type: :document_content]
+          ),
         format: Zoi.enum(["markdown", "text"]) |> Zoi.default("markdown")
       }),
     output_schema:
@@ -43,9 +45,11 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{content: content, format: format}, _context) do
+  def run(%{content: content, format: format}, context) do
+    limit = DocumentConversion.markdown_limit(context)
+
     cond do
-      byte_size(content) > @max_content_bytes -> {:error, :content_too_large}
+      byte_size(content) > limit -> {:error, :content_too_large}
       not String.valid?(content) -> {:error, :invalid_content}
       true -> {:ok, %{chunks: split(content, format)}}
     end

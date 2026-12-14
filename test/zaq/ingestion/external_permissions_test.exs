@@ -10,7 +10,7 @@ defmodule Zaq.Ingestion.ExternalPermissionsTest do
   alias Zaq.Permissions
 
   setup do
-    {:ok, document} = Document.upsert(%{source: "external-permissions/test.md"})
+    {:ok, document} = Document.create(%{source: "external-permissions/test.md"})
     %{document: document}
   end
 

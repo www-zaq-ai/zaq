@@ -62,6 +62,13 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
   end
 
   defp current_summary(
+         %Document{chunk_refresh_id: id},
+         [%{job_id: id} | _] = rows
+       )
+       when not is_nil(id),
+       do: build(rows)
+
+  defp current_summary(
          %Document{chunk_refresh_started_at: nil, chunk_refresh_id: nil} = doc,
          rows
        ) do
@@ -91,10 +98,12 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
       from job in IngestJob,
         join: document in Document,
         on: document.id == job.document_id,
-        where: document.id in ^document_ids and is_nil(document.chunk_refresh_id),
+        where: document.id in ^document_ids,
         where:
-          is_nil(document.chunk_refresh_started_at) or
-            document.chunk_refresh_started_at == job.inserted_at,
+          document.chunk_refresh_id == job.id or
+            (is_nil(document.chunk_refresh_id) and
+               (is_nil(document.chunk_refresh_started_at) or
+                  document.chunk_refresh_started_at == job.inserted_at)),
         distinct: job.document_id,
         order_by: [
           desc:
@@ -126,7 +135,9 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
   defp child_progress_query(jobs) do
     from job in subquery(jobs),
       left_join: child in IngestChunkJob,
-      on: child.ingest_job_id == job.job_id and child.document_id == job.document_id,
+      on:
+        child.ingest_job_id == job.job_id and
+          (child.document_id == job.document_id or is_nil(child.document_id)),
       order_by: [asc: child.chunk_index],
       select:
         merge(job, %{

@@ -48,7 +48,8 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryTest do
       })
       |> Repo.insert!()
 
-    {:ok, document} = Document.upsert(%{source: job.file_path}, job.inserted_at)
+    {:ok, document} = Document.create(%{source: job.file_path})
+    document = Repo.update!(Ecto.Changeset.change(document, chunk_refresh_id: job.id))
     Repo.update!(IngestJob.changeset(job, %{document_id: document.id}))
 
     statuses

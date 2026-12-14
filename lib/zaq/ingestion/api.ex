@@ -6,51 +6,46 @@ defmodule Zaq.Ingestion.Api do
   @behaviour Zaq.InternalBoundaries
 
   alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.Ingestion.IndexDocument
   alias Zaq.Event
   alias Zaq.Events.TrustedContext
   alias Zaq.Ingestion
 
   alias Zaq.Ingestion.{
     ChunkLanguages,
-    ChunkRefresh,
     Document,
     DocumentConversion,
     DocumentIngestionSummary,
     DocumentProcessor,
     EmbeddedChunkStorage,
-    KnowledgeChunks
+    KnowledgeChunks,
+    ProcessingActions
   }
 
   alias Zaq.InternalBoundaries
   alias Zaq.Permissions
 
   @impl true
-  def handle_event(
-        %Event{request: %{records: records, params: params}} = event,
-        :ingest_records,
-        _context
-      )
-      when is_list(records) and is_map(params) do
-    %{event | response: Ingestion.ingest_records(records, put_actor(params, event.actor))}
-  end
-
   def handle_event(%Event{request: input} = event, :convert_document_to_markdown, _context) do
     %{event | response: DocumentConversion.convert_prepared(input)}
   end
 
   def handle_event(%Event{request: input} = event, :store_embedded_chunks, _context) do
-    context = %{actor: event.actor, index_markdown_digest: event.opts[:index_markdown_digest]}
-    %{event | response: EmbeddedChunkStorage.store(input, context)}
+    %{event | response: EmbeddedChunkStorage.store(input, %{actor: event.actor})}
   end
 
   def handle_event(
         %Event{request: %{attempt_id: _} = input, opts: opts} = event,
-        :prepare_chunk_indexing,
+        :enqueue_index_document,
         _context
       ) do
     response =
       if opts[:confidential] do
-        ChunkRefresh.indexing_state(input, %{actor: event.actor})
+        ProcessingActions.execute(IndexDocument, input, %{
+          ingestion_index: true,
+          actor: event.actor,
+          back_office: opts[:back_office] == true
+        })
       else
         {:error, :confidential_dispatch_required}
       end
@@ -190,7 +185,4 @@ defmodule Zaq.Ingestion.Api do
 
   def handle_event(%Event{} = event, action, _context),
     do: InternalBoundaries.default_handle_event(event, action)
-
-  defp put_actor(params, actor) when is_map(actor), do: Map.put(params, :actor, actor)
-  defp put_actor(params, _actor), do: params
 end

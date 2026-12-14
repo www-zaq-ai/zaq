@@ -88,7 +88,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        status_filter: "all",
        jobs_drawer_open: false,
        ingest_toast: nil,
-       ingest_mode: "async",
        source_scopes: source_scopes,
        active_source: active_source,
        active_source_id: source_scope_id(active_source),
@@ -787,14 +786,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   # Ingestion
 
-  def handle_event("set_mode", %{"mode" => mode}, socket) do
-    {:noreply, assign(socket, ingest_mode: mode)}
-  end
-
   def handle_event("ingest_selected", _params, socket) do
     if Map.get(socket.assigns.action_capabilities, :download, false) do
       records = selected_records(socket)
-      result = dispatch_ingest_records(records, %{mode: socket.assigns.ingest_mode}, socket)
+      result = dispatch_index_document(records, socket)
 
       socket =
         socket
@@ -826,8 +821,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   def handle_event("retry_job", %{"id" => id}, socket) do
     case ingestion_call(:retry_job, [id]) do
-      {:ok, _} -> {:noreply, socket |> load_jobs() |> put_flash(:info, "Job re-queued.")}
-      {:error, reason} -> {:noreply, put_flash(socket, :error, "Retry failed: #{reason}")}
+      {:ok, _} ->
+        {:noreply, socket |> load_jobs() |> put_flash(:info, "Job re-queued.")}
+
+      {:error, :enqueue_again} ->
+        {:noreply,
+         put_flash(socket, :error, "This job can't be retried. Enqueue the document again.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, "Retry failed: #{reason}")}
     end
   end
 
@@ -1499,15 +1501,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     Application.get_env(:zaq, :ingestion_data_source_bridge_module, DataSourceBridge)
   end
 
-  defp dispatch_ingest_records([], _params, _socket), do: {:ok, []}
+  defp dispatch_index_document([], _socket), do: {:error, :empty_selection}
 
-  defp dispatch_ingest_records(records, params, socket) do
-    # Phase 1 sends canonical records to ingestion. Future external data-source
-    # records should follow this same path so BO never branches on source origin.
+  defp dispatch_index_document(records, socket) do
+    selection =
+      case records do
+        [record] -> %{record: record}
+        _ -> %{records: records}
+      end
+
     event =
-      Event.new(%{records: records, params: params}, :ingestion,
-        opts: [action: :ingest_records],
-        actor: BOActor.build(socket.assigns.current_user)
+      Zaq.Ingestion.Events.build_enqueue_index_document_event(
+        Map.put(selection, :attempt_id, Ecto.UUID.generate()),
+        actor: BOActor.build(socket.assigns.current_user),
+        back_office: true
       )
 
     router_module =
@@ -2513,27 +2520,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   defp open_provider_preview(socket, _record),
     do: put_flash(socket, :error, "Preview unavailable for this provider record.")
 
-  defp put_ingest_result_flash(socket, {:ok, _jobs}) do
+  defp put_ingest_result_flash(socket, {:ok, %{root_job_id: _}}) do
     socket
     |> assign(:jobs_drawer_open, true)
     |> assign(:ingest_toast, %{kind: :info, message: "Ingestion started."})
-  end
-
-  defp put_ingest_result_flash(socket, {:error, {:partial_failure, jobs, errors}}) do
-    if jobs == [] do
-      put_flash(
-        socket,
-        :error,
-        "No selected records could be ingested (#{length(errors)} failed)."
-      )
-    else
-      socket
-      |> assign(:jobs_drawer_open, true)
-      |> assign(:ingest_toast, %{
-        kind: :info,
-        message: "Ingestion started for #{length(jobs)} item(s); #{length(errors)} failed."
-      })
-    end
   end
 
   defp put_ingest_result_flash(socket, _), do: put_flash(socket, :error, "Ingestion failed.")

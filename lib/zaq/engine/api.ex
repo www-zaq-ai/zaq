@@ -44,6 +44,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
+  alias Zaq.Oban.JobTracking
   alias Zaq.People.IdentityResolver
   alias Zaq.Permissions
   alias Zaq.System
@@ -77,6 +78,16 @@ defmodule Zaq.Engine.Api do
       end
 
     %{event | response: response}
+  end
+
+  def handle_event(
+        %Event{request: %{root_job_id: id} = request} = event,
+        :get_job_status,
+        _context
+      )
+      when is_integer(id) and id > 0 do
+    opts = request |> Map.take([:wait_ms, :limit, :offset, :include_completed]) |> Map.to_list()
+    %{event | response: JobTracking.status(id, event.actor, opts)}
   end
 
   def handle_event(%Event{} = event, :extension_enrollment, _context) do

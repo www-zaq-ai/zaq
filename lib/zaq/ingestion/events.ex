@@ -15,12 +15,16 @@ defmodule Zaq.Ingestion.Events do
     )
   end
 
-  @doc "Builds the coordinator's private refresh state request."
-  @spec build_prepare_chunk_indexing_event(map(), keyword()) :: Event.t()
-  def build_prepare_chunk_indexing_event(request, opts \\ []) when is_map(request) do
+  @doc "Builds a confidential request to index selected Channels Records."
+  @spec build_enqueue_index_document_event(map(), keyword()) :: Event.t()
+  def build_enqueue_index_document_event(request, opts \\ []) when is_map(request) do
     Event.new(request, :ingestion,
       actor: opts[:actor],
-      opts: [action: :prepare_chunk_indexing, confidential: true]
+      opts: [
+        action: :enqueue_index_document,
+        confidential: true,
+        back_office: opts[:back_office] == true
+      ]
     )
   end
 

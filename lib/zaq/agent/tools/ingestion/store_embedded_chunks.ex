@@ -48,19 +48,14 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
+  def run(params, %{ingestion_input: true} = context),
+    do: EmbeddedChunkStorage.store(params, context)
+
   def run(params, context) do
-    opts = [action: :store_embedded_chunks, confidential: true]
-
-    opts =
-      case context[:index_markdown_digest] do
-        nil -> opts
-        digest -> Keyword.put(opts, :index_markdown_digest, digest)
-      end
-
     event =
       Event.new(params, :ingestion,
         actor: context[:actor],
-        opts: opts
+        opts: [action: :store_embedded_chunks, confidential: true]
       )
 
     router = context[:node_router] || NodeRouter

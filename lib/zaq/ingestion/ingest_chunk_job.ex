@@ -49,7 +49,7 @@ defmodule Zaq.Ingestion.IngestChunkJob do
       :attempts,
       :error
     ])
-    |> validate_required([:ingest_job_id, :document_id, :chunk_index, :chunk_payload, :status])
+    |> validate_required([:ingest_job_id, :chunk_index, :chunk_payload, :status])
     |> validate_inclusion(:status, @statuses)
     |> unique_constraint([:ingest_job_id, :chunk_index])
   end
@@ -63,7 +63,7 @@ defmodule Zaq.Ingestion.IngestChunkJob do
           ingest_job_id: ingest_job_id,
           document_id: document_id,
           chunk_index: chunk_index,
-          chunk_payload: chunk_payload,
+          chunk_payload: Map.drop(chunk_payload, [:embedding_input, "embedding_input"]),
           status: "pending",
           attempts: 0,
           error: nil,
@@ -72,12 +72,14 @@ defmodule Zaq.Ingestion.IngestChunkJob do
         }
       end)
 
-    Repo.insert_all(
-      __MODULE__,
-      rows,
-      on_conflict: {:replace, [:chunk_payload, :status, :attempts, :error, :updated_at]},
-      conflict_target: [:ingest_job_id, :chunk_index]
-    )
+    Enum.each(Enum.chunk_every(rows, 500), fn batch ->
+      Repo.insert_all(
+        __MODULE__,
+        batch,
+        on_conflict: {:replace, [:chunk_payload, :status, :attempts, :error, :updated_at]},
+        conflict_target: [:ingest_job_id, :chunk_index]
+      )
+    end)
   end
 
   def list_failed_final(ingest_job_id) do

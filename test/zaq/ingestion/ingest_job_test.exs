@@ -33,7 +33,7 @@ defmodule Zaq.Ingestion.IngestJobTest do
 
     test "accepts all valid statuses" do
       for status <- IngestJob.statuses() do
-        attrs = %{file_path: "file.md", status: status, mode: "inline"}
+        attrs = %{file_path: "file.md", status: status, mode: "async"}
         assert IngestJob.changeset(%IngestJob{}, attrs).valid?
       end
     end
@@ -74,7 +74,7 @@ defmodule Zaq.Ingestion.IngestJobTest do
     end
 
     test "exposes valid mode list" do
-      assert IngestJob.modes() == ["inline", "async"]
+      assert IngestJob.modes() == ["async"]
     end
 
     test "accepts optional source_record field" do

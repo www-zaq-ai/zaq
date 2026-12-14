@@ -95,6 +95,7 @@ config :zaq, Oban,
        {"*/5 * * * *", Zaq.Engine.Connect.GrantRefreshSchedulerWorker},
        {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
        {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
+       {"0 4 * * *", Zaq.Oban.PruneTrackedJobs},
        {"0 3 * * *", Zaq.System.UpdateBadgeWorker}
      ]}
   ],

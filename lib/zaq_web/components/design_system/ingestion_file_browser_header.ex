@@ -12,7 +12,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileBrowserHeader do
   import ZaqWeb.Components.DesignSystem.Button
 
   attr :selected, :any, required: true
-  attr :ingest_mode, :string, required: true
   attr :embedding_ready, :boolean, default: true
   attr :action_capabilities, :map, default: %{}
   attr :create_item_supported, :boolean, default: false

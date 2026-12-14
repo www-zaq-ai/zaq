@@ -43,6 +43,7 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocument do
                      record:
                        Zaq.Contracts.Record.zoi_type(
                          verify_provenance: false,
+                         metadata: [zaq_alias_content: true],
                          description: "Normalized record including document content"
                        )
                        |> Zoi.optional()
@@ -64,6 +65,7 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocument do
 
     Pass the whole Record from GetDocument to keep its filename, source identity,
     and signed ancestry alongside the downloaded content.
+    Pass any returned document content reference unchanged to the next tool.
     """,
     schema: @schema
 

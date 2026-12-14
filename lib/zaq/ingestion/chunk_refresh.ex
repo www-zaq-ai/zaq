@@ -16,6 +16,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     ChunkLanguages,
     ChunkRefreshSource,
     Document,
+    DocumentConversion,
     ExternalSource
   }
 
@@ -34,8 +35,6 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     field :initialized, :boolean
   end
 
-  @max_markdown_bytes 5 * 1024 * 1024
-
   @doc """
   Reserves the attempt ID for a verified source and the current administrator.
   Does not create or modify the indexed document, chunks, or grants. Repeating
@@ -44,8 +43,8 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   @spec reserve(String.t(), map(), map()) :: {:ok, String.t()} | {:error, term()}
   def reserve(attempt_id, record, context) do
     with {:ok, id} <- cast_id(attempt_id),
-         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]),
-         {:ok, source} <- ChunkRefreshSource.source_key(record) do
+         {:ok, source} <- ChunkRefreshSource.source_key(record),
+         {:ok, user} <- ChunkRefreshSource.owner(context, source) do
       config = configuration(context)
 
       Repo.transaction(fn ->
@@ -56,11 +55,8 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     end
   end
 
-  defp reserve_attempt(id, source, user, config, existing_only? \\ false) do
+  defp reserve_attempt(id, source, user, config) do
     case Repo.get(__MODULE__, id) do
-      nil when existing_only? ->
-        Repo.rollback(:invalid_refresh_reservation)
-
       nil ->
         document = lock_source_document(source)
 
@@ -75,74 +71,6 @@ defmodule Zaq.Ingestion.ChunkRefresh do
         check_reserved_target!(attempt, user, config)
         attempt
     end
-  end
-
-  @doc """
-  Reserves a coordinator's signed source or reopens its existing attempt.
-  Returns committed Markdown and chunk identities only after storage has started.
-  """
-  @spec indexing_state(map(), map()) :: {:ok, map()} | {:error, term()}
-  def indexing_state(%{attempt_id: attempt_id} = input, context) do
-    reservation_id = input[:reservation_id]
-
-    with {:ok, id} <- cast_id(attempt_id),
-         :ok <- validate_reservation_id(id, reservation_id),
-         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]),
-         {:ok, source} <- indexing_source(input[:record]) do
-      config = configuration(context)
-
-      Repo.transaction(fn ->
-        id
-        |> indexing_attempt(source, user, config, reservation_id)
-        |> indexing_snapshot(user, config)
-      end)
-    end
-  end
-
-  defp indexing_source(nil), do: {:ok, nil}
-
-  defp indexing_source(record) do
-    with {:ok, %{source: source}} <- ChunkRefreshSource.identity(record), do: {:ok, source}
-  end
-
-  defp indexing_attempt(id, nil, user, config, reservation_id) do
-    attempt = Repo.get(__MODULE__, id)
-    unwrap(check_supplied_reservation(reservation_id, attempt, user.id, nil, config))
-
-    case attempt do
-      %__MODULE__{initialized: false} ->
-        unwrap(check_reservation(attempt, user.id, nil, config))
-        Repo.rollback(:materialized_record_required)
-
-      _ ->
-        attempt
-    end
-  end
-
-  defp indexing_attempt(id, source, user, config, reservation_id) do
-    lock_source(source)
-    reserve_attempt(id, source, user, config, not is_nil(reservation_id))
-  end
-
-  defp indexing_snapshot(%__MODULE__{initialized: false, id: id}, _user, _config),
-    do: %{reservation_id: id, stored_chunks: []}
-
-  defp indexing_snapshot(attempt, user, config) do
-    document = unwrap(current_document(attempt, user.id, nil, config))
-
-    stored_chunks =
-      from(chunk in Chunk,
-        where: chunk.document_id == ^document.id,
-        select: {chunk.chunk_index, chunk.content, chunk.section_path}
-      )
-      |> Repo.all()
-
-    %{
-      reservation_id: if(attempt.reserved_at, do: attempt.id),
-      document_id: document.id,
-      markdown: document.content,
-      stored_chunks: stored_chunks
-    }
   end
 
   defp check_reserved_target!(%__MODULE__{initialized: true} = attempt, user, config),
@@ -160,9 +88,9 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   def start(attempt_id, record, markdown, context, reservation_id \\ nil) do
     with {:ok, id} <- cast_id(attempt_id),
          :ok <- validate_reservation_id(id, reservation_id),
-         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]),
          {:ok, identity} <- ChunkRefreshSource.identity(record),
-         :ok <- validate_markdown(markdown) do
+         {:ok, user} <- ChunkRefreshSource.owner(context, identity.source),
+         :ok <- validate_markdown(markdown, DocumentConversion.markdown_limit(context)) do
       start_refresh(id, identity, markdown, user, context, reservation_id)
     end
   end
@@ -172,11 +100,12 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   def resume(attempt_id, context, reservation_id \\ nil) do
     with {:ok, id} <- cast_id(attempt_id),
          :ok <- validate_reservation_id(id, reservation_id),
-         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]) do
+         {:ok, user} <- ChunkRefreshSource.owner(context) do
       config = configuration(context)
 
       Repo.transaction(fn ->
         attempt = Repo.get(__MODULE__, id)
+        unwrap(verify_watch_scope(attempt, context))
         unwrap(check_supplied_reservation(reservation_id, attempt, user.id, nil, config))
         unwrap(current_document(attempt, user.id, nil, config))
       end)
@@ -194,12 +123,19 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   def insert(attempt_id, index, context, insert_chunk)
       when is_integer(index) and index > 0 and is_function(insert_chunk, 1) do
     with {:ok, id} <- cast_id(attempt_id),
-         {:ok, user} <- ChunkRefreshSource.authorize(context[:actor]) do
+         {:ok, user} <- ChunkRefreshSource.owner(context) do
       Repo.transaction(fn -> insert_for_attempt(id, user.id, context, index, insert_chunk) end)
-      |> tap(fn
-        {:ok, :stored} -> ChunkLanguages.invalidate()
-        _ -> :ok
-      end)
+      |> case do
+        {:ok, :stored} = result ->
+          ChunkLanguages.invalidate()
+          result
+
+        {:ok, {:error, _reason} = error} ->
+          error
+
+        result ->
+          result
+      end
     end
   rescue
     _error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, :chunk_insert_failed}
@@ -209,30 +145,18 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     attempt = Repo.get(__MODULE__, id)
     if attempt, do: lock_source(attempt.source)
 
-    document =
-      unwrap(current_document(attempt, user_id, nil, configuration(context), &lock_version/1))
-
-    insert_once(document, index, insert_chunk)
-  end
-
-  @doc "Runs pipeline document setup only if no newer Action has reserved the source."
-  @spec pipeline_setup(String.t(), DateTime.t(), (-> {:ok, term()} | {:error, term()})) ::
-          {:ok, term()} | {:error, term()}
-  def pipeline_setup(source, requested_at, write) when is_binary(source) do
-    Repo.transaction(fn ->
-      lock_source(source)
-
-      if newer_reservation?(source, requested_at) do
-        {:error, :stale_refresh}
-      else
-        write.()
-      end
-    end)
-    |> case do
-      {:ok, result} -> result
-      {:error, _reason} = error -> error
+    with :ok <- verify_watch_scope(attempt, context),
+         {:ok, document} <-
+           current_document(attempt, user_id, nil, configuration(context), &lock_version/1) do
+      insert_once(document, index, insert_chunk)
     end
   end
+
+  defp verify_watch_scope(%__MODULE__{source: source}, %{watch_record: _} = context) do
+    with {:ok, _owner} <- ChunkRefreshSource.owner(context, source), do: :ok
+  end
+
+  defp verify_watch_scope(_attempt, _context), do: :ok
 
   defp insert_once(document, index, insert_chunk) do
     if Chunk.index_exists?(document.id, index) do
@@ -240,91 +164,6 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     else
       unwrap(insert_chunk.(document))
       :stored
-    end
-  end
-
-  @doc """
-  Runs a pipeline chunk mutation under the source and document locks.
-  The initialized generation and any pending Action reservation can fence the write.
-  """
-  @spec pipeline_write(pos_integer(), (-> term()), DateTime.t() | nil) ::
-          {:ok, term()} | {:error, :stale_refresh}
-  def pipeline_write(document_id, write, requested_at) when is_function(write, 0) do
-    Repo.transaction(fn ->
-      case read_pipeline_version(document_id) do
-        %Document{source: source} ->
-          write_pipeline_chunk(source, document_id, requested_at, write)
-
-        nil when is_nil(requested_at) ->
-          {:ok, write.()}
-
-        nil ->
-          {:error, :stale_refresh}
-      end
-    end)
-    |> case do
-      {:ok, result} -> result
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp write_pipeline_chunk(source, document_id, requested_at, write) do
-    lock_source(source)
-
-    with %Document{source: ^source} = document <- lock_version(document_id),
-         :ok <- check_pipeline_version(document, requested_at) do
-      {:ok, write.()}
-    else
-      _ -> {:error, :stale_refresh}
-    end
-  end
-
-  @doc "Checks a queued write before embedding. The write must still check under lock."
-  @spec check_pipeline_write(pos_integer() | nil, DateTime.t()) ::
-          :ok | {:error, :stale_refresh}
-  def check_pipeline_write(document_id, requested_at) do
-    document_id |> read_pipeline_version() |> check_pipeline_version(requested_at)
-  end
-
-  defp read_pipeline_version(nil), do: nil
-
-  defp read_pipeline_version(document_id) do
-    Repo.one(
-      from document in Document,
-        where: document.id == ^document_id,
-        select: struct(document, [:source, :chunk_refresh_id, :chunk_refresh_started_at])
-    )
-  end
-
-  defp check_pipeline_version(nil, _requested_at), do: {:error, :stale_refresh}
-
-  defp check_pipeline_version(%Document{chunk_refresh_id: id}, _requested_at)
-       when not is_nil(id),
-       do: {:error, :stale_refresh}
-
-  defp check_pipeline_version(%Document{} = document, requested_at) do
-    current = document.chunk_refresh_started_at
-    requested_at = requested_at || current
-
-    if (current && DateTime.after?(current, requested_at)) ||
-         newer_reservation?(document.source, requested_at),
-       do: {:error, :stale_refresh},
-       else: :ok
-  end
-
-  defp newer_reservation?(source, requested_at) do
-    case ExternalSource.coordinates(source) do
-      {:ok, _coordinates} ->
-        case latest_attempt(source) do
-          %{reserved_at: %DateTime{} = reserved_at} ->
-            is_nil(requested_at) or DateTime.compare(reserved_at, requested_at) != :lt
-
-          _ ->
-            false
-        end
-
-      :error ->
-        false
     end
   end
 
@@ -564,12 +403,12 @@ defmodule Zaq.Ingestion.ChunkRefresh do
 
   defp cast_id(_value), do: {:error, :invalid_refresh_id}
 
-  defp validate_markdown(markdown)
-       when is_binary(markdown) and byte_size(markdown) <= @max_markdown_bytes do
+  defp validate_markdown(markdown, limit)
+       when is_binary(markdown) and byte_size(markdown) <= limit do
     if String.valid?(markdown), do: :ok, else: {:error, :invalid_markdown}
   end
 
-  defp validate_markdown(_markdown), do: {:error, :invalid_markdown}
+  defp validate_markdown(_markdown, _limit), do: {:error, :invalid_markdown}
 
   defp unwrap(result, fallback \\ nil)
   defp unwrap(:ok, _fallback), do: :ok

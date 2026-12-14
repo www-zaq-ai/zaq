@@ -81,7 +81,9 @@ references persisted by earlier workflow runs. Restart such a run to acquire
 fresh Records rather than resuming it from the old reference.
 
 Back Office previews and queued ingestion resolve source coordinates to a fresh
-Record before materializing it. They do not redeem handles persisted by earlier
+Record before materializing it. The lookup matches the requested provider,
+configuration, and file ID against the fresh Record's verified provenance after
+the source read check. These paths do not redeem handles persisted by earlier
 releases. Raw preview references are viewer-bound and carry the source identity;
 the raw request repeats the source access check.
 

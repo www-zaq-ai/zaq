@@ -4,8 +4,11 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
   alias Jido.AI.Turn
   alias Jido.RuntimeStore
+  alias ReqLLM.Message.ContentPart
+  alias ReqLLM.ToolResult
   alias Zaq.Agent.{Factory, OpaqueAliases}
-  alias Zaq.Agent.Tools.DataSource.{DeleteDocument, SearchDocuments}
+  alias Zaq.Agent.Tools.DataSource.{DeleteDocument, DownloadDocument, SearchDocuments}
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown}
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Materialization.Handle
@@ -355,6 +358,63 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
+  end
+
+  property "large document content round trips unchanged and is confined to its scope" do
+    check all(fragment <- string(:printable, min_length: 1, max_length: 80), max_runs: 20) do
+      scope = make_ref()
+      context = %{opaque_alias_scope: scope}
+      content = String.duplicate(fragment, 16_385)
+      producer = %{action_module: ConvertDocumentToMarkdown}
+
+      try do
+        assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+                 OpaqueAliases.alias_tool_result(
+                   producer,
+                   {:ok, %{content: content}, []},
+                   context
+                 )
+
+        consumer = %{action_module: ChunkContent, arguments: %{"content" => reference}}
+
+        assert {:ok, %{arguments: %{"content" => ^content}}} =
+                 OpaqueAliases.expand_tool_call(consumer, context)
+
+        assert {:error, {:unknown_opaque_alias, :document_content}} =
+                 OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
+
+        assert :ok = OpaqueAliases.clear_scope(scope)
+
+        assert {:error, {:unknown_opaque_alias, :document_content}} =
+                 OpaqueAliases.expand_tool_call(consumer, context)
+      after
+        OpaqueAliases.clear_scope(scope)
+      end
+    end
+  end
+
+  test "large communication media keeps its multimodal part when its Record is aliased", %{
+    scope: scope
+  } do
+    bytes = String.duplicate(<<0, 255>>, 9_000)
+
+    record = %Record{
+      id: "image",
+      kind: :file,
+      mime_type: "image/png",
+      content: Base.encode64(bytes),
+      attributes: %{"source_type" => "communication_media", "encoding" => "base64"}
+    }
+
+    assert {:ok, {:ok, %ToolResult{} = result, []}} =
+             Factory.after_tool_call(
+               %{action_module: DownloadDocument},
+               {:ok, %{record: record}, []},
+               %{opaque_alias_scope: scope}
+             )
+
+    assert %{record: %Record{content: "doc_" <> _}} = result.output
+    assert [%ContentPart{type: :image, data: ^bytes}] = result.content
   end
 
   test "tools without declared handle paths do not require alias scope" do

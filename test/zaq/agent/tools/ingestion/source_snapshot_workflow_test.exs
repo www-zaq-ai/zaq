@@ -379,7 +379,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     assert claims["permissions"] == %{"state" => "not_loaded", "entries" => nil}
 
     source = "data_source/disk/#{config.id}/#{entry.id}"
-    assert {:ok, document} = Document.upsert(%{source: source})
+    assert {:ok, document} = Document.create(%{source: source})
     refute Permissions.can?(nil, :read, document)
 
     expect(NodeRouterMock, :dispatch, fn event ->

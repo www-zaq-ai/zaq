@@ -11,11 +11,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Ingestion
   alias Zaq.Ingestion.Chunk
   alias Zaq.Ingestion.Document
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.Ingestion.ExternalSource
   alias Zaq.Ingestion.IngestJob
   alias Zaq.Ingestion.JobLifecycle
@@ -25,6 +25,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Storage.StorageEntry
   alias Zaq.System, as: ZaqSystem
   alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.OpenAIStub
 
   defmodule ProviderBrowserBridgeStub do
     def list_files(provider, params, context) do
@@ -90,7 +91,16 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         {:ok,
          %RecordPage{
            resource_type: :item,
-           records: records,
+           records:
+             Enum.map(records, fn record ->
+               {:ok, signed} =
+                 Provenance.seal(record, %{
+                   "provider" => provider,
+                   "config_id" => params["config_id"]
+                 })
+
+               signed
+             end),
            pagination: %{cursor: nil, has_more?: false},
            stats: %{scanned: length(records), returned: length(records)},
            filters: Map.get(params, "filters", %{}),
@@ -2528,30 +2538,18 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   end
 
   # ────────────────────────────────────────────────────────────────
-  # NEW: Ingest mode and ingest_selected
+  # Ingest selection
   # ────────────────────────────────────────────────────────────────
 
-  describe "ingest mode and triggering ingestion" do
-    test "hides mode controls while set_mode still accepts inline", %{conn: conn} do
+  describe "triggering ingestion" do
+    test "only offers asynchronous ingestion", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
       refute has_element?(view, "#ingest-mode-async")
       refute has_element?(view, "#ingest-mode-inline")
-
-      render_hook(view, "set_mode", %{"mode" => "inline"})
-      assert :sys.get_state(view.pid).socket.assigns.ingest_mode == "inline"
-
-      render_hook(view, "set_mode", %{"mode" => "async"})
-      assert :sys.get_state(view.pid).socket.assigns.ingest_mode == "async"
     end
 
     test "ingest_selected clears selection and shows flash for a file", %{conn: conn} do
-      Mox.stub(
-        Zaq.DocumentProcessorMock,
-        :prepare_file_chunks,
-        &DocumentProcessor.prepare_file_chunks/2
-      )
-
       source = disk_source("alpha.md")
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
@@ -2570,15 +2568,22 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       job = Repo.get_by!(IngestJob, file_path: source)
       assert job.source_record["kind"] == "file"
       assert job.source_record["attributes"]["relative_path"] == "alpha.md"
+
+      Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+        Req.Test.json(conn, OpenAIStub.embedding_response(1536))
+      end)
+
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks)
+
+      view
+      |> element(~s(button[phx-click="open_ingestion_details"][phx-value-path="alpha.md"]))
+      |> render_click()
+
+      assert has_element?(view, "#ingestion-details-modal .zaq-ingestion-progress__language")
     end
 
     test "ingest_selected clears selection and shows flash for a directory", %{conn: conn} do
-      Mox.stub(
-        Zaq.DocumentProcessorMock,
-        :prepare_file_chunks,
-        &DocumentProcessor.prepare_file_chunks/2
-      )
-
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
       render_hook(view, "toggle_select", %{"path" => "docs"})
@@ -2589,25 +2594,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       # Selection is cleared after ingestion
       refute has_element?(view, "button", "Delete (1)")
       assert has_element?(view, "#ingest-toast", "Ingestion started.")
-      # A job row for a file inside the folder appears in the jobs table
-      assert has_element?(view, "p", ~r/readme\.md/)
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+      assert Repo.get_by!(IngestJob, file_path: disk_source("docs/readme.md"))
     end
 
-    test "ingest_selected processes file without role_id (RBAC-based access)", %{conn: conn} do
-      parent = self()
-
-      Mox.stub(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
-        send(parent, {:path_ingested, path})
-        DocumentProcessor.prepare_file_chunks(path, opts)
-      end)
-
+    test "ingest_selected persists the current Back Office actor", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
-
-      render_hook(view, "set_mode", %{"mode" => "inline"})
       render_hook(view, "toggle_select", %{"path" => "alpha.md"})
       render_hook(view, "ingest_selected", %{})
 
-      assert_receive {:path_ingested, _path}, 500
+      job = Repo.get_by!(IngestJob, file_path: disk_source("alpha.md"))
+      assert job.index_input["back_office"] == true
+
+      assert job.index_input["owner_id"] ==
+               :sys.get_state(view.pid).socket.assigns.current_user.id
     end
 
     test "ingest_selected reports an error flash when all selected records fail", %{conn: conn} do
@@ -2630,10 +2630,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       state = :sys.get_state(view.pid)
 
       assert Phoenix.Flash.get(state.socket.assigns.flash, :error) ==
-               "No selected records could be ingested (1 failed)."
+               "Ingestion failed."
     end
 
-    test "ingest_selected reports a warning flash when some records fail", %{conn: conn} do
+    test "ingest_selected rejects an invalid batch without queuing a partial selection", %{
+      conn: conn
+    } do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
       :sys.replace_state(view.pid, fn state ->
@@ -2652,12 +2654,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       state = :sys.get_state(view.pid)
 
-      assert state.socket.assigns.ingest_toast == %{
-               kind: :info,
-               message: "Ingestion started for 1 item(s); 1 failed."
-             }
-
-      assert has_element?(view, "#ingest-toast")
+      assert Phoenix.Flash.get(state.socket.assigns.flash, :error) == "Ingestion failed."
+      refute Repo.get_by(IngestJob, file_path: disk_source("alpha.md"))
     end
   end
 
@@ -4634,12 +4632,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
 
     test "dismiss_ingest_toast clears a successful ingestion toast", %{conn: conn} do
-      Mox.stub(
-        Zaq.DocumentProcessorMock,
-        :prepare_file_chunks,
-        &DocumentProcessor.prepare_file_chunks/2
-      )
-
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
       render_hook(view, "toggle_select", %{"path" => "alpha.md"})
       render_hook(view, "ingest_selected", %{})

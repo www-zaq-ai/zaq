@@ -10,6 +10,20 @@ defmodule Zaq.Ingestion.JobLifecycle do
   @pubsub Zaq.PubSub
   @topic "ingestion:jobs"
 
+  def queue_version, do: 2
+
+  def reject_obsolete_job(id) do
+    case Repo.get(IngestJob, id) do
+      %IngestJob{status: status} = job when status in ["pending", "processing"] ->
+        mark_failed(job, "Unsupported job version; enqueue the document again.")
+
+      _ ->
+        :ok
+    end
+
+    {:cancel, :unsupported_job_version}
+  end
+
   @spec transition(IngestJob.t(), map()) :: {:ok, IngestJob.t()} | {:error, Ecto.Changeset.t()}
   def transition(%IngestJob{} = job, attrs) when is_map(attrs) do
     job

@@ -134,23 +134,6 @@ defmodule Zaq.Ingestion.DocumentTest do
     end
   end
 
-  describe "upsert/1" do
-    test "inserts new document" do
-      assert {:ok, doc} = Document.upsert(@valid_attrs)
-      assert doc.source == "test_document.md"
-    end
-
-    test "updates existing document on conflict" do
-      {:ok, original} = Document.create(@valid_attrs)
-
-      updated_attrs = %{@valid_attrs | content: "Updated content"}
-      {:ok, updated} = Document.upsert(updated_attrs)
-
-      assert updated.id == original.id
-      assert updated.content == "Updated content"
-    end
-  end
-
   describe "get/1 and get!/1" do
     test "get returns document by id" do
       {:ok, doc} = Document.create(@valid_attrs)

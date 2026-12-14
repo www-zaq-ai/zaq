@@ -3,10 +3,25 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Event
+
+  alias Zaq.Ingestion.{
+    Document,
+    DocumentIngestionSummary,
+    ExternalSource,
+    IngestChunkJob,
+    IngestJob
+  }
+
+  alias Zaq.Ingestion.Events, as: IngestionEvents
   alias Zaq.Materialization.Handle
+  alias Zaq.NodeRouter
   alias Zaq.Repo
+  alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.OpenAIStub
   alias ZaqWeb.Live.BO.DataSourceBrowser
 
   defmodule StubIntegration do
@@ -126,6 +141,36 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                "emailAddress" => "a@example.com"
              }
            ]
+         }
+       }}
+    end
+  end
+
+  defmodule StubJidoConnectIngestFile do
+    def actions(integration) do
+      {:ok, actions} = StubJidoConnectGetFileWithFields.actions(integration)
+
+      {:ok,
+       actions ++
+         [%{id: "stub.file.download", resource: :file, verb: :download, auth_profiles: [:user]}]}
+    end
+
+    def invoke(integration, "stub.file.get" = action, params, opts) do
+      {:ok, %{file: file}} =
+        StubJidoConnectGetFileWithFields.invoke(integration, action, params, opts)
+
+      id = if file["id"] == "mismatched-id", do: "other-file", else: file["id"]
+      {:ok, %{file: %{file | "id" => id}}}
+    end
+
+    def invoke(_integration, "stub.file.download", params, _opts) do
+      {:ok,
+       %{
+         file_content: %{
+           file_id: Map.get(params, "file_id") || Map.get(params, :file_id),
+           mime_type: "text/markdown",
+           encoding: "utf-8",
+           content: "# Drive ingestion\n\nA correctly identified Drive document."
          }
        }}
     end
@@ -2129,6 +2174,82 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert String.contains?(fields, "permissions(")
     refute String.contains?(fields, "nextPageToken")
     refute String.contains?(fields, "files(")
+  end
+
+  test "queued Drive ingestion uses fresh, authorized and signed file identity" do
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    config_id = to_string(config.id)
+    params = %{"config_id" => config_id, "file_id" => "diagnostic-pdf"}
+
+    Application.put_env(
+      :zaq,
+      :jido_connect_bridge_jido_connect_module,
+      StubJidoConnectIngestFile
+    )
+
+    SystemConfigFixtures.seed_embedding_config()
+
+    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+      Req.Test.json(conn, OpenAIStub.embedding_response(1536))
+    end)
+
+    assert {:error, :unauthorized} = DataSourceBridge.get_file("google_drive", params, %{})
+
+    assert {:ok, %{record: fresh}} =
+             DataSourceBridge.get_file("google_drive", params, %{skip_permissions: true})
+
+    assert {:ok,
+            %{"provider" => "google_drive", "provider_record_id" => "diagnostic-pdf"} = claims} =
+             Provenance.verify(fresh)
+
+    assert to_string(claims["config_id"]) == config_id
+    assert ExternalSource.source(fresh) == "data_source///diagnostic-pdf"
+
+    assert {:error, :not_found} =
+             ExternalSource.fetch_record("data_source/google_drive/#{config_id}/mismatched-id", %{
+               skip_permissions: true
+             })
+
+    # BO adds the selection coordinates before sending its ingestion event.
+    selected = %{
+      fresh
+      | attributes:
+          Map.merge(fresh.attributes, %{"provider" => "google_drive", "config_id" => config_id})
+    }
+
+    admin = Zaq.AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id}
+
+    attempt = Ecto.UUID.generate()
+
+    event =
+      IngestionEvents.build_enqueue_index_document_event(%{record: selected, attempt_id: attempt},
+        actor: actor
+      )
+
+    assert %{response: {:ok, %{root_job_id: root_id}}} = NodeRouter.dispatch(event)
+    assert %IngestJob{root_job_id: ^root_id} = job = Repo.get!(IngestJob, attempt)
+    assert job.file_path == "data_source/google_drive/#{config_id}/diagnostic-pdf"
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{state: "completed", attempt: 1, errors: []} = Repo.get!(Oban.Job, job.root_job_id)
+
+    assert %{status: "processing", error: nil, total_chunks: count} = Repo.get!(IngestJob, job.id)
+    assert count > 0
+    assert %{success: ^count, failure: 0} = Oban.drain_queue(queue: :ingestion_chunks)
+    assert %{status: "completed", error: nil} = Repo.get!(IngestJob, job.id)
+
+    assert %{status: "completed"} =
+             Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: 1)
+
+    assert %Document{content: content, chunk_refresh_id: ^attempt} =
+             document =
+             Document.get_by_source(job.file_path)
+
+    assert content =~ "A correctly identified Drive document."
+
+    assert %{"job_id" => ^attempt, "detected_languages" => [_ | _]} =
+             DocumentIngestionSummary.current(document)
   end
 
   # ---------------------------------------------------------------------------

@@ -70,23 +70,14 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
 
   defp store_validated(%{attempt_id: attempt_id, items: items} = params, context) do
     with :ok <- validate_indices(items),
-         {:ok, _user} <- ChunkRefreshSource.authorize(context[:actor]),
+         {:ok, _user} <- ChunkRefreshSource.owner(context),
          context <- attach_configuration(context),
-         {:ok, document} <- prepare(params, context),
-         :ok <- check_markdown(document, context[:index_markdown_digest]) do
+         {:ok, document} <- prepare(params, context) do
       results =
         Enum.map(items, &store_item(&1, attempt_id, context, context.embedding_configuration))
 
       {:ok, %{document_id: document.id, attempt_id: attempt_id, results: results}}
     end
-  end
-
-  defp check_markdown(_document, nil), do: :ok
-
-  defp check_markdown(document, expected) do
-    if :crypto.hash(:sha256, document.content) == expected,
-      do: :ok,
-      else: {:error, :index_markdown_changed}
   end
 
   defp attach_configuration(context) do
@@ -117,19 +108,25 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
   defp store_item(%{chunk: chunk, embedding: embedding}, attempt_id, context, configuration) do
     result =
       ChunkRefresh.insert(attempt_id, chunk.chunk_index, context, fn document ->
-        with :ok <- validate_embedding(chunk.chunk_index, embedding, configuration) do
-          DocumentProcessor.insert_precomputed_chunk(
-            document.id,
-            chunk.chunk_index,
-            chunk.content,
-            chunk.section_path,
-            chunk_metadata(chunk.metadata),
-            embedding.vector
-          )
-        end
+        insert_item(document.id, chunk, embedding, configuration)
       end)
 
     outcome(chunk.chunk_index, result)
+  end
+
+  defp insert_item(document_id, chunk, embedding, configuration) do
+    with :ok <- validate_embedding(chunk.chunk_index, embedding, configuration),
+         {:ok, _chunk} <-
+           DocumentProcessor.insert_precomputed_chunk(
+             document_id,
+             chunk.chunk_index,
+             chunk.content,
+             chunk.section_path,
+             chunk_metadata(chunk.metadata),
+             embedding.vector
+           ) do
+      {:ok, :stored}
+    end
   end
 
   defp chunk_metadata(metadata) do

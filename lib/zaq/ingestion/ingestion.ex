@@ -1,6 +1,6 @@
 defmodule Zaq.Ingestion do
   @moduledoc """
-  Public API for coordinating ingestion: trigger inline or async ingestion,
+  Public API for coordinating document watches and asynchronous ingestion:
   query job statuses, retry and cancel jobs.
 
   Ingestion also owns user-facing document watch state and provider delta
@@ -12,7 +12,7 @@ defmodule Zaq.Ingestion do
   ## Records are not produced here
 
   Disk data-source records are produced by `Zaq.Channels.DiskBridge` over the Storage role.
-  Ingestion still consumes records — `ingest_records/2` takes them from any bridge — and that
+  `IndexDocument` accepts Records from any Channels provider, and that
   knowledge is confined to `Zaq.Ingestion.RecordSource` and `Zaq.Ingestion.ExternalSource`.
 
   `RecordSource.from_entries/1` produces records too, but
@@ -31,20 +31,23 @@ defmodule Zaq.Ingestion do
 
   alias Zaq.Ingestion.{
     Chunk,
+    ChunkRefreshSource,
     ContentSource,
     Document,
     ExternalPermissions,
     ExternalSource,
     IngestChunkJob,
     IngestJob,
-    IngestWorker,
     JobLifecycle,
+    ProcessingActions,
     RecordSource,
     SyncSourcePermissionsWorker
   }
 
   alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.Ingestion.IndexDocument
   alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
   alias Zaq.Permissions
@@ -60,23 +63,7 @@ defmodule Zaq.Ingestion do
   @pubsub Zaq.PubSub
   @topic "ingestion:jobs"
   @max_permission_pages 100
-
-  # --- Ingestion triggers ---
-
-  def ingest_records(records, params \\ %{}) when is_list(records) and is_map(params) do
-    mode = normalize_mode(Map.get(params, "mode") || Map.get(params, :mode) || :async)
-    ingest_records_with_context(records, mode, materialization_context(params))
-  end
-
-  defp ingest_records_with_context(records, mode, context) do
-    {jobs, errors} = Enum.reduce(records, {[], []}, &collect_ingest_result(&1, mode, context, &2))
-
-    if errors == [] do
-      {:ok, Enum.reverse(jobs)}
-    else
-      {:error, {:partial_failure, Enum.reverse(jobs), Enum.reverse(errors)}}
-    end
-  end
+  @queue_version JobLifecycle.queue_version()
 
   @doc """
   Processes metadata-only provider changes for a data-source watch channel.
@@ -107,7 +94,6 @@ defmodule Zaq.Ingestion do
     permission_changes = records ++ sparse_folder_changes(request, provider, config_id)
     folders = changed_folder_ids(permission_changes, provider, config_id)
     content_changes = Enum.reject(records, &permissions_only_or_sparse_folder?(&1, folders))
-    delivery_context = context |> Map.take([:node_router]) |> Map.put(:watch_delivery, true)
 
     with :ok <-
            reconcile_watched_permissions(
@@ -117,13 +103,51 @@ defmodule Zaq.Ingestion do
              config_id,
              context
            ),
-         {:ok, jobs} <-
-           ingest_records_with_context(content_changes, :async, delivery_context) do
-      {:ok, %{jobs: jobs, removed: removed_count}}
+         {:ok, root_job_id} <- enqueue_watched_records(content_changes, context) do
+      {:ok, %{root_job_id: root_job_id, removed: removed_count}}
     end
   end
 
   def process_data_source_changes(_request, _context), do: {:error, :invalid_request}
+
+  defp enqueue_watched_records([], _context), do: {:ok, nil}
+
+  defp enqueue_watched_records(records, context) do
+    context = Map.put(context, :skip_permissions, true)
+
+    with {:ok, signed} <- load_watch_records(records, context) do
+      selection = if match?([_], signed), do: %{record: hd(signed)}, else: %{records: signed}
+
+      with {:ok, %{root_job_id: root_id}} <-
+             ProcessingActions.execute(
+               IndexDocument,
+               Map.put(selection, :attempt_id, Ecto.UUID.generate()),
+               %{ingestion_index: true, watch_delivery: true}
+             ) do
+        {:ok, root_id}
+      end
+    end
+  end
+
+  defp load_watch_records(records, context) do
+    Enum.reduce_while(records, {:ok, []}, fn record, {:ok, signed} ->
+      case watch_index_record(record, context) do
+        {:ok, record} -> {:cont, {:ok, [%{record | content: nil} | signed]}}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp watch_index_record(record, context) do
+    source = ExternalSource.source(record)
+
+    with {:ok, _claims} <- Provenance.verify(record),
+         {:ok, ^source} <- ChunkRefreshSource.source_key(record, record.kind) do
+      {:ok, record}
+    else
+      _ -> RecordSource.fetch_source(source, context, record.kind)
+    end
+  end
 
   defp permission_only_change?(record), do: permission_change_type?(record.change_type)
 
@@ -278,25 +302,6 @@ defmodule Zaq.Ingestion do
     case SyncSourcePermissionsWorker.enqueue(source) do
       :ok -> {:cont, :ok}
       {:error, _reason} -> {:halt, {:error, :permission_sync_retry_not_queued}}
-    end
-  end
-
-  def ingest_record(record, mode \\ :async) do
-    ingest_record_with_context(record, mode, %{})
-  end
-
-  defp ingest_record_with_context(record, mode, context) do
-    case RecordSource.kind(record) do
-      :file ->
-        ingest_file_record(record, mode, context)
-
-      :folder ->
-        with {:ok, children} <- RecordSource.list_children(record, context) do
-          ingest_records_with_context(children, mode, context)
-        end
-
-      _ ->
-        {:error, :unsupported_record_kind}
     end
   end
 
@@ -1145,32 +1150,51 @@ defmodule Zaq.Ingestion do
   end
 
   defp enqueue_retry(job) do
-    args =
-      if job.status == "completed_with_errors" do
-        %{"job_id" => job.id, "retry_failed_chunks" => true}
-      else
-        %{"job_id" => job.id}
-      end
+    job = Repo.one!(from j in IngestJob, where: j.id == ^job.id, lock: "FOR UPDATE")
 
-    # A completed document worker may have left failed chunks behind. It must
-    # not prevent an explicit retry, while active workers still deduplicate.
-    worker =
-      IngestWorker.new(args,
-        unique: [
-          period: :infinity,
-          fields: [:worker, :args],
-          keys: [:job_id],
-          states: Oban.Job.unique_states(:incomplete)
-        ]
-      )
-
-    with {:ok, updated_job} <-
-           JobLifecycle.transition(job, %{status: "pending", error: nil, completed_at: nil}),
-         {:ok, %Oban.Job{conflict?: false}} <- Oban.insert(worker) do
+    with :ok <- ensure_retryable(job),
+         :ok <- retry_oban_jobs(job),
+         {:ok, updated_job} <-
+           JobLifecycle.transition(job, %{status: "pending", error: nil, completed_at: nil}) do
       updated_job
     else
-      {:ok, %Oban.Job{conflict?: true}} -> Repo.rollback(:already_queued)
+      {:error, :not_retryable} -> Repo.rollback(:already_queued)
       {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp retry_oban_jobs(%IngestJob{root_job_id: id} = job) do
+    case id && Repo.get(Oban.Job, id) do
+      %Oban.Job{args: %{"version" => @queue_version}, meta: %{"children_sealed" => true}} ->
+        retry_chunk_jobs(job)
+
+      %Oban.Job{args: %{"version" => @queue_version}, state: state}
+      when state in ["cancelled", "discarded"] ->
+        Oban.retry_job(id)
+
+      %Oban.Job{args: %{"version" => @queue_version}} ->
+        {:error, :already_queued}
+
+      _ ->
+        {:error, :enqueue_again}
+    end
+  end
+
+  defp retry_chunk_jobs(job) do
+    identity = %{"job_id" => job.id, "version" => @queue_version}
+
+    failed =
+      from j in Oban.Job,
+        where: j.queue == "ingestion_chunks" and j.state in ["cancelled", "discarded"],
+        where: fragment("? @> ?", j.args, ^identity)
+
+    case Oban.retry_all_jobs(failed) do
+      {:ok, 0} ->
+        {:error, :enqueue_again}
+
+      {:ok, _count} ->
+        IngestChunkJob.requeue_failed_final(job.id)
+        :ok
     end
   end
 
@@ -1246,62 +1270,6 @@ defmodule Zaq.Ingestion do
   def subscribe, do: Phoenix.PubSub.subscribe(@pubsub, @topic)
 
   # --- Private ---
-
-  defp ingest_file_record(record, mode, context) do
-    with path when is_binary(path) <- RecordSource.job_path(record),
-         {:ok, job} <- create_job(path, mode, nil, source_record_for_job(record, context)) do
-      run_job(job, mode)
-    else
-      _ -> {:error, :unsupported_record_source}
-    end
-  end
-
-  defp collect_ingest_result(record, mode, context, {jobs, errors}) do
-    case ingest_record_with_context(record, mode, context) do
-      {:ok, record_jobs} when is_list(record_jobs) ->
-        {Enum.reverse(record_jobs) ++ jobs, errors}
-
-      {:ok, job} ->
-        {[job | jobs], errors}
-
-      {:error, {:partial_failure, record_jobs, record_errors}} ->
-        {Enum.reverse(record_jobs) ++ jobs, Enum.reverse(record_errors) ++ errors}
-
-      {:error, reason} ->
-        {jobs, [%{record: record_error_ref(record), reason: reason} | errors]}
-    end
-  end
-
-  defp record_error_ref(%{id: id, name: name}), do: %{id: id, name: name}
-
-  defp materialization_context(params) do
-    %{}
-    |> maybe_put_context(:actor, Map.get(params, :actor) || Map.get(params, "actor"))
-    |> maybe_put_context(
-      :node_router,
-      Map.get(params, :node_router) || Map.get(params, "node_router")
-    )
-  end
-
-  defp source_record_for_job(record, context) do
-    record
-    |> RecordSource.to_storage_map()
-    |> maybe_put_materialization_context(Map.take(context, [:actor, :watch_delivery]))
-  end
-
-  defp maybe_put_materialization_context(source_record, context) when map_size(context) > 0,
-    do: Map.put(source_record, "materialization_context", context)
-
-  defp maybe_put_materialization_context(source_record, _context), do: source_record
-
-  defp maybe_put_context(context, :actor, actor) when is_map(actor),
-    do: Map.put(context, :actor, actor)
-
-  defp maybe_put_context(context, :node_router, node_router)
-       when is_atom(node_router) and not is_nil(node_router),
-       do: Map.put(context, :node_router, node_router)
-
-  defp maybe_put_context(context, _key, _value), do: context
 
   defp changed_records_from_request(request) do
     explicit_records = request |> read_any([:records, "records"]) |> List.wrap()
@@ -1637,35 +1605,6 @@ defmodule Zaq.Ingestion do
   end
 
   defp read_any(map, keys), do: MapUtils.read_present(map, keys)
-
-  defp create_job(path, mode, volume_name, source_record) do
-    attrs =
-      %{file_path: path, status: "pending", mode: to_string(mode), source_record: source_record}
-      |> then(fn a -> if volume_name, do: Map.put(a, :volume_name, volume_name), else: a end)
-
-    %IngestJob{}
-    |> IngestJob.changeset(attrs)
-    |> Repo.insert()
-  end
-
-  defp run_job(job, mode) do
-    case mode do
-      :async ->
-        %{"job_id" => job.id}
-        |> IngestWorker.new()
-        |> Oban.insert()
-
-        {:ok, job}
-
-      :inline ->
-        IngestWorker.perform(%Oban.Job{args: %{"job_id" => job.id}})
-        {:ok, Repo.get!(IngestJob, job.id)}
-    end
-  end
-
-  defp normalize_mode(:inline), do: :inline
-  defp normalize_mode("inline"), do: :inline
-  defp normalize_mode(_), do: :async
 
   defp maybe_filter_status(query, nil), do: query
 

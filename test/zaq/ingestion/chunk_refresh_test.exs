@@ -9,28 +9,10 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, ExternalPermissions}
   alias Zaq.Permissions
+  alias Zaq.Repo
 
   setup do
     :ok = Chunk.create_table(1536)
-  end
-
-  test "rejecting a stale pipeline write leaves the caller's transaction usable" do
-    source = source_record()
-    context = context(super_admin())
-    requested_at = DateTime.utc_now()
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), source, "Original", context)
-
-    assert {:ok, _document} =
-             Zaq.Repo.transaction(fn ->
-               assert {:error, :stale_refresh} =
-                        ChunkRefresh.pipeline_write(
-                          doc.id,
-                          fn -> flunk("stale write ran") end,
-                          requested_at
-                        )
-
-               Zaq.Repo.get!(Document, doc.id)
-             end)
   end
 
   test "early reservations fence older work without changing the searchable document" do
@@ -48,7 +30,15 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, ^newer} = ChunkRefresh.reserve(newer, source, context)
     assert {:error, :stale_refresh} = ChunkRefresh.reserve(older, source, context)
     assert {:error, :stale_refresh} = ChunkRefresh.start(older, source, "Late", context, older)
-    assert {:error, :stale_refresh} = ChunkRefresh.insert(indexed, 2, context, &never_insert/1)
+
+    assert {:ok, ^doc} =
+             Repo.transaction(fn ->
+               assert {:error, :stale_refresh} =
+                        ChunkRefresh.insert(indexed, 2, context, &never_insert/1)
+
+               Repo.get!(Document, doc.id)
+             end)
+
     assert [%{content: "old"}] = list_chunks_by_document(doc.id)
     assert Permissions.public?(doc)
 
@@ -348,91 +338,6 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:error, :record_provenance_mismatch} = Provenance.verify(forged)
     assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), forged, "text", context(user))
     refute Permissions.public?(doc)
-  end
-
-  test "a new storage refresh fences old chunk writes and a new full legacy refresh supersedes it" do
-    user = super_admin()
-    source = source_record()
-    id = Ecto.UUID.generate()
-    old_request = DateTime.utc_now()
-    assert {:ok, doc} = ChunkRefresh.start(id, source, "text", context(user))
-
-    assert {:error, :stale_refresh} =
-             ChunkRefresh.pipeline_write(
-               doc.id,
-               fn -> flunk("old writes must be fenced") end,
-               old_request
-             )
-
-    assert {:error, :stale_refresh} =
-             Document.upsert(%{source: doc.source, content: "outdated"}, old_request)
-
-    assert {:ok, newer} = Document.upsert(%{source: doc.source, content: "legacy"})
-    assert newer.id == doc.id
-    assert {:error, :stale_refresh} = ChunkRefresh.resume(id, context(user))
-  end
-
-  test "a pipeline request made after reservation can replace a later Action initialization" do
-    context = context(super_admin())
-    source = source_record()
-    id = Ecto.UUID.generate()
-
-    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
-    reserved_at = Repo.get!(ChunkRefresh, id).reserved_at
-    pipeline_requested_at = DateTime.utc_now()
-    assert DateTime.after?(pipeline_requested_at, reserved_at)
-
-    assert {:ok, document} = ChunkRefresh.start(id, source, "Action", context, id)
-    assert document.chunk_refresh_started_at == reserved_at
-
-    assert {:ok, _} =
-             Document.upsert(%{source: document.source, content: "BO"}, pipeline_requested_at)
-
-    assert {:error, :stale_refresh} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
-  end
-
-  test "a pending reservation prevents an older pipeline from replacing an indexed document" do
-    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
-    source = source_record()
-    canonical_source = "data_source/google_drive/7/file"
-    context = context(super_admin())
-
-    assert {:ok, document} =
-             Document.upsert(
-               %{source: canonical_source, content: "Original"},
-               DateTime.add(requested_at, -1, :second)
-             )
-
-    assert {:ok, _} = insert(document, 1, "original chunk")
-    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context)
-
-    assert {:error, :stale_refresh} =
-             Document.upsert(%{source: canonical_source, content: "Out of order"}, requested_at,
-               reset_chunks?: true
-             )
-
-    assert Repo.get!(Document, document.id) == document
-    assert [%{content: "original chunk"}] = list_chunks_by_document(document.id)
-  end
-
-  test "a pending reservation fences writes from an initialized pipeline generation" do
-    source = source_record()
-    canonical_source = "data_source/google_drive/7/file"
-    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
-    assert {:ok, document} = Document.upsert(%{source: canonical_source}, requested_at)
-    assert {:ok, _} = insert(document, 1, "committed before reservation")
-    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context(super_admin()))
-
-    assert {:error, :stale_refresh} = ChunkRefresh.check_pipeline_write(document.id, requested_at)
-
-    assert {:error, :stale_refresh} =
-             ChunkRefresh.pipeline_write(
-               document.id,
-               fn -> Chunk.delete_by_document(document.id) end,
-               requested_at
-             )
-
-    assert [%{content: "committed before reservation"}] = list_chunks_by_document(document.id)
   end
 
   test "chunk replay reads identity under lock without selecting document content or the vector" do

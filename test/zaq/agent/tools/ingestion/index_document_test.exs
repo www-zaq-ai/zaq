@@ -5,6 +5,7 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
   import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
   alias Zaq.AccountsFixtures
+  alias Zaq.Agent.Tools.General.GetJobStatus
 
   alias Zaq.Agent.Tools.Ingestion.{
     ChunkContent,
@@ -19,7 +20,7 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Embedding.Client
   alias Zaq.Engine.Workflows
-  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document}
+  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, IngestJob}
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.OpenAIStub
 
@@ -32,7 +33,8 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     %{actor: %{user_id: user.id}}
   end
 
-  property "indexes ordered batches of repeated texts with metadata-only child traces", %{
+  @tag timeout: 180_000
+  property "indexes repeated texts in chunk order without putting payloads in job tracking", %{
     actor: actor
   } do
     check all(repetitions <- integer(9..11), max_runs: 3) do
@@ -55,10 +57,16 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
 
     context = %{actor: actor, tool_call_id: "index", on_tool_event: &send(test, {:child, &1})}
 
-    assert {:ok, %{document_id: id, results: results}} = execute(input, context)
-
-    assert Enum.map(results, &{&1.chunk_index, &1.status}) ==
-             Enum.map(1..(2 * repetitions), &{&1, "stored"})
+    root = enqueue(input, context)
+    refute_received {:embedded, _text}
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: count} = Oban.drain_queue(queue: :ingestion_chunks)
+    assert count == 2 * repetitions
+    status = status(root, context, include_completed: true)
+    assert %{terminal: true, successful: true, result: %{"document_id" => id}} = status
+    assert status.counts["completed"] == count + 1
+    refute Jason.encode!(status) =~ "North content."
+    refute Jason.encode!(status) =~ input.record.provenance_ref
 
     for {chunk, index} <- Enum.with_index(list_chunks_by_document(id), 1) do
       heading = if rem(index, 2) == 1, do: "North", else: "South"
@@ -72,24 +80,6 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     end
 
     refute_received {:embedded, _text}
-
-    for name <-
-          ~w(convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks generate_embeddings store_embedded_chunks) do
-      assert_received {:child,
-                       %{kind: :tool_started, tool_name: ^name, data: %{parent_id: "index"}} =
-                         started}
-
-      assert_received {:child,
-                       %{
-                         kind: :tool_completed,
-                         tool_name: ^name,
-                         data: %{parent_id: "index", outcome: "succeeded"}
-                       } = completed}
-
-      assert started.tool_call_id == completed.tool_call_id
-      refute Map.has_key?(started.data, :arguments)
-      refute Map.has_key?(completed.data, :result)
-    end
 
     refute_received {:child, _event}
   end
@@ -111,11 +101,13 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       end
     end)
 
-    assert {:ok, %{document_id: id, results: [first, second]}} = execute(input, %{actor: actor})
-    assert %{chunk_index: 1, status: "stored"} = first
+    context = %{actor: actor}
+    root = enqueue(input, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: 1, snoozed: 1} = Oban.drain_queue(queue: :ingestion_chunks)
 
-    assert %{chunk_index: 2, status: "error", error: "rate_limited", retry_after_seconds: 5} =
-             second
+    assert %{terminal: false, result: %{"document_id" => id}, details: [%{state: "scheduled"}]} =
+             status(root, context)
 
     assert [committed] = list_chunks_by_document(id)
 
@@ -124,17 +116,28 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
     end)
 
-    resume = %{attempt_id: input.attempt_id}
-    assert {:ok, %{document_id: ^id, results: results}} = execute(resume, %{actor: actor})
-    assert Enum.map(results, & &1.status) == ["already_stored", "stored"]
+    assert ^root = enqueue(input, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks, with_scheduled: true)
+
+    assert %{terminal: true, successful: true, result: %{"document_id" => ^id}} =
+             status(root, context)
+
     assert_received {:embedded, "Second" <> _}
     refute_received {:embedded, _}
     assert [%{id: retained_id}, _] = list_chunks_by_document(id)
     assert retained_id == committed.id
 
+    superseded = %{input | attempt_id: Ecto.UUID.generate()}
+    superseded_root = enqueue(superseded, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
     newer_id = Ecto.UUID.generate()
     assert {:ok, ^newer_id} = ChunkRefresh.reserve(newer_id, input.record, %{actor: actor})
-    assert {:error, %{details: %{reason: :stale_refresh}}} = execute(resume, %{actor: actor})
+    Oban.drain_queue(queue: :ingestion_chunks)
+    assert %{terminal: true, successful: false} = status(superseded_root, context)
+
+    assert %{status: "failed", error: "Superseded by a newer document refresh."} =
+             Repo.get!(IngestJob, superseded.attempt_id)
+
     refute_received {:embedded, _}
   end
 
@@ -170,13 +173,14 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
     end)
 
-    assert {:ok, %{document_id: id}} = execute(%{input | record: edited}, %{actor: actor})
+    root = enqueue(%{input | record: edited}, %{actor: actor})
+    id = complete(root, %{actor: actor})
     assert %{title: "display.md", metadata: metadata} = Repo.get!(Document, id)
     assert metadata["provider_parent_ids"] == ["trusted-parent"]
     assert metadata["provider_url"] == "https://example.test"
   end
 
-  test "returns storage failures per index and keeps successful writes", %{actor: actor} do
+  test "tracks storage failures and retries only the failed chunk", %{actor: actor} do
     input = input("# First\n\nKeep this chunk.\n\n# Second\n\nReject this vector.")
     context = %{actor: actor}
 
@@ -185,12 +189,15 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension, value))
     end)
 
-    assert {:ok, %{document_id: id, results: results}} = execute(input, context)
+    root = enqueue(input, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: 1, failure: 1} = Oban.drain_queue(queue: :ingestion_chunks)
 
-    assert [
-             %{chunk_index: 1, status: "stored"},
-             %{chunk_index: 2, status: "error", error: "zero_norm_embedding"}
-           ] = results
+    assert %{result: %{"document_id" => id}, details: [%{id: child_id, state: "retryable"}]} =
+             status(root, context)
+
+    assert [%{"error" => error}] = Repo.get!(Oban.Job, child_id).errors
+    assert error =~ "zero_norm_embedding"
 
     assert [%{chunk_index: 1, id: committed_id}] = list_chunks_by_document(id)
 
@@ -198,30 +205,23 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
     end)
 
-    assert {:ok, %{results: [%{status: "already_stored"}, %{status: "stored"}]}} =
-             execute(%{attempt_id: input.attempt_id}, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks, with_scheduled: true)
+    assert %{successful: true} = status(root, context)
 
     assert [%{id: ^committed_id}, %{chunk_index: 2}] = list_chunks_by_document(id)
   end
 
-  test "traces conversion failure without materialized content", %{actor: actor} do
+  test "tracks conversion failure without exposing materialized content", %{actor: actor} do
     test = self()
     context = %{actor: actor, tool_call_id: "index", on_tool_event: &send(test, {:child, &1})}
     input = input("# Unsupported mode\n\nOnly the lifecycle should be traced.")
 
-    assert {:error, %{details: %{reason: :unsupported_image_handling}}} =
-             execute(Map.put(input, :image_handling, "describe"), context)
-
-    assert_received {:child, %{kind: :tool_started, tool_name: "convert_document_to_markdown"}}
-
-    assert_received {:child,
-                     %{
-                       kind: :tool_completed,
-                       tool_name: "convert_document_to_markdown",
-                       data: %{parent_id: "index", outcome: "failed"} = data
-                     }}
-
-    refute Map.has_key?(data, :result)
+    root = enqueue(Map.put(input, :image_handling, "describe"), context)
+    for _ <- 1..3, do: Oban.drain_queue(queue: :ingestion, with_scheduled: true)
+    status = status(root, context)
+    assert %{terminal: true, successful: false, total: 1} = status
+    assert Repo.get!(IngestJob, input.attempt_id).error =~ "unsupported_image_handling"
+    refute Jason.encode!(status) =~ input.record.content
     refute_received {:child, _event}
     refute Repo.exists?(Document)
   end
@@ -234,7 +234,8 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
     end)
 
-    assert {:ok, %{document_id: id}} = execute(first, context)
+    root = enqueue(first, context)
+    id = complete(root, context)
     assert [old_chunk] = list_chunks_by_document(id)
 
     next =
@@ -251,28 +252,22 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       |> Req.Test.json(%{"error" => "wait"})
     end)
 
-    assert {:ok, %{document_id: nil, results: [first_failure | deferred]}} =
-             execute(next, context)
+    next_root = enqueue(next, context)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{snoozed: 1} = Oban.drain_queue(queue: :ingestion_chunks, with_limit: 1)
 
-    assert %{status: "error", error: "rate_limited", retry_after_seconds: 5} = first_failure
-    assert Enum.map(deferred, & &1.chunk_index) == Enum.to_list(2..18)
-
-    assert Enum.all?(deferred, fn result ->
-             match?(
-               %{status: "not_attempted", error: "rate_limited", retry_after_seconds: 5},
-               result
-             )
-           end)
+    assert %{result: %{}, terminal: false, counts: %{"scheduled" => 1, "available" => 17}} =
+             status(next_root, context)
 
     assert_received {:embedded, _text}
     refute_received {:embedded, _text}
     assert [^old_chunk] = list_chunks_by_document(id)
 
-    assert {:error, %{details: %{reason: :materialized_record_required}}} =
+    assert {:error, %Jido.Action.Error.InvalidInputError{}} =
              execute(%{attempt_id: next.attempt_id}, context)
   end
 
-  test "executes serialized Record inputs in a workflow and persists child lifecycle only", %{
+  test "queues serialized Record inputs in a workflow without persisting payloads in status", %{
     actor: actor
   } do
     input = input("# Workflow\n\nIndexed by a workflow.")
@@ -300,15 +295,15 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
                "assigns" => %{"input" => serialized}
              })
 
-    assert %{status: "completed", results: %{"document_id" => id}, trace_events: events} =
+    assert %{status: "completed", results: %{"root_job_id" => root}, trace_events: events} =
              Workflows.get_step_run_by_name(run_id, "index")
 
+    refute Repo.exists?(Document)
+    id = complete(root, %{actor: actor})
     assert [%{content: content}] = list_chunks_by_document(id)
     assert content =~ "Indexed by a workflow."
-    assert length(events) == 8
+    assert events == []
     trace = Jason.encode!(events)
-    assert trace =~ "convert_document_to_markdown"
-    assert trace =~ "store_embedded_chunks"
     refute trace =~ "Indexed by a workflow."
     refute trace =~ input.record.provenance_ref
   end
@@ -349,11 +344,8 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     original = Enum.map(list_chunks_by_document(id), &comparable_chunk/1)
     assert length(original) == 2
 
-    assert {:ok, %{document_id: ^id, results: coordinator_results}} =
-             execute(%{input | attempt_id: Ecto.UUID.generate()}, %{actor: actor})
-
-    assert Enum.map(coordinator_results, &{&1.chunk_index, &1.status}) ==
-             [{1, "stored"}, {2, "stored"}]
+    root = enqueue(%{input | attempt_id: Ecto.UUID.generate()}, %{actor: actor})
+    assert ^id = complete(root, %{actor: actor})
 
     assert Enum.map(list_chunks_by_document(id), &comparable_chunk/1) == original
   end
@@ -445,5 +437,38 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
   end
 
   defp execute(input, context),
-    do: Jido.Exec.run(IndexDocument, input, context, timeout: 0, max_retries: 0)
+    do:
+      Jido.Exec.run(IndexDocument, input, Map.put(context, :node_router, Zaq.NodeRouter),
+        timeout: 0,
+        max_retries: 0
+      )
+
+  defp enqueue(input, context) do
+    assert {:ok, %{root_job_id: id}} = execute(input, context)
+    assert is_integer(id)
+    id
+  end
+
+  defp complete(root, context) do
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{failure: 0, snoozed: 0} = Oban.drain_queue(queue: :ingestion_chunks)
+
+    assert %{terminal: true, successful: true, result: %{"document_id" => id}} =
+             status(root, context)
+
+    id
+  end
+
+  defp status(root, context, opts \\ []) do
+    assert {:ok, snapshot} =
+             Jido.Exec.run(
+               GetJobStatus,
+               Keyword.put(opts, :root_job_id, root) |> Map.new(),
+               Map.put(context, :node_router, Zaq.NodeRouter),
+               timeout: 0,
+               max_retries: 0
+             )
+
+    snapshot
+  end
 end

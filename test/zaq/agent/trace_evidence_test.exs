@@ -10,17 +10,28 @@ defmodule Zaq.Agent.TraceEvidenceTest do
   alias Zaq.Contracts.Record
 
   test "document processing lifecycle evidence omits source text and vectors" do
+    attempt = Ecto.UUID.generate()
+
     arguments = %{
-      "attempt_id" => "attempt",
+      "attempt_id" => attempt,
       "record" => %{"content" => "private text", "provenance_ref" => "signed value"},
       "markdown" => "private text",
       "items" => [%{"embedding" => %{"vector" => [0.125]}}]
     }
 
-    assert TraceEvidence.arguments("index_document", arguments) == %{"attempt_id" => "attempt"}
-
-    assert TraceEvidence.arguments("ingestion.store_embedded_chunks", arguments) ==
-             %{"attempt_id" => "attempt"}
+    for action <- ~w(index_document ingestion.store_embedded_chunks) do
+      assert TraceEvidence.arguments(action, arguments) == %{
+               "attempt_id" => attempt,
+               input_presence: %{
+                 record: true,
+                 record_content: true,
+                 markdown: true,
+                 items: true,
+                 content: false,
+                 texts: false
+               }
+             }
+    end
 
     for action <-
           ~w(convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks) do
@@ -31,6 +42,39 @@ defmodule Zaq.Agent.TraceEvidenceTest do
                  action,
                  false
                )
+    end
+  end
+
+  property "document failure evidence never copies arbitrary error text, data or effects" do
+    check all(payload <- string(:alphanumeric, min_length: 8)) do
+      for reason <- [
+            %ActionError.InvalidInputError{message: payload, details: %{value: payload}},
+            %{type: "Elixir.Jido.Action.Error.InvalidInputError", message: payload},
+            %{
+              type: :execution_error,
+              message: payload,
+              details: %{reason: :document_conversion_failed, content: payload}
+            }
+          ] do
+        assert {%{code: code, message: _}, []} =
+                 TraceEvidence.externalize(
+                   {:error, reason, [payload]},
+                   "call",
+                   "convert_document_to_markdown",
+                   false
+                 )
+
+        assert code in ["invalid_input", "document_conversion_failed"]
+
+        refute inspect(
+                 TraceEvidence.externalize(
+                   {:error, reason},
+                   "call",
+                   "convert_document_to_markdown",
+                   false
+                 )
+               ) =~ payload
+      end
     end
   end
 

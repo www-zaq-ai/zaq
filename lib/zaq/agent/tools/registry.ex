@@ -320,8 +320,14 @@ defmodule Zaq.Agent.Tools.Registry do
     %{
       key: "ingestion.index_document",
       label: "Index document",
-      description: "Convert and index a signed download as a super admin, with resumable results",
+      description: "Queue a signed download as a super admin and return its root job ID",
       module: Zaq.Agent.Tools.Ingestion.IndexDocument
+    },
+    %{
+      key: "basic.get_job_status",
+      label: "Get background job status",
+      description: "Monitor an authorized background job tree by root job ID",
+      module: Zaq.Agent.Tools.General.GetJobStatus
     },
     %{
       key: "basic.sleep",

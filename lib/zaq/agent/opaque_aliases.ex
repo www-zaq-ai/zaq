@@ -1,13 +1,13 @@
 defmodule Zaq.Agent.OpaqueAliases do
   @moduledoc """
-  Agent-only aliases for signed Record values and embedding vectors in tool calls.
+  Agent-only aliases for signed Record values, embedding vectors, and document content.
 
-  Canonical signed handles and provenance tokens remain the contract for actions,
-  workflows, and stored results. This module only rewrites schema-declared paths
-  as data moves through Jido AI tool interception.
+  Actions and workflows receive full values. This module only rewrites
+  schema-declared paths as data moves through Jido AI tool interception.
   """
 
   alias Jido.RuntimeStore
+  alias ReqLLM.ToolResult
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Materialization.Handle
 
@@ -16,12 +16,16 @@ defmodule Zaq.Agent.OpaqueAliases do
   @alias_prefix "mat_"
   @provenance_alias_prefix "prov_"
   @embedding_alias_prefix "vec_"
+  @document_alias_prefix "doc_"
   @alias_bytes 18
+  # Stay within Jido AI's 16,384-character tool-result transport limit.
+  @max_inline_content_bytes 16_384
+  @document_alias_pattern ~r/\A#{@document_alias_prefix}[A-Za-z0-9_-]{#{@alias_bytes}}\z/
 
   @type tool_call :: %{required(:arguments) => map(), required(:action_module) => module()}
   @type result :: {:ok, term(), [term()]} | {:error, term(), [term()]}
 
-  @doc "Expands short opaque aliases in a tool call to full signed values."
+  @doc "Expands short opaque aliases in a tool call to full values."
   @spec expand_tool_call(tool_call(), map()) :: {:ok, tool_call()} | {:error, term()}
   def expand_tool_call(%{arguments: arguments, action_module: action_module} = tool_call, context)
       when is_map(arguments) and is_atom(action_module) do
@@ -37,8 +41,15 @@ defmodule Zaq.Agent.OpaqueAliases do
 
   def expand_tool_call(tool_call, _context), do: {:ok, tool_call}
 
-  @doc "Projects full signed opaque values in a tool result to short aliases."
+  @doc "Projects opaque values in a tool result to short aliases."
   @spec alias_tool_result(tool_call(), result(), map()) :: {:ok, result()} | {:error, term()}
+  def alias_tool_result(tool_call, {:ok, %ToolResult{} = result, effects}, context) do
+    with {:ok, {:ok, output, ^effects}} <-
+           alias_tool_result(tool_call, {:ok, result.output, effects}, context) do
+      {:ok, {:ok, %{result | output: output}, effects}}
+    end
+  end
+
   def alias_tool_result(%{action_module: action_module}, {:ok, output, effects}, context)
       when is_atom(action_module) do
     with {:ok, schema} <- action_schema(action_module, :output_schema),
@@ -65,7 +76,7 @@ defmodule Zaq.Agent.OpaqueAliases do
 
     @jido_instance
     |> RuntimeStore.list(hive)
-    |> Enum.each(fn {key, _vector} -> RuntimeStore.delete(@jido_instance, hive, key) end)
+    |> Enum.each(fn {key, _value} -> RuntimeStore.delete(@jido_instance, hive, key) end)
 
     :ok
   end
@@ -175,12 +186,14 @@ defmodule Zaq.Agent.OpaqueAliases do
   defp collect_paths(_schema, _path), do: []
 
   defp semantic_paths(metadata, path) do
-    semantic_type = Keyword.get(metadata || [], :zaq_semantic_type)
+    metadata = metadata || []
+    semantic_type = Keyword.get(metadata, :zaq_semantic_type)
 
     cond do
       semantic_type == Handle.semantic_type() -> [{path, :handle}]
-      semantic_type == Record.semantic_type() -> record_alias_paths(path)
+      semantic_type == Record.semantic_type() -> record_alias_paths(path, metadata)
       semantic_type == :embedding_vector -> [{path, :embedding}]
+      semantic_type == :document_content -> [{path, :document_content}]
       true -> []
     end
   end
@@ -199,6 +212,14 @@ defmodule Zaq.Agent.OpaqueAliases do
       {path ++ [:materialization_handle], :handle},
       {path ++ [:provenance_ref], :provenance}
     ]
+  end
+
+  defp record_alias_paths(path, metadata) do
+    paths = record_alias_paths(path)
+
+    if Keyword.get(metadata, :zaq_alias_content, false),
+      do: [{path ++ [:content], :document_content} | paths],
+      else: paths
   end
 
   defp map_paths(value, paths, fun) do
@@ -275,6 +296,12 @@ defmodule Zaq.Agent.OpaqueAliases do
   defp expand_value(@embedding_alias_prefix <> _ = alias, :embedding, scope),
     do: fetch_alias({@hive, scope}, alias, alias)
 
+  defp expand_value(value, :document_content, scope) do
+    if Regex.match?(@document_alias_pattern, value),
+      do: fetch_alias({@hive, scope}, value, :document_content),
+      else: {:ok, value}
+  end
+
   defp expand_value(value, _kind, _scope), do: {:ok, value}
 
   defp alias_value(value, :embedding, scope) when is_list(value),
@@ -286,10 +313,19 @@ defmodule Zaq.Agent.OpaqueAliases do
   defp alias_value(@provenance_alias_prefix <> _ = value, :provenance, _scope),
     do: {:ok, value}
 
+  defp alias_value(value, :document_content, scope) do
+    if byte_size(value) > @max_inline_content_bytes or not String.valid?(value) or
+         Regex.match?(@document_alias_pattern, value) do
+      store_alias(value, :document_content, scope)
+    else
+      {:ok, value}
+    end
+  end
+
   defp alias_value(value, kind, scope), do: store_alias(value, kind, scope)
 
-  defp store_alias(value, :embedding, scope) do
-    alias = short_alias(:embedding, value)
+  defp store_alias(value, kind, scope) when kind in [:embedding, :document_content] do
+    alias = short_alias(kind, value)
 
     with :ok <- RuntimeStore.put(@jido_instance, {@hive, scope}, alias, value) do
       {:ok, alias}
@@ -324,6 +360,7 @@ defmodule Zaq.Agent.OpaqueAliases do
 
   defp short_alias(:handle, value), do: short_alias(@alias_prefix, value)
   defp short_alias(:provenance, value), do: short_alias(@provenance_alias_prefix, value)
+  defp short_alias(:document_content, value), do: short_alias(@document_alias_prefix, value)
 
   defp short_alias(:embedding, value),
     do: short_alias(@embedding_alias_prefix, :erlang.term_to_binary(value))

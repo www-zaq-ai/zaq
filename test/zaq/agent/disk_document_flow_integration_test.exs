@@ -7,19 +7,26 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
   """
   use Zaq.DataCase, async: false
 
+  alias Jido.Action.Error, as: ActionError
+  alias Jido.AI.{Error, Turn}
+
   alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
   alias Zaq.Agent.Executor
+  alias Zaq.Agent.Factory
+  alias Zaq.Agent.OpaqueAliases
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.StreamEvents
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, DownloadDocument, GetDocument}
+  alias Zaq.Agent.Tools.General.GetJobStatus
   alias Zaq.Agent.Tools.Ingestion.{ConvertDocumentToMarkdown, IndexDocument}
   alias Zaq.Agent.Tools.Workflow.RunAgent
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
   alias Zaq.Event
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{Chunk, Document, DocumentProcessor, FTSBackend}
+  alias Zaq.Ingestion.{Chunk, Document, DocumentIngestionSummary, DocumentProcessor, FTSBackend}
   alias Zaq.Storage
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.Materializers.DiskDocument
@@ -315,8 +322,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     assert {:ok, %{id: run_id, status: "completed"}} =
              Workflows.create_and_start_run(workflow, %{"actor" => actor, "assigns" => %{}})
 
-    assert %{results: %{"document_id" => id, "attempt_id" => ^attempt_id}} =
+    assert %{results: %{"root_job_id" => root}} =
              Workflows.get_step_run_by_name(run_id, "index")
+
+    refute Repo.exists?(Document)
+    id = finish_indexing(root, actor)
 
     assert %{results: %{"record" => downloaded}} =
              Workflows.get_step_run_by_name(run_id, "download")
@@ -370,6 +380,267 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
              )
   end
 
+  test "converts a large PDF relayed unchanged through the model transport",
+       context do
+    pdf = File.read!(@pdf)
+    padding = "\n%" <> String.duplicate("x", 95_990 - byte_size(pdf) - 2)
+    pdf = :binary.replace(pdf, "\nstartxref", padding <> "\nstartxref")
+    assert byte_size(pdf) == 95_990
+    File.write!(Path.join(context.absolute_dir, "handoff.pdf"), pdf)
+
+    {:ok, source} =
+      EntryCatalog.ensure(context.source.volume, "#{context.directory}/handoff.pdf", "file")
+
+    on_exit(fn -> OpaqueAliases.clear_scope(context.directory) end)
+
+    tool_context = %{
+      actor: %{person_id: context.person.id},
+      node_router: Zaq.NodeRouter,
+      opaque_alias_scope: context.directory
+    }
+
+    assert {:ok, %{record: lazy}} =
+             ActionContract.execute(
+               GetDocument,
+               %{provider: "disk", document_id: source.id, config_id: context.config_id},
+               tool_context
+             )
+
+    assert {:ok, %{record: downloaded} = result} =
+             ActionContract.execute(DownloadDocument, %{record: lazy}, tool_context)
+
+    assert {:ok, projected} =
+             Factory.after_tool_call(
+               %{action_module: DownloadDocument},
+               {:ok, result, []},
+               tool_context
+             )
+
+    assert %{"ok" => true, "result" => %{"record" => model_record}} =
+             projected |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    assert %{"content" => "doc_" <> _, "provenance_ref" => "prov_" <> _} = model_record
+    original_content = downloaded.content
+    assert Base.decode64!(original_content) == pdf
+    refute Jason.encode!(model_record) =~ binary_part(original_content, 0, 100)
+
+    assert {:ok, %{arguments: %{"record" => %{"content" => ^original_content}}}} =
+             Factory.before_tool_call(
+               %{action_module: IndexDocument, arguments: %{"record" => model_record}},
+               tool_context
+             )
+
+    assert_pdf_handoff_failure(
+      Map.put(model_record, "content", "synthetic invalid base64!"),
+      "invalid_document_encoding",
+      "execution",
+      tool_context
+    )
+
+    assert_pdf_handoff_failure(
+      Map.delete(model_record, "content"),
+      "materialized_file_required",
+      "execution",
+      tool_context
+    )
+
+    assert_pdf_handoff_failure(
+      Map.delete(model_record, "id"),
+      "invalid_input",
+      "validation",
+      tool_context
+    )
+
+    :ok = configure_pdf_providers()
+    assert {:ok, %{content: markdown}} = convert_projected_pdf(model_record, tool_context)
+    assert markdown =~ "amber lantern"
+    assert_received :pdf_vision_image
+  end
+
+  test "large Markdown can be saved intact by a separate CreateDocument call", context do
+    markdown = "# Source\n\n" <> String.duplicate("Café — original content.\n", 1_000)
+    File.write!(Path.join(context.absolute_dir, "source.md"), markdown)
+    destination = Path.join(context.absolute_dir, "saved.md")
+    on_exit(fn -> OpaqueAliases.clear_scope(context.directory) end)
+
+    tool_context = %{
+      actor: %{person_id: context.person.id},
+      node_router: Zaq.NodeRouter,
+      opaque_alias_scope: context.directory
+    }
+
+    assert {:ok, %{record: lazy}} =
+             ActionContract.execute(
+               GetDocument,
+               %{provider: "disk", document_id: context.source.id, config_id: context.config_id},
+               tool_context
+             )
+
+    assert {:ok, %{record: downloaded}} =
+             ActionContract.execute(DownloadDocument, %{record: lazy}, tool_context)
+
+    assert {:ok, %{content: ^markdown} = converted} =
+             ActionContract.execute(
+               ConvertDocumentToMarkdown,
+               %{record: downloaded},
+               tool_context
+             )
+
+    refute File.exists?(destination)
+
+    assert {:ok, projected} =
+             Factory.after_tool_call(
+               %{action_module: ConvertDocumentToMarkdown},
+               {:ok, converted, []},
+               tool_context
+             )
+
+    assert %{
+             "ok" => true,
+             "result" => %{"content" => "doc_" <> _ = reference, "mime_type" => mime_type}
+           } = projected |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    call = %{
+      action_module: CreateDocument,
+      arguments: %{
+        "provider" => "disk",
+        "name" => "saved.md",
+        "content" => reference,
+        "mime_type" => mime_type,
+        "config_id" => context.config_id,
+        "path" => context.path
+      }
+    }
+
+    assert {:ok, %{arguments: %{"content" => ^markdown} = expanded}} =
+             Factory.before_tool_call(call, tool_context)
+
+    assert {:ok, %{record: %{name: "saved.md"}}} =
+             ActionContract.execute(CreateDocument, expanded, tool_context)
+
+    assert File.read!(destination) == markdown
+  end
+
+  test "bulk indexing expands a lazy Disk folder and indexes each source once", context do
+    admin = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    tool_context = %{actor: %{user_id: admin.id, person_id: context.person.id}}
+    SystemConfigFixtures.seed_embedding_config()
+
+    Req.Test.stub(
+      Zaq.Embedding.Client,
+      &Req.Test.json(&1, OpenAIStub.embedding_response(@dimension))
+    )
+
+    File.mkdir!(Path.join(context.absolute_dir, "nested"))
+
+    File.write!(
+      Path.join(context.absolute_dir, "nested/extra.md"),
+      "# Nested\n\nSearchable text."
+    )
+
+    {:ok, folder} = EntryCatalog.ensure(context.source.volume, context.directory, "directory")
+
+    {:ok, _nested} =
+      EntryCatalog.ensure(context.source.volume, "#{context.directory}/nested", "directory")
+
+    {:ok, extra} =
+      EntryCatalog.ensure(context.source.volume, "#{context.directory}/nested/extra.md", "file")
+
+    records =
+      for entry <- [folder, context.source] do
+        assert {:ok, %{record: record}} =
+                 ActionContract.execute(
+                   GetDocument,
+                   %{provider: "disk", document_id: entry.id, config_id: context.config_id},
+                   tool_context
+                 )
+
+        assert is_nil(record.content)
+        record
+      end
+
+    params = %{attempt_id: Ecto.UUID.generate(), records: records}
+    assert {:ok, %{root_job_id: id}} = ActionContract.execute(IndexDocument, params, tool_context)
+
+    assert {:ok, %{root_job_id: ^id}} =
+             ActionContract.execute(IndexDocument, params, tool_context)
+
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: 2} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: 2} = Oban.drain_queue(queue: :ingestion_chunks)
+
+    assert {:ok, %{successful: true, total: 5}} =
+             ActionContract.execute(GetJobStatus, %{root_job_id: id}, tool_context)
+
+    for entry <- [context.source, extra] do
+      doc = Document.get_by_source("data_source/disk/#{context.config_id}/#{entry.id}")
+      assert %Document{chunk_refresh_id: generation} = doc
+
+      assert %{"job_id" => ^generation, "total_chunks_indexed" => 1} =
+               DocumentIngestionSummary.current(doc)
+    end
+  end
+
+  defp convert_projected_pdf(record, context) do
+    arguments = %{"record" => record, "image_handling" => "describe"}
+    call = %{action_module: ConvertDocumentToMarkdown, arguments: arguments}
+    assert {:ok, expanded} = Factory.before_tool_call(call, context)
+    assert expanded.arguments["record"]["provenance_ref"] != record["provenance_ref"]
+    ActionContract.execute(ConvertDocumentToMarkdown, expanded.arguments, context)
+  end
+
+  defp assert_pdf_handoff_failure(record, code, stage, context) do
+    assert {:error, error} = convert_projected_pdf(record, context)
+    assert_conversion_error(error, code, stage)
+    present = to_string(Map.has_key?(record, "content"))
+    completion = {:error, Error.normalize(error), []}
+
+    started = %{
+      kind: :tool_started,
+      tool_call_id: "handoff",
+      tool_name: "convert_document_to_markdown",
+      data: %{arguments: %{"record" => record, "image_handling" => "describe"}}
+    }
+
+    completed = %{
+      kind: :tool_completed,
+      tool_call_id: "handoff",
+      tool_name: "convert_document_to_markdown",
+      data: %{result: completion}
+    }
+
+    done = %{kind: :request_completed, data: %{result: "done"}}
+    incoming = %Incoming{content: "Convert the PDF", provider: :web, channel_id: "diagnostic"}
+
+    assert {:ok, %{tool_calls: [trace]}} =
+             StreamEvents.consume([started, completed, done], incoming)
+
+    assert %{
+             "outcome" => "failed",
+             "arguments" => %{
+               "input_presence" => %{"record" => "true", "record_content" => ^present}
+             },
+             "response" => %{"stage" => ^stage, "code" => ^code}
+           } = trace
+
+    refute Jason.encode!(trace) =~ record["provenance_ref"]
+    if record["content"], do: refute(Jason.encode!(trace) =~ record["content"])
+  end
+
+  defp assert_conversion_error(
+         %ActionError.InvalidInputError{},
+         "invalid_input",
+         "validation"
+       ),
+       do: :ok
+
+  defp assert_conversion_error(
+         %ActionError.ExecutionFailureError{details: %{reason: reason}},
+         code,
+         "execution"
+       ),
+       do: assert(Atom.to_string(reason) == code)
+
   for mode <- [:individual, :coordinator] do
     @tag pdf_mode: mode
     test "a real Agent indexes a PDF with an embedded image using #{mode} Actions", context do
@@ -404,7 +675,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     event = Event.new(incoming, :agent, actor: actor)
 
-    assert %{body: "Indexed the atlas.", metadata: %{error: false} = metadata} =
+    assert %{body: body, metadata: %{error: false} = metadata} =
              Executor.run(incoming,
                agent_id: to_string(agent.id),
                scope: context.directory,
@@ -412,17 +683,14 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
                node_router: Zaq.NodeRouter
              )
 
-    if mode == :coordinator, do: assert_pdf_child_traces(metadata.tool_calls)
+    assert body == pdf_completion(mode)
 
     for {name, position} <- Enum.with_index(steps, 1) do
       assert_received {:pdf_tool_result, ^position, ^name, %{"ok" => true}}
     end
 
-    assert_received {:pdf_index_result,
-                     %{"document_id" => id, "attempt_id" => ^attempt_id, "results" => outcomes}}
-
-    assert is_integer(id), "indexing did not return a document: #{inspect(outcomes)}"
-    assert Enum.all?(outcomes, &(&1["status"] == "stored"))
+    assert_received {:pdf_index_result, result}
+    id = pdf_document_id(result, mode, actor, attempt_id, metadata.tool_calls)
     document = Repo.get!(Document, id)
     key = "data_source/disk/#{context.config_id}/#{source.id}"
     assert document.source == key
@@ -466,17 +734,33 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     end
   end
 
-  defp assert_pdf_child_traces(calls) do
+  defp pdf_document_id(%{"root_job_id" => id} = result, :coordinator, actor, _attempt, calls) do
     root = Enum.find(calls, &(&1["name"] == "index_document"))
-    children = Enum.filter(calls, &(&1["parent_id"] == root["id"]))
+    assert root["outcome"] == "succeeded"
+    refute Enum.any?(calls, &(&1["parent_id"] == root["id"]))
+    refute Map.has_key?(result, "document_id")
+    refute Repo.exists?(Document)
+    finish_indexing(id, actor)
+  end
 
-    assert Enum.map(children, & &1["name"]) ==
-             ~w(convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks)
+  defp pdf_document_id(result, :individual, _actor, attempt, _calls) do
+    assert %{"document_id" => id, "attempt_id" => ^attempt, "results" => outcomes} = result
+    assert is_integer(id)
+    assert Enum.all?(outcomes, &(&1["status"] == "stored"))
+    id
+  end
 
-    assert Enum.all?(children, fn child ->
-             child["outcome"] == "succeeded" and
-               not Map.has_key?(child, "arguments") and child["response"] in [nil, "nil"]
-           end)
+  defp finish_indexing(root, actor) do
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{failure: 0, snoozed: 0} = Oban.drain_queue(queue: :ingestion_chunks)
+
+    assert {:ok, %{successful: true, result: %{"document_id" => id}}} =
+             ActionContract.execute(GetJobStatus, %{root_job_id: root}, %{
+               actor: actor,
+               node_router: Zaq.NodeRouter
+             })
+
+    id
   end
 
   defp configure_pdf_providers do
@@ -535,7 +819,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
           case Enum.at(steps, position) do
             nil ->
               send(test, {:pdf_index_result, Map.fetch!(outputs, List.last(steps))})
-              {200, MultiAgentOpenAIStub.text_sse("Indexed the atlas.", model)}
+              {200, MultiAgentOpenAIStub.text_sse(pdf_completion(mode), model)}
 
             name ->
               args = pdf_tool_input(name, outputs, source.id, context.config_id, attempt_id)
@@ -565,6 +849,9 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     do: ~w(convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks)
 
   defp pdf_steps(:coordinator), do: ["index_document"]
+
+  defp pdf_completion(:individual), do: "Indexed the atlas."
+  defp pdf_completion(:coordinator), do: "Queued the atlas for indexing."
 
   defp pdf_tool_output(_body, 0, _steps, outputs, _test), do: outputs
 

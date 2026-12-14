@@ -9,9 +9,8 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     :ok = Chunk.create_table(1536)
   end
 
-  test "progress for an inline run survives reload and clears errors once the same job retries" do
-    {document, job} =
-      start_run("inline.md", %{mode: "inline", total_chunks: 2, ingested_chunks: 1})
+  test "progress survives reload and clears errors once the same job retries" do
+    {document, job} = start_run("retry.md", %{total_chunks: 2, ingested_chunks: 1})
 
     child(job, 1, "completed", "french")
     failed = child(job, 2, "failed_final", "arabic", "Embedding unavailable")
@@ -97,7 +96,9 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     {:ok, document} = Document.create(attrs)
     assert DocumentIngestionSummary.current(document) == legacy
 
-    {:ok, replacement} = Document.upsert(attrs)
+    replacement =
+      Repo.update!(Ecto.Changeset.change(document, chunk_refresh_id: Ecto.UUID.generate()))
+
     assert DocumentIngestionSummary.current(replacement) == nil
   end
 
@@ -105,10 +106,13 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     job = create_job(source, attrs)
 
     {:ok, document} =
-      Document.upsert(
-        %{source: source, content: "Markdown", metadata: %{"provider" => "disk"}},
-        job.inserted_at
-      )
+      Document.insert_new(%{
+        source: source,
+        content: "Markdown",
+        metadata: %{"provider" => "disk"}
+      })
+
+    document = Repo.update!(Ecto.Changeset.change(document, chunk_refresh_id: job.id))
 
     {document, Repo.update!(IngestJob.changeset(job, %{document_id: document.id}))}
   end

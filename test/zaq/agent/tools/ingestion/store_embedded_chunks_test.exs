@@ -108,8 +108,11 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
     refute stored.content == first.embedding_input
     assert stored.section_path == first.section_path
     assert stored.metadata["start"] == first.metadata.start
+    assert stored.metadata["end"] == first.metadata.end
     assert is_binary(stored.language)
     refute Map.has_key?(stored.metadata, "embedding_input")
+    refute Map.has_key?(stored, :start)
+    refute Map.has_key?(stored, :end)
 
     expect_role()
 

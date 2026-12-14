@@ -5,13 +5,14 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
   alias Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
+  alias Zaq.Embedding.Client
   alias Zaq.Event
   alias Zaq.Ingestion.Api
   alias Zaq.Ingestion.{Document, DocumentConversion, IngestJob}
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.Ingestion.Python.Pipeline
-  alias Zaq.Ingestion.RecordSource
   alias Zaq.Repo
+  alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   @fixtures Path.expand("../../../../fixtures/offline_conversion", __DIR__)
 
@@ -199,32 +200,17 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
       attributes: %{"encoding" => "base64"}
     }
 
-    assert {:ok, source} =
-             Provenance.seal(%Record{
-               id: "shared",
-               kind: :file,
-               name: "shared.xlsx",
-               attributes: %{
-                 "provider" => "google_drive",
-                 "config_id" => "1",
-                 "provider_record_id" => "shared"
-               }
-             })
-
     assert {:ok, %{content: markdown}} = convert(record)
     refute Repo.exists?(Document)
 
-    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn event ->
-      assert event.opts[:action] == :data_source_download_document
-      %{event | response: {:ok, %{record: record}}}
-    end)
+    SystemConfigFixtures.seed_embedding_config()
+    Req.Test.stub(Client, &Req.Test.json(&1, OpenAIStub.embedding_response(1536)))
+    job = IndexingFixtures.queue_download!(record)
 
-    assert {:ok, staged} = RecordSource.materialize(source, %{node_router: Zaq.NodeRouterMock})
-    on_exit(fn -> Enum.each(staged.cleanup_paths, &File.rm_rf/1) end)
-    assert Path.extname(staged.path) == ".csv"
+    assert {:ok, %Document{content: ^markdown}, %{status: "completed", total_chunks: count}} =
+             IndexingFixtures.complete!(job)
 
-    assert {:ok, %Document{content: ^markdown}, [_ | _]} =
-             DocumentProcessor.prepare_file_chunks(staged.path, staged.processor_opts)
+    assert count > 0
   end
 
   test "passes through a Markdown download without a converter or image mode" do

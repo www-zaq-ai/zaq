@@ -185,6 +185,7 @@ if config_env() == :prod do
       default: 10
     ],
     plugins: [
+      {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
       {Zaq.Oban.DynamicCron,
        crontab: [
          {"* * * * *", Zaq.Engine.Telemetry.Workers.AggregateRollupsWorker},
@@ -192,6 +193,7 @@ if config_env() == :prod do
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PullBenchmarksWorker},
          {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
          {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
+         {"0 4 * * *", Zaq.Oban.PruneTrackedJobs},
          {"0 3 * * *", Zaq.System.UpdateBadgeWorker}
        ]}
     ],

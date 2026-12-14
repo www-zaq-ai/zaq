@@ -662,9 +662,23 @@ Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
 
-`IndexDocument` uses this boundary with payload-free child traces. Its native
-tool trace retains the attempt ID and per-chunk outcomes without copying the
-downloaded Record, Markdown, or vectors into diagnostic evidence.
+`IndexDocument` accepts signed Channels files or folders, singly or in a
+batch, and returns a root job ID once enqueue succeeds. Enable
+`basic.get_job_status` to monitor that ID; see [background job status](engine.md#background-job-status).
+Indexing executes outside the Agent turn. The tool trace retains the attempt
+ID and enqueue result without copying the downloaded Record.
+
+Document processing traces show which inputs were supplied and distinguish
+input validation from execution failures. Known failures have a stable code
+and message. Traces omit document bytes, vectors, capability values and raw
+error details. A presence flag describes the tool arguments captured in the
+event; it does not mean the input passed validation.
+
+Agent tool results replace large downloaded strings and converted Markdown
+with scoped `doc_` references before model transport. Pass these references
+unchanged in the documented content fields. The Agent restores the original
+values before Action validation and rejects references outside their runtime
+scope. Direct Action and workflow calls continue to use full content values.
 
 ### Runtime Factory (`Zaq.Agent.Factory`)
 - Standard runtime agent for all configured agents
