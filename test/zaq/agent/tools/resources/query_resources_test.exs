@@ -1,20 +1,25 @@
 defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Jido.Action.Runtime
   alias Jido.Action.Schema
+  alias Jido.AI.ToolAdapter
+  alias Jido.AI.Turn
   alias Zaq.Accounts.People
   alias Zaq.Agent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.Skill
   alias Zaq.Agent.Tools.Resources.Query
   alias Zaq.Agent.Tools.Resources.QueryResources
+  alias Zaq.Agent.Tools.Resources.Registry
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.CommunicationFixtures
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
   alias Zaq.Permissions
   alias Zaq.Repo
+  alias Zaq.TestSupport.DiskConfigFixture
 
   import Zaq.AccountsFixtures
   import Zaq.SystemConfigFixtures
@@ -51,6 +56,129 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
       assert params.resource_type == "agent"
       assert params.fields == ["id", "name"]
       assert params.filters == %{"active" => true}
+    end
+
+    test "the model-facing tool definition gives field lists and a valid first call" do
+      description = ToolAdapter.from_action(QueryResources).description
+
+      assert description =~ "Omit fields to return all allowlisted output fields"
+
+      assert description =~
+               ~s({"resource_type":"channel_config","filters":{"kind":"data_source"}})
+
+      assert description =~ "mode=describe"
+
+      for resource <- Registry.describe_all() do
+        line =
+          Enum.find(
+            String.split(description, "\n"),
+            &String.starts_with?(&1, "#{resource.resource_type}:")
+          )
+
+        assert line
+
+        assert String.split(line, "; ") == [
+                 "#{resource.resource_type}: fields=#{Enum.join(resource.fields, ", ")}",
+                 "filters=#{Enum.join(resource.filter_fields, ", ")}",
+                 "query searches=#{Enum.join(resource.search_fields, ", ")}",
+                 "sort_by=#{Enum.join(resource.sort_fields, ", ")}"
+               ]
+      end
+    end
+  end
+
+  describe "model-facing resource queries" do
+    test "both reported projections fail with guidance to omit fields" do
+      {:ok, descriptor} = Registry.get("channel_config")
+      allowed = Registry.describe(descriptor).fields
+
+      for {fields, invalid} <- [
+            {~w(id name kind config), ["config"]},
+            {~w(id name kind provider scope_id config_id), ~w(scope_id config_id)}
+          ] do
+        details =
+          validation_details(%{
+            "mode" => "query",
+            "resource_type" => "channel_config",
+            "filters" => %{"kind" => "data_source"},
+            "fields" => fields
+          })
+
+        assert details["resource_type"] == "channel_config"
+        assert details["parameter"] == "fields"
+        assert details["invalid"] == invalid
+        assert details["allowed"] == allowed
+        assert details["hint"] =~ "Omit fields"
+      end
+    end
+
+    test "filter and sort errors list only names valid for the failed parameter" do
+      filter_error =
+        validation_details(%{
+          "resource_type" => "channel_config",
+          "filters" => %{"id" => "private-filter-value"}
+        })
+
+      assert filter_error["parameter"] == "filters"
+      assert filter_error["invalid"] == ["id"]
+      assert filter_error["allowed"] == ~w(provider kind enabled)
+      assert filter_error["hint"] =~ "filter keys"
+      refute inspect(filter_error) =~ "private-filter-value"
+
+      sort_error =
+        validation_details(%{
+          "resource_type" => "channel_config",
+          "sort_by" => "retrieval_channels"
+        })
+
+      assert sort_error["parameter"] == "sort_by"
+      assert sort_error["invalid"] == ["retrieval_channels"]
+      assert sort_error["allowed"] == ~w(id name provider kind enabled inserted_at updated_at)
+      assert sort_error["hint"] =~ "sort_by"
+    end
+
+    property "unsupported names report the matching allowlist for every resource" do
+      check all(suffix <- string(:alphanumeric, min_length: 1), max_runs: 12) do
+        invalid = "unknown_#{suffix}"
+
+        for resource <- Registry.describe_all(),
+            {parameter, input, allowed} <- [
+              {"fields", [invalid], resource.fields},
+              {"filters", %{invalid => true}, resource.filter_fields},
+              {"sort_by", invalid, resource.sort_fields}
+            ] do
+          details =
+            validation_details(%{
+              "resource_type" => resource.resource_type,
+              parameter => input
+            })
+
+          assert details["resource_type"] == resource.resource_type
+          assert details["parameter"] == parameter
+          assert details["invalid"] == [invalid]
+          assert details["allowed"] == allowed
+        end
+      end
+    end
+
+    test "omitting fields returns provider for an authorized caller only" do
+      config = DiskConfigFixture.get_or_create!()
+      person = person_fixture(%{full_name: "Data Source Reader"})
+
+      {:ok, _permission} =
+        Permissions.grant(config, %{person_id: person.id, access_rights: ["read"]})
+
+      context = %{actor: %{person: %{id: person.id, team_ids: []}}}
+      params = %{"resource_type" => "channel_config", "filters" => %{"kind" => "data_source"}}
+
+      assert {:ok, %{resources: resources}, []} = execute_tool(params, context)
+      assert %{provider: provider} = resource = Enum.find(resources, &(&1.id == config.id))
+      assert provider == config.provider
+      refute Map.has_key?(resource, :token)
+      refute Map.has_key?(resource, :settings)
+
+      assert {:ok, %{resources: resources}, []} = execute_tool(params, %{})
+      refute Enum.any?(resources, &(&1.id == config.id))
     end
   end
 
@@ -974,6 +1102,21 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
       )
 
     CommunicationFixtures.person_channel_fixture(params)
+  end
+
+  defp validation_details(params) do
+    assert {:error, _, []} = result = execute_tool(params, %{})
+
+    assert %{
+             "ok" => false,
+             "error" => %{"type" => "validation", "retryable?" => false, "details" => details}
+           } = result |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    details
+  end
+
+  defp execute_tool(params, context) do
+    Turn.execute("query_resources", params, context, tools: [QueryResources])
   end
 
   defp channel_config_fixture(attrs) do
