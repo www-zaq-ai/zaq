@@ -937,6 +937,24 @@ inference; Factory discovers it through the shared per-tool timeout contract.
 Success returns only `%{text: transcript}`; empty transcripts and failures return
 bounded `transcription_*` codes without provider payloads or audio.
 
+### Image transcription (`Zaq.Agent.Actions.TranscribeImage`)
+
+Use the `general.transcribe_image` agent tool or a workflow Action node with a
+`record` and a non-blank `prompt`. The prompt can ask for visible text, an image
+description, or other text grounded in the image. The Action sends the prompt
+and image to the model configured in **System Config → RAG → Image to text**.
+The model must support multimodal text generation through ReqLLM.
+
+The Action accepts a lazy file Record or a signed handle (including an agent's
+opaque alias). Lazy inputs use `DownloadDocument` under the caller's access
+rules. A workflow can also pass a trusted materialized file Record, including
+one restored from a completed step. Serialized inline bytes are rejected.
+
+The Action accepts PNG, JPEG, GIF, and WebP up to 25 MiB, subject to lower source
+and provider limits. Inference has a 30-second deadline and is not retried.
+Success returns `%{text: text}`; failures return `image_transcription_*` codes
+without image bytes, credentials, or provider payloads.
+
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition
 - Prevents ad-hoc filter shaping across retrieval callers

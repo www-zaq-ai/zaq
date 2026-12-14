@@ -17,34 +17,13 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
 
   alias Jido.Action.Error, as: ActionError
   alias Jido.Action.Tool
+  alias Zaq.Agent.Actions.TranscriptionInput
   alias Zaq.Agent.{ErrorMessage, ProviderSpec}
-  alias Zaq.Agent.Tools.ActionContract
-  alias Zaq.Agent.Tools.DataSource.DownloadDocument
-  alias Zaq.Contracts.Record
-  alias Zaq.Materialization.Handle
   alias Zaq.System
   alias Zaq.Utils.Map, as: MapUtils
 
   @max_audio_bytes 25 * 1024 * 1024
   @audio_types ~w(audio/mp4 audio/x-m4a audio/m4a audio/mpeg audio/mp3 audio/wav audio/x-wav audio/ogg audio/opus audio/flac audio/webm)
-  @download_context_keys [
-    :actor,
-    :incoming,
-    :skip_permissions,
-    :node_router,
-    :config,
-    :event_opts,
-    :data_source_bridge_module,
-    :communication_bridge_module,
-    :materialization_handle_opts,
-    :tool_call_id,
-    :tool_invocation_path,
-    :on_tool_event,
-    :tool_event_sink,
-    :request_id,
-    :run_id
-  ]
-  @lazy_record_schema Record.zoi_type(verify_provenance: false, allow_handle_only: true)
 
   use Zaq.Engine.Workflows.Action,
     name: "transcribe_audio",
@@ -56,18 +35,7 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     Accepts M4A, MP3, WAV, OGG/Opus, FLAC and WebM up to 25 MiB, or a lower
     upload limit set by the source or model. Returns text.
     """,
-    schema:
-      Zoi.object(%{
-        record:
-          Zoi.union([
-            Zoi.object(%{materialization_handle: Handle.zoi_type()},
-              coerce: true,
-              unrecognized_keys: :error
-            ),
-            Zoi.any(metadata: [zaq_semantic_type: Record.semantic_type()])
-            |> Zoi.transform({__MODULE__, :parse_record_input, []})
-          ])
-      }),
+    schema: Zoi.object(%{record: TranscriptionInput.record_schema()}),
     output_schema: Zoi.object(%{text: Zoi.string()})
 
   @doc "Reserves time for source materialization followed by bounded transcription."
@@ -79,22 +47,6 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     do: {:ok, Tool.convert_params_using_schema(params, schema())}
 
   def on_before_validate_params(params), do: {:ok, params}
-
-  @doc false
-  def parse_record_input(%Record{} = record, _opts), do: {:ok, record}
-
-  def parse_record_input(%{} = input, _opts) do
-    # Provenance authenticates Record identity, not bytes supplied in JSON.
-    with nil <- Map.get(input, "content"),
-         nil <- Map.get(input, :content),
-         {:ok, record} <- Zoi.parse(@lazy_record_schema, input) do
-      {:ok, record}
-    else
-      _ -> {:error, "expected a lazy file Record or a signed materialization handle"}
-    end
-  end
-
-  def parse_record_input(_input, _opts), do: {:error, "expected a file Record"}
 
   @impl Jido.Action
   def run(params, context) do
@@ -112,7 +64,7 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
             )},
          max_bytes = max_audio_bytes(model, context),
          {:materialization, {:ok, materialized}} <-
-           {:materialization, materialize(record, context, max_bytes)},
+           {:materialization, TranscriptionInput.materialize(record, context, max_bytes)},
          {:audio, {:ok, audio, mime_type}} <-
            {:audio, audio_input(record, materialized, max_bytes)},
          {:deadline, {:ok, timeout}} <- {:deadline, remaining_timeout(context)},
@@ -136,53 +88,13 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
     _ -> error("transcription_request_failed")
   end
 
-  defp materialize(%Record{kind: :file, content: content} = record, _context, _max_bytes)
-       when not is_nil(content),
-       do: {:ok, record}
-
-  defp materialize(%Record{kind: :file, materialization_handle: handle}, context, max_bytes),
-    do: download(handle, context, max_bytes)
-
-  defp materialize(%{materialization_handle: handle} = input, context, max_bytes)
-       when map_size(input) == 1,
-       do: download(handle, context, max_bytes)
-
-  defp materialize(_record, _context, _max_bytes), do: {:error, :invalid_record}
-
-  defp download(handle, context, max_bytes) when is_binary(handle) and handle != "" do
-    action_context =
-      context
-      |> Map.take(@download_context_keys)
-      |> Map.put(:materialization_max_bytes, max_bytes)
-
-    case ActionContract.execute(
-           DownloadDocument,
-           %{materialization_handle: handle},
-           action_context,
-           timeout: 0,
-           max_retries: 0,
-           trace_payload: false
-         ) do
-      {:ok, %{record: %Record{kind: :file} = record}} ->
-        {:ok, record}
-
-      {:error, %ActionError.ExecutionFailureError{details: %{reason: :file_too_large}}} ->
-        {:error, :file_too_large}
-
-      _ ->
-        {:error, :unavailable_record}
-    end
-  end
-
-  defp download(_handle, _context, _max_bytes), do: {:error, :unavailable_record}
-
   defp audio_input(original, materialized, max_bytes) do
     mime_type = materialized.mime_type || Map.get(original, :mime_type)
     name = materialized.name || Map.get(original, :name)
 
     with true <- is_binary(name) and name != "",
          true <- mime_type in @audio_types,
-         {:ok, audio} <- decode_audio(materialized, max_bytes),
+         {:ok, audio} <- TranscriptionInput.decode(materialized, max_bytes),
          true <- byte_size(audio) > 0,
          true <- audio_signature?(mime_type, audio) do
       {:ok, audio, normalize_mime(mime_type)}
@@ -206,27 +118,6 @@ defmodule Zaq.Agent.Actions.TranscribeAudio do
       _limit, max_bytes -> max_bytes
     end)
   end
-
-  defp decode_audio(%Record{content: content, attributes: attrs}, limit)
-       when is_binary(content) do
-    encoding = Map.get(attrs || %{}, "encoding") || Map.get(attrs || %{}, :encoding)
-
-    case {encoding, byte_size(content) <= limit} do
-      {"base64", _} when byte_size(content) <= div(limit + 2, 3) * 4 ->
-        case Base.decode64(content) do
-          {:ok, audio} when byte_size(audio) <= limit -> {:ok, audio}
-          _ -> {:error, :invalid_audio_encoding}
-        end
-
-      {raw_encoding, true} when raw_encoding in [nil, "binary"] ->
-        {:ok, content}
-
-      _ ->
-        {:error, :invalid_audio_encoding_or_size}
-    end
-  end
-
-  defp decode_audio(_record, _limit), do: {:error, :invalid_audio}
 
   defp normalize_mime(mime) when mime in ~w(audio/x-m4a audio/m4a), do: "audio/mp4"
   defp normalize_mime("audio/x-wav"), do: "audio/wav"
