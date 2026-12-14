@@ -179,11 +179,6 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     }
   end
 
-  # Carry the run id (and step index, when present) as data when running as a
-  # workflow node; nothing extra for a tool call (the standard person/identity scope
-  # applies, and B != A by name). The step index lets `derive_scope/2` give each
-  # `run_agent` step its own server (`"workflow:run:<run_id>:step:<step_index>"`), so
-  # two run_agent steps in one run never contend on a shared server.
   defp incoming_metadata(context, context_max_size) do
     context
     |> run_markers()
