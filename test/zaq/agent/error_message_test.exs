@@ -64,6 +64,15 @@ defmodule Zaq.Agent.ErrorMessageTest do
       end
     end
 
+    test "a transport timeout wrapped by ReqLLM retains its diagnostic category" do
+      error = %ReqLLM.Error.API.Request{
+        cause: %Req.TransportError{reason: :timeout},
+        request_body: "private audio"
+      }
+
+      assert ErrorMessage.diagnostic_for(error) == %{reason: :timeout}
+    end
+
     property "diagnostics never format or retain arbitrary payloads, atoms or HTTP statuses" do
       check all(suffix <- string(:alphanumeric, min_length: 1, max_length: 40)) do
         private = "PRIVATE_ERROR_" <> suffix

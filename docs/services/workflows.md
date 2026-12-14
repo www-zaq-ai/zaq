@@ -181,6 +181,18 @@ input validation and failure behavior.
 
 ---
 
+## Completed step replay
+
+Completed step results keep their existing JSON representation. The separate
+`result_checkpoint` column marks native Records in those results, including lists
+and cascades. Resume and approval restore those Records before passing results
+downstream. For a materialized Record, replay uses the saved bytes even if the
+source has changed or is gone.
+
+Workflow inputs and unmarked result maps stay ordinary JSON data. Runs created
+before the `AddWorkflowResultCheckpoints` migration have no type metadata and
+retain their previous replay behavior.
+
 ## Nested Action evidence
 
 `Step.Run.trace_events` stores JSON-safe child lifecycle events separately from

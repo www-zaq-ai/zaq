@@ -10,8 +10,8 @@ defmodule Zaq.Engine.Workflows.Step.Run do
   the Workflows context. It is independent from replaceable lifecycle `logs` and
   business results; callback functions and resource bytes are never stored here.
 
-  On rehydration after a crash, the agent queries all rows for the run ordered
-  by `step_index` to rebuild `previous_results` and locate the resume cursor.
+  On resume, completed steps replay their saved results. `result_checkpoint`
+  records where those results contained native Records before JSON serialization.
 
   Statuses:
   - `running`      — action is executing (or was mid-flight when the node crashed)
@@ -32,6 +32,7 @@ defmodule Zaq.Engine.Workflows.Step.Run do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Zaq.Engine.Workflows.ResultCheckpoint
   alias Zaq.Engine.Workflows.WorkflowRun
 
   @primary_key {:id, :binary_id, autogenerate: true}
@@ -48,6 +49,7 @@ defmodule Zaq.Engine.Workflows.Step.Run do
     field :status, :string, default: "running"
     field :input, :map
     field :results, :map
+    field :result_checkpoint, :map
     field :errors, :map
     field :logs, {:array, :map}, default: []
     field :trace_events, {:array, :map}, default: []
@@ -58,6 +60,12 @@ defmodule Zaq.Engine.Workflows.Step.Run do
   end
 
   def statuses, do: @statuses
+
+  @doc "Returns completed results with their server-marked Records restored for replay."
+  @spec replay_results(t()) :: map()
+  def replay_results(%__MODULE__{status: "completed"} = step) do
+    ResultCheckpoint.restore(step.results || %{}, step.result_checkpoint)
+  end
 
   def changeset(step_run, attrs) do
     step_run

@@ -8286,6 +8286,25 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
              )
     end
 
+    test "a provider offering only catalog transcription is selectable", %{conn: conn} do
+      with_catalog(fn providers, models ->
+        models =
+          Enum.reject(models, fn model ->
+            model.provider == :albert and model.id != "whisper-large-v3"
+          end)
+
+        {providers, models}
+      end)
+
+      {:ok, view, _} = live(conn, ~p"/bo/system-config?tab=ai_credentials")
+      view |> element("button[phx-click='new_ai_credential']") |> render_click()
+
+      assert has_element?(
+               view,
+               "#ai-credential-provider-select [data-select-value='albert'][data-select-disabled='false']"
+             )
+    end
+
     test "controlled catalogs retain custom providers and can expose zaq_router", %{conn: conn} do
       with_catalog(fn providers, models ->
         provider = Enum.find(providers, &(&1.id == :openai)) |> Map.put(:id, :zaq_router)

@@ -194,6 +194,16 @@ defmodule Zaq.Contracts.Record do
   def from_map(%{} = map), do: restore_public_record(map, false)
   def from_map(_map), do: {:error, :invalid_record}
 
+  @doc """
+  Restores the public fields of a Record from a trusted server checkpoint.
+
+  The caller must establish that the snapshot came from a native Record. This
+  function does not verify provenance or authenticate content. Use `from_map/1`
+  for ordinary serialized input.
+  """
+  @spec from_trusted_snapshot(map()) :: {:ok, t()} | {:error, :invalid_record}
+  def from_trusted_snapshot(%{} = snapshot), do: build_from_map(snapshot)
+
   defp restore_public_record(map, allow_handle_only?) do
     with {:ok, record} <- build_from_map(map),
          {:ok, _} <- verify_serialized_record(record, allow_handle_only?) do
