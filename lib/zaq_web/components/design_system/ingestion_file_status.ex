@@ -5,8 +5,13 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileStatus do
 
   use Phoenix.Component
 
-  @doc false
-  def file_ingestion_status(ingestion_map, name) do
+  @doc "Keys browser status by record ID, with a path for entries without an ID."
+  def record_status_key(%{id: id}) when is_binary(id) and id != "", do: id
+  def record_status_key(%{path: path}) when is_binary(path) and path != "", do: path
+  def record_status_key(_entry), do: nil
+
+  @doc "Returns the ingestion and access status for a browser record key."
+  def file_ingestion_status(ingestion_map, key) do
     Map.merge(
       %{
         ingested_at: nil,
@@ -19,8 +24,17 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileStatus do
         watch_error: nil,
         watchable?: false
       },
-      Map.get(ingestion_map, name, %{})
+      Map.get(ingestion_map, key, %{})
     )
+  end
+
+  @doc "Returns folder status with defaults for absent size and file counts."
+  def folder_ingestion_status(ingestion_map, entry) do
+    ingestion_map
+    |> file_ingestion_status(record_status_key(entry))
+    |> Map.put_new(:total_size, 0)
+    |> Map.put_new(:file_count, 0)
+    |> Map.put_new(:ingested_count, 0)
   end
 
   # Ingestion browser rows receive canonical Records for every data source and

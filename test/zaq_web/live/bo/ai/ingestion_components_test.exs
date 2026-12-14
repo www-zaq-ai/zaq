@@ -1,5 +1,6 @@
 defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
   use ZaqWeb.ConnCase, async: true
+  use ExUnitProperties
 
   import Phoenix.LiveViewTest
 
@@ -234,6 +235,31 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
   end
 
   describe "list view rendering" do
+    property "same-name records retain independent status in either listing order" do
+      check all(name <- string(:alphanumeric, min_length: 1, max_length: 40)) do
+        first = %{id: "first", name: name, path: name}
+        second = %{id: "second", name: name, path: name}
+        first_status = %{watch_status: "watched", permissions_count: 2}
+        second_status = %{job_status: "failed", permissions_count: 0}
+
+        for entries <- [
+              [{first, first_status}, {second, second_status}],
+              [{second, second_status}, {first, first_status}]
+            ] do
+          status =
+            Map.new(entries, fn {entry, value} ->
+              {IngestionFileStatus.record_status_key(entry), value}
+            end)
+
+          assert %{watch_status: "watched", permissions_count: 2} =
+                   IngestionFileStatus.file_ingestion_status(status, "first")
+
+          assert %{job_status: "failed", permissions_count: 0, watch_status: "unwatched"} =
+                   IngestionFileStatus.file_ingestion_status(status, "second")
+        end
+      end
+    end
+
     test "list badge opens details while grid keeps its compact progress" do
       entry = %{
         name: "report.md",
@@ -459,7 +485,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
     test "renders shared and public indicators without ingested status" do
       html =
         render_component(&IngestionFileGridView.file_grid_view/1,
-          entries: [%{name: "draft.md", kind: :file, size: 10}],
+          entries: [%{name: "draft.md", path: "draft.md", kind: :file, size: 10}],
           selected: MapSet.new(),
           current_dir: ".",
           ingestion_map: %{

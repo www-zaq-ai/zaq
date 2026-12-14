@@ -49,6 +49,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   """
 
   alias Zaq.Channels.Bridge
+  alias Zaq.Channels.ProviderCatalog
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Authorization
   alias Zaq.Contracts.Record.Provenance
@@ -78,6 +79,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   @callback create_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback get_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback update_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
+  @callback move_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback delete_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback search_files(map(), map(), TrustedContext.t()) ::
               {:ok, RecordPage.t()} | {:error, term()}
@@ -138,6 +140,7 @@ defmodule Zaq.Channels.DataSourceBridge do
                       create_file: 3,
                       get_file: 3,
                       update_file: 3,
+                      move_file: 3,
                       delete_file: 3,
                       search_files: 3,
                       download_document: 3,
@@ -474,6 +477,94 @@ defmodule Zaq.Channels.DataSourceBridge do
       )
       |> authorize_response(bridge, :read, trusted_context)
       |> seal_response(config)
+    end
+  end
+
+  @doc "Moves a signed record to a verified folder or the source root."
+  @spec move_file(Record.t(), Record.t() | :root, map()) :: {:ok, map()} | {:error, term()}
+  def move_file(%Record{} = record, destination, context) do
+    context = TrustedContext.normalize(context)
+
+    with {:ok, %{"config_id" => config_id, "provider_record_id" => id} = claims}
+         when is_integer(config_id) and config_id > 0 and is_binary(id) <-
+           Provenance.verify(record),
+         {:ok, provider} <- claim_provider(claims),
+         true <- record.kind in [:file, :folder] || {:error, :invalid_move_source},
+         {:ok, target_id} <- move_destination_id(destination, provider, config_id),
+         {:ok, bridge} <- Bridge.resolve_bridge(provider),
+         {:ok, config} <- fetch_scoped_data_source_config(provider, config_id),
+         true <- supports_callback?(bridge, :move_file, 3) || {:error, :unsupported},
+         {:ok, params} <- authorize_move(bridge, config, id, target_id, context) do
+      bridge.move_file(config, params, context)
+      |> seal_response(config)
+    else
+      {:ok, _claims} -> {:error, :invalid_move_source}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp move_destination_id(:root, _provider, _config_id), do: {:ok, nil}
+
+  defp move_destination_id(%Record{kind: :folder} = folder, provider, config_id) do
+    case Provenance.verify(folder) do
+      {:ok, %{"provider" => ^provider, "config_id" => ^config_id, "provider_record_id" => id}} ->
+        {:ok, id}
+
+      {:ok, _other} ->
+        {:error, :conflicting_destination_connection}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp move_destination_id(_folder, _provider, _config_id),
+    do: {:error, :invalid_move_destination}
+
+  defp authorize_move(bridge, config, source_id, destination_id, context) do
+    params = %{"file_id" => source_id, "destination_id" => destination_id}
+
+    if bridge_owns_permission_checks?(bridge) do
+      {:ok, params}
+    else
+      with {:ok, %Record{id: ^source_id} = source} <-
+             current_move_record(bridge, config, source_id, context),
+           :ok <- authorize_record(bridge, source, [:move], context),
+           {:ok, %Record{kind: :folder} = target} <-
+             current_move_record(
+               bridge,
+               config,
+               destination_id || ProviderCatalog.root_folder_default(config.provider),
+               context
+             ),
+           true <- destination_id in [nil, target.id] || {:error, :stale_destination},
+           :ok <- authorize_record(bridge, target, [:read, :edit], context) do
+        {:ok,
+         Map.merge(params, %{
+           "destination_id" => target.id,
+           "source_name" => source.name,
+           "source_kind" => source.kind,
+           "source_parents" => source.parent_ids,
+           "destination_parents" => target.parent_ids
+         })}
+      else
+        {:ok, _record} -> {:error, :stale_move_record}
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  defp current_move_record(bridge, config, id, context) do
+    params =
+      permission_projection_params(
+        %{"file_id" => id, "fields" => "id,name,mimeType,parents"},
+        context
+      )
+
+    case bridge.get_file(config, params, context) do
+      {:ok, %{record: %Record{} = record}} -> {:ok, record}
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_move_record}
     end
   end
 

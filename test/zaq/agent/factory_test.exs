@@ -4,6 +4,7 @@ defmodule Zaq.Agent.FactoryTest do
 
   import Zaq.SystemConfigFixtures
 
+  alias Jido.Agent.Strategy.State, as: StrategyState
   alias Jido.AI.Actions.Skill.LoadResource
   alias Jido.AI.Actions.Skill.LoadSkill
   alias Jido.AI.Context, as: AIContext
@@ -15,6 +16,7 @@ defmodule Zaq.Agent.FactoryTest do
   alias Zaq.Agent.InputPrompt
   alias Zaq.Agent.ServerManager
   alias Zaq.Agent.Skills
+  alias Zaq.Agent.Tools.DataSource.MoveDocument
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Agent.Tools.SearchKnowledgeBase
   alias Zaq.Agent.Tools.Web.Browsing
@@ -375,6 +377,23 @@ defmodule Zaq.Agent.FactoryTest do
 
   test "strategy_opts does not include model option" do
     refute Keyword.has_key?(Factory.strategy_opts(), :model)
+  end
+
+  test "configured agent runs with MoveDocument do not retry after an execution timeout" do
+    action = {:ai_react_start, %{query: "Move the document"}}
+
+    agent =
+      Factory.new()
+      |> StrategyState.update(&put_in(&1, [:config, :tools], [MoveDocument]))
+
+    assert {:ok, moving, _action} = Factory.on_before_cmd(agent, action)
+    assert Jido.AI.get_strategy_config(moving).tool_max_retries == 0
+
+    agent = StrategyState.update(moving, &put_in(&1, [:config, :tools], []))
+    assert {:ok, ordinary, _action} = Factory.on_before_cmd(agent, action)
+
+    assert Jido.AI.get_strategy_config(ordinary).tool_max_retries ==
+             Keyword.get(Factory.strategy_opts(), :tool_max_retries, 1)
   end
 
   test "declares MCP runtime plugins and actions" do

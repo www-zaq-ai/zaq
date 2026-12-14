@@ -4,12 +4,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
   alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
   alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
+  alias Zaq.Agent.Tools.DataSource.MoveDocument
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.RecordPage
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Materialization.Handle
   alias Zaq.Repo
+  alias Zaq.TestSupport.DriveMoveCatalog
   alias ZaqWeb.Live.BO.DataSourceBrowser
 
   defmodule StubIntegration do
@@ -40,6 +44,15 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            input: [%{name: :fields}, %{name: :page_size}]
          }
        ]}
+    end
+
+    def invoke(_integration, "stub.files.list", %{"page_size" => 1} = params, opts) do
+      send(self(), {:invoke_files, params, opts})
+
+      case params["page_token"] do
+        nil -> {:ok, %{files: [%{"id" => "first"}], next_page_token: "drive-next"}}
+        "drive-next" -> {:ok, %{files: [%{"id" => "second"}]}}
+      end
     end
 
     def invoke(_integration, "stub.files.list", params, opts) do
@@ -1206,50 +1219,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     |> Repo.insert!()
   end
 
-  def create_credential! do
-    {:ok, credential} =
-      Connect.create_credential(%{
-        name: "cred-#{System.unique_integer([:positive])}",
-        provider: "google_drive",
-        auth_kind: "oauth2",
-        request_format: "bearer",
-        user_level: false,
-        metadata: %{},
-        client_id: "client",
-        client_secret: "secret",
-        scopes: ["https://www.googleapis.com/auth/drive.metadata.readonly"]
-      })
+  defdelegate create_credential!(), to: DriveMoveCatalog
 
-    credential
-  end
-
-  def create_active_grant!(credential, resource_id, owner_type \\ "org") do
-    config = Repo.get!(ChannelConfig, resource_id)
-
-    config
-    |> ChannelConfig.changeset(%{
-      "settings" => %{"connect" => %{"credential_id" => Integer.to_string(credential.id)}}
-    })
-    |> Repo.update!()
-
-    {:ok, grant} =
-      Connect.issue_grant(%{
-        credential_id: credential.id,
-        auth_kind: "oauth2",
-        resource_type: "data_source",
-        resource_id: resource_id,
-        owner_type: owner_type,
-        owner_id: nil,
-        request_format: "bearer",
-        metadata: %{},
-        status: "active",
-        access_token: "access-token",
-        refresh_token: "refresh-token",
-        scopes: ["https://www.googleapis.com/auth/drive.metadata.readonly"]
-      })
-
-    grant
-  end
+  defdelegate create_active_grant!(credential, resource_id, owner_type \\ "org"),
+    to: DriveMoveCatalog
 
   test "invokes list_files intent using jido_connect runtime" do
     config = insert_data_source_config(:google_drive)
@@ -1540,6 +1513,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     fields = Map.get(params, :fields) || Map.get(params, "fields")
     assert is_binary(fields)
     assert String.contains?(fields, "permissions(")
+
+    params = %{provider: "google_drive", config_id: to_string(config.id), path: "/"}
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+
+    for include_permissions <- [false, true] do
+      assert {:ok, _} =
+               ListDocuments.run(
+                 Map.put(params, :include_permissions, include_permissions),
+                 context
+               )
+
+      assert_received {:invoke_files, request, _opts}
+      fields = request[:fields] || request["fields"] || ""
+      assert String.contains?(fields, "permissions(") == include_permissions
+    end
   end
 
   test "Google Drive browser listing passes the connector schema" do
@@ -2065,6 +2053,166 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # list_files filter/projection branches
   # ---------------------------------------------------------------------------
 
+  test "MoveDocument changes Drive parents once and resolves paginated path ambiguity" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, DriveMoveCatalog)
+    folder = "application/vnd.google-apps.folder"
+
+    nodes = [
+      {"root", "My Drive", folder, []},
+      {"report-one", "Reports", folder, ["root"]},
+      {"report-two", "Reports", folder, ["root"]},
+      {"archive", "Archive", folder, ["root"]},
+      {"source", "Budget.pdf", "application/pdf", ["report-one"]},
+      {"source-folder", "Budget", folder, ["report-one"]},
+      {"nested", "Child", folder, ["source-folder"]}
+    ]
+
+    start_supervised!({DriveMoveCatalog, {self(), nodes, paginated?: true}})
+
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+
+    fetch = fn id ->
+      assert {:ok, %{record: %Record{} = record}} =
+               DataSourceBridge.get_file(
+                 "google_drive",
+                 %{"config_id" => config.id, "file_id" => id},
+                 context
+               )
+
+      record
+    end
+
+    source = fetch.("source")
+    destination = fetch.("report-two")
+    opts = [timeout: 0]
+
+    for invalid <- [
+          %{record: source},
+          %{record: source, destination_record: destination, destination_path: "/"},
+          %{record: source, destination_record: destination, name: "Renamed.pdf"}
+        ] do
+      assert {:error, _} = Jido.Exec.run(MoveDocument, invalid, context, opts)
+      refute_received {:drive_move_update, _}
+      refute_received {:drive_move_list, _}
+    end
+
+    assert {:ok, %{record: %Record{id: "source", parent_ids: ["report-two"], name: "Budget.pdf"}}} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: source, destination_record: destination},
+               context,
+               opts
+             )
+
+    assert_received {:drive_move_update,
+                     %{
+                       "file_id" => "source",
+                       "add_parents" => "report-two",
+                       "remove_parents" => "report-one"
+                     }}
+
+    refute_received {:drive_move_update, _}
+    refute_received {:drive_move_list, _}
+    assert fetch.("report-one").parent_ids == ["root"]
+
+    for {params, tool_context, reason} <- [
+          {%{record: source, destination_record: destination}, context, :already_in_destination},
+          {%{record: source, destination_record: %{destination | id: "forged"}}, context,
+           :invalid},
+          {%{record: source, destination_path: "/"}, %{context | skip_permissions: false},
+           :unauthorized}
+        ] do
+      assert {:error, error} = Jido.Exec.run(MoveDocument, params, tool_context, opts)
+      assert Exception.message(error) =~ to_string(reason)
+      refute_received {:drive_move_update, _}
+    end
+
+    DriveMoveCatalog.put_opt(:update_result, :unconfirmed)
+
+    assert {:error, error} =
+             Jido.Exec.run(MoveDocument, %{record: source, destination_path: "/"}, context, opts)
+
+    assert Exception.message(error) =~ "move_not_confirmed"
+    assert_received {:drive_move_update, %{"file_id" => "source", "add_parents" => "root"}}
+    refute_received {:drive_move_update, _}
+    assert DriveMoveCatalog.item("source")["parents"] == ["report-two"]
+    DriveMoveCatalog.put_opt(:update_result, nil)
+
+    traced_context =
+      Map.merge(context, %{
+        tool_call_id: "move-parent",
+        on_tool_event: &send(self(), {:move_trace, &1})
+      })
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: source, destination_path: "Reports"},
+               traced_context,
+               opts
+             )
+
+    assert Exception.message(error) =~ "ambiguous_destination"
+    assert_received {:drive_move_list, %{"path" => "/"}}
+    assert_received {:drive_move_list, %{"page_token" => "more"}}
+
+    for _ <- 1..2 do
+      assert_received {:move_trace,
+                       %{kind: :tool_started, data: %{invocation_path: ["move-parent", _]}}}
+
+      assert_received {:move_trace, %{kind: :tool_completed, data: %{outcome: "succeeded"}}}
+    end
+
+    refute_received {:drive_move_update, _}
+
+    source_folder = fetch.("source-folder")
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: source_folder, destination_record: fetch.("nested")},
+               context,
+               opts
+             )
+
+    assert Exception.message(error) =~ "cannot_move_into_self"
+    refute_received {:drive_move_update, _}
+
+    DriveMoveCatalog.put_opt(:repeat_cursor?, true)
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: source_folder, destination_path: "Archive"},
+               context,
+               opts
+             )
+
+    assert Exception.message(error) =~ "incomplete_destination_listing"
+    refute_received {:drive_move_update, _}
+    DriveMoveCatalog.put_opt(:repeat_cursor?, false)
+
+    assert {:ok, %{record: %Record{id: "source-folder", parent_ids: ["archive"]}}} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: source_folder, destination_path: "Archive"},
+               context,
+               opts
+             )
+
+    assert_received {:drive_move_update,
+                     %{
+                       "file_id" => "source-folder",
+                       "add_parents" => "archive",
+                       "remove_parents" => "report-one"
+                     }}
+
+    assert fetch.("nested").parent_ids == ["source-folder"]
+  end
+
   test "list_files with standard list filters applies build_provider_list_query" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
@@ -2091,20 +2239,44 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     source = DataSourceBrowser.source(config, scope)
 
-    for {parent, expected} <- [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}] do
-      params = DataSourceBrowser.list_params(source, parent)
-      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
-      assert_received {:invoke_files, request, _opts}
-      assert request[:query] =~ "'#{expected}' in parents"
-      refute request[:query] =~ "'#{config.id}' in parents"
-      refute request[:query] =~ "'.' in parents"
+    navigation = [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}]
 
-      if parent do
-        refute request[:query] =~ "sharedWithMe"
-      else
-        assert request[:query] =~ "sharedWithMe"
+    browser_queries =
+      for {parent, expected} <- navigation do
+        params = DataSourceBrowser.list_params(source, parent)
+        assert {:ok, _} = JidoConnectBridge.list_files(config, params)
+        assert_received {:invoke_files, request, _opts}
+        assert request[:query] =~ "'#{expected}' in parents"
+        refute request[:query] =~ "'#{config.id}' in parents"
+        refute request[:query] =~ "'.' in parents"
+
+        if parent do
+          refute request[:query] =~ "sharedWithMe"
+        else
+          assert request[:query] =~ "sharedWithMe"
+        end
+
+        request[:query]
       end
-    end
+
+    action_queries =
+      for {parent, _expected} <- navigation do
+        assert {:ok, _} =
+                 ListDocuments.run(
+                   %{
+                     provider: "google_drive",
+                     config_id: to_string(config.id),
+                     scope_id: source.scope_id,
+                     path: parent || "/"
+                   },
+                   %{node_router: Zaq.NodeRouter, skip_permissions: true}
+                 )
+
+        assert_received {:invoke_files, request, _opts}
+        request[:query] || request["query"]
+      end
+
+    assert action_queries == browser_queries
   end
 
   test "list_files excludes shared-with-me clause when nested filters disable shared items" do
@@ -2127,6 +2299,95 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert query =~ "'folder-1' in parents"
     assert query =~ "trashed = false"
     refute query =~ "sharedWithMe = true"
+
+    assert {:ok, _} =
+             ListDocuments.run(
+               %{
+                 provider: "google_drive",
+                 config_id: to_string(config.id),
+                 path: "/",
+                 filters: %{"parent" => "folder-1", "include_shared" => false, "trashed" => false}
+               },
+               %{node_router: Zaq.NodeRouter, skip_permissions: true}
+             )
+
+    assert_received {:invoke_files, request, _opts}
+    assert (request[:query] || request["query"]) == query
+  end
+
+  test "Drive paths preserve folder filters, escape parent IDs, and reject conflicting parents" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    child = "folder\\'id"
+
+    assert {:ok, _} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => child,
+               "filters" => %{"kind" => "folder", "all_drives" => false}
+             })
+
+    assert_received {:invoke_files, request, _opts}
+    assert request[:query] =~ "'folder\\\\\\'id' in parents"
+    assert request[:query] =~ "mimeType = 'application/vnd.google-apps.folder'"
+    assert request[:query] =~ "trashed = false"
+    assert request[:supports_all_drives] == false
+    refute request[:query] =~ "sharedWithMe"
+
+    assert {:error, :conflicting_list_parent} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => child,
+               "filters" => %{"parent" => "other-parent"}
+             })
+
+    assert {:error, :invalid_source_scope} =
+             JidoConnectBridge.list_files(config, %{"path" => "/", "scope_id" => "unknown"})
+
+    assert {:error, :invalid_list_path} = JidoConnectBridge.list_files(config, %{"path" => " "})
+
+    refute_received {:invoke_files, _, _}
+
+    assert {:ok, _} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => "/",
+               "filters" => %{"parent" => " "}
+             })
+
+    assert_received {:invoke_files, %{query: query}, _opts}
+    assert query =~ "'root' in parents"
+  end
+
+  test "Drive root listing passes its continuation back to the connector" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    params = %{provider: "google_drive", config_id: to_string(config.id), path: "/", page_size: 1}
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+
+    assert {:ok,
+            %RecordPage{records: [%Record{id: "first"}], pagination: %{cursor: "drive-next"}}} =
+             ListDocuments.run(params, context)
+
+    assert_received {:invoke_files, %{"page_size" => 1}, _opts}
+
+    assert {:ok,
+            %RecordPage{
+              records: [%Record{id: "second"}],
+              pagination: %{cursor: nil, has_more?: false}
+            }} =
+             ListDocuments.run(Map.put(params, :cursor, "drive-next"), context)
+
+    assert_received {:invoke_files, %{"page_size" => 1, "page_token" => "drive-next"}, _opts}
+
+    assert {:ok, %RecordPage{records: [%Record{id: "first"}], pagination: %{cursor: cursor}}} =
+             Jido.Exec.run(ListDocuments, params, context, timeout: 0)
+
+    assert_received {:invoke_files, %{"page_size" => 1}, _opts}
+
+    assert {:ok, %RecordPage{records: [%Record{id: "second"}], pagination: %{cursor: nil}}} =
+             Jido.Exec.run(ListDocuments, Map.put(params, :cursor, cursor), context, timeout: 0)
+
+    assert_received {:invoke_files, %{"page_token" => "drive-next"}, _opts}
   end
 
   test "list_files includes shared-with-me clause when root filters enable shared items" do

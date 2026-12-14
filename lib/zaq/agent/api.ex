@@ -18,6 +18,7 @@ defmodule Zaq.Agent.Api do
 
   require Logger
 
+  alias Jido.Action.Error.{ExecutionFailureError, InvalidInputError}
   alias Zaq.Agent
 
   alias Zaq.Agent.{
@@ -32,11 +33,13 @@ defmodule Zaq.Agent.Api do
     Status
   }
 
+  alias Zaq.Agent.Tools.DataSource.{ListDocuments, MoveDocument}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Event
   alias Zaq.EventHop
+  alias Zaq.Events.TrustedContext
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
   alias Zaq.Utils.ParseUtils
@@ -52,6 +55,13 @@ defmodule Zaq.Agent.Api do
 
   - `:processing_status` — confidential, read-only canonical input references
     and processing states for the current Person, for Engine authorization/projection.
+
+  - `:list_data_source_documents` — validates the listing request with
+    `ListDocuments` and returns a RecordPage or the Channels error. Actor and
+    runtime options come from the event envelope.
+
+  - `:move_data_source_document` — runs a validated MoveDocument request
+    with the event actor and returns the updated record or move error.
 
   - `:invoke` — generic passthrough to `InternalBoundaries.invoke_request/1`.
 
@@ -100,6 +110,12 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, :processing_status, _context),
     do: %{event | response: RequestControl.processing_status(event), next_hop: nil}
+
+  def handle_event(%Event{} = event, :list_data_source_documents, _context),
+    do: %{event | response: list_data_source_documents(event)}
+
+  def handle_event(%Event{} = event, :move_data_source_document, _context),
+    do: %{event | response: move_data_source_document(event)}
 
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
@@ -331,6 +347,47 @@ defmodule Zaq.Agent.Api do
       _ -> {:error, :missing_content}
     end
   end
+
+  defp list_data_source_documents(%Event{request: params} = event) when is_map(params) do
+    context =
+      event
+      |> TrustedContext.from_event()
+      |> Map.from_struct()
+      |> Map.merge(%{event_opts: event.opts, preserve_listing_errors?: true})
+
+    case Jido.Exec.run(ListDocuments, params, context, timeout: 0, max_retries: 0) do
+      {:error, %ExecutionFailureError{details: %{data_source_listing_error: reason}}} ->
+        {:error, reason}
+
+      {:error, %InvalidInputError{details: %{context: "Action output"}}} ->
+        {:error, :invalid_listing_response}
+
+      {:error, %InvalidInputError{}} ->
+        {:error, {:invalid_request, :invalid_listing_params}}
+
+      result ->
+        result
+    end
+  end
+
+  defp list_data_source_documents(_event),
+    do: {:error, {:invalid_request, :invalid_listing_params}}
+
+  defp move_data_source_document(%Event{request: params} = event) when is_map(params) do
+    context =
+      event
+      |> TrustedContext.from_event()
+      |> Map.from_struct()
+      |> Map.put(:event_opts, event.opts)
+
+    case Jido.Exec.run(MoveDocument, params, context, timeout: 0, max_retries: 0) do
+      {:error, %ExecutionFailureError{details: %{reason: reason}}} -> {:error, reason}
+      {:error, %InvalidInputError{}} -> {:error, {:invalid_request, :invalid_move_params}}
+      result -> result
+    end
+  end
+
+  defp move_data_source_document(_event), do: {:error, {:invalid_request, :invalid_move_params}}
 
   defp normalize_action_error({:error, {:invalid_request, _} = reason}), do: {:error, reason}
   defp normalize_action_error({:error, reason}), do: {:error, {:action_failed, reason}}

@@ -60,6 +60,7 @@ defmodule Zaq.Agent.Factory do
     TokenBudget
   }
 
+  alias Zaq.Agent.Tools.DataSource.MoveDocument
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Event
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
@@ -135,12 +136,19 @@ defmodule Zaq.Agent.Factory do
     # Jido builds worker budgets from strategy config, not ask options. Resolve
     # from the live registry so hot-added/removed tools affect the next run only.
     config = Jido.AI.get_strategy_config(agent)
-    default_timeout = Keyword.fetch!(strategy_opts(), :tool_timeout_ms)
+    defaults = strategy_opts()
+    default_timeout = Keyword.fetch!(defaults, :tool_timeout_ms)
     timeout = max(tool_timeout_ms(config.tools) || default_timeout, default_timeout)
+
+    # ReAct applies one retry budget to the run. A timed-out move may have committed.
+    retries =
+      if MoveDocument in config.tools, do: 0, else: Keyword.get(defaults, :tool_max_retries, 1)
 
     agent =
       StrategyState.update(agent, fn state ->
-        put_in(state, [:config, :tool_timeout_ms], timeout)
+        state
+        |> put_in([:config, :tool_timeout_ms], timeout)
+        |> put_in([:config, :tool_max_retries], retries)
       end)
 
     super(agent, action)

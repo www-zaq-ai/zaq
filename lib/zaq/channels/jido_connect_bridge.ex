@@ -10,6 +10,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
   delegated to `Zaq.Engine.DataSources`; changed-record filtering and deletion
   are delegated to `Zaq.Ingestion` through Engine.
 
+  Drive listings resolve `/` to the selected connection's catalog root unless
+  the caller supplies a parent filter. Child paths are opaque folder IDs and
+  exclude shared items outside that folder.
+
   JWT bearer grant refresh is intentionally synchronous during runtime context
   resolution so tools execute with a fresh token on the same request path.
   If minting or cache persistence fails, the bridge degrades to the existing
@@ -116,14 +120,13 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def list_files(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    params =
-      params
-      |> maybe_embed_permissions_projection(config)
-      |> maybe_apply_standard_list_filters()
-
-    with {:ok, payload} <- invoke_intent(config, :list_items, params) do
-      files = read_list(payload, [:files, "files"], []) |> Enum.filter(&is_map/1)
-      {:ok, build_item_record_page(files, config, params, payload)}
+    with {:ok, scoped_params} <- resolve_list_path(config, params),
+         list_params =
+           scoped_params
+           |> maybe_embed_permissions_projection(config)
+           |> maybe_apply_standard_list_filters(),
+         {:ok, payload} <- invoke_intent(config, :list_items, list_params) do
+      map_file_page(payload, config, list_params)
     end
   end
 
@@ -177,6 +180,100 @@ defmodule Zaq.Channels.JidoConnectBridge do
          {:ok, record} <- map_file_from_payload(payload) do
       {:ok, %{status: "updated", record: record}}
     end
+  end
+
+  @doc "Moves a Drive item by adding the destination parent and removing the previous parents."
+  @impl true
+  def move_file(%{provider: "google_drive"} = config, params, context) do
+    %{
+      "file_id" => id,
+      "destination_id" => destination,
+      "source_parents" => parents,
+      "source_name" => name
+    } = params
+
+    with :ok <- validate_drive_move(id, destination, parents),
+         :ok <- validate_drive_move_ancestry(config, params, context),
+         {:ok, runtime} <- runtime_ctx(config),
+         {:ok, %{id: "google.drive.file.update"} = action} <-
+           resolve_action(config.provider, :update_item),
+         {:ok, payload} <-
+           invoke_resolved_action(
+             config.provider,
+             action,
+             runtime,
+             drive_move_params(id, destination, parents)
+           ),
+         {:ok, %Record{id: ^id, name: ^name, parent_ids: [^destination]} = moved} <-
+           map_file_from_payload(payload, config) do
+      {:ok, %{record: moved}}
+    else
+      {:ok, %Record{}} -> {:error, :move_not_confirmed}
+      {:ok, _action} -> {:error, :unsupported}
+      {:error, _} = error -> error
+    end
+  end
+
+  def move_file(_config, _params, _context), do: {:error, :unsupported}
+
+  defp validate_drive_move(id, id, _parents), do: {:error, :cannot_move_into_self}
+
+  defp validate_drive_move(_id, destination, parents) do
+    if destination in parents, do: {:error, :already_in_destination}, else: :ok
+  end
+
+  defp validate_drive_move_ancestry(
+         config,
+         %{"source_kind" => :folder, "file_id" => id, "destination_parents" => parents},
+         context
+       ) do
+    check_drive_move_parents(config, parents, id, context, MapSet.new())
+  end
+
+  defp validate_drive_move_ancestry(_config, _params, _context), do: :ok
+
+  defp check_drive_move_parents(_config, [], _source, _context, _visited), do: :ok
+
+  defp check_drive_move_parents(config, [id | remaining], source, context, visited) do
+    cond do
+      id == source ->
+        {:error, :cannot_move_into_self}
+
+      MapSet.member?(visited, id) ->
+        check_drive_move_parents(config, remaining, source, context, visited)
+
+      MapSet.size(visited) >= 32 ->
+        {:error, :destination_ancestry_limit}
+
+      true ->
+        case get_file(config, %{"file_id" => id, "fields" => "id,mimeType,parents"}, context) do
+          {:ok, %{record: %Record{id: ^id, parent_ids: parents}}} ->
+            check_drive_move_parents(
+              config,
+              parents ++ remaining,
+              source,
+              context,
+              MapSet.put(visited, id)
+            )
+
+          {:ok, _other} ->
+            {:error, :stale_destination}
+
+          {:error, _} = error ->
+            error
+        end
+    end
+  end
+
+  defp drive_move_params(id, destination, parents) do
+    params = %{
+      "file_id" => id,
+      "add_parents" => destination,
+      "supports_all_drives" => true,
+      "fields" => "id,name,mimeType,parents,size,modifiedTime,webViewLink,permissions"
+    }
+
+    if parents == [], do: params, else: Map.put(params, "remove_parents", Enum.join(parents, ","))
   end
 
   @impl true
@@ -803,10 +900,13 @@ defmodule Zaq.Channels.JidoConnectBridge do
   def capability_snapshot(config) when is_map(config) do
     {resolved, unsupported} = resolve_capabilities(config.provider)
 
+    supports_move? =
+      config.provider == "google_drive" and resolved[:update_item] == "google.drive.file.update"
+
     {:ok,
      %{
        required: DataSourceBridge.required_capabilities(),
-       resolved: resolved,
+       resolved: if(supports_move?, do: Map.put(resolved, :move_item, true), else: resolved),
        unsupported: unsupported,
        labels: DataSourceBridge.capability_meta()
      }}
@@ -1747,24 +1847,28 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp invoke_intent(config, intent, params) when is_map(config) and is_map(params) do
     with {:ok, runtime} <- runtime_ctx(config),
          {:ok, action} <- resolve_action(config.provider, intent, params) do
-      runtime = normalize_runtime_profile(runtime, action)
-      normalized_params = FieldNormalization.normalize_all(config.provider, action.id, params)
+      invoke_resolved_action(config.provider, action, runtime, params)
+    end
+  end
 
-      opts = [
-        context: %{
-          tenant_id: "zaq",
-          actor: %{},
-          connection: runtime.connection,
-          claims: %{},
-          metadata: %{}
-        },
-        credential_lease: runtime.lease
-      ]
+  defp invoke_resolved_action(provider, action, runtime, params) do
+    runtime = normalize_runtime_profile(runtime, action)
+    normalized_params = FieldNormalization.normalize_all(provider, action.id, params)
 
-      case call_provider_tool(action, normalized_params, opts, config.provider) do
-        {:ok, payload} -> {:ok, payload}
-        {:error, reason} -> {:error, sanitize_error(reason)}
-      end
+    opts = [
+      context: %{
+        tenant_id: "zaq",
+        actor: %{},
+        connection: runtime.connection,
+        claims: %{},
+        metadata: %{}
+      },
+      credential_lease: runtime.lease
+    ]
+
+    case call_provider_tool(action, normalized_params, opts, provider) do
+      {:ok, payload} -> {:ok, payload}
+      {:error, reason} -> {:error, sanitize_error(reason)}
     end
   end
 
@@ -1787,6 +1891,51 @@ defmodule Zaq.Channels.JidoConnectBridge do
           Bridge.provider_to_bridge_key(to_string(provider))
 
       module.call_tool({provider_ref, action.id}, params, opts)
+    end
+  end
+
+  defp resolve_list_path(%{provider: "google_drive"} = config, params) do
+    path = read_any(params, [:path, "path"])
+    scope_id = read_any(params, [:scope_id, "scope_id"])
+
+    cond do
+      is_nil(path) ->
+        {:ok, params}
+
+      not is_binary(path) or String.trim(path) == "" ->
+        {:error, :invalid_list_path}
+
+      scope_id not in [nil, to_string(config.id)] ->
+        {:error, :invalid_source_scope}
+
+      true ->
+        filters = map_get_map(params, [:filters, "filters"])
+
+        with {:ok, filters} <- drive_path_filters(path, filters) do
+          {:ok, params |> Map.delete(:filters) |> Map.put("filters", filters)}
+        end
+    end
+  end
+
+  defp resolve_list_path(_config, params), do: {:ok, params}
+
+  defp drive_path_filters("/", filters) do
+    parent = map_get_string(filters, [:parent, "parent"])
+
+    if is_binary(parent) and String.trim(parent) != "" do
+      {:ok, filters}
+    else
+      {:ok, Map.put(filters, :parent, ProviderCatalog.root_folder_default("google_drive"))}
+    end
+  end
+
+  defp drive_path_filters(path, filters) do
+    case map_get_string(filters, [:parent, "parent"]) do
+      parent when parent in [nil, "", path] ->
+        {:ok, Map.merge(filters, %{parent: path, include_shared: false})}
+
+      _ ->
+        {:error, :conflicting_list_parent}
     end
   end
 
@@ -2328,7 +2477,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp to_boolean(nil, default), do: default
   defp to_boolean(_value, default), do: default
 
-  defp escape_query_value(value) when is_binary(value), do: String.replace(value, "'", "\\'")
+  defp escape_query_value(value) when is_binary(value) do
+    value |> String.replace("\\", "\\\\") |> String.replace("'", "\\'")
+  end
 
   defp sanitize_error(%{message: message} = reason) when is_binary(message) do
     provider = map_get_string(reason, [:provider, "provider"])
@@ -3355,8 +3506,6 @@ defmodule Zaq.Channels.JidoConnectBridge do
     |> Enum.reject(&(&1 == ""))
     |> Enum.uniq()
   end
-
-  defp collect_required_scopes(_, _), do: []
 
   defp collect_capability_scopes(_provider, capability, cache)
        when capability in [:watch_changes_webhook, :receive_change_webhook],

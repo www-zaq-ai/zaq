@@ -33,6 +33,7 @@ defmodule Zaq.Agent.Tools.RegistryTest do
              "data_source.download_document",
              "data_source.create_document",
              "data_source.update_document",
+             "data_source.move_document",
              "data_source.update_document_permissions",
              "data_source.delete_document",
              "data_source.get_sheet",
@@ -71,6 +72,11 @@ defmodule Zaq.Agent.Tools.RegistryTest do
     assert Registry.valid_tool_key?("basic.sleep")
     refute Registry.valid_tool_key?("files.unknown")
     refute Registry.valid_tool_key?(nil)
+  end
+
+  test "configured agents can opt in to the dedicated move action" do
+    assert {:ok, [Zaq.Agent.Tools.DataSource.MoveDocument]} =
+             Registry.resolve_modules(["data_source.move_document"])
   end
 
   test "every registered tool has valid param and output schemas" do
@@ -207,6 +213,7 @@ defmodule Zaq.Agent.Tools.RegistryTest do
              "data_source.download_document",
              "data_source.create_document",
              "data_source.update_document",
+             "data_source.move_document",
              "data_source.update_document_permissions",
              "data_source.delete_document",
              "data_source.get_sheet",

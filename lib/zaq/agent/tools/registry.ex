@@ -191,6 +191,12 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Tools.DataSource.UpdateDocument
     },
     %{
+      key: "data_source.move_document",
+      label: "Move document",
+      description: "Move a loaded file or folder to a destination folder record or path",
+      module: Zaq.Agent.Tools.DataSource.MoveDocument
+    },
+    %{
       key: "data_source.update_document_permissions",
       label: "Update document permissions",
       description:

@@ -151,6 +151,89 @@ defmodule Zaq.Storage do
     end
   end
 
+  @doc "Moves an existing entry within its volume, preserving its name and bytes."
+  @spec move_document(map(), keyword()) :: {:ok, map()} | {:error, term()}
+  def move_document(request, opts \\ []) do
+    with {:ok, opts} <- disk_config_opts(request, opts),
+         {:ok, file_id} <- required(request, "file_id", :file_id_required),
+         {:ok, {volume, path}} when is_binary(volume) <- resolve_entry_ref(file_id, opts),
+         {:ok, %Entry{id: ^file_id} = source} <- file_info(volume, path, opts),
+         :ok <- authorize_entry(source, :update, opts),
+         {:ok, directory} <-
+           move_directory(volume, MapUtils.present_value(request, "destination_id"), opts),
+         {:ok, target} <-
+           move_target(
+             volume,
+             path,
+             %{"path" => Path.join(volume, directory)},
+             opts
+           ),
+         :ok <- validate_move_target(path, directory, target),
+         :ok <- move_unoccupied(volume, path, target, opts),
+         {:ok, entry} <- file_info(volume, target, opts) do
+      {:ok, %{entry: entry}}
+    else
+      {:ok, _entry} -> {:error, :stale_move_record}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp move_directory(volume, nil, opts), do: authorize_move_directory(volume, ".", nil, opts)
+
+  defp move_directory(volume, id, opts) when is_binary(id) do
+    case resolve_entry_ref(id, opts) do
+      {:ok, {^volume, path}} -> authorize_move_directory(volume, path, id, opts)
+      {:ok, {nil, _path}} -> {:error, :destination_not_found}
+      {:ok, _other} -> {:error, :cross_volume_move_unsupported}
+    end
+  end
+
+  defp authorize_move_directory(volume, path, id, opts) do
+    with {:ok, %Entry{type: :directory} = directory} <- file_info(volume, path, opts),
+         true <- id in [nil, directory.id] || {:error, :stale_destination},
+         :ok <- authorize_entry(directory, :read, opts),
+         :ok <- authorize_entry(directory, :write, opts) do
+      {:ok, path}
+    else
+      {:ok, _entry} -> {:error, :invalid_move_destination}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp validate_move_target(path, directory, target) do
+    cond do
+      path == target ->
+        {:error, :already_in_destination}
+
+      directory == path or String.starts_with?(directory, path <> "/") ->
+        {:error, :cannot_move_into_self}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp move_unoccupied(volume, path, target, opts) do
+    with {:ok, absolute} <- resolve_path(volume, target, opts),
+         result when result != :aborted <-
+           :global.trans({{__MODULE__, :move_document, absolute}, self()}, fn ->
+             move_to_free_target(volume, path, target, absolute, opts)
+           end) do
+      result
+    else
+      :aborted -> {:error, :move_unavailable}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp move_to_free_target(volume, path, target, absolute, opts) do
+    case File.lstat(absolute) do
+      {:error, :enoent} -> move(volume, path, target, opts)
+      {:ok, _stat} -> {:error, :destination_exists}
+      {:error, _} = error -> error
+    end
+  end
+
   @doc "Deletes the storage entry named by source."
   @spec delete_document(String.t() | map()) :: {:ok, map()} | {:error, term()}
   def delete_document(file_id_or_request, opts \\ [])

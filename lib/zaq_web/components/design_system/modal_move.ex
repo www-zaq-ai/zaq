@@ -10,6 +10,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
   attr :move_current_dir, :string, required: true
   attr :move_breadcrumbs, :list, required: true
   attr :move_folders, :list, required: true
+  attr :use_folder_ids, :boolean, default: false
 
   def modal_move(assigns) do
     ~H"""
@@ -81,6 +82,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               <button
                 phx-click="move_navigate"
                 phx-value-path={crumb.path}
+                phx-value-folder-id={Map.get(crumb, :folder_id)}
                 class="zaq-text-accent hover:underline"
               >
                 {crumb.name}
@@ -105,6 +107,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               :for={folder <- @move_folders}
               phx-click="move_navigate"
               phx-value-path={Path.join(@move_current_dir, folder.name)}
+              phx-value-folder-id={@use_folder_ids && folder.id}
               class="flex items-center gap-2.5 px-4 py-2.5 cursor-pointer transition-colors border-b border-black/[0.04] last:border-0 hover:bg-black/[0.02]"
             >
               <svg class="w-4 h-4 text-amber-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">

@@ -215,6 +215,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   attr :move_current_dir, :string, required: true
   attr :move_breadcrumbs, :list, required: true
   attr :move_folders, :list, required: true
+  attr :use_folder_ids, :boolean, default: false
 
   def modal_move(assigns) do
     ModalMove.modal_move(assigns)

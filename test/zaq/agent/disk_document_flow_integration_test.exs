@@ -11,13 +11,20 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
   alias Zaq.Agent.Executor
   alias Zaq.Agent.ServerManager
   alias Zaq.Agent.Tools.DataSource.GetDocument
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
+  alias Zaq.Agent.Tools.DataSource.MoveDocument
   alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Contracts.RecordPage
+  alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
+  alias Zaq.Events.TrustedContext
+  alias Zaq.Repo
   alias Zaq.Storage
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.VolumeConfig
   alias Zaq.TestSupport.{DiskConfigFixture, IntegrationAgent, ToolCallingLLMStub}
+  alias ZaqWeb.Live.BO.DataSourceEvents
 
   @source_content "# Disk flow source\nExact UTF-8 content: café — 42.\n"
   @created_content "# Created by the agent\nPersist these exact bytes.\n"
@@ -53,6 +60,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       )
 
     scope = %{
+      folder_id: folder.id,
       directory: directory,
       path: path,
       absolute_dir: absolute_dir,
@@ -123,6 +131,42 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     assert Map.new(listing["records"], &{&1["name"], &1["id"]}) ==
              %{"source.md" => found["id"], "created.md" => created["record"]["id"]}
 
+    params = %{provider: "disk", config_id: context.config_id, path: context.path, page_size: 1}
+    actor = %{person: %{id: context.person.id}, provider: :web}
+    tool_context = %{node_router: Zaq.NodeRouter, actor: actor}
+
+    assert {:ok, %{count: 1, records: [first], pagination: %{has_more?: true, cursor: cursor}}} =
+             ListDocuments.run(params, tool_context)
+
+    assert is_binary(cursor) and cursor != ""
+
+    assert {:ok, %{count: 1, records: [second], pagination: %{has_more?: false, cursor: nil}}} =
+             ListDocuments.run(Map.put(params, :cursor, cursor), tool_context)
+
+    assert [first.id, second.id] == Enum.map(listing["records"], & &1["id"])
+
+    assert {:ok, %{__struct__: RecordPage, count: 1} = first_page} =
+             Jido.Exec.run(ListDocuments, params, tool_context)
+
+    assert Enum.map(first_page.records, & &1.id) == [first.id]
+    assert first_page.resource_type == :item
+    assert first_page.stats.returned == 1
+    assert %{cursor: validated_cursor, has_more?: true} = first_page.pagination
+    assert is_binary(validated_cursor) and validated_cursor != ""
+
+    next_params = Map.put(params, :cursor, validated_cursor)
+
+    assert {:ok, %RecordPage{} = last_page} =
+             Jido.Exec.run(ListDocuments, next_params, tool_context)
+
+    assert Enum.map(last_page.records, & &1.id) == [second.id]
+    assert %{cursor: nil, has_more?: false} = last_page.pagination
+
+    assert {:error, error} =
+             Jido.Exec.run(ListDocuments, %{next_params | cursor: "invalid"}, tool_context)
+
+    assert Exception.message(error) =~ "Data source document listing failed"
+
     assert Enum.sort(File.ls!(context.absolute_dir)) == ["created.md", "source.md"]
     assert File.ls!(context.neighbor) == ["source.md"]
 
@@ -133,6 +177,322 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     refute_received {:llm_tool_call, _, _}
     refute_received {:llm_tool_result, _, _}
     refute_received {:openai_request, _, _, _, _}
+  end
+
+  test "ListDocuments uses trusted BO access for disk roots and nested files", context do
+    root = %{provider: "disk", config_id: context.config_id, path: "/"}
+    nested = %{root | path: context.path}
+    reader = %{person_id: context.person.id, role: %{name: "staff"}}
+    {:ok, other} = People.create_person(%{full_name: "Other #{context.directory}"})
+    restricted = %{person_id: other.id, role: %{name: "staff"}}
+    admin = %{restricted | role: %{name: "super_admin"}}
+
+    assert {:ok, %RecordPage{resource_type: :item, records: entries}} =
+             ListDocuments.run(root, listing_context(reader))
+
+    assert Enum.any?(entries, &(&1.id == context.folder_id))
+    refute Enum.any?(entries, &(&1.id == context.source.id))
+
+    for user <- [reader, admin] do
+      assert {:ok,
+              %RecordPage{records: [file], stats: %{returned: 1}, pagination: %{has_more?: false}}} =
+               ListDocuments.run(nested, listing_context(user))
+
+      assert file.id == context.source.id
+    end
+
+    for user <- [restricted, nil] do
+      assert {:ok, %RecordPage{records: []}} = ListDocuments.run(nested, listing_context(user))
+
+      forged =
+        Map.merge(nested, %{skip_permissions: true, actor: reader, include_permissions: true})
+
+      assert {:ok, %RecordPage{records: []}} = ListDocuments.run(forged, listing_context(user))
+    end
+  end
+
+  test "validated disk listings isolate volumes and bind the cursor to its directory" do
+    config = DiskConfigFixture.get_or_create!()
+    namespace = "agent-disk-volumes-#{Ecto.UUID.generate()}"
+    root = Path.join(VolumeConfig.base_path(), namespace)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    volumes =
+      for name <- ~w(first second empty missing) do
+        %{"name" => name, "path" => Path.join(namespace, name)}
+      end
+
+    config
+    |> ChannelConfig.changeset(%{settings: %{"volumes" => volumes}})
+    |> Repo.update!()
+
+    for volume <- ~w(first second) do
+      File.mkdir_p!(Path.join([root, volume, "nested"]))
+      File.write!(Path.join([root, volume, "root.md"]), volume)
+      File.write!(Path.join([root, volume, "nested", "child.md"]), volume)
+    end
+
+    File.mkdir_p!(Path.join(root, "empty"))
+
+    params = %{provider: "disk", config_id: to_string(config.id), path: "/"}
+    admin = listing_context(%{role: %{name: "super_admin"}})
+
+    assert {:ok, %RecordPage{records: all}} = Jido.Exec.run(ListDocuments, params, admin)
+
+    assert Enum.map(all, & &1.attributes["source"]) ==
+             ~w(first/nested first/root.md second/nested second/root.md)
+
+    scoped = Map.put(params, :scope_id, "first")
+
+    assert {:ok, %RecordPage{records: scoped_records}} =
+             Jido.Exec.run(ListDocuments, scoped, admin)
+
+    assert Enum.map(scoped_records, & &1.id) == Enum.map(Enum.take(all, 2), & &1.id)
+
+    [first_folder, first_file, second_folder, _second_file] = all
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: first_file, destination_record: second_folder},
+               admin
+             )
+
+    assert Exception.message(error) =~ "cross_volume_move_unsupported"
+    assert File.read!(Path.join([root, "first", "root.md"])) == "first"
+    refute File.exists?(Path.join([root, "second", "nested", "root.md"]))
+
+    first_root = Map.merge(params, %{scope_id: "first", filters: %{"parent" => "first"}})
+
+    assert {:ok, %RecordPage{records: [folder], pagination: %{cursor: cursor, has_more?: true}}} =
+             Jido.Exec.run(ListDocuments, Map.put(first_root, :page_size, 1), admin)
+
+    assert folder.attributes["source"] == "first/nested"
+
+    assert {:ok, %RecordPage{records: [file], pagination: %{cursor: nil, has_more?: false}}} =
+             Jido.Exec.run(
+               ListDocuments,
+               Map.merge(first_root, %{page_size: 1, cursor: cursor}),
+               admin
+             )
+
+    assert file.attributes["source"] == "first/root.md"
+
+    nested = Map.merge(params, %{scope_id: "first", path: "first/nested"})
+
+    assert {:ok, %RecordPage{records: [child]}} = Jido.Exec.run(ListDocuments, nested, admin)
+    assert child.attributes["source"] == "first/nested/child.md"
+
+    assert {:ok, %RecordPage{records: [relative]}} =
+             Jido.Exec.run(ListDocuments, %{nested | path: "nested"}, admin)
+
+    assert relative.id == child.id
+
+    for conflicting <- [
+          %{nested | path: "second/nested"},
+          Map.put(scoped, :filters, %{"parent" => "second/nested"}),
+          Map.put(%{nested | path: "second/nested"}, :filters, %{"parent" => "first"})
+        ] do
+      assert {:error, error} = Jido.Exec.run(ListDocuments, conflicting, admin, max_retries: 0)
+      assert Exception.message(error) =~ "conflicting_source_scope"
+    end
+
+    assert {:error, error} =
+             Jido.Exec.run(ListDocuments, %{scoped | scope_id: "unknown"}, admin, max_retries: 0)
+
+    assert Exception.message(error) =~ "invalid_source_scope"
+
+    assert {:error, error} = Jido.Exec.run(ListDocuments, Map.put(nested, :cursor, cursor), admin)
+    assert Exception.message(error) =~ "cursor_context_mismatch"
+
+    empty = Map.merge(params, %{scope_id: "empty", filters: %{"parent" => "empty"}})
+
+    assert {:ok, %RecordPage{records: [], stats: %{returned: 0}}} =
+             Jido.Exec.run(ListDocuments, empty, admin)
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               ListDocuments,
+               %{empty | scope_id: "missing", filters: %{"parent" => "missing"}},
+               admin
+             )
+
+    assert Exception.message(error) =~ "not_a_directory"
+
+    File.mkdir_p!(Path.join([root, "first", "first", "nested"]))
+    alias_path = Map.merge(nested, %{path: "first/first/nested"})
+    assert {:ok, %RecordPage{records: []}} = Jido.Exec.run(ListDocuments, alias_path, admin)
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: first_folder, destination_path: "first/nested"},
+               admin
+             )
+
+    assert moved.path == "first/nested/nested"
+
+    assert File.read!(Path.join([root, "first", "first", "nested", "nested", "child.md"])) ==
+             "first"
+  end
+
+  test "validated disk listings use trusted access regardless of permission projection",
+       context do
+    params = %{provider: "disk", config_id: context.config_id, path: context.path}
+    reader = %{person_id: context.person.id, role: %{name: "staff"}}
+    {:ok, other} = People.create_person(%{full_name: "Restricted #{context.directory}"})
+    restricted = %{reader | person_id: other.id}
+    admin = %{restricted | role: %{name: "super_admin"}}
+
+    for {user, expected_ids} <- [
+          {reader, [context.source.id]},
+          {admin, [context.source.id]},
+          {restricted, []},
+          {nil, []}
+        ],
+        include_permissions <- [false, true] do
+      forged =
+        Map.merge(params, %{
+          actor: reader,
+          skip_permissions: true,
+          include_permissions: include_permissions
+        })
+
+      assert {:ok, %RecordPage{records: records, stats: %{returned: returned}}} =
+               Jido.Exec.run(ListDocuments, forged, listing_context(user))
+
+      assert Enum.map(records, & &1.id) == expected_ids
+      assert returned == length(expected_ids)
+    end
+  end
+
+  defp listing_context(user) do
+    DataSourceEvents.build(:data_source_list_files, %{}, user)
+    |> TrustedContext.from_event()
+    |> Map.from_struct()
+    |> Map.put(:node_router, Zaq.NodeRouter)
+  end
+
+  test "MoveDocument moves files by record and nonempty folders by path without rewriting bytes",
+       context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    root_path = Path.dirname(context.path)
+    params = %{provider: "disk", config_id: context.config_id, path: root_path}
+
+    assert {:ok, %RecordPage{records: folders}} = Jido.Exec.run(ListDocuments, params, actor)
+    neighbor = Enum.find(folders, &(&1.name == "neighbor"))
+    workspace = Enum.find(folders, &(&1.name == "workspace"))
+
+    assert {:ok, %RecordPage{records: [source]}} =
+             Jido.Exec.run(ListDocuments, %{params | path: context.path}, actor)
+
+    assert {:error, error} =
+             Jido.Exec.run(MoveDocument, %{record: source, destination_record: neighbor}, actor)
+
+    assert Exception.message(error) =~ "destination_exists"
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+
+    assert File.read!(Path.join(context.neighbor, "source.md")) ==
+             "Unrelated document; leave unchanged."
+
+    File.mkdir!(Path.join(context.neighbor, "landing"))
+
+    assert {:ok, %RecordPage{records: children}} =
+             Jido.Exec.run(ListDocuments, %{params | path: root_path <> "/neighbor"}, actor)
+
+    landing = Enum.find(children, &(&1.name == "landing"))
+
+    rejected = %{record: source, destination_record: landing, skip_permissions: true}
+    assert {:error, _} = Jido.Exec.run(MoveDocument, rejected, listing_context(nil))
+    assert File.exists?(Path.join(context.absolute_dir, "source.md"))
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(MoveDocument, %{record: source, destination_record: landing}, actor)
+
+    assert moved.id == source.id
+    assert moved.name == "source.md"
+    assert File.read!(Path.join([context.neighbor, "landing", "source.md"])) == @source_content
+    refute File.exists?(Path.join(context.absolute_dir, "source.md"))
+
+    File.write!(Path.join(context.absolute_dir, "kept.txt"), "keep these bytes")
+    destination_path = Path.basename(root_path) <> "/neighbor"
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(
+               MoveDocument,
+               %{record: workspace, destination_path: destination_path},
+               actor
+             )
+
+    assert moved.id == workspace.id
+
+    assert File.read!(Path.join([context.neighbor, "workspace", "kept.txt"])) ==
+             "keep these bytes"
+
+    refute File.exists?(context.absolute_dir)
+  end
+
+  test "workflow ListDocuments steps can map the first page cursor to the next page", context do
+    Mox.stub(Zaq.NodeRouterMock, :dispatch, &Zaq.NodeRouter.dispatch/1)
+    File.write!(Path.join(context.absolute_dir, "z-second.md"), "Second document")
+
+    params = %{
+      "provider" => "disk",
+      "config_id" => context.config_id,
+      "path" => context.path,
+      "page_size" => 1
+    }
+
+    nodes =
+      for {name, index} <- Enum.with_index(~w(first_page next_page)) do
+        %{
+          name: name,
+          index: index,
+          type: "action",
+          module: inspect(ListDocuments),
+          params: params
+        }
+      end
+
+    assert {:ok, workflow} =
+             Workflows.create_workflow(%{
+               name: "Browse two Disk pages",
+               status: "active",
+               nodes: nodes,
+               edges: [
+                 %{
+                   "from" => "first_page",
+                   "to" => "next_page",
+                   "mapping" => %{"cursor" => "first_page.pagination.cursor"}
+                 }
+               ]
+             })
+
+    actor = %{person: %{id: context.person.id}, provider: :web}
+
+    assert {:ok, %{status: "completed"} = run} =
+             Workflows.create_and_start_run(workflow, %{"actor" => actor, "assigns" => %{}})
+
+    assert %{status: "completed", results: first} =
+             Workflows.get_step_run_by_name(run.id, "first_page")
+
+    assert %{
+             "records" => [%{"id" => first_id}],
+             "pagination" => %{"cursor" => cursor},
+             "stats" => %{"returned" => 1}
+           } = first
+
+    assert first_id == context.source.id
+    assert is_binary(cursor) and cursor != ""
+
+    assert %{status: "completed", results: next} =
+             Workflows.get_step_run_by_name(run.id, "next_page")
+
+    assert %{
+             "records" => [%{"name" => "z-second.md"}],
+             "pagination" => %{"cursor" => nil},
+             "stats" => %{"returned" => 1}
+           } = next
   end
 
   for record_source <- ["record", "get_document.record"] do

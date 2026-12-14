@@ -488,6 +488,37 @@ the provider delete succeeds. Runtime resource listing never scans directories.
 - Returning raw provider payload maps as success responses is not allowed.
 - This contract applies to new operations added in any module implementing `@behaviour Zaq.Channels.DataSourceBridge`.
 
+`data_source.list_documents` requires `provider` and `path`. Use `/` for the selected root.
+`config_id` selects the connection and `scope_id` selects a source within it. Optional inputs
+include `filters`, `include_permissions`, a positive `page_size`, and an opaque `cursor`.
+Providers apply their own page limits. To continue, pass `pagination.cursor` with the same
+listing inputs. Each page retains its records, resource type, pagination, and statistics.
+`count` reports the number of records returned on the page. Permission metadata is a
+projection controlled by `include_permissions`. Visibility comes from trusted caller context.
+For Disk, pass `scope_id` with `path: "/"` to list a single volume's root.
+Pass a positive integer or decimal string for `config_id`. Omit it to allow
+automatic connection selection. Explicit invalid IDs fail at validation.
+
+Back Office dispatches `:list_data_source_documents` to the Agent role with these
+parameters as the event request. The role validates and runs `ListDocuments` once,
+then returns the RecordPage or the provider error. The event envelope supplies the
+actor and allowed runtime options. In a split deployment, a reachable Agent role
+must be available alongside Channels for this route.
+
+`MoveDocument` accepts a signed source Record and exactly one signed destination
+folder Record or human-readable `destination_path`. A slash selects the source
+root. A folder Record goes directly to move authorization. For a path, the Action
+lists each directory through traced `ListDocuments` calls. It follows continuation
+cursors, checks exact folder names, and rejects ambiguous or incomplete searches.
+Disk supports moves within the source volume. Google Drive supports moves by
+canonical folder ID. Successful moves return the verified updated Record.
+
+The Back Office `:move_data_source_document` event executes the Action with trusted
+actor context and mutation retries disabled. It requires a reachable Agent role.
+Configured agents can opt in through `data_source.move_document`. ReAct runs
+with this tool enabled use zero automatic tool retries because a timed-out move
+may already have completed.
+
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through
 Channels so the provider bridge owns the mutation. Disk delegates ACL writes to Storage.
