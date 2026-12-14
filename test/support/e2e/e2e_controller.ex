@@ -119,8 +119,8 @@ defmodule ZaqWeb.E2EController do
   defp put_multilingual_progress!(document, phase) do
     job =
       Repo.get_by!(IngestJob,
-        document_id: document.id,
-        inserted_at: document.chunk_refresh_started_at
+        id: document.chunk_refresh_id,
+        document_id: document.id
       )
 
     indexed = if phase == "partial", do: 2, else: 3
