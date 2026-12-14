@@ -4283,6 +4283,52 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:telegram_reply_routed, event}
       assert event.request.thread_id == nil
       refute_received {:telegram_reply_routed, _}
+      refute_received {:reply_received, _}
+
+      first = Map.put(config, :id, 10_101)
+
+      second =
+        telegram_reply_config(202)
+        |> Map.put(:id, 10_202)
+        |> put_in([:settings, "jido_chat", "bot_name"], "")
+
+      update = telegram_reply_update(%{"message_id" => 1002, "text" => "@zaq follow-up question"})
+      process_telegram_webhook(first, update, subscribed: "telegram:-1001")
+
+      assert_received {:reply_received, %{root_id: nil, user_id: "303"}}
+      assert_received {:telegram_reply_routed, routed}
+      assert routed.request.routing_context.channel_config_id == first.id
+      refute_received {:telegram_reply_routed, _}
+      refute_received {:reply_received, _}
+
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      process_telegram_webhook(second, update, subscribed: "telegram:-1001")
+      assert_receive hook
+      assert {:reply_received, %{root_id: nil, user_id: "303"}} = hook
+      assert_received {:passive_history_event, captured}
+      assert captured.opts[:action] == :receive_incoming_message
+      assert captured.request.message_id == "1002"
+      assert captured.request.routing_context.channel_config_id == second.id
+      refute_received {:passive_history_event, _}
+      refute_received {:reply_received, _}
+      refute_received {:telegram_reply_routed, _}
+    end
+
+    property "a blank bot name preserves verified replies without matching other usernames" do
+      check all(name <- string([?\s, ?\t], max_length: 12)) do
+        config = put_in(telegram_reply_config(101), [:settings, "jido_chat", "bot_name"], name)
+        update = telegram_reply_update(%{"text" => "@other_bot help"})
+
+        process_telegram_webhook(config, update, subscribed: "telegram:-1001")
+        assert_received {:reply_received, _}
+        assert_received {:telegram_reply_routed, _}
+        refute_received {:telegram_reply_routed, _}
+
+        other = put_in(config, [:settings, "jido_chat", "bot_user_id"], 202)
+        process_telegram_webhook(other, update, subscribed: "telegram:-1001")
+        assert_received {:reply_received, _}
+        refute_received {:telegram_reply_routed, _}
+      end
     end
 
     test "human, missing, malformed and forwarded-only target evidence fails closed" do

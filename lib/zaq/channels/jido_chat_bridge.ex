@@ -913,7 +913,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     text = incoming.text || ""
 
     reply_to_bot?(incoming, config) or
-      Regex.match?(patterns.mention, text) or
+      textual_mention?(patterns.mention, text) or
       non_dm_thread_reply_for_bot?(config, thread, incoming) or
       (not thread_reply?(incoming) and
          (incoming.was_mentioned or structured_bot_mention?(config, incoming) or
@@ -937,9 +937,21 @@ defmodule Zaq.Channels.JidoChatBridge do
   # Chat's supplied mention name can differ from the configured bot name.
   defp response_patterns(config, bot_name) do
     %{
-      mention: ~r/(^|\s)@#{Regex.escape(bot_name)}\b/i,
+      mention: bot_mention_pattern(bot_name),
       configured: Enum.map(normalized_message_patterns(config), &Regex.compile!/1)
     }
+  end
+
+  defp bot_mention_pattern(bot_name) when is_binary(bot_name) do
+    if String.trim(bot_name) != "" do
+      ~r/(^|\s)@#{Regex.escape(bot_name)}\b/i
+    end
+  end
+
+  defp bot_mention_pattern(_), do: nil
+
+  defp textual_mention?(pattern, text) do
+    not is_nil(pattern) and is_binary(text) and Regex.match?(pattern, text)
   end
 
   defp reply_to_bot?(
@@ -989,8 +1001,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     bot_user_id = Settings.jido_chat_bot_user_id(config)
 
     structured_bot_mention?(config, incoming) or
-      (is_binary(bot_name) and is_binary(incoming.text) and
-         Regex.match?(~r/(^|\s)@#{Regex.escape(bot_name)}\b/i, incoming.text)) or
+      textual_mention?(bot_mention_pattern(bot_name), incoming.text) or
       (incoming.was_mentioned and is_nil(bot_name) and is_nil(bot_user_id))
   end
 
