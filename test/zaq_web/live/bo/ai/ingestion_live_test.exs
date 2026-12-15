@@ -58,7 +58,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         response
       else
         records =
-          case get_in(params, ["filters", "parent"]) do
+          case params["path"] do
             "folder-1" ->
               [
                 %Record{
@@ -672,9 +672,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       render_hook(view, "navigate", %{"path" => "folder-1"})
 
       assert_received {:list_files, "google_drive",
-                       %{"filters" => %{"parent" => "folder-1", "include_shared" => false}},
+                       %{"path" => "folder-1", "include_permissions" => true} = child_params,
                        context}
 
+      assert child_params["filters"] == %{}
       assert context.actor.provider == "bo"
       assert context.skip_permissions == true
 
@@ -716,6 +717,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         })
 
       Application.put_env(:zaq, :provider_browser_scopes_response, {:ok, scopes})
+      scope_id = to_string(config.id)
 
       Application.put_env(
         :zaq,
@@ -724,10 +726,19 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "root"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "path" => "/",
+                         "scope_id" => ^scope_id,
+                         "filters" => %{"parent" => "root"}
+                       }}
 
       render_hook(view, "navigate", %{"path" => "folder-1"})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "folder-1"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "scope_id" => ^scope_id}}
+
       assert has_element?(view, "button", "Nested Folder")
 
       render_hook(view, "show_new_folder_modal", %{})
@@ -735,11 +746,26 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert_received {:create_file, "google_drive", %{"parent_id" => "folder-1"}}
 
       render_hook(view, "navigate", %{"path" => "child-folder"})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "child-folder"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "child-folder", "scope_id" => ^scope_id}}
+
       render_hook(view, "go_back", %{})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "folder-1"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "scope_id" => ^scope_id}}
+
+      assert has_element?(view, "button", "Nested Folder")
       render_hook(view, "go_back", %{})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "root"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "path" => "/",
+                         "scope_id" => ^scope_id,
+                         "filters" => %{"parent" => "root"}
+                       }}
+
+      assert has_element?(view, "button", "Project Docs")
 
       render_hook(view, "show_new_folder_modal", %{})
       render_hook(view, "create_folder", %{"name" => "Root Folder"})
@@ -856,11 +882,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
                        %{
                          "config_id" => config_id,
                          "path" => "/",
-                         "filters" => %{"parent" => nil},
                          "include_permissions" => false
-                       }}
+                       } = root_params}
 
       assert config_id == config.id
+      assert root_params["filters"] == %{}
 
       view
       |> element(~s([phx-click="move_navigate"][phx-value-folder-id="folder-1"]))
@@ -869,9 +895,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert_received {:list_files, "google_drive",
                        %{
                          "path" => "folder-1",
-                         "include_permissions" => false,
-                         "filters" => %{"parent" => "folder-1", "include_shared" => false}
-                       }}
+                         "config_id" => ^config_id,
+                         "include_permissions" => false
+                       } = child_params}
+
+      assert child_params["filters"] == %{}
 
       assert has_element?(view, ~s([phx-value-folder-id="child-folder"]), "Nested Folder")
       refute has_element?(view, ~s([phx-value-folder-id="file-no-url"]))
@@ -889,16 +917,74 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       refute_received {:list_files, "google_drive", %{"path" => "inaccessible"}}
     end
 
-    test "provider browsing dispatches root and nested shared filters distinctly", %{conn: conn} do
+    test "browser and move picker preserve root overrides and unrelated child filters", %{
+      conn: conn,
+      provider_config: config
+    } do
+      scope_id = to_string(config.id)
+      child_filters = %{"all_drives" => false}
+
+      root_filters =
+        Map.merge(child_filters, %{"parent" => "selected-root", "include_shared" => true})
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_scopes_response,
+        {:ok, [%{scope_id: scope_id, filters: root_filters}]}
+      )
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_capability_snapshot,
+        {:ok, %{resolved: %{list_items: true, update_item: true, move_item: true}}}
+      )
+
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
 
-      assert_received {:list_files, "google_drive", root_params}
-      assert root_params["filters"] == %{}
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "path" => "/",
+                         "scope_id" => ^scope_id,
+                         "filters" => ^root_filters,
+                         "include_permissions" => true
+                       }}
 
       render_hook(view, "navigate", %{"path" => "folder-1"})
 
       assert_received {:list_files, "google_drive",
-                       %{"filters" => %{"parent" => "folder-1", "include_shared" => false}}}
+                       %{
+                         "path" => "folder-1",
+                         "scope_id" => ^scope_id,
+                         "filters" => ^child_filters,
+                         "include_permissions" => true
+                       }}
+
+      assert has_element?(view, "span", "No Preview.txt")
+
+      render_hook(view, "move_item", %{"path" => "file-no-url", "type" => "file"})
+
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "path" => "/",
+                         "scope_id" => ^scope_id,
+                         "filters" => ^root_filters,
+                         "include_permissions" => false
+                       }}
+
+      view
+      |> element(~s([phx-click="move_navigate"][phx-value-folder-id="folder-1"]))
+      |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "path" => "folder-1",
+                         "scope_id" => ^scope_id,
+                         "filters" => ^child_filters,
+                         "include_permissions" => false
+                       }}
+
+      assert has_element?(view, ~s([phx-value-folder-id="child-folder"]), "Nested Folder")
+      assert has_element?(view, "span", "No Preview.txt")
     end
 
     test "move picker renders distinct navigation values for same-name Drive folders" do
@@ -2295,7 +2381,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     |> element(~s([phx-click="move_navigate"][phx-value-folder-id="report-two"]))
     |> render_click()
 
-    assert_received {:drive_move_list, %{"path" => "report-two"}}
+    folder_query = "trashed = false and 'report-two' in parents"
+    assert_received {:drive_move_list, %{query: ^folder_query}}
     refute_received {:drive_move_update, _}
     render_hook(view, "move_go_back", %{})
 
@@ -2303,7 +2390,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     |> element(~s([phx-click="move_navigate"][phx-value-folder-id="report-two"]))
     |> render_click()
 
-    assert_received {:drive_move_list, %{"path" => "report-two"}}
+    assert_received {:drive_move_list, %{query: ^folder_query}}
     DriveMoveCatalog.put_opt(:update_result, {:error, :provider_rejected})
     render_hook(view, "confirm_move", %{})
     assert render(view) =~ "Move failed: :provider_rejected"
@@ -2322,7 +2409,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
                      }}
 
     refute_received {:drive_move_update, _}
-    refute_received {:drive_move_list, %{"path" => "report-two"}}
+    refute_received {:drive_move_list, %{query: ^folder_query}}
     assert DriveMoveCatalog.item("source")["parents"] == ["report-two"]
     assert DriveMoveCatalog.item("report-one")["parents"] == ["root"]
     refute has_element?(view, ~s([phx-value-path="source"]))
@@ -3874,9 +3961,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       refute has_element?(view, "span", "manual.md")
     end
 
-    test "switch_source resets current_dir to root", %{conn: conn} do
+    test "switch_source resets current_dir to root", %{conn: conn, vol_docs: vol_docs} do
+      File.mkdir_p!(Path.join(vol_docs, "sub"))
+      File.write!(Path.join(vol_docs, "sub/child.md"), "# Child")
+
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
       disk_config_id = config_id_for("disk")
+
+      render_hook(view, "navigate", %{"path" => "sub"})
+      assert has_element?(view, "span", "child.md")
 
       assert {:error, {:live_redirect, %{to: to}}} =
                render_hook(view, "switch_source", %{
@@ -3888,6 +3981,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       state = :sys.get_state(view.pid)
       assert state.socket.assigns.current_dir == "."
       assert state.socket.assigns.active_source.scope_id == "archives"
+      assert has_element?(view, "span", "old.md")
+      refute has_element?(view, "span", "child.md")
     end
 
     test "files in the selected volume are listed after switching", %{conn: conn} do

@@ -117,6 +117,64 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowserTest do
     end
   end
 
+  describe "document_list_params/3" do
+    property "preserves source filters at root and drops root overrides from child requests" do
+      check all(
+              {provider, scope_id, child_path} <-
+                member_of([
+                  {"disk", "archives", "archives/Reports"},
+                  {"google_drive", "7", "reports-folder-id"}
+                ]),
+              mode <- member_of([:browse, :move_picker]),
+              parent_key <- member_of(["parent", :parent]),
+              shared_key <- member_of(["include_shared", :include_shared]),
+              include_shared <- boolean(),
+              name <- string(:alphanumeric, min_length: 1, max_length: 24)
+            ) do
+        child_filters = %{"name" => name}
+
+        root_filters =
+          Map.merge(child_filters, %{parent_key => "selected-root", shared_key => include_shared})
+
+        source = %{provider: provider, config_id: 7, scope_id: scope_id, filters: root_filters}
+
+        root_params = %{
+          provider: provider,
+          config_id: 7,
+          scope_id: scope_id,
+          path: "/",
+          filters: root_filters,
+          include_permissions: mode == :browse
+        }
+
+        assert DataSourceBrowser.document_list_params(source, "/", mode) == root_params
+
+        assert DataSourceBrowser.document_list_params(source, child_path, mode) == %{
+                 root_params
+                 | path: child_path,
+                   filters: child_filters
+               }
+      end
+    end
+
+    test "preserves the SharePoint parent filter contract" do
+      source = %{provider: "sharepoint", config_id: 7, scope_id: "7", filters: %{}}
+
+      assert DataSourceBrowser.document_list_params(source, "/", :browse).filters == %{}
+
+      assert DataSourceBrowser.document_list_params(source, "/", :move_picker).filters == %{
+               "parent" => nil
+             }
+
+      for mode <- [:browse, :move_picker] do
+        assert DataSourceBrowser.document_list_params(source, "folder-id", mode).filters == %{
+                 "parent" => "folder-id",
+                 "include_shared" => false
+               }
+      end
+    end
+  end
+
   describe "provider parameters" do
     test "builds list filters from source root and current parent" do
       source = %{config_id: 1, filters: %{"parent" => "volume-a"}}

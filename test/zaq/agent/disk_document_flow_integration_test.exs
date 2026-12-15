@@ -320,20 +320,84 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     assert Exception.message(error) =~ "not_a_directory"
 
     File.mkdir_p!(Path.join([root, "first", "first", "nested"]))
-    alias_path = Map.merge(nested, %{path: "first/first/nested"})
-    assert {:ok, %RecordPage{records: []}} = Jido.Exec.run(ListDocuments, alias_path, admin)
+    same_named_child = %{nested | path: "first/first/nested"}
+    assert {:ok, %RecordPage{records: []}} = Jido.Exec.run(ListDocuments, same_named_child, admin)
+
+    assert {:ok, %RecordPage{records: [listed_child]}} =
+             Jido.Exec.run(ListDocuments, nested, admin)
+
+    assert listed_child.id == child.id
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{
+                 record: first_file,
+                 changes: %{path: nested.path, name: "child.md", content: "replacement"}
+               },
+               admin
+             )
+
+    assert Exception.message(error) =~ "destination_exists"
+    assert File.read!(Path.join(root, "first/root.md")) == "first"
+    assert File.read!(Path.join(root, "first/nested/child.md")) == "first"
+    refute File.exists?(Path.join(root, "first/first/nested/child.md"))
 
     assert {:ok, %{record: moved}} =
              Jido.Exec.run(
                UpdateDocument,
-               %{record: first_folder, changes: %{path: "first/nested"}},
+               %{record: first_file, changes: %{path: nested.path}},
                admin
              )
 
+    assert moved.id == first_file.id
+    assert moved.parent_id == first_folder.id
+    assert moved.path == "nested/root.md"
+    assert File.read!(Path.join(root, "first/nested/root.md")) == "first"
+    refute File.exists?(Path.join(root, "first/root.md"))
+    refute File.exists?(Path.join(root, "first/first/nested/root.md"))
+    assert EntryCatalog.get_active("first", "nested/root.md").id == first_file.id
+    refute EntryCatalog.get_active("first", "first/nested/root.md")
+
+    assert {:ok, %RecordPage{records: [retained_child, listed_move]}} =
+             Jido.Exec.run(ListDocuments, nested, admin)
+
+    assert retained_child.id == child.id
+    assert listed_move.id == first_file.id
+
+    assert {:ok, %{record: returned}} =
+             Jido.Exec.run(UpdateDocument, %{record: moved, changes: %{path: "/"}}, admin)
+
+    assert returned.id == first_file.id
+    assert returned.path == "root.md"
+    assert File.read!(Path.join(root, "first/root.md")) == "first"
+    refute File.exists?(Path.join(root, "first/nested/root.md"))
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: first_folder, changes: %{path: nested.path}},
+               admin
+             )
+
+    assert Exception.message(error) =~ "cannot_move_into_self"
+    assert File.read!(Path.join(root, "first/nested/child.md")) == "first"
+    refute File.exists?(Path.join(root, "first/nested/nested"))
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: first_folder, changes: %{path: same_named_child.path}},
+               admin
+             )
+
+    assert moved.id == first_folder.id
     assert moved.path == "first/nested/nested"
 
     assert File.read!(Path.join([root, "first", "first", "nested", "nested", "child.md"])) ==
              "first"
+
+    refute File.exists?(Path.join(root, "first/nested"))
   end
 
   test "validated disk listings use trusted access regardless of permission projection",

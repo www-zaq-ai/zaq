@@ -177,12 +177,14 @@ defmodule Zaq.Storage.EntryCatalog do
 
   def tombstone(volume, relative_path) do
     prefix = normalize(relative_path)
+    descendants = prefix <> "/"
     now = DateTime.utc_now(:second)
 
     from(e in __MODULE__,
       where:
         e.volume == ^volume and is_nil(e.deleted_at) and
-          (e.relative_path == ^prefix or like(e.relative_path, ^"#{prefix}/%"))
+          (e.relative_path == ^prefix or
+             fragment("starts_with(?, ?)", e.relative_path, ^descendants))
     )
     |> Repo.update_all(set: [deleted_at: now, updated_at: now])
 
@@ -224,12 +226,12 @@ defmodule Zaq.Storage.EntryCatalog do
   end
 
   defp descendants_for(%__MODULE__{volume: volume, relative_path: path}) do
-    prefix = normalize(path)
+    prefix = normalize(path) <> "/"
 
     from(e in __MODULE__,
       where:
         e.volume == ^volume and is_nil(e.deleted_at) and
-          e.relative_path != ^prefix and like(e.relative_path, ^"#{prefix}/%")
+          fragment("starts_with(?, ?)", e.relative_path, ^prefix)
     )
     |> Repo.all()
   end

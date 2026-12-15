@@ -6,9 +6,14 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalization do
   it can be removed or narrowed when connectors provide equivalent behavior.
   """
 
+  @drive_create_actions ~w(google.drive.file.create google.drive.file.upload google.drive.folder.create)
+
   @spec normalize_all(atom() | String.t(), String.t() | nil, map()) :: map()
   def normalize_all(provider, action_id, fields_map) when is_map(fields_map) do
-    Enum.reduce(fields_map, %{}, fn {field, value}, acc ->
+    fields_map
+    |> Map.drop([:config_id, "config_id"])
+    |> drop_translated_fields(action_id)
+    |> Enum.reduce(%{}, fn {field, value}, acc ->
       {normalized_field, normalized_value} =
         normalize_entry(provider, action_id, fields_map, field, value)
 
@@ -19,6 +24,32 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalization do
       end
     end)
   end
+
+  defp drop_translated_fields(fields, action_id) do
+    keys = translated_keys(action_id, fields)
+    Map.drop(fields, keys ++ Enum.map(keys, &Atom.to_string/1))
+  end
+
+  defp translated_keys("google.drive.files.list", _),
+    do: [:path, :filters, :scope_id, :include_permissions]
+
+  defp translated_keys("google.drive.file.get", _), do: [:scope_id, :include_permissions]
+  defp translated_keys("google.sheets.sheet.add", _), do: [:auto_suffix_on_conflict]
+
+  defp translated_keys(id, _)
+       when id in ["google.drive.file.export", "google.drive.file.download"],
+       do: [:document_mime_type]
+
+  defp translated_keys(id, fields) when id in @drive_create_actions do
+    parents = fields[:parents] || fields["parents"]
+    parent = normalize_parent_id(fields[:parent_id] || fields["parent_id"])
+
+    if match?([_ | _], parents) or (not map_has_parents?(fields) and is_binary(parent)),
+      do: [:kind, :path],
+      else: [:kind]
+  end
+
+  defp translated_keys(_, _), do: []
 
   defp normalize_entry(provider, action_id, fields_map, field, value)
 
@@ -80,12 +111,7 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalization do
   defp google_drive_create_action?(provider, action_id) do
     provider_match? = to_string(provider) in ["google_drive", "google", "google.drive"]
 
-    provider_match? and
-      action_id in [
-        "google.drive.file.create",
-        "google.drive.file.upload",
-        "google.drive.folder.create"
-      ]
+    provider_match? and action_id in @drive_create_actions
   end
 
   defp normalize_mime_key(field) when is_atom(field), do: :mime_type

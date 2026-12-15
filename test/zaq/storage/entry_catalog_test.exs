@@ -61,6 +61,35 @@ defmodule Zaq.Storage.EntryCatalogTest do
     assert %{id: ^child_id, deleted_at: nil} = Repo.get!(EntryCatalog, child_id)
   end
 
+  test "descendants and tombstones treat wildcard characters in folder names literally" do
+    for {name, sibling} <- [{"work_space", "workXspace"}, {"draft%files", "draft-old-files"}] do
+      {:ok, folder} = EntryCatalog.ensure("docs", name, :directory)
+      {:ok, child} = EntryCatalog.ensure("docs", "#{name}/sub", :directory)
+      {:ok, nested} = EntryCatalog.ensure("docs", "#{name}/sub/file.md", :file)
+
+      unaffected =
+        for {volume, path} <- [{"docs", sibling}, {"docs", name <> "-copy"}, {"other", name}],
+            {suffix, kind} <- [{"", :directory}, {"/file.md", :file}] do
+          {:ok, entry} = EntryCatalog.ensure(volume, path <> suffix, kind)
+          entry
+        end
+
+      assert MapSet.new(EntryCatalog.descendants(folder.id), & &1.id) ==
+               MapSet.new([child.id, nested.id])
+
+      assert :ok = EntryCatalog.tombstone("docs", name)
+
+      for entry <- [folder, child, nested] do
+        assert Repo.get!(EntryCatalog, entry.id).deleted_at
+        refute EntryCatalog.get_active(entry.volume, entry.relative_path)
+      end
+
+      for entry <- unaffected do
+        assert EntryCatalog.get_active(entry.volume, entry.relative_path).id == entry.id
+      end
+    end
+  end
+
   test "renaming a directory preserves descendant ids by updating their paths" do
     volume = "documents"
     {:ok, folder} = EntryCatalog.ensure(volume, "old", :directory)

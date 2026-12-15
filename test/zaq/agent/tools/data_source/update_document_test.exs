@@ -1,5 +1,6 @@
 defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Zaq.Agent.Tools.DataSource.UpdateDocument
   alias Zaq.Contracts.Record
@@ -16,7 +17,7 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
 
       %{
         Event.new(%{}, :channels)
-        | response: {:ok, %{status: "updated", record: %{"id" => "f1"}}}
+        | response: {:ok, %{status: "updated", record: %{record | name: params["name"]}}}
       }
     end
   end
@@ -33,7 +34,9 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
   end
 
   defmodule UnexpectedNodeRouter do
-    def dispatch(%Event{}), do: %{Event.new(%{}, :channels) | response: :ok}
+    def dispatch(%Event{request: %{record: %Record{attributes: attributes}}} = event) do
+      %{event | response: Map.get(attributes, "update_response", :ok)}
+    end
   end
 
   defp record(attrs \\ %{}) do
@@ -46,7 +49,7 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
   end
 
   test "dispatches datasource update_file action with a loaded record" do
-    assert {:ok, %{status: "updated", record: %{"id" => "f1"}}} =
+    assert {:ok, %{status: "updated", record: %Record{id: "f1", name: "Renamed"}}} =
              UpdateDocument.run(
                %{record: record(), changes: %{name: "Renamed"}},
                %{
@@ -169,5 +172,21 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
 
     assert error.details == %{reason: :invalid_update_response, retry: false}
     assert Exception.message(error) =~ "invalid_update_response"
+  end
+
+  test "requires the updated record in the output schema" do
+    assert {:error, _} = UpdateDocument.validate_output(%{status: "updated"})
+  end
+
+  property "provider IDs in plain maps cannot stand in for updated records" do
+    check all(id <- string(:alphanumeric, min_length: 1, max_length: 32), max_runs: 20) do
+      payload = %{status: "updated", record: %{"id" => id}}
+      source = record(%{attributes: %{"update_response" => {:ok, payload}}})
+
+      assert {:error, %{details: %{reason: :invalid_update_response, retry: false}}} =
+               UpdateDocument.run(%{record: source, changes: %{name: "Renamed"}}, %{
+                 node_router: UnexpectedNodeRouter
+               })
+    end
   end
 end

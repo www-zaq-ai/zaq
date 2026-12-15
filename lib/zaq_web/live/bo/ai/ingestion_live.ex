@@ -1084,7 +1084,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp load_provider_entries(socket) do
-    case dispatch_document_listing(socket, provider_list_params(socket)) do
+    folder = List.last(socket.assigns.provider_folder_stack)
+
+    case dispatch_document_listing(socket, folder, :browse) do
       {:ok, %RecordPage{} = page} ->
         records = Enum.map(page.records || [], &with_provider_attrs(&1, socket))
         {records, ingestion_map} = enrich_provider_records(records, socket)
@@ -1373,17 +1375,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     call_module.invoke(:ingestion, Ingestion, fun, args)
   end
 
-  defp dispatch_document_listing(socket, params) do
-    request =
-      Map.merge(params, %{
-        provider: socket.assigns.provider,
-        config_id: socket.assigns.provider_config_id,
-        scope_id: get_in(socket.assigns, [:active_source, :scope_id])
-      })
-      |> Enum.reject(fn {_key, value} -> is_nil(value) end)
-      |> Map.new()
+  defp dispatch_document_listing(socket, folder, mode) do
+    source = %{
+      provider: socket.assigns.provider,
+      config_id: socket.assigns.provider_config_id,
+      scope_id: get_in(socket.assigns, [:active_source, :scope_id]),
+      filters: active_source_filters(socket)
+    }
 
-    request
+    path = provider_listing_path(source.provider, folder)
+
+    source
+    |> DataSourceBrowser.document_list_params(path, mode)
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+    |> Map.new()
     |> DataSourceEvents.build_list_documents(socket.assigns.current_user,
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
     )
@@ -2394,19 +2399,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     end
   end
 
-  defp provider_list_params(socket) do
-    folder = List.last(socket.assigns.provider_folder_stack)
-    path = provider_listing_path(socket.assigns.provider, folder)
-    source_filters = active_source_filters(socket)
-
-    filters =
-      if path == "/" do
-        source_filters
-      else
-        Map.merge(source_filters, %{"parent" => path, "include_shared" => false})
-      end
-
-    %{path: path, filters: filters, include_permissions: true}
+  defp provider_listing_path(provider, %Record{} = folder) do
+    provider_listing_path(provider, %{record_id: folder.id, source: disk_listing_path(folder)})
   end
 
   defp provider_listing_path("disk", %{source: source}) when is_binary(source), do: source
@@ -2552,9 +2546,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp load_move_folders(socket, destination) do
     moving_path = socket.assigns.modal_path
-    params = move_listing_params(socket, destination)
 
-    case dispatch_document_listing(socket, params) do
+    case dispatch_document_listing(socket, destination, :move_picker) do
       {:ok, %RecordPage{records: records}} ->
         folders =
           records
@@ -2571,27 +2564,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       _other ->
         reject_move_selection(socket, :invalid_listing_response)
     end
-  end
-
-  defp move_listing_params(socket, :root) do
-    %{
-      path: "/",
-      filters: Map.put_new(active_source_filters(socket), "parent", nil),
-      include_permissions: false
-    }
-  end
-
-  defp move_listing_params(socket, %Record{} = folder) do
-    path =
-      provider_listing_path(socket.assigns.provider, %{
-        record_id: folder.id,
-        source: disk_listing_path(folder)
-      })
-
-    filters =
-      Map.merge(active_source_filters(socket), %{"parent" => path, "include_shared" => false})
-
-    %{path: path, filters: filters, include_permissions: false}
   end
 
   defp select_move_folder(socket, folder_match?, crumb_match?) do

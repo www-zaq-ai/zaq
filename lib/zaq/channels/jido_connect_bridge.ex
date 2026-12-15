@@ -145,7 +145,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
     {fields, params} = Map.pop(params, "required_record_fields", [])
     params = select_metadata_fields(config, params, fields)
 
-    with {:ok, payload} <- invoke_intent(config, :get_item_metadata, params),
+    with :ok <- validate_drive_scope(config, params),
+         {:ok, payload} <- invoke_intent(config, :get_item_metadata, params),
          {:ok, record} <- map_file_from_payload(payload, config, params) do
       {:ok, %{record: record}}
     end
@@ -196,10 +197,21 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   def update_file(config, params, _context) when is_map(config) do
     with {:ok, payload} <- invoke_intent(config, :update_item, provider_params(params)),
-         {:ok, record} <- map_file_from_payload(payload) do
+         {:ok, record} <- map_file_from_payload(payload),
+         :ok <- confirm_rename(config, params, record) do
       {:ok, %{status: "updated", record: record}}
     end
   end
+
+  defp confirm_rename(%{provider: "google_drive"}, params, record) do
+    name = param_get(params, :name)
+
+    if is_nil(name) or (record.id == param_get(params, :file_id) and record.name == name),
+      do: :ok,
+      else: {:error, :rename_not_confirmed}
+  end
+
+  defp confirm_rename(_, _, _), do: :ok
 
   defp move_params(params, kind) do
     params
@@ -223,10 +235,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def search_files(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    params = maybe_embed_permissions_projection(params, config)
-
-    with {:ok, payload} <- invoke_intent(config, :search_items, params) do
-      map_file_page(payload, config, params)
+    with {:ok, scoped} <- resolve_list_path(config, params),
+         projected = scoped |> maybe_embed_permissions_projection(config) |> scope_search(config),
+         {:ok, payload} <- invoke_intent(config, :search_items, projected) do
+      map_file_page(payload, config, projected)
     end
   end
 
@@ -1899,30 +1911,57 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
+  defp scope_search(params, %{provider: "google_drive"}) do
+    case param_get(params, :filters) do
+      filters when is_map(filters) ->
+        scope = build_provider_list_query(Map.put(filters, :include_shared, false))
+
+        query =
+          FieldNormalization.normalize(
+            "google_drive",
+            "google.drive.files.list",
+            :query,
+            param_get(params, :query)
+          )
+
+        put_provider_param(params, :query, "(#{query}) and (#{scope})")
+
+      _ ->
+        params
+    end
+  end
+
+  defp scope_search(params, _), do: params
+
+  defp validate_drive_scope(%{provider: "google_drive"} = config, params) do
+    if param_get(params, :scope_id) in [nil, to_string(config.id)],
+      do: :ok,
+      else: {:error, :invalid_source_scope}
+  end
+
+  defp validate_drive_scope(_, _), do: :ok
+
   defp resolve_list_path(%{provider: "google_drive"} = config, params) do
-    path = read_any(params, [:path, "path"])
-    scope_id = read_any(params, [:scope_id, "scope_id"])
-
-    cond do
-      is_nil(path) ->
-        {:ok, params}
-
-      not is_binary(path) or String.trim(path) == "" ->
-        {:error, :invalid_list_path}
-
-      scope_id not in [nil, to_string(config.id)] ->
-        {:error, :invalid_source_scope}
-
-      true ->
-        filters = map_get_map(params, [:filters, "filters"])
-
-        with {:ok, filters} <- drive_path_filters(path, filters) do
-          {:ok, params |> Map.delete(:filters) |> Map.put("filters", filters)}
-        end
+    with :ok <- validate_drive_scope(config, params) do
+      apply_drive_path(read_any(params, [:path, "path"]), params)
     end
   end
 
   defp resolve_list_path(_config, params), do: {:ok, params}
+
+  defp apply_drive_path(nil, params), do: {:ok, params}
+
+  defp apply_drive_path(path, params) do
+    if is_binary(path) and String.trim(path) != "" do
+      filters = map_get_map(params, [:filters, "filters"])
+
+      with {:ok, filters} <- drive_path_filters(path, filters) do
+        {:ok, params |> Map.delete(:filters) |> Map.put("filters", filters)}
+      end
+    else
+      {:error, :invalid_list_path}
+    end
+  end
 
   defp drive_path_filters("/", filters) do
     parent = map_get_string(filters, [:parent, "parent"])

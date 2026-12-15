@@ -4,6 +4,7 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
   use Agent
 
   alias Jido.Connect.Google.Drive
+  alias Jido.Connect.Google.Drive.Actions.ListFiles
   alias Zaq.Engine.{ChannelConfig, Connect}
   alias Zaq.Repo
 
@@ -96,13 +97,14 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
 
   def call_tool({_provider, "google.drive.files.list"}, params, _opts) do
     %{owner: owner} = state = Agent.get(__MODULE__, & &1)
+    {:ok, parsed} = Zoi.parse(ListFiles.schema(), params)
     send(owner, {:drive_move_list, params})
 
     cond do
       state.opts[:list_result] -> state.opts[:list_result]
       state.opts[:repeat_cursor?] -> {:ok, %{files: [], next_page_token: "more"}}
       state.opts[:paginated?] -> paginated_files(state.items, params)
-      true -> directory_files(state.items, params)
+      true -> directory_files(state.items, parsed.query)
     end
   end
 
@@ -177,9 +179,8 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
   defp paginated_files(items, _params),
     do: {:ok, %{files: [items["report-one"]], next_page_token: "more"}}
 
-  defp directory_files(items, params) do
-    path = params["path"] || "/"
-    parent = if path == "/", do: "root", else: path
+  defp directory_files(items, query) do
+    [_, parent] = Regex.run(~r/'([^']+)' in parents/, query)
     records = items |> Map.values() |> Enum.filter(&(parent in &1["parents"]))
     {:ok, %{files: Enum.sort_by(records, & &1["id"])}}
   end

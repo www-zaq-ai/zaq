@@ -830,14 +830,7 @@ defmodule Zaq.Storage do
         {:error, :path_traversal}
 
       true ->
-        # A child named like its volume takes precedence over the optional volume prefix.
-        relative =
-          if target_volume == volume and is_binary(volume) and
-               match?({:ok, %Entry{type: :directory}}, file_info(volume, volume, opts)),
-             do: parent_path,
-             else: directory
-
-        canonical = relative |> Path.expand("/") |> Path.relative_to("/")
+        canonical = directory |> Path.expand("/") |> Path.relative_to("/")
         authorize_move_directory(volume, canonical, nil, opts)
     end
   end

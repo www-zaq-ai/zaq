@@ -9,6 +9,8 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
 
   alias Zaq.Channels.ProviderCatalog
 
+  @path_listing_providers ["disk", "google_drive"]
+
   def source(config, scope) do
     provider = scope |> value(:provider) |> string_or(config.provider)
     scope_id = scope |> value(:scope_id) |> string_or(config.id)
@@ -73,7 +75,7 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
       if parent_id in [nil, "", Map.get(source_filters, "parent")] do
         source_filters
       else
-        Map.merge(source_filters, %{"parent" => parent_id, "include_shared" => false})
+        child_filters(source_filters, parent_id)
       end
 
     %{
@@ -81,6 +83,34 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
       "filters" => filters,
       "include_permissions" => include_permissions
     }
+  end
+
+  @doc "Builds ListDocuments parameters for the Ingestion browser or move picker."
+  def document_list_params(source, path, mode) when mode in [:browse, :move_picker] do
+    %{
+      provider: source.provider,
+      config_id: source.config_id,
+      scope_id: source.scope_id,
+      path: path,
+      filters: document_list_filters(source.provider, path, source.filters, mode),
+      include_permissions: mode == :browse
+    }
+  end
+
+  defp document_list_filters(provider, "/", filters, :move_picker)
+       when provider not in @path_listing_providers,
+       do: Map.put_new(filters, "parent", nil)
+
+  defp document_list_filters(_provider, "/", filters, _mode), do: filters
+
+  defp document_list_filters(provider, _path, filters, _mode)
+       when provider in @path_listing_providers,
+       do: Map.drop(filters, ["parent", :parent, "include_shared", :include_shared])
+
+  defp document_list_filters(_provider, path, filters, _mode), do: child_filters(filters, path)
+
+  defp child_filters(filters, parent_id) do
+    Map.merge(filters, %{"parent" => parent_id, "include_shared" => false})
   end
 
   def destination_params(source, stack) do

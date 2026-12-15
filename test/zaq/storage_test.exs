@@ -825,6 +825,9 @@ defmodule Zaq.StorageTest do
     assert {:error, :enoent} =
              Storage.update_document(Map.put(request, "path", "missing"), opts)
 
+    assert {:error, :path_traversal} =
+             Storage.update_document(Map.put(request, "path", "archives/target/../origin"), opts)
+
     assert {:error, :unsupported_move_changes} =
              Storage.update_document(
                Map.merge(request, %{"destination_id" => :root, "mime_type" => "application/pdf"}),
@@ -838,6 +841,48 @@ defmodule Zaq.StorageTest do
     assert moved.id == source.id
     assert File.read!(Path.join(root, "renamed.md")) == "new bytes"
     refute File.exists?(Path.join(root, "origin/source.md"))
+  end
+
+  property "qualified and relative destinations select the same directory", %{
+    root: root,
+    storage_opts: opts
+  } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+
+    check all(
+            segments <-
+              list_of(string(:alphanumeric, min_length: 1, max_length: 12),
+                min_length: 1,
+                max_length: 3
+              ),
+            max_runs: 12
+          ) do
+      directory = Path.join([Ecto.UUID.generate() | segments])
+      qualified = Path.join("archives", directory)
+      File.mkdir_p!(Path.join(root, directory))
+
+      File.write!(Path.join(root, "initial.md"), "initial")
+      assert {:ok, initial} = Storage.file_info("archives", "initial.md", opts)
+
+      assert {:ok, %{entry: moved}} =
+               Storage.update_document(%{"file_id" => initial.id, "path" => qualified}, opts)
+
+      assert moved.relative_path == Path.join(directory, "initial.md")
+
+      File.mkdir_p!(Path.join(root, qualified))
+
+      for {path, filename} <- [{qualified, "qualified.md"}, {directory, "relative.md"}] do
+        File.write!(Path.join(root, filename), filename)
+        assert {:ok, source} = Storage.file_info("archives", filename, opts)
+
+        assert {:ok, %{entry: moved}} =
+                 Storage.update_document(%{"file_id" => source.id, "path" => path}, opts)
+
+        assert moved.relative_path == Path.join(directory, filename)
+        assert File.read!(Path.join([root, directory, filename])) == filename
+        refute File.exists?(Path.join([root, qualified, filename]))
+      end
+    end
   end
 
   test "entries keep a stable id across ZAQ-managed rename", %{root: root, storage_opts: opts} do

@@ -105,6 +105,34 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalizationTest do
              %{"name" => "Doc", "parents" => ["folder-2"]}
   end
 
+  test "Drive drops only resolved creation paths and keeps unsupported edits for validation" do
+    for action <- ~w(google.drive.file.create google.drive.file.upload google.drive.folder.create) do
+      params = %{config_id: 42, name: "Doc", path: "root/child", parent_id: "child"}
+
+      assert FieldNormalization.normalize_all(:google_drive, action, params) == %{
+               name: "Doc",
+               parents: ["child"]
+             }
+
+      unresolved = Map.delete(params, :parent_id)
+
+      assert %{path: "root/child"} =
+               FieldNormalization.normalize_all(:google_drive, action, unresolved)
+    end
+
+    params = %{"config_id" => 42, "file_id" => "doc", "content" => "edit", "unknown" => true}
+
+    normalized =
+      FieldNormalization.normalize_all(:google_drive, "google.drive.file.update", params)
+
+    assert normalized == Map.delete(params, "config_id")
+
+    assert {:ok, action} =
+             Jido.Connect.action(Jido.Connect.Google.Drive, "google.drive.file.update")
+
+    assert {:error, _} = Zoi.parse(action.input_schema, normalized)
+  end
+
   test "does not map parent_id for google drive update" do
     params = %{"file_id" => "doc-1", "parent_id" => "folder-1"}
 

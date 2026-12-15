@@ -1372,7 +1372,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     }
 
     assert {:ok, %{status: "created"}} = JidoConnectBridge.create_file(config, params)
-    assert_received {:invoke_create_file, "stub.folder.create", ^params}
+    expected = Map.delete(params, "kind")
+    assert_received {:invoke_create_file, "stub.folder.create", ^expected}
   end
 
   test "capability_snapshot resolves create_item composite contract" do
@@ -1540,6 +1541,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert {:ok, _} =
              JidoConnectBridge.list_files(config, %{
                "config_id" => config.id,
+               "scope_id" => to_string(config.id),
+               "path" => "/",
                "filters" => %{"parent" => "root"},
                "include_permissions" => true
              })
@@ -1567,6 +1570,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
             max_runs: 20
           ) do
       params = %{
+        :path => "folder-1",
+        :config_id => config.id,
+        :scope_id => to_string(config.id),
+        :page_token => "cursor",
         "filters" => %{"parent" => "folder-1", "all_drives" => all_drives?},
         "include_permissions" => true,
         fields_key => "nextPageToken,files(id,name)",
@@ -1583,6 +1590,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                Zoi.parse(schema, request)
 
       assert request[fields_key] =~ "files(id,name,permissions("
+      assert request[:page_token] == "cursor"
+      refute request[query_key] =~ "sharedWithMe"
       assert request[query_key] =~ "'folder-1' in parents"
       assert request[supports_key] == all_drives?
       assert request[include_key] == all_drives?
@@ -2144,6 +2153,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     DriveMoveCatalog.put_opt(:update_result, :unconfirmed)
 
+    assert {:error, :rename_not_confirmed} =
+             DataSourceBridge.update_file(source, %{"name" => "Renamed.pdf"}, context)
+
+    assert_received {:drive_move_update, %{"file_id" => "source", "name" => "Renamed.pdf"}}
+    refute_received {:drive_move_update, _}
+    assert DriveMoveCatalog.item("source")["name"] == "Budget.pdf"
+
     assert {:error, error} =
              Jido.Exec.run(
                UpdateDocument,
@@ -2167,8 +2183,9 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              )
 
     assert Exception.message(error) =~ "ambiguous_destination"
-    assert_received {:drive_move_list, %{"path" => "/"}}
-    assert_received {:drive_move_list, %{"page_token" => "more"}}
+    assert_received {:drive_move_list, %{query: root_query}}
+    assert root_query =~ "'root' in parents"
+    assert_received {:drive_move_list, %{"page_token" => "more", query: ^root_query}}
 
     refute_received {:drive_move_update, _}
 
@@ -2177,8 +2194,11 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert {:error, :destination_not_found} =
              DataSourceBridge.update_file(source, %{"path" => "/Archive/Missing"}, context)
 
-    assert_received {:drive_move_list, %{"path" => "/"}}
-    assert_received {:drive_move_list, %{"path" => "archive"}}
+    assert_received {:drive_move_list, %{query: root_query}}
+    assert root_query =~ "'root' in parents"
+    assert_received {:drive_move_list, %{query: child_query}}
+    assert child_query =~ "'archive' in parents"
+    refute child_query =~ "sharedWithMe"
     refute_received {:drive_move_update, _}
     DriveMoveCatalog.put_opt(:paginated?, true)
 
@@ -4088,6 +4108,36 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       send(self(), {:invoke_files, params, opts})
       {:ok, %{files: [%{"id" => "f1", "name" => "Doc", "mimeType" => "application/pdf"}]}}
     end
+  end
+
+  test "Drive search keeps the entire query within the requested parent" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, StubCatalogWithDescribeTool)
+
+    for {path, parent, query, expected} <- [
+          {"/", "root", "budget", "name contains 'budget'"},
+          {"child", "child", "name = 'a' or name = 'b'", "name = 'a' or name = 'b'"}
+        ] do
+      assert {:ok, _} =
+               JidoConnectBridge.search_files(config, %{
+                 "config_id" => config.id,
+                 "path" => path,
+                 "query" => query,
+                 "include_permissions" => true
+               })
+
+      assert_received {:invoke_files, params, _}
+      assert {:ok, %{query: compiled, fields: fields}} = Zoi.parse(ListFiles.schema(), params)
+      assert compiled == "(#{expected}) and (trashed = false and '#{parent}' in parents)"
+      assert fields =~ "permissions("
+    end
+
+    assert {:error, :invalid_source_scope} =
+             JidoConnectBridge.get_file(config, %{scope_id: "other", file_id: "f1"})
+
+    refute_received {:invoke_files, _, _}
   end
 
   test "supports_fields_input? returns false for non-list input" do

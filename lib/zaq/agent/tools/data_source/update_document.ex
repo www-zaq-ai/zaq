@@ -41,7 +41,6 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocument do
                        Zaq.Contracts.Record.zoi_type(
                          description: "Updated document metadata record"
                        )
-                       |> Zoi.optional()
                    },
                    unrecognized_keys: :preserve
                  )

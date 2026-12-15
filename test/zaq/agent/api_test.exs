@@ -30,6 +30,27 @@ defmodule Zaq.Agent.ApiTest do
     end
   end
 
+  defmodule UpdateBridge do
+    def update_file(%Record{} = record, params, context) do
+      send(self(), {:update, record, params, context})
+
+      case record.id do
+        "empty" ->
+          {:ok, %{}}
+
+        "malformed" ->
+          {:ok, %{status: "updated", record: %{"id" => record.id}}}
+
+        "unconfirmed" ->
+          {:error, :rename_not_confirmed}
+
+        "source" ->
+          {:ok, updated} = Provenance.seal(%{record | name: Map.fetch!(params, "name")})
+          {:ok, %{status: "updated", record: updated}}
+      end
+    end
+  end
+
   test "dispatches a validated listing once with only trusted actor and bridge options" do
     params = %{
       "provider" => "disk",
@@ -134,6 +155,59 @@ defmodule Zaq.Agent.ApiTest do
     event = Event.new(request, :agent, opts: [action: :update_data_source_document])
 
     assert NodeRouter.dispatch(event).response == {:error, :conflicting_destinations}
+  end
+
+  test "update event preserves the signed updated record and status" do
+    {:ok, source} = Provenance.seal(%Record{id: "source", kind: :file, name: "Original"})
+    request = %{record: source, changes: %{name: "Renamed"}}
+    user = %{person_id: 2, role: %{name: "staff"}}
+
+    event =
+      DataSourceEvents.build_update_document(request, user,
+        event_opts: [data_source_bridge_module: UpdateBridge]
+      )
+
+    assert {:ok, %{status: "updated", record: %Record{id: "source", name: "Renamed"} = updated}} =
+             NodeRouter.dispatch(event).response
+
+    assert {:ok, _claims} = Provenance.verify(updated)
+    assert_received {:update, ^source, %{"name" => "Renamed"}, context}
+    assert context.actor.person_id == 2
+    refute context.skip_permissions
+    refute_received {:update, _, _, _}
+  end
+
+  test "update event rejects empty and malformed success payloads for every update mode" do
+    opts = [event_opts: [data_source_bridge_module: UpdateBridge]]
+
+    for id <- ["empty", "malformed"],
+        {changes, params} <- [
+          {%{name: "Renamed"}, %{"name" => "Renamed"}},
+          {%{content: "New content"}, %{"content" => "New content"}},
+          {%{path: "/destination"}, %{"path" => "/destination"}}
+        ] do
+      {:ok, source} = Provenance.seal(%Record{id: id, kind: :file})
+      request = %{record: source, changes: changes}
+      event = DataSourceEvents.build_update_document(request, nil, opts)
+
+      assert NodeRouter.dispatch(event).response == {:error, :invalid_update_response}
+      assert_received {:update, ^source, ^params, _context}
+      refute_received {:update, _, _, _}
+    end
+  end
+
+  test "update event returns the provider's rename confirmation failure" do
+    {:ok, source} = Provenance.seal(%Record{id: "unconfirmed", kind: :file, name: "Original"})
+    request = %{record: source, changes: %{name: "Renamed"}}
+
+    event =
+      DataSourceEvents.build_update_document(request, nil,
+        event_opts: [data_source_bridge_module: UpdateBridge]
+      )
+
+    assert NodeRouter.dispatch(event).response == {:error, :rename_not_confirmed}
+    assert_received {:update, ^source, %{"name" => "Renamed"}, _context}
+    refute_received {:update, _, _, _}
   end
 
   test "update event rejects unsigned and missing records before dispatching a mutation" do
