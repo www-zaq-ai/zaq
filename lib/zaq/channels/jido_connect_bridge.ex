@@ -531,11 +531,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
          duplicate_tab_name_error?(reason) do
       title = read_stringish(params, [:title, "title"]) || "Sheet"
       retry_title = title <> " (2)"
-
-      retry_params =
-        params
-        |> Map.put(:title, retry_title)
-        |> Map.put("title", retry_title)
+      retry_params = put_provider_param(params, :title, retry_title)
 
       case invoke_intent(config, :sheet_add_tab, retry_params) do
         {:ok, payload} ->
@@ -643,9 +639,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
     if is_binary(range) and String.trim(range) != "" do
       params
     else
-      params
-      |> Map.put(:range, "Sheet1")
-      |> Map.put("range", "Sheet1")
+      put_provider_param(params, :range, "Sheet1")
     end
   end
 
@@ -3258,9 +3252,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
     with value when is_binary(value) <- export_mime_type,
          trimmed when trimmed != "" <- String.trim(value) do
-      params
-      |> Map.put(:export_mime_type, trimmed)
-      |> Map.put("export_mime_type", trimmed)
+      put_provider_param(params, :export_mime_type, trimmed)
     else
       _ -> params
     end

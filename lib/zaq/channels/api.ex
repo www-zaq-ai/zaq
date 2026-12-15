@@ -36,6 +36,7 @@ defmodule Zaq.Channels.Api do
   alias Zaq.Channels.HttpClient
   alias Zaq.Channels.Materializers.CommunicationMedia
   alias Zaq.Channels.MessageFormatter
+  alias Zaq.Channels.ProviderCatalog
   alias Zaq.Channels.Web.{Command, Context, Message}
   alias Zaq.ConnectorConfig.Settings
   alias Zaq.Contracts.Record
@@ -716,7 +717,8 @@ defmodule Zaq.Channels.Api do
       )
       when is_map(params) do
     data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
-    %{event | response: data_source_module.export_options(provider, params)}
+    response = add_export_metadata(data_source_module.export_options(provider, params), provider)
+    %{event | response: response}
   end
 
   def handle_event(
@@ -1046,6 +1048,26 @@ defmodule Zaq.Channels.Api do
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
   end
+
+  defp add_export_metadata({:ok, %{} = payload}, provider) do
+    formats =
+      payload
+      |> Map.get(
+        :export_formats_by_native_type,
+        Map.get(payload, "export_formats_by_native_type")
+      )
+      |> DataSourceBridge.normalize_export_formats_map()
+
+    {:ok,
+     Map.merge(payload, %{
+       export_formats_by_native_type: formats,
+       export_format_labels: ProviderCatalog.export_format_labels(),
+       suggested_export_defaults:
+         ProviderCatalog.suggested_export_defaults(to_string(provider), formats)
+     })}
+  end
+
+  defp add_export_metadata(response, _provider), do: response
 
   defp dispatch_webhook(module, provider, payload, nil),
     do: module.handle_webhook(provider, payload)

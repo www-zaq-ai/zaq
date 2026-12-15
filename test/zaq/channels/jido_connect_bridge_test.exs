@@ -2,7 +2,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   use Zaq.DataCase, async: false
   use ExUnitProperties
 
-  alias Jido.Connect.Google.Drive.Actions.{GetFile, ListFiles}
+  alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
+  alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
@@ -459,6 +460,70 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            range: "Sheet1!A1:B2",
            major_dimension: "ROWS",
            values: "not-a-list"
+         }
+       }}
+    end
+  end
+
+  defmodule StubJidoConnectDefaultParams do
+    alias Zaq.Channels.JidoConnectBridgeTest.{
+      StubJidoConnectExportDownload,
+      StubJidoConnectSheetGetNestedValueRange
+    }
+
+    def actions(_integration) do
+      {:ok,
+       for {id, provider} <- [
+             {"stub.values.get", :google_sheets},
+             {"stub.sheet.add", :google_sheets},
+             {"stub.file.export", :google_drive},
+             {"stub.file.download", :google_drive},
+             {"stub.about.get", :google_drive}
+           ] do
+         %{id: id, provider: provider, type: :action, auth_profiles: [:user]}
+       end}
+    end
+
+    def invoke(integration, "stub.values.get", params, opts) do
+      send(self(), {:invoke_sheet_get, params})
+
+      StubJidoConnectSheetGetNestedValueRange.invoke(
+        integration,
+        "google.sheets.values.get",
+        params,
+        opts
+      )
+    end
+
+    def invoke(_integration, "stub.sheet.add", params, _opts) do
+      send(self(), {:invoke_sheet_add, params})
+
+      case params[:title] || params["title"] do
+        "Budget" -> {:error, %{message: "A sheet named Budget already exists"}}
+        title -> {:ok, %{sheet: %{title: title}}}
+      end
+    end
+
+    def invoke(integration, "stub.file.export" = action, params, opts) do
+      StubJidoConnectExportDownload.invoke(integration, action, params, opts)
+    end
+
+    def invoke(_integration, "stub.file.download", params, _opts) do
+      send(self(), {:invoke_download, params})
+      {:ok, %{file_content: %{file_id: "file-1", content: "binary content"}}}
+    end
+
+    def invoke(_integration, "stub.about.get", _params, _opts) do
+      send(self(), :invoke_about)
+
+      {:ok,
+       %{
+         export_formats: %{
+           "application/vnd.google-apps.document" => ["text/plain"],
+           "application/vnd.google-apps.spreadsheet" => [
+             "text/csv",
+             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+           ]
          }
        }}
     end
@@ -4099,6 +4164,121 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              })
 
     assert record.content == []
+  end
+
+  describe "provider-generated defaults and retry params" do
+    setup do
+      native_mime = "application/vnd.google-apps.document"
+
+      config =
+        insert_data_source_config(:google_drive, %{
+          settings: %{
+            "connect" => %{"export_defaults_by_native_mime" => %{native_mime => "text/plain"}}
+          }
+        })
+
+      credential = create_credential!()
+      _grant = create_active_grant!(credential, config.id)
+
+      Application.put_env(
+        :zaq,
+        :jido_connect_bridge_jido_connect_module,
+        StubJidoConnectDefaultParams
+      )
+
+      %{config: config, native_mime: native_mime}
+    end
+
+    test "Sheets fills missing or blank ranges and keeps explicit ranges", %{config: config} do
+      for {params, key, expected_range} <- [
+            {%{}, :range, "Sheet1"},
+            {%{range: ""}, :range, "Sheet1"},
+            {%{"range" => " "}, "range", "Sheet1"},
+            {%{"range" => "Budget!A1"}, "range", "Budget!A1"}
+          ] do
+        assert {:ok, _} =
+                 JidoConnectBridge.sheet_get(config, Map.put(params, "spreadsheet_id", "sheet-1"))
+
+        assert_received {:invoke_sheet_get, request}
+        assert {:ok, %{range: ^expected_range}} = Zoi.parse(GetValues.schema(), request)
+        assert request[key] == expected_range
+      end
+    end
+
+    test "Sheets retries a duplicate tab title using the original key form", %{config: config} do
+      for key <- [:title, "title"] do
+        params = %{
+          "spreadsheet_id" => "sheet-1",
+          "auto_suffix_on_conflict" => true,
+          key => "Budget"
+        }
+
+        assert {:ok, %{status: "created"}} = JidoConnectBridge.sheet_add_tab(config, params)
+        assert_received {:invoke_sheet_add, original}
+        assert {:ok, %{title: "Budget"}} = Zoi.parse(AddSheet.schema(), original)
+        assert_received {:invoke_sheet_add, retry}
+        assert {:ok, %{title: "Budget (2)"}} = Zoi.parse(AddSheet.schema(), retry)
+        assert retry[key] == "Budget (2)"
+      end
+
+      assert {:error, _} =
+               JidoConnectBridge.sheet_add_tab(config, %{
+                 spreadsheet_id: "sheet-1",
+                 title: "Budget"
+               })
+
+      assert_received {:invoke_sheet_add, %{title: "Budget"}}
+      refute_received {:invoke_sheet_add, _}
+    end
+
+    test "Drive applies its configured export format unless explicitly overridden", %{
+      config: config,
+      native_mime: native_mime
+    } do
+      base = %{"file_id" => "file-1", "document_mime_type" => native_mime}
+
+      for {params, key, expected_mime} <- [
+            {%{}, :mime_type, "text/plain"},
+            {%{export_mime_type: ""}, :mime_type, "text/plain"},
+            {%{"export_mime_type" => ""}, "mime_type", "text/plain"},
+            {%{export_mime_type: "application/pdf"}, :mime_type, "application/pdf"},
+            {%{"export_mime_type" => "application/pdf"}, "mime_type", "application/pdf"}
+          ] do
+        assert {:ok, _} = JidoConnectBridge.download_document(config, Map.merge(base, params))
+        assert_received {:invoke_export, request}
+        assert %{^key => ^expected_mime} = request
+        assert {:ok, %{mime_type: ^expected_mime}} = Zoi.parse(ExportFile.schema(), request)
+        refute_received :invoke_about
+      end
+    end
+
+    test "Drive does not discover export formats when no default is configured", %{
+      config: config,
+      native_mime: native_mime
+    } do
+      unset = %{
+        "file_id" => "file-1",
+        "document_mime_type" => "application/vnd.google-apps.spreadsheet"
+      }
+
+      disabled =
+        put_in(config.settings["connect"]["export_defaults_by_native_mime"][native_mime], "")
+
+      assert {:ok, _} = JidoConnectBridge.download_document(config, unset)
+      assert_received {:invoke_download, _}
+      refute_received :invoke_about
+      refute_received {:invoke_export, _}
+
+      assert {:ok, _} =
+               JidoConnectBridge.download_document(disabled, %{
+                 "file_id" => "file-1",
+                 "document_mime_type" => native_mime
+               })
+
+      assert_received {:invoke_download, _}
+      refute_received :invoke_about
+      refute_received {:invoke_export, _}
+    end
   end
 
   # ---------------------------------------------------------------------------
