@@ -8,6 +8,7 @@ defmodule Zaq.Agent.MCP.Runtime do
   alias Jido.MCP.JidoAI.ProxyRegistry
   alias Zaq.Agent.MCP, as: MCPContext
   alias Zaq.Agent.MCP.Endpoint
+  alias Zaq.Agent.MCP.TimeoutTransition
   alias Zaq.Types.EncryptedString
 
   @test_endpoint_id :zaq_mcp_test
@@ -17,12 +18,14 @@ defmodule Zaq.Agent.MCP.Runtime do
   @react_timeout_headroom_ms 5_000
 
   @doc """
-  Returns the largest live MCP request timeout plus ReAct headroom, or `nil`.
+  Returns the largest live MCP request timeout plus ReAct headroom, `nil` if
+  nothing contributes, or an error if the live budget cannot be determined.
 
   `server_ref` is the same reference used to sync proxies. Only endpoints with a
   registered proxy still in `tools` on that server contribute.
   """
-  @spec live_tool_timeout_ms(GenServer.server() | nil, [module()]) :: pos_integer() | nil
+  @spec live_tool_timeout_ms(GenServer.server() | nil, [module()]) ::
+          pos_integer() | nil | {:error, term()}
   def live_tool_timeout_ms(nil, _tools), do: nil
   def live_tool_timeout_ms(_server_ref, []), do: nil
 
@@ -30,27 +33,92 @@ defmodule Zaq.Agent.MCP.Runtime do
     identity = ProxyRegistry.agent_identity(server_ref)
     live_tools = MapSet.new(tools)
 
-    for {{^identity, endpoint_id}, proxies} <- proxy_entries(),
-        Enum.any?(proxies, &MapSet.member?(live_tools, &1)),
-        {:ok, %{timeouts: %{request_ms: timeout}}} <- [fetch_endpoint(endpoint_id)] do
-      timeout + @react_timeout_headroom_ms
+    with {:ok, entries} <- proxy_entries() do
+      endpoints =
+        for {{^identity, endpoint_id}, proxies} <- entries,
+            Enum.any?(proxies, &MapSet.member?(live_tools, &1)),
+            do: endpoint_id
+
+      Enum.reduce_while(endpoints, nil, &accumulate_budget/2)
     end
-    |> Enum.max(fn -> nil end)
   end
 
-  defp proxy_entries do
-    ProxyRegistry.entries()
-  catch
-    :exit, {:noproc, _call} -> %{}
+  defp accumulate_budget(endpoint_id, budget) do
+    case endpoint_timeout(endpoint_id) do
+      {:ok, timeout} ->
+        {:cont, max(budget || 0, timeout + @react_timeout_headroom_ms)}
+
+      {:error, :unknown_endpoint} ->
+        {:cont, budget}
+
+      {:error, _reason} = error ->
+        {:halt, error}
+    end
   end
 
-  @doc false
+  defp endpoint_timeout(id) do
+    case TimeoutTransition.lookup(id) do
+      timeout when is_integer(timeout) -> {:ok, timeout}
+      nil -> read_endpoint_timeout(id)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp read_endpoint_timeout(id) do
+    case read_pool_timeout(id) do
+      {:error, :unknown_endpoint} -> recheck_missing_endpoint(id)
+      result -> result
+    end
+  end
+
+  defp recheck_missing_endpoint(id) do
+    # The marker may have appeared after our first lookup or already settled
+    # while we were reading the pool.
+    case TimeoutTransition.lookup(id) do
+      timeout when is_integer(timeout) ->
+        {:ok, timeout}
+
+      nil ->
+        read_pool_timeout(id)
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp read_pool_timeout(id) do
+    case fetch_endpoint(id) do
+      {:ok, %{timeouts: %{request_ms: timeout}}} -> {:ok, timeout}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc "Reads the live proxy associations or reports that the registry is unavailable."
+  def proxy_entries do
+    mcp_call(:proxy_registry_unavailable, fn -> {:ok, ProxyRegistry.entries()} end)
+  end
+
+  @doc "Reads a pooled endpoint, distinguishing an unknown endpoint from an unavailable pool."
   @spec fetch_endpoint(atom()) ::
-          {:ok, Jido.MCP.Endpoint.t()} | {:error, :unknown_endpoint | :client_pool_unavailable}
+          {:ok, Jido.MCP.Endpoint.t()} | {:error, term()}
   def fetch_endpoint(endpoint_id) do
-    ClientPool.fetch_endpoint(endpoint_id)
+    mcp_call(:client_pool_unavailable, fn -> ClientPool.fetch_endpoint(endpoint_id) end)
+  end
+
+  @doc """
+  Normalizes expected exits from a synchronous MCP call without disclosing its arguments.
+
+  Unexpected exits propagate so programming errors are not mistaken for temporary outages.
+  """
+  def mcp_call(operation, call) do
+    call.()
   catch
-    :exit, {:noproc, _call} -> {:error, :client_pool_unavailable}
+    :exit, {reason, {GenServer, :call, _args}}
+    when reason in [:timeout, :noproc, :shutdown, :normal] ->
+      {:error, {operation, reason}}
+
+    :exit, {{:shutdown, _reason}, {GenServer, :call, _args}} ->
+      {:error, {operation, :shutdown}}
   end
 
   @doc """

@@ -136,23 +136,35 @@ defmodule Zaq.Agent.Factory do
     # Jido builds worker budgets from strategy config, not ask options. Resolve
     # from the live registry so hot-added/removed tools affect the next run only.
     config = Jido.AI.get_strategy_config(agent)
-    default_timeout = Keyword.fetch!(strategy_opts(), :tool_timeout_ms)
-    native_timeout = tool_timeout_ms(config.tools) || 0
 
-    mcp_timeout =
-      MCP.Runtime.live_tool_timeout_ms(agent.state[:mcp_server_ref], config.tools) || 0
+    case MCP.Runtime.live_tool_timeout_ms(agent.state[:mcp_server_ref], config.tools) do
+      {:error, _reason} ->
+        {:ok, agent, {:ai_react_start, %{request_id: request_id}}} = super(agent, action)
 
-    timeout = max(default_timeout, max(native_timeout, mcp_timeout))
+        super(
+          agent,
+          {:ai_react_request_error,
+           %{
+             request_id: request_id,
+             reason: :mcp_budget_unavailable,
+             message: "Unable to determine the active MCP tool timeout"
+           }}
+        )
 
-    agent =
-      StrategyState.update(agent, fn state ->
-        put_in(state, [:config, :tool_timeout_ms], timeout)
-      end)
-
-    super(agent, action)
+      mcp_timeout ->
+        super(put_tool_budget(agent, config.tools, mcp_timeout), action)
+    end
   end
 
   def on_before_cmd(agent, action), do: super(agent, action)
+
+  defp put_tool_budget(agent, tools, mcp_timeout) do
+    default_timeout = Keyword.fetch!(strategy_opts(), :tool_timeout_ms)
+    native_timeout = tool_timeout_ms(tools) || 0
+    timeout = max(default_timeout, max(native_timeout, mcp_timeout || 0))
+
+    StrategyState.update(agent, &put_in(&1, [:config, :tool_timeout_ms], timeout))
+  end
 
   @impl Jido.AI.ToolInterceptor
   def before_tool_call(tool_call, context) do

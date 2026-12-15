@@ -1,11 +1,16 @@
 defmodule Zaq.Agent.RuntimeSyncTest do
   use Zaq.DataCase, async: false
 
+  alias Jido.Agent.Strategy.State
   alias Jido.MCP.JidoAI.ProxyRegistry
   alias Zaq.Agent
   alias Zaq.Agent.ConfiguredAgent
+  alias Zaq.Agent.Factory
   alias Zaq.Agent.MCP.Endpoint
+  alias Zaq.Agent.MCP.Runtime
+  alias Zaq.Agent.MCP.SignalAdapter
   alias Zaq.Agent.RuntimeSync
+  alias Zaq.Agent.ServerManager
   alias Zaq.Agent.Skills
 
   defmodule RecordingServerManager do
@@ -1721,22 +1726,22 @@ defmodule Zaq.Agent.RuntimeSyncTest do
     def unregister_endpoint(_server_ref, _runtime_endpoint_id, _opts), do: :ok
   end
 
+  defmodule AgentWithAttachedSkill do
+    def get_agent!(id) do
+      %ConfiguredAgent{id: id, active: true, enabled_skill_ids: [1]}
+    end
+
+    def update_agent(agent, %{enabled_skill_ids: []}),
+      do: {:ok, %{agent | enabled_skill_ids: []}}
+  end
+
+  defmodule AttachedSkillEndpoints do
+    def enabled_for_agent(agent), do: agent.enabled_skill_ids
+    def provisioned_mcp_endpoint_ids(_agent, [1]), do: [42]
+    def provisioned_mcp_endpoint_ids(_agent, []), do: []
+  end
+
   test "detaching a skill unsyncs its endpoint from every live session" do
-    defmodule AgentWithAttachedSkill do
-      def get_agent!(id) do
-        %ConfiguredAgent{id: id, active: true, enabled_skill_ids: [1]}
-      end
-
-      def update_agent(agent, %{enabled_skill_ids: []}),
-        do: {:ok, %{agent | enabled_skill_ids: []}}
-    end
-
-    defmodule AttachedSkillEndpoints do
-      def enabled_for_agent(agent), do: agent.enabled_skill_ids
-      def provisioned_mcp_endpoint_ids(_agent, [1]), do: [42]
-      def provisioned_mcp_endpoint_ids(_agent, []), do: []
-    end
-
     defmodule TwoSyncedServers do
       def sync_runtime(_agent) do
         {:ok,
@@ -1769,6 +1774,116 @@ defmodule Zaq.Agent.RuntimeSyncTest do
     assert_received {:unsynced, :first_session, :mcp_42}
     assert_received {:unsynced, :second_session, :mcp_42}
     refute_received {:unsynced, _, _}
+  end
+
+  test "a vanished session and a hard error do not prevent a later session from unsyncing" do
+    runtime_id = :mcp_42
+    gone = {:global, {:gone_mcp_session, make_ref()}}
+    {dead, monitor} = spawn_monitor(fn -> :ok end)
+    assert_receive {:DOWN, ^monitor, :process, ^dead, :normal}
+    ProxyRegistry.put(gone, runtime_id, [List])
+    ProxyRegistry.subscribe(gone, runtime_id)
+
+    on_exit(fn ->
+      ProxyRegistry.delete(gone, runtime_id)
+      ProxyRegistry.unsubscribe(gone, runtime_id)
+    end)
+
+    defmodule RemovalSyncTargets do
+      def sync_runtime(_agent) do
+        {gone_ref, dead_pid} = Process.get(:gone_mcp_target)
+
+        {:ok,
+         %{
+           server_ref: gone_ref,
+           runtime: %{},
+           synced_servers: [
+             %{server_ref: gone_ref, server_pid: dead_pid},
+             %{server_ref: :failing_session},
+             %{server_ref: :healthy_session}
+           ]
+         }}
+      end
+    end
+
+    defmodule FailingSessionUnsync do
+      def unsync_tools(:failing_session, id, _opts) do
+        send(self(), {:attempted, :failing_session, id})
+        {:error, :unresponsive}
+      end
+
+      def unsync_tools(:healthy_session, id, _opts) do
+        send(self(), {:attempted, :healthy_session, id})
+        {:ok, %{removed_count: 1}}
+      end
+
+      def unregister_endpoint(_server_ref, _id, _opts), do: :ok
+    end
+
+    Process.put(:gone_mcp_target, {gone, dead})
+
+    assert {:error, :unresponsive} =
+             RuntimeSync.configured_agent_updated(1, %{enabled_skill_ids: []},
+               agent_module: __MODULE__.AgentWithAttachedSkill,
+               skills_module: __MODULE__.AttachedSkillEndpoints,
+               server_manager_module: __MODULE__.RemovalSyncTargets,
+               signal_adapter_module: __MODULE__.FailingSessionUnsync
+             )
+
+    assert_received {:attempted, :failing_session, ^runtime_id}
+    assert_received {:attempted, :healthy_session, ^runtime_id}
+    assert ProxyRegistry.get(gone, runtime_id) == []
+  end
+
+  test "an identical save retries stale MCP proxies without removing reattached assignments" do
+    agent =
+      create_runtime_sync_agent!(%{
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        generation_max_tokens: 1024,
+        reasoning_effort: nil,
+        reasoning_budget_tokens: nil
+      })
+
+    endpoint = seed_endpoint!(66)
+    {:ok, runtime_id} = Runtime.runtime_endpoint_id(endpoint.id)
+    {:ok, attrs} = Runtime.build_endpoint_attrs(runtime_id, %{endpoint | timeout_ms: 60_000})
+
+    {:ok, server} =
+      ServerManager.ensure_server(agent, "#{agent.name}:retry", nil,
+        actor: %{kind: :system, subject: "mcp-cleanup-test"}
+      )
+
+    on_exit(fn ->
+      ProxyRegistry.delete(server, runtime_id)
+      ProxyRegistry.unsubscribe(server, runtime_id)
+      ServerManager.stop_server(agent)
+    end)
+
+    assert :ok = SignalAdapter.register_endpoint(server, attrs)
+    proxy = Jido.MCP.Actions.ListTools
+    assert {:ok, _} = Jido.AI.register_tool(server, proxy)
+    ProxyRegistry.put(server, runtime_id, [proxy])
+    ProxyRegistry.subscribe(server, runtime_id)
+    assert Runtime.live_tool_timeout_ms(server, [proxy]) == 65_000
+
+    assert {:ok, _} = Agent.update_agent(agent, %{enabled_mcp_endpoint_ids: [endpoint.id]})
+
+    assert {:ok, %{runtime: %{strategy: :no_runtime_change}}} =
+             RuntimeSync.configured_agent_updated(agent.id, %{
+               enabled_mcp_endpoint_ids: [endpoint.id]
+             })
+
+    assert ProxyRegistry.get(server, runtime_id) == [proxy]
+    {:ok, _} = Agent.update_agent(agent, %{enabled_mcp_endpoint_ids: []})
+
+    assert {:ok, %{runtime: %{unsync_results: [%{removed_count: 1}]}}} =
+             RuntimeSync.configured_agent_updated(agent.id, %{enabled_mcp_endpoint_ids: []})
+
+    assert ProxyRegistry.get(server, runtime_id) == []
+    {:ok, %{agent: current}} = Jido.AgentServer.state(server)
+    {started, _directives} = Factory.cmd(current, {:ai_react_start, %{query: "test"}})
+    assert State.get(started).pending_worker_start.config.tool_exec.timeout_ms == 15_000
   end
 
   defmodule StubSignalAdapterNestedUnsyncOk do

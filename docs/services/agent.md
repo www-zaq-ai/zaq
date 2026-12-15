@@ -328,6 +328,8 @@ at least one of its proxies is registered on that server. The margin gives the M
 client time to report its timeout; the client still uses the configured value.
 Factory writes the budget before Jido builds the worker config. Ask options do not
 override it. Successful hot updates and removals affect the next request.
+If the live budget cannot be determined because the proxy registry or client pool
+is unavailable, the request fails before starting a worker.
 `Factory.ask_with_config/4` falls back to `Factory.runtime_config/1` only when a
 server has no stored runtime config, and propagates fallback errors.
 
@@ -456,6 +458,8 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   - hydration/sync of MCP assignments into running agent runtimes
   - unsync of disabled, deleted, or detached MCP assignments, preserving endpoints
     still provided by another assignment
+- Removal attempts every affected session. A save with unchanged settings also retries
+  stale proxy registrations; it rechecks the agent's current assignments before removal.
 - Exposes a single orchestration boundary so BO code dispatches events and does not call low-level runtime modules directly.
 
 ### MCP Context (`Zaq.Agent.MCP`)
@@ -476,6 +480,10 @@ the provider delete succeeds. Runtime resource listing never scans directories.
 - Reuses unchanged client registrations. An endpoint edit that changes the client
   settings reconnects its shared MCP client without restarting agent sessions.
   An MCP call already in progress may be interrupted by that reconnect.
+- While the client is being replaced, requests on subscribed sessions use the
+  larger of the old and new request timeouts plus the MCP margin. Unavailable
+  reads or signal failures are reported without exposing endpoint arguments.
+  Recovery checks the live definition before attempting to restore the previous one.
 - Normalizes MCP update/delete signals before runtime sync orchestration
 - Keeps BO/system-config mutation payload contracts stable for agent-runtime consumers
 

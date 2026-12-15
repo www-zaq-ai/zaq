@@ -5,8 +5,11 @@ defmodule Zaq.Agent.MCP.RuntimeTest do
   doctest Zaq.Agent.MCP.Runtime
 
   alias Anubis.MCP.Error, as: MCPError
+  alias Jido.Agent.Strategy.State
+  alias Jido.MCP.Actions.ListTools
   alias Jido.MCP.ClientPool
   alias Jido.MCP.JidoAI.ProxyRegistry
+  alias Zaq.Agent.Factory
   alias Zaq.Agent.MCP.Endpoint
   alias Zaq.Agent.MCP.Runtime
   alias Zaq.Types.EncryptedString
@@ -93,6 +96,23 @@ defmodule Zaq.Agent.MCP.RuntimeTest do
                    fn -> nil end
                  )
       end
+    end
+  end
+
+  test "an unavailable proxy registry rejects the request before starting a worker" do
+    agent = Factory.new(state: %{model: "openai:gpt-4.1-mini", mcp_server_ref: make_ref()})
+    {agent, _} = Factory.cmd(agent, {:ai_react_register_tool, %{tool_module: ListTools}})
+    :sys.suspend(ProxyRegistry)
+
+    try do
+      {agent, _} =
+        Factory.cmd(agent, {:ai_react_start, %{query: "test", request_id: "unavailable"}})
+
+      refute State.get(agent).pending_worker_start
+      assert agent.state.requests["unavailable"].status == :failed
+      assert {:rejected, :mcp_budget_unavailable, _} = agent.state.requests["unavailable"].error
+    after
+      :sys.resume(ProxyRegistry)
     end
   end
 

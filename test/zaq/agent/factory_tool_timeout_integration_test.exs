@@ -142,6 +142,7 @@ defmodule Zaq.Agent.FactoryToolTimeoutIntegrationTest do
     assert {:ok, %{timeouts: %{request_ms: 500}}} = ClientPool.fetch_endpoint(runtime_id)
 
     observe_mcp_receive_timeout(port)
+    observe_mcp_client_deadline(runtime_id, port)
     assert {:ok, request} = Factory.ask_with_config(server, "Run the probe again", configured)
     assert_receive {:mcp_tool_call, handler}, 5_000
     assert {:ok, status} = Jido.AgentServer.status(server)
@@ -184,6 +185,32 @@ defmodule Zaq.Agent.FactoryToolTimeoutIntegrationTest do
          {:ok, %{"method" => "tools/call"}} <- Jason.decode(body) do
       send(test_pid, {:mcp_receive_timeout, port})
     end
+  end
+
+  defp observe_mcp_client_deadline(runtime_id, port) do
+    {:ok, _endpoint, %{client: client, transport: transport}} =
+      ClientPool.ensure_client(runtime_id)
+
+    client_pid = GenServer.whereis(client)
+    parent = self()
+
+    start_supervised!({Task,
+     fn ->
+       monitor = Process.monitor(client_pid)
+       send(parent, :mcp_client_monitored)
+
+       # Finch and the caller of the Anubis transport share the deadline.
+       # If the caller exits first, Finch may never emit its receive event.
+       receive do
+         {:DOWN, ^monitor, :process, ^client_pid,
+          {:timeout, {GenServer, :call, [^transport, {:send, body, 500}, 500]}}} ->
+           if match?({:ok, %{"method" => "tools/call"}}, Jason.decode(body)) do
+             send(parent, {:mcp_receive_timeout, port})
+           end
+       end
+     end})
+
+    assert_receive :mcp_client_monitored
   end
 
   defmodule MCPProbePlug do

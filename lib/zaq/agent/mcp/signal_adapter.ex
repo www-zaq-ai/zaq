@@ -2,13 +2,14 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   @moduledoc """
   Sends jido_mcp plugin signals to agent processes and extracts results.
 
-  All MCP runtime operations (register, refresh, sync, unsync, unregister)
-  go through standard plugin signals routed by the agent's SignalRouter.
-  No direct Jido.MCP API calls are made from ZAQ orchestration.
+  MCP operations for live agents go through standard plugin signals. Pool
+  cleanup after a vanished last subscriber reuses Jido's unregister Action.
   """
 
+  alias Jido.MCP.Actions.UnregisterEndpoint
   alias Jido.MCP.Endpoint
   alias Zaq.Agent.MCP.Runtime
+  alias Zaq.Agent.MCP.TimeoutTransition
 
   @default_timeout 15_000
 
@@ -40,7 +41,7 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
 
     timeout = Keyword.get(opts, :timeout, @default_timeout)
 
-    case Jido.AgentServer.call(server_ref, signal, timeout) do
+    case call_agent(server_ref, signal, timeout) do
       {:ok, agent} ->
         # We aligned with the Jido action returned map
         {:ok,
@@ -89,7 +90,7 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
 
     timeout = Keyword.get(opts, :timeout, @default_timeout)
 
-    case Jido.AgentServer.call(server_ref, signal, timeout) do
+    case call_agent(Keyword.get(opts, :target_pid) || server_ref, signal, timeout) do
       {:ok, agent} ->
         # We aligned with the Jido action returned map
         {:ok,
@@ -139,6 +140,14 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   end
 
   defp ensure_registered(server_ref, desired, opts) do
+    case TimeoutTransition.lookup(desired.id) do
+      nil -> ensure_current_definition(server_ref, desired, opts)
+      {:error, _reason} = error -> error
+      _timeout -> {:error, :mcp_timeout_transition_in_progress}
+    end
+  end
+
+  defp ensure_current_definition(server_ref, desired, opts) do
     case Runtime.fetch_endpoint(desired.id) do
       {:ok, ^desired} -> :ok
       {:ok, previous} -> replace_endpoint(server_ref, previous, desired, opts)
@@ -148,20 +157,70 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
   end
 
   defp replace_endpoint(server_ref, previous, desired, opts) do
-    with :ok <- unregister_endpoint(server_ref, previous.id, opts) do
-      case register_and_verify(server_ref, desired, opts) do
-        :ok -> :ok
-        {:error, reason} -> restore_endpoint(server_ref, previous, opts, reason)
-      end
+    with {:ok, pid} <- replacement_target(server_ref) do
+      timeout = max(previous.timeouts.request_ms, desired.timeouts.request_ms)
+
+      TimeoutTransition.run(previous.id, timeout, pid, fn ->
+        result = change_definition(pid, previous, desired, opts)
+        settle_replacement(pid, previous, desired, opts, result)
+      end)
+    end
+  end
+
+  defp change_definition(pid, previous, desired, opts) do
+    with :ok <- unregister_endpoint(pid, previous.id, opts),
+         {:error, :unknown_endpoint} <- Runtime.fetch_endpoint(previous.id) do
+      register_and_verify(pid, desired, opts)
+    else
+      {:ok, _endpoint} -> {:error, :endpoint_unregistration_not_applied}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp replacement_target(server_ref) do
+    # Pin replacement and rollback to the same process, even if its name is reused.
+    case GenServer.whereis(server_ref) do
+      pid when is_pid(pid) -> {:ok, pid}
+      nil -> {:error, :not_found}
+    end
+  end
+
+  defp settle_replacement(_pid, _previous, _desired, _opts, :ok), do: :ok
+
+  defp settle_replacement(pid, previous, desired, opts, {:error, reason}) do
+    case read_after_mutation(pid, previous.id, reason) do
+      {:ok, ^desired} -> :ok
+      {:ok, ^previous} -> {:error, reason}
+      {:error, :unknown_endpoint} -> restore_endpoint(pid, previous, opts, reason)
+      {:ok, _other} -> {:error, {:endpoint_replacement_unresolved, reason, :definition_changed}}
+      {:error, failure} -> {:error, {:endpoint_replacement_unresolved, reason, failure}}
     end
   end
 
   defp restore_endpoint(server_ref, previous, opts, reason) do
     case register_and_verify(server_ref, previous, opts) do
       :ok -> {:error, reason}
-      {:error, restore_reason} -> {:error, {:endpoint_restore_failed, reason, restore_reason}}
+      {:error, restore_reason} -> verify_restore(server_ref, previous, reason, restore_reason)
     end
   end
+
+  defp verify_restore(pid, previous, reason, restore_reason) do
+    case read_after_mutation(pid, previous.id, restore_reason) do
+      {:ok, ^previous} -> {:error, reason}
+      _ -> {:error, {:endpoint_restore_failed, reason, restore_reason}}
+    end
+  end
+
+  defp read_after_mutation(pid, id, {:agent_call_failed, :timeout}) do
+    # A same-sender state call is ordered behind the timed-out signal. Until it
+    # completes, a missing endpoint is not proof that it is safe to restore.
+    with {:ok, _state} <-
+           Runtime.mcp_call(:agent_call_failed, fn -> Jido.AgentServer.state(pid) end) do
+      Runtime.fetch_endpoint(id)
+    end
+  end
+
+  defp read_after_mutation(_pid, id, _reason), do: Runtime.fetch_endpoint(id)
 
   defp register_and_verify(server_ref, endpoint, opts) do
     attrs = %{endpoint_id: endpoint.id, endpoint: Map.from_struct(endpoint)}
@@ -170,6 +229,7 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
       # Signal delivery can succeed even when the action did not update the pool.
       case Runtime.fetch_endpoint(endpoint.id) do
         {:ok, ^endpoint} -> :ok
+        {:error, {_, _}} = error -> error
         _ -> {:error, :endpoint_registration_not_applied}
       end
     end
@@ -177,7 +237,13 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
 
   defp dispatch_registration(server_ref, attrs, opts) do
     signal = Jido.Signal.new!("mcp.endpoint.register", attrs, source: "/zaq/mcp")
-    Jido.AgentServer.call(server_ref, signal, Keyword.get(opts, :timeout, @default_timeout))
+    call_agent(server_ref, signal, Keyword.get(opts, :timeout, @default_timeout))
+  end
+
+  defp call_agent(server_ref, signal, timeout) do
+    Runtime.mcp_call(:agent_call_failed, fn ->
+      Jido.AgentServer.call(server_ref, signal, timeout)
+    end)
   end
 
   @doc """
@@ -205,7 +271,7 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
 
     timeout = Keyword.get(opts, :timeout, @default_timeout)
 
-    case Jido.AgentServer.call(server_ref, signal, timeout) do
+    case call_agent(server_ref, signal, timeout) do
       {:ok, _agent} -> :ok
       {:error, reason} -> {:error, reason}
     end
@@ -237,9 +303,20 @@ defmodule Zaq.Agent.MCP.SignalAdapter do
 
     timeout = Keyword.get(opts, :timeout, @default_timeout)
 
-    case Jido.AgentServer.call(server_ref, signal, timeout) do
+    case call_agent(Keyword.get(opts, :target_pid) || server_ref, signal, timeout) do
       {:ok, _agent} -> :ok
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc "Removes the pooled definition after runtime sync confirms there are no subscribers."
+  def unregister_orphan_endpoint(id) do
+    case Runtime.mcp_call(:client_pool_unavailable, fn ->
+           UnregisterEndpoint.run(%{endpoint_id: id}, %{})
+         end) do
+      {:ok, _result} -> :ok
+      {:error, :unknown_endpoint} -> :ok
+      {:error, _reason} = error -> error
     end
   end
 end
