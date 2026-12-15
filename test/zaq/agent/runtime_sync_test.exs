@@ -1861,7 +1861,7 @@ defmodule Zaq.Agent.RuntimeSyncTest do
     end)
 
     assert :ok = SignalAdapter.register_endpoint(server, attrs)
-    proxy = Jido.MCP.Actions.ListTools
+    proxy = Zaq.MCPFixtures.generated_mcp_proxy(runtime_id, "stale")
     assert {:ok, _} = Jido.AI.register_tool(server, proxy)
     ProxyRegistry.put(server, runtime_id, [proxy])
     ProxyRegistry.subscribe(server, runtime_id)

@@ -16,6 +16,8 @@ defmodule Zaq.Agent.MCP.Runtime do
   @max_runtime_endpoints 2000
   @atom_usage_threshold 0.85
   @react_timeout_headroom_ms 5_000
+  # ProxyGenerator places all generated tool modules in this namespace.
+  @proxy_module_prefix "Elixir.Jido.MCP.JidoAI.Proxy."
 
   @doc """
   Returns the largest live MCP request timeout plus ReAct headroom, `nil` if
@@ -27,16 +29,23 @@ defmodule Zaq.Agent.MCP.Runtime do
   @spec live_tool_timeout_ms(GenServer.server() | nil, [module()]) ::
           pos_integer() | nil | {:error, term()}
   def live_tool_timeout_ms(nil, _tools), do: nil
-  def live_tool_timeout_ms(_server_ref, []), do: nil
 
   def live_tool_timeout_ms(server_ref, tools) do
+    case Enum.filter(tools, &generated_proxy?/1) do
+      [] -> nil
+      proxies -> resolve_proxy_budget(server_ref, MapSet.new(proxies))
+    end
+  end
+
+  defp generated_proxy?(tool), do: String.starts_with?(Atom.to_string(tool), @proxy_module_prefix)
+
+  defp resolve_proxy_budget(server_ref, live_proxies) do
     identity = ProxyRegistry.agent_identity(server_ref)
-    live_tools = MapSet.new(tools)
 
     with {:ok, entries} <- proxy_entries() do
       endpoints =
         for {{^identity, endpoint_id}, proxies} <- entries,
-            Enum.any?(proxies, &MapSet.member?(live_tools, &1)),
+            Enum.any?(proxies, &MapSet.member?(live_proxies, &1)),
             do: endpoint_id
 
       Enum.reduce_while(endpoints, nil, &accumulate_budget/2)
@@ -57,32 +66,18 @@ defmodule Zaq.Agent.MCP.Runtime do
   end
 
   defp endpoint_timeout(id) do
-    case TimeoutTransition.lookup(id) do
-      timeout when is_integer(timeout) -> {:ok, timeout}
-      nil -> read_endpoint_timeout(id)
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp read_endpoint_timeout(id) do
-    case read_pool_timeout(id) do
-      {:error, :unknown_endpoint} -> recheck_missing_endpoint(id)
+    case read_endpoint_timeout(id) do
+      # Replacement can start between reading the marker and reading the pool.
+      {:error, :unknown_endpoint} -> read_endpoint_timeout(id)
       result -> result
     end
   end
 
-  defp recheck_missing_endpoint(id) do
-    # The marker may have appeared after our first lookup or already settled
-    # while we were reading the pool.
+  defp read_endpoint_timeout(id) do
     case TimeoutTransition.lookup(id) do
-      timeout when is_integer(timeout) ->
-        {:ok, timeout}
-
-      nil ->
-        read_pool_timeout(id)
-
-      {:error, _reason} = error ->
-        error
+      timeout when is_integer(timeout) -> {:ok, timeout}
+      nil -> read_pool_timeout(id)
+      {:error, _reason} = error -> error
     end
   end
 

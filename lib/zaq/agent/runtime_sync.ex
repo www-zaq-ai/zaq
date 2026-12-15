@@ -68,11 +68,7 @@ defmodule Zaq.Agent.RuntimeSync do
   @spec sync_agent_mcp_assignments(ConfiguredAgent.t(), GenServer.server(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def sync_agent_mcp_assignments(%ConfiguredAgent{} = agent, server_ref, opts \\ []) do
-    skills_module = Keyword.get(opts, :skills_module, Skills)
-
-    endpoint_ids =
-      skills_module.provisioned_mcp_endpoint_ids(agent, skills_module.enabled_for_agent(agent))
-
+    endpoint_ids = effective_mcp_endpoint_ids(agent, opts)
     mcp_module = Keyword.get(opts, :mcp_module, MCP)
 
     reduce_result =
@@ -331,8 +327,8 @@ defmodule Zaq.Agent.RuntimeSync do
         {added, removed} = mcp_assignment_diff(previous, agent, opts)
 
         case server_manager.sync_runtime(agent) do
-          {:ok, %{server_ref: _, runtime: runtime} = sync_result} ->
-            build_hot_runtime_patch_result(runtime, sync_result, added, removed, opts)
+          {:ok, %{server_ref: _, runtime: _} = sync_result} ->
+            build_hot_runtime_patch_result(sync_result, added, removed, opts)
 
           {:ok, %{runtime: %{strategy: :stopped_pending_lazy_restart}} = sync_result} ->
             {:ok,
@@ -360,7 +356,7 @@ defmodule Zaq.Agent.RuntimeSync do
     end
   end
 
-  defp build_hot_runtime_patch_result(runtime, sync_result, added, removed, opts) do
+  defp build_hot_runtime_patch_result(%{runtime: runtime} = sync_result, added, removed, opts) do
     with {:ok, unsync_results} <- unsync_removed_endpoints(sync_result, removed, opts) do
       {:ok,
        %{
@@ -378,7 +374,6 @@ defmodule Zaq.Agent.RuntimeSync do
   defp patch_skill_runtime(skill_id, removed_mcp_endpoint_ids, opts) do
     agent_module = Keyword.get(opts, :agent_module, Agent)
     server_manager = Keyword.get(opts, :server_manager_module, ServerManager)
-    skills_module = Keyword.get(opts, :skills_module, Skills)
 
     impacted_agents =
       agent_module.list_agents_with_skill(skill_id)
@@ -391,7 +386,6 @@ defmodule Zaq.Agent.RuntimeSync do
                agent,
                result,
                removed_mcp_endpoint_ids,
-               skills_module,
                opts
              ) do
         {:cont, {:ok, [{agent.id, Map.put(result, :unsync_results, unsync_results)} | acc]}}
@@ -448,9 +442,11 @@ defmodule Zaq.Agent.RuntimeSync do
   end
 
   defp unsync_removed_endpoints(sync_result, endpoint_ids, opts) do
+    endpoint_ids = Enum.uniq(endpoint_ids)
+
     removals =
       for server <- synced_server_targets(sync_result),
-          endpoint_id <- Enum.uniq(endpoint_ids),
+          endpoint_id <- endpoint_ids,
           do: {server, endpoint_id}
 
     run_mcp_removals(removals, opts, fn _id -> true end)
@@ -458,8 +454,8 @@ defmodule Zaq.Agent.RuntimeSync do
 
   defp synced_server_targets(%{server_ref: server_ref} = result) do
     servers = Map.get(result, :synced_servers, [])
-    primary = Enum.find(servers, %{server_ref: server_ref}, &(&1.server_ref == server_ref))
-    Enum.uniq_by([primary | servers], & &1.server_ref)
+    {primary, others} = Enum.split_with(servers, &(&1.server_ref == server_ref))
+    [List.first(primary, %{server_ref: server_ref}) | others]
   end
 
   defp run_mcp_removals(removals, opts, still_removed?) do
@@ -491,7 +487,7 @@ defmodule Zaq.Agent.RuntimeSync do
   end
 
   defp reconcile_stale_mcp_assignments(agent, servers, opts) do
-    assignments = still_effective_mcp_endpoint_ids(agent, opts)
+    assignments = effective_mcp_endpoint_ids(agent, opts)
 
     with {:ok, entries} <- Runtime.proxy_entries() do
       removals = stale_mcp_targets(servers, entries, assignments)
@@ -517,7 +513,7 @@ defmodule Zaq.Agent.RuntimeSync do
   defp still_removed?(agent_id, endpoint_id, opts) do
     case Agent.get_agent(agent_id) do
       %{active: true} = current ->
-        endpoint_id not in still_effective_mcp_endpoint_ids(current, opts)
+        endpoint_id not in effective_mcp_endpoint_ids(current, opts)
 
       _ ->
         false
@@ -525,15 +521,15 @@ defmodule Zaq.Agent.RuntimeSync do
   end
 
   defp mcp_assignment_diff(nil, agent, opts),
-    do: {still_effective_mcp_endpoint_ids(agent, opts), []}
+    do: {effective_mcp_endpoint_ids(agent, opts), []}
 
   defp mcp_assignment_diff(previous, agent, opts) do
-    previous_ids = still_effective_mcp_endpoint_ids(previous, opts)
-    current_ids = still_effective_mcp_endpoint_ids(agent, opts)
+    previous_ids = effective_mcp_endpoint_ids(previous, opts)
+    current_ids = effective_mcp_endpoint_ids(agent, opts)
     {current_ids -- previous_ids, previous_ids -- current_ids}
   end
 
-  defp still_effective_mcp_endpoint_ids(agent, opts) do
+  defp effective_mcp_endpoint_ids(agent, opts) do
     skills_module = Keyword.get(opts, :skills_module, Skills)
     skills_module.provisioned_mcp_endpoint_ids(agent, skills_module.enabled_for_agent(agent))
   end
@@ -544,22 +540,22 @@ defmodule Zaq.Agent.RuntimeSync do
   # Unsyncs the endpoints a skill stopped providing from an impacted agent's live server,
   # but only those no longer in that agent's effective set (still-provided endpoints — via the
   # agent itself or another attached skill — are left in place).
-  defp unsync_skill_removed_endpoints(_agent, _result, [], _skills_module, _opts), do: {:ok, []}
+  defp unsync_skill_removed_endpoints(_agent, _result, [], _opts), do: {:ok, []}
 
   defp unsync_skill_removed_endpoints(
          agent,
          %{server_ref: _} = sync_result,
          removed_ids,
-         skills_module,
          opts
        ) do
-    still_effective =
-      skills_module.provisioned_mcp_endpoint_ids(agent, skills_module.enabled_for_agent(agent))
-
-    unsync_removed_endpoints(sync_result, removed_ids -- still_effective, opts)
+    unsync_removed_endpoints(
+      sync_result,
+      removed_ids -- effective_mcp_endpoint_ids(agent, opts),
+      opts
+    )
   end
 
-  defp unsync_skill_removed_endpoints(_agent, _result, _removed_ids, _skills_module, _opts),
+  defp unsync_skill_removed_endpoints(_agent, _result, _removed_ids, _opts),
     do: {:ok, []}
 
   defp no_runtime_change?(previous, current) do

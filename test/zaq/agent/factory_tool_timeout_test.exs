@@ -2,8 +2,9 @@ defmodule Zaq.Agent.FactoryToolTimeoutTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  import Zaq.MCPFixtures
+
   alias Jido.Agent.Strategy.State
-  alias Jido.MCP.Actions.{CallTool, ListTools}
   alias Jido.MCP.ClientPool
   alias Jido.MCP.Endpoint
   alias Jido.MCP.JidoAI.ProxyRegistry
@@ -72,10 +73,12 @@ defmodule Zaq.Agent.FactoryToolTimeoutTest do
 
   test "the next worker uses the largest live endpoint budget and falls back after removal" do
     server_ref = {:session, make_ref()}
+    short_proxy = generated_mcp_proxy(:factory_timeout_short, "short")
+    long_proxy = generated_mcp_proxy(:factory_timeout_long, "long")
 
     for {id, timeout, proxy} <- [
-          {:factory_timeout_short, 60_000, ListTools},
-          {:factory_timeout_long, 300_000, CallTool}
+          {:factory_timeout_short, 60_000, short_proxy},
+          {:factory_timeout_long, 300_000, long_proxy}
         ] do
       {:ok, endpoint} =
         Endpoint.new(id,
@@ -96,16 +99,16 @@ defmodule Zaq.Agent.FactoryToolTimeoutTest do
     agent = Factory.new(state: %{model: "openai:gpt-4.1-mini", mcp_server_ref: server_ref})
 
     agent =
-      Enum.reduce([SearchKnowledgeBase, ListTools, CallTool], agent, fn tool, agent ->
+      Enum.reduce([SearchKnowledgeBase, short_proxy, long_proxy], agent, fn tool, agent ->
         {agent, _} = Factory.cmd(agent, {:ai_react_register_tool, %{tool_module: tool}})
         agent
       end)
 
     for {removed, budget} <- [
           {nil, 305_000},
-          {CallTool, 120_000},
+          {long_proxy, 120_000},
           {SearchKnowledgeBase, 65_000},
-          {ListTools, 15_000}
+          {short_proxy, 15_000}
         ],
         reduce: agent do
       agent ->

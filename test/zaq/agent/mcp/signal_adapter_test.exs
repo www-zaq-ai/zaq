@@ -3,10 +3,10 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
 
   doctest Zaq.Agent.MCP.SignalAdapter
 
+  import Zaq.MCPFixtures
   import Zaq.SystemConfigFixtures
 
   alias Jido.Agent.Strategy.State
-  alias Jido.MCP.Actions.ListTools
   alias Jido.MCP.ClientPool
   alias Jido.MCP.Endpoint, as: ClientEndpoint
   alias Jido.MCP.JidoAI.ProxyRegistry
@@ -17,7 +17,6 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
   alias Zaq.Agent.MCP.Runtime
   alias Zaq.Agent.MCP.SignalAdapter
   alias Zaq.Agent.MCP.TimeoutTransition
-  alias Zaq.Agent.RuntimeSync
   alias Zaq.Agent.ServerManager
 
   defp configured_agent_fixture do
@@ -120,6 +119,34 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
              SignalAdapter.unregister_endpoint(dead_ref, runtime_endpoint_id, timeout: 20)
   end
 
+  test "orphan cleanup unregisters an endpoint and is idempotent" do
+    {id, attrs} = endpoint_attrs_fixture()
+    {:ok, endpoint} = ClientEndpoint.new(id, attrs.endpoint)
+    assert {:ok, _} = ClientPool.register_endpoint(endpoint)
+    on_exit(fn -> ClientPool.unregister_endpoint(id) end)
+
+    assert :ok = SignalAdapter.unregister_orphan_endpoint(id)
+    assert {:error, :unknown_endpoint} = ClientPool.fetch_endpoint(id)
+    assert :ok = SignalAdapter.unregister_orphan_endpoint(id)
+  end
+
+  test "orphan cleanup reports an unavailable pool" do
+    {id, attrs} = endpoint_attrs_fixture()
+    {:ok, endpoint} = ClientEndpoint.new(id, attrs.endpoint)
+    assert {:ok, _} = ClientPool.register_endpoint(endpoint)
+    on_exit(fn -> ClientPool.unregister_endpoint(id) end)
+    :sys.suspend(ClientPool)
+
+    try do
+      assert {:error, :orphan_endpoint_unregistration_failed} =
+               SignalAdapter.unregister_orphan_endpoint(id)
+    after
+      :sys.resume(ClientPool)
+    end
+
+    assert {:ok, ^endpoint} = ClientPool.fetch_endpoint(id)
+  end
+
   test "reconciles an edited timeout in the shared client pool without restarting either agent" do
     configured_agent = configured_agent_fixture()
 
@@ -188,9 +215,8 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
     end
   end
 
-  test "a replacement recipient exiting after unregistering does not restart the manager" do
+  test "a replacement settles after the caller times out and its agent exits" do
     {id, attrs} = endpoint_attrs_fixture()
-    {:ok, endpoint_id} = Runtime.db_endpoint_id(id)
     previous = put_in(attrs.endpoint, [:timeouts, :request_ms], 300_000)
     {:ok, endpoint} = ClientEndpoint.new(id, previous)
     assert {:ok, _} = ClientPool.register_endpoint(endpoint)
@@ -200,7 +226,7 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
     unrelated = configured_agent_fixture()
     actor = %{kind: :system, subject: "mcp-replacement-exit-test"}
 
-    {:ok, _server} =
+    {:ok, server} =
       ServerManager.ensure_server(configured, "#{configured.name}:edit", nil, actor: actor)
 
     {:ok, other} =
@@ -211,39 +237,34 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
       ServerManager.stop_server(unrelated)
     end)
 
-    {:ok, configured} = Agent.update_agent(configured, %{enabled_mcp_endpoint_ids: [endpoint_id]})
     manager = Process.whereis(ServerManager)
     other_pid = GenServer.whereis(other)
-    recipient = start_supervised!({__MODULE__.ReplacementSignalAgent, :exit_after_unregister})
+    agent_pid = GenServer.whereis(server)
+    desired_timeout = attrs.endpoint.timeouts.request_ms
+    {gate, pool} = gate_pool_registration(id, desired_timeout, :accept)
+    edit = Task.async(fn -> SignalAdapter.register_endpoint(server, attrs, timeout: 200) end)
 
-    old_opts = Application.get_env(:zaq, :agent_runtime_sync_opts, [])
-    on_exit(fn -> Application.put_env(:zaq, :agent_runtime_sync_opts, old_opts) end)
+    assert_receive {:registration_waiting, ^gate}, 2_000
+    assert {:error, :unknown_endpoint} = GenServer.call(pool, {:fetch_endpoint, id})
+    assert {:error, :mcp_endpoint_replacement_timeout} = Task.await(edit)
+    assert [{owner, 300_000}] = transition_owners(id)
 
-    Application.put_env(:zaq, :agent_runtime_sync_opts,
-      signal_adapter_module: __MODULE__.ReplacementRecipient,
-      recipient: recipient
-    )
+    assert {:error, :mcp_timeout_transition_in_progress} =
+             SignalAdapter.register_endpoint(server, attrs)
 
-    assert {:error, {:mcp_sync_failed, %{reason: {:endpoint_restore_failed, _, _}}}} =
-             ServerManager.sync_runtime(configured)
+    ref = Process.monitor(owner)
+    :erlang.trace(owner, true, [:send])
+    :ok = GenServer.stop(agent_pid)
+    refute Process.alive?(agent_pid)
 
+    assert_receive {:trace, ^owner, :send, {:"$gen_call", _, {:fetch_endpoint, ^id}}, _}, 6_000
+    assert TimeoutTransition.lookup(id) == 300_000
+
+    send(gate, :continue_registration)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :normal}, 2_000
     assert Process.whereis(ServerManager) == manager
     assert GenServer.whereis(other) == other_pid
-    assert {:error, :unknown_endpoint} = ClientPool.fetch_endpoint(id)
-    refute Process.alive?(recipient)
-  end
-
-  test "a late registration is verified before considering rollback" do
-    {id, attrs} = endpoint_attrs_fixture()
-    {:ok, endpoint} = ClientEndpoint.new(id, attrs.endpoint)
-    assert {:ok, _} = ClientPool.register_endpoint(endpoint)
-    on_exit(fn -> ClientPool.unregister_endpoint(id) end)
-    target = start_supervised!({__MODULE__.ReplacementSignalAgent, {:late_registration, self()}})
-    updated = put_in(attrs, [:endpoint, :timeouts, :request_ms], 300_000)
-
-    assert :ok = SignalAdapter.register_endpoint(target, updated, timeout: 100)
-    assert_received :completed_while_verifying
-    assert {:ok, %{timeouts: %{request_ms: 300_000}}} = ClientPool.fetch_endpoint(id)
+    assert {:ok, %{timeouts: %{request_ms: ^desired_timeout}}} = ClientPool.fetch_endpoint(id)
     assert TimeoutTransition.lookup(id) == nil
   end
 
@@ -254,21 +275,16 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
       ] do
     expected_result = if rollback?, do: {:error, :endpoint_registration_not_applied}, else: :ok
     settled_timeout = if rollback?, do: before_edit, else: after_edit
+    mode = if rollback?, do: :reject, else: :accept
 
     test "keeps a second session's budget during #{before_edit} → #{after_edit} (rollback: #{rollback?})" do
       before_edit = unquote(before_edit)
       after_edit = unquote(after_edit)
-      rollback? = unquote(rollback?)
       {id, attrs} = endpoint_attrs_fixture()
       original = put_in(attrs, [:endpoint, :timeouts, :request_ms], before_edit)
       desired = put_in(attrs, [:endpoint, :timeouts, :request_ms], after_edit)
       {:ok, endpoint} = ClientEndpoint.new(id, original.endpoint)
       assert {:ok, _} = ClientPool.register_endpoint(endpoint)
-
-      writer =
-        start_supervised!(
-          {__MODULE__.ReplacementSignalAgent, {:pause, self(), rollback?, after_edit}}
-        )
 
       configured = configured_agent_fixture()
 
@@ -277,8 +293,9 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
           actor: %{kind: :system, subject: "mcp-transition-test"}
         )
 
-      assert {:ok, _} = Jido.AI.register_tool(subscriber, ListTools)
-      ProxyRegistry.put(subscriber, id, [ListTools])
+      proxy = generated_mcp_proxy(id, "subscriber")
+      assert {:ok, _} = Jido.AI.register_tool(subscriber, proxy)
+      ProxyRegistry.put(subscriber, id, [proxy])
       ProxyRegistry.subscribe(subscriber, id)
 
       on_exit(fn ->
@@ -288,22 +305,16 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
         ServerManager.stop_server(configured)
       end)
 
-      edit =
-        Task.async(fn ->
-          :global.trans(
-            {{RuntimeSync, id}, self()},
-            fn -> SignalAdapter.register_endpoint(writer, desired) end,
-            [node()]
-          )
-        end)
+      {gate, pool} = gate_pool_registration(id, after_edit, unquote(mode))
+      edit = Task.async(fn -> SignalAdapter.register_endpoint(subscriber, desired) end)
 
-      assert_receive {:endpoint_unregistered, ^writer}, 2_000
-      assert {:error, :unknown_endpoint} = ClientPool.fetch_endpoint(id)
-      assert nil == Runtime.live_tool_timeout_ms({:unrelated, make_ref()}, [ListTools])
+      assert_receive {:registration_waiting, ^gate}, 2_000
+      assert {:error, :unknown_endpoint} = GenServer.call(pool, {:fetch_endpoint, id})
+      assert nil == Runtime.live_tool_timeout_ms({:unrelated, make_ref()}, [proxy])
 
       {:ok, %{agent: agent}} = Jido.AgentServer.state(subscriber)
       assert worker_timeout(agent) == max(before_edit, after_edit) + 5_000
-      send(writer, :continue_replacement)
+      send(gate, :continue_registration)
 
       assert Task.await(edit) == unquote(expected_result)
       assert TimeoutTransition.lookup(id) == nil
@@ -311,14 +322,14 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
     end
   end
 
-  test "an abandoned writer does not leave a stale transition" do
+  test "an abandoned caller leaves the timeout in place until the replacement finishes" do
     parent = self()
     id = :mcp_abandoned_marker_test
 
     task =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
-        TimeoutTransition.run(id, 300_000, self(), fn ->
-          send(parent, :marker_ready)
+        TimeoutTransition.run(id, 300_000, 5_000, fn ->
+          send(parent, {:marker_ready, self()})
 
           receive do
             :finish -> :ok
@@ -326,13 +337,28 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
         end)
       end)
 
-    assert_receive :marker_ready, 2_000
-    registry = Jido.registry_name(Zaq.Agent.Jido)
-    [{holder, 300_000}] = Registry.lookup(registry, {TimeoutTransition, id})
-    monitor = Process.monitor(holder)
+    assert_receive {:marker_ready, owner}, 2_000
+    assert [{^owner, 300_000}] = transition_owners(id)
+    monitor = Process.monitor(owner)
     Process.exit(task.pid, :kill)
-    assert_receive {:DOWN, ^monitor, :process, ^holder, _reason}, 2_000
+    assert {:exit, :killed} = Task.yield(task, 2_000)
+    assert TimeoutTransition.lookup(id) == 300_000
+    send(owner, :finish)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 2_000
     assert TimeoutTransition.lookup(id) == nil
+  end
+
+  defp transition_owners(id) do
+    Registry.lookup(Jido.registry_name(Zaq.Agent.Jido), {TimeoutTransition, id})
+  end
+
+  defp gate_pool_registration(id, timeout, mode) do
+    pool = Process.whereis(ClientPool)
+    Process.unregister(ClientPool)
+    on_exit(fn -> Process.register(pool, ClientPool) end)
+
+    gate = start_supervised!({__MODULE__.PoolRegistrationGate, {pool, self(), id, timeout, mode}})
+    {gate, pool}
   end
 
   defp worker_timeout(agent) do
@@ -340,81 +366,38 @@ defmodule Zaq.Agent.MCP.SignalAdapterTest do
     State.get(started).pending_worker_start.config.tool_exec.timeout_ms
   end
 
-  defmodule ReplacementRecipient do
-    def register_endpoint(_server, attrs, opts) do
-      SignalAdapter.register_endpoint(Keyword.fetch!(opts, :recipient), attrs, opts)
-    end
-  end
-
-  defmodule ReplacementSignalAgent do
+  defmodule PoolRegistrationGate do
     use GenServer, restart: :temporary
 
-    def start_link(mode), do: GenServer.start_link(__MODULE__, mode)
+    def start_link(state), do: GenServer.start_link(__MODULE__, state, name: ClientPool)
 
     @impl true
-    def init(mode), do: {:ok, mode}
+    def init(state), do: {:ok, state}
 
     @impl true
     def handle_call(
-          {:signal, %{type: "mcp.endpoint.unregister", data: %{endpoint_id: id}}},
+          {:register_endpoint, %{id: id, timeouts: %{request_ms: timeout}}} = request,
           _,
-          :exit_after_unregister = mode
+          {pool, test, id, timeout, mode} = state
         ) do
-      {:ok, _} = ClientPool.unregister_endpoint(id)
-      {:stop, :normal, {:ok, %{}}, mode}
-    end
-
-    def handle_call(
-          {:signal, %{type: "mcp.endpoint.unregister", data: %{endpoint_id: id}}},
-          _,
-          {:pause, test, _, _} = mode
-        ) do
-      {:ok, _} = ClientPool.unregister_endpoint(id)
-      send(test, {:endpoint_unregistered, self()})
+      send(test, {:registration_waiting, self()})
 
       receive do
-        :continue_replacement -> {:reply, {:ok, %{}}, mode}
+        :continue_registration ->
+          result =
+            case mode do
+              :accept -> GenServer.call(pool, request)
+              :reject -> {:error, :registration_rejected}
+            end
+
+          {:reply, result, state}
       after
-        5_000 -> {:stop, :barrier_timeout, mode}
+        10_000 -> {:reply, {:error, :registration_barrier_timeout}, state}
       end
     end
 
-    def handle_call(
-          {:signal, %{type: "mcp.endpoint.register", data: data}},
-          _,
-          {:pause, _, rollback?, rejected} = mode
-        ) do
-      {:ok, endpoint} = ClientEndpoint.new(data.endpoint_id, data.endpoint)
-
-      unless rollback? and endpoint.timeouts.request_ms == rejected do
-        {:ok, _} = ClientPool.register_endpoint(endpoint)
-      end
-
-      {:reply, {:ok, %{}}, mode}
-    end
-
-    def handle_call(
-          {:signal, %{type: "mcp.endpoint.unregister", data: %{endpoint_id: id}}},
-          _,
-          {:late_registration, _test} = mode
-        ) do
-      {:ok, _} = ClientPool.unregister_endpoint(id)
-      {:reply, {:ok, %{}}, mode}
-    end
-
-    def handle_call(
-          {:signal, %{type: "mcp.endpoint.register", data: data}},
-          _,
-          {:late_registration, test}
-        ) do
-      {:ok, endpoint} = ClientEndpoint.new(data.endpoint_id, data.endpoint)
-      {:noreply, {:pending_registration, test, endpoint}}
-    end
-
-    def handle_call(:get_state, _, {:pending_registration, test, endpoint} = mode) do
-      {:ok, _} = ClientPool.register_endpoint(endpoint)
-      send(test, :completed_while_verifying)
-      {:reply, {:ok, %{}}, mode}
+    def handle_call(request, _, {pool, _, _, _, _} = state) do
+      {:reply, GenServer.call(pool, request), state}
     end
   end
 end

@@ -328,8 +328,9 @@ at least one of its proxies is registered on that server. The margin gives the M
 client time to report its timeout; the client still uses the configured value.
 Factory writes the budget before Jido builds the worker config. Ask options do not
 override it. Successful hot updates and removals affect the next request.
-If the live budget cannot be determined because the proxy registry or client pool
-is unavailable, the request fails before starting a worker.
+Agents without MCP proxies do not need the proxy registry or client pool to start a
+request. If either is unavailable and the live MCP budget cannot be determined, the
+request fails before starting a worker.
 `Factory.ask_with_config/4` falls back to `Factory.runtime_config/1` only when a
 server has no stored runtime config, and propagates fallback errors.
 
@@ -481,11 +482,15 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   settings reconnects its shared MCP client without restarting agent sessions.
   An MCP call already in progress may be interrupted by that reconnect.
 - While the client is being replaced, requests on subscribed sessions use the
-  larger of the old and new request timeouts plus the MCP margin. Unavailable
-  reads or signal failures are reported without exposing endpoint arguments.
-  Recovery checks the live definition before attempting to restore the previous one.
+  larger of the old and new request timeouts plus the MCP margin. A supervised
+  task performs the validated pool mutations and verifies their result in the
+  pool before clearing that budget. If the caller times out, the task continues
+  the replacement or restores the previous definition. Runtime errors do not
+  expose endpoint arguments.
 - Normalizes MCP update/delete signals before runtime sync orchestration
 - Keeps BO/system-config mutation payload contracts stable for agent-runtime consumers
+- Orphan cleanup runs the existing unregister Action through validated Jido execution
+  after runtime sync confirms there are no remaining subscribers.
 
 ### Tool Registry (`Zaq.Agent.Tools.Registry`)
 - Code-defined allowlist of tool keys and modules

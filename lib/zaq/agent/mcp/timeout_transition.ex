@@ -1,12 +1,10 @@
 defmodule Zaq.Agent.MCP.TimeoutTransition do
   @moduledoc """
-  Holds the conservative request timeout while a shared MCP client is replaced.
+  Runs a shared MCP client replacement and publishes its conservative timeout.
 
-  The agent node's existing Registry holds only the timeout and its temporary
-  owner's PID. Readers do not wait on the writer or call the agent server.
+  A supervised task owns the marker through completion, including when the
+  caller stops waiting. Readers do not wait on the task or call the agent server.
   """
-
-  alias Zaq.Agent.MCP.Runtime
 
   @registry Jido.registry_name(Zaq.Agent.Jido)
 
@@ -20,113 +18,75 @@ defmodule Zaq.Agent.MCP.TimeoutTransition do
     ArgumentError -> {:error, :mcp_timeout_transition_unavailable}
   end
 
-  @doc "Publishes the timeout bound before replacing the client and retires it after settlement."
-  def run(id, timeout, target_pid, replace) do
-    writer = self()
-    ref = make_ref()
+  @doc "Runs a replacement with a published timeout and bounds how long the caller waits."
+  def run(id, request_timeout, wait_ms, replace) do
+    caller = self()
+    start_ref = make_ref()
 
-    with {:ok, holder} <-
-           Task.Supervisor.start_child(Zaq.TaskSupervisor, fn ->
-             hold(writer, ref, id, timeout, target_pid)
-           end) do
-      await_marker(holder, ref, replace)
-    end
+    task =
+      Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+        own_transition(id, request_timeout, caller, start_ref, replace)
+      end)
+
+    await_marker(task, start_ref, wait_ms)
   end
 
-  defp await_marker(holder, ref, replace) do
-    monitor = Process.monitor(holder)
-
-    receive do
-      {^ref, :ready} ->
-        replace_with_marker(holder, ref, monitor, replace)
-
-      {:DOWN, ^monitor, :process, ^holder, _reason} ->
-        {:error, :mcp_timeout_transition_unavailable}
-
-      {^ref, :busy} ->
-        Process.demonitor(monitor, [:flush])
-        {:error, :mcp_timeout_transition_in_progress}
-    end
-  end
-
-  defp replace_with_marker(holder, ref, monitor, replace) do
-    result = replace.()
-    status = result_status(result)
-    send(holder, {ref, status})
-    finish_marker(holder, monitor, status)
-    result
-  catch
-    kind, reason ->
-      send(holder, {ref, :unresolved})
-      Process.demonitor(monitor, [:flush])
-      :erlang.raise(kind, reason, __STACKTRACE__)
-  end
-
-  defp finish_marker(_holder, monitor, :unresolved), do: Process.demonitor(monitor, [:flush])
-
-  defp finish_marker(holder, monitor, :settled) do
-    receive do
-      {:DOWN, ^monitor, :process, ^holder, _reason} -> :ok
-    end
-  end
-
-  defp result_status({:error, {:endpoint_replacement_unresolved, _, _}}), do: :unresolved
-  defp result_status({:error, {:endpoint_restore_failed, _, _}}), do: :unresolved
-  defp result_status(_result), do: :settled
-
-  defp hold(writer, ref, id, timeout, target_pid) do
-    monitor = Process.monitor(writer)
-
-    case Registry.register(@registry, key(id), timeout) do
+  defp own_transition(id, request_timeout, caller, start_ref, replace) do
+    case Registry.register(@registry, key(id), request_timeout) do
       {:ok, _partition} ->
-        send(writer, {ref, :ready})
-
         try do
-          await_result(ref, monitor, writer, target_pid, id)
+          await_start(caller, start_ref, replace)
         after
           Registry.unregister(@registry, key(id))
         end
 
       {:error, {:already_registered, _owner}} ->
-        send(writer, {ref, :busy})
+        {:error, :mcp_timeout_transition_in_progress}
     end
   end
 
-  defp await_result(ref, monitor, writer, target_pid, id) do
+  defp await_start(caller, start_ref, replace) do
+    monitor = Process.monitor(caller)
+    send(caller, {start_ref, :ready})
+
     receive do
-      {^ref, :settled} -> :ok
-      {^ref, :unresolved} -> await_settlement(monitor, writer, target_pid, id)
-      {:DOWN, ^monitor, :process, ^writer, _reason} -> :ok
+      ^start_ref ->
+        Process.demonitor(monitor, [:flush])
+        replace.()
+
+      {:DOWN, ^monitor, :process, ^caller, _reason} ->
+        {:error, :mcp_timeout_transition_abandoned}
     end
   end
 
-  defp await_settlement(monitor, writer, target_pid, id) do
+  defp await_marker(%Task{ref: task_ref} = task, start_ref, wait_ms) do
     receive do
-      {:DOWN, ^monitor, :process, ^writer, _reason} -> :ok
-    after
-      100 ->
-        unless settled?(target_pid, id) do
-          await_settlement(monitor, writer, target_pid, id)
-        end
+      {^start_ref, :ready} ->
+        # A caller holding the endpoint lock cannot time out before the marker is visible.
+        send(task.pid, start_ref)
+        await_replacement(task, wait_ms)
+
+      {^task_ref, result} ->
+        Process.demonitor(task_ref, [:flush])
+        result
+
+      {:DOWN, ^task_ref, :process, _pid, _reason} ->
+        {:error, :mcp_timeout_transition_unavailable}
     end
   end
 
-  defp settled?(target_pid, id) do
-    # A missing definition is only definitive after the target has exited or
-    # answered a call queued behind the mutation.
-    target_settled? =
-      not Process.alive?(target_pid) or
-        match?(
-          {:ok, _state},
-          Runtime.mcp_call(:agent_call_failed, fn -> Jido.AgentServer.state(target_pid) end)
-        )
+  defp await_replacement(task, wait_ms) do
+    case Task.yield(task, wait_ms) do
+      {:ok, result} ->
+        result
 
-    target_settled? and
-      case Runtime.fetch_endpoint(id) do
-        {:ok, _endpoint} -> true
-        {:error, :unknown_endpoint} -> true
-        {:error, _reason} -> false
-      end
+      {:exit, _reason} ->
+        {:error, :mcp_timeout_transition_unavailable}
+
+      nil ->
+        Task.ignore(task)
+        {:error, :mcp_endpoint_replacement_timeout}
+    end
   end
 
   defp key(id), do: {__MODULE__, id}
