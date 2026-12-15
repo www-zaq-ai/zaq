@@ -162,7 +162,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
         |> Enum.uniq()
         |> Enum.join(",")
 
-      Map.put(params, "fields", projection)
+      put_provider_param(params, :fields, projection)
     else
       _ -> params
     end
@@ -531,11 +531,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
          duplicate_tab_name_error?(reason) do
       title = read_stringish(params, [:title, "title"]) || "Sheet"
       retry_title = title <> " (2)"
-
-      retry_params =
-        params
-        |> Map.put(:title, retry_title)
-        |> Map.put("title", retry_title)
+      retry_params = put_provider_param(params, :title, retry_title)
 
       case invoke_intent(config, :sheet_add_tab, retry_params) do
         {:ok, payload} ->
@@ -643,9 +639,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
     if is_binary(range) and String.trim(range) != "" do
       params
     else
-      params
-      |> Map.put(:range, "Sheet1")
-      |> Map.put("range", "Sheet1")
+      put_provider_param(params, :range, "Sheet1")
     end
   end
 
@@ -1805,16 +1799,19 @@ defmodule Zaq.Channels.JidoConnectBridge do
         all_drives? = normalized_boolean(filters, [:all_drives, "all_drives"], true)
 
         params
-        |> Map.put("query", query)
-        |> Map.put(:query, query)
-        |> Map.put(:supports_all_drives, all_drives?)
-        |> Map.put("supports_all_drives", all_drives?)
-        |> Map.put(:include_items_from_all_drives, all_drives?)
-        |> Map.put("include_items_from_all_drives", all_drives?)
+        |> put_provider_param(:query, query)
+        |> put_provider_param(:supports_all_drives, all_drives?)
+        |> put_provider_param(:include_items_from_all_drives, all_drives?)
 
       _ ->
         params
     end
+  end
+
+  defp put_provider_param(params, key, value) do
+    string_key = Atom.to_string(key)
+    input_key = if Map.has_key?(params, string_key), do: string_key, else: key
+    Map.put(params, input_key, value)
   end
 
   defp map_file_record(raw, config \\ nil, params \\ %{}) when is_map(raw) do
@@ -2134,9 +2131,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
           default_google_drive_file_fields_with_permissions(permission_fields)
       end
 
-    params
-    |> Map.put(:fields, merged_fields)
-    |> Map.put("fields", merged_fields)
+    put_provider_param(params, :fields, merged_fields)
   end
 
   defp maybe_set_provider_permission_fields("google_drive", params, _action_intent) do
@@ -2167,9 +2162,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
           default_google_drive_list_fields_with_permissions(permission_fields)
       end
 
-    params
-    |> Map.put(:fields, merged_fields)
-    |> Map.put("fields", merged_fields)
+    put_provider_param(params, :fields, merged_fields)
   end
 
   defp maybe_set_provider_permission_fields(_provider, params, _action_intent), do: params
@@ -3259,9 +3252,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
     with value when is_binary(value) <- export_mime_type,
          trimmed when trimmed != "" <- String.trim(value) do
-      params
-      |> Map.put(:export_mime_type, trimmed)
-      |> Map.put("export_mime_type", trimmed)
+      put_provider_param(params, :export_mime_type, trimmed)
     else
       _ -> params
     end
