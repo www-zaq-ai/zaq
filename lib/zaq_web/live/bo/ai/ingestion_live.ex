@@ -530,7 +530,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         {:noreply, assign(socket, modal: nil, modal_error: nil)}
 
       true ->
-        do_rename(socket, old_path, new_path, new_name)
+        do_rename(socket, old_path, new_name)
     end
   end
 
@@ -1017,14 +1017,18 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     if Path.extname(filename) == "", do: filename <> ".md", else: filename
   end
 
-  defp do_rename(socket, old_path, _new_path, new_name) do
-    case update_data_source_file(socket, old_path, %{"name" => new_name}) do
-      {:ok, _result} ->
+  defp do_rename(socket, old_path, new_name) do
+    with {:ok, record} <- data_source_record(socket, old_path),
+         {:ok, _result} <- dispatch_data_source_update(socket, record, %{name: new_name}) do
+      {:noreply,
+       socket
+       |> assign(modal: nil, selected: MapSet.new(), modal_error: nil)
+       |> load_entries()
+       |> put_flash(:info, "Renamed to \"#{new_name}\".")}
+    else
+      {:error, :update_outcome_uncertain} ->
         {:noreply,
-         socket
-         |> assign(modal: nil, selected: MapSet.new(), modal_error: nil)
-         |> load_entries()
-         |> put_flash(:info, "Renamed to \"#{new_name}\".")}
+         assign(socket, modal_error: "The rename may have completed. Refresh before retrying.")}
 
       {:error, reason} ->
         {:noreply, assign(socket, modal_error: "Rename failed: #{inspect(reason)}")}
@@ -1032,21 +1036,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp do_move(socket, record, destination) do
-    request =
+    changes =
       case destination do
-        :root -> %{record: record, destination_path: "/"}
-        %Record{} = folder -> %{record: record, destination_record: folder}
+        :root -> %{path: "/"}
+        %Record{} = folder -> %{destination_record: folder}
       end
 
-    response =
-      request
-      |> DataSourceEvents.build_move_document(socket.assigns.current_user,
-        event_opts: [data_source_bridge_module: data_source_bridge_module()]
-      )
-      |> NodeRouter.dispatch()
-      |> Map.fetch!(:response)
-
-    case response do
+    case dispatch_data_source_update(socket, record, changes) do
       {:ok, %{record: %Record{}}} ->
         dir = if destination == :root, do: "root", else: socket.assigns.move_current_dir
 
@@ -1063,6 +1059,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp move_error_message(:already_in_destination), do: "Already in this folder."
   defp move_error_message(:cannot_move_into_self), do: "Cannot move a folder into itself."
+
+  defp move_error_message(:update_outcome_uncertain),
+    do: "The move may have completed. Refresh before retrying."
 
   defp move_error_message(%{message: message}) when is_binary(message),
     do: "Move failed: #{message}"
@@ -1436,22 +1435,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     }
   end
 
-  defp update_data_source_file(socket, path, attrs) do
-    with {:ok, record} <- data_source_record(socket, path) do
-      record = with_provider_attrs(record, socket)
-
-      dispatch_data_source_update(record, attrs, socket)
-    end
-  end
-
-  defp dispatch_data_source_update(record, params, socket) do
-    DataSourceEvents.build_and_dispatch(
-      :data_source_update_file,
-      %{record: record, params: params},
-      socket.assigns.current_user,
+  defp dispatch_data_source_update(socket, record, changes) do
+    %{record: record, changes: changes}
+    |> DataSourceEvents.build_update_document(socket.assigns.current_user,
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
     )
-    |> Map.get(:response)
+    |> NodeRouter.dispatch()
+    |> Map.fetch!(:response)
   end
 
   defp delete_data_source_path(socket, path) do

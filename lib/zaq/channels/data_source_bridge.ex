@@ -57,6 +57,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
+  alias Zaq.Utils.Map, as: MapUtils
 
   @callback auth_handshake(map(), map()) :: {:ok, term()} | {:error, term()}
   @callback list_resources(map(), map()) :: {:ok, RecordPage.t()} | {:error, term()}
@@ -74,12 +75,13 @@ defmodule Zaq.Channels.DataSourceBridge do
   @callback oauth_default_scopes(map()) :: {:ok, [String.t()]} | {:error, term()}
   @callback oauth_token_endpoint(map()) :: {:ok, String.t()} | {:error, term()}
   @callback list_source_scopes(map(), map()) :: {:ok, [map()]} | {:error, term()}
+  @callback resolve_folder(map(), String.t(), TrustedContext.t()) ::
+              {:ok, String.t()} | {:error, term()}
   @callback list_files(map(), map(), TrustedContext.t()) ::
               {:ok, RecordPage.t()} | {:error, term()}
   @callback create_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback get_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback update_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
-  @callback move_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback delete_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback search_files(map(), map(), TrustedContext.t()) ::
               {:ok, RecordPage.t()} | {:error, term()}
@@ -136,11 +138,11 @@ defmodule Zaq.Channels.DataSourceBridge do
                       oauth_default_scopes: 1,
                       oauth_token_endpoint: 1,
                       list_source_scopes: 2,
+                      resolve_folder: 3,
                       list_files: 3,
                       create_file: 3,
                       get_file: 3,
                       update_file: 3,
-                      move_file: 3,
                       delete_file: 3,
                       search_files: 3,
                       download_document: 3,
@@ -480,34 +482,12 @@ defmodule Zaq.Channels.DataSourceBridge do
     end
   end
 
-  @doc "Moves a signed record to a verified folder or the source root."
-  @spec move_file(Record.t(), Record.t() | :root, map()) :: {:ok, map()} | {:error, term()}
-  def move_file(%Record{} = record, destination, context) do
-    context = TrustedContext.normalize(context)
-
-    with {:ok, %{"config_id" => config_id, "provider_record_id" => id} = claims}
-         when is_integer(config_id) and config_id > 0 and is_binary(id) <-
-           Provenance.verify(record),
-         {:ok, provider} <- claim_provider(claims),
-         true <- record.kind in [:file, :folder] || {:error, :invalid_move_source},
-         {:ok, target_id} <- move_destination_id(destination, provider, config_id),
-         {:ok, bridge} <- Bridge.resolve_bridge(provider),
-         {:ok, config} <- fetch_scoped_data_source_config(provider, config_id),
-         true <- supports_callback?(bridge, :move_file, 3) || {:error, :unsupported},
-         {:ok, params} <- authorize_move(bridge, config, id, target_id, context) do
-      bridge.move_file(config, params, context)
-      |> seal_response(config)
-    else
-      {:ok, _claims} -> {:error, :invalid_move_source}
-      {:error, _} = error -> error
-    end
-  end
-
-  defp move_destination_id(:root, _provider, _config_id), do: {:ok, nil}
+  defp move_destination_id(:root, _provider, _config_id), do: {:ok, :root}
 
   defp move_destination_id(%Record{kind: :folder} = folder, provider, config_id) do
     case Provenance.verify(folder) do
-      {:ok, %{"provider" => ^provider, "config_id" => ^config_id, "provider_record_id" => id}} ->
+      {:ok, %{"provider" => ^provider, "config_id" => ^config_id, "provider_record_id" => id}}
+      when is_binary(id) and byte_size(id) > 0 ->
         {:ok, id}
 
       {:ok, _other} ->
@@ -521,36 +501,39 @@ defmodule Zaq.Channels.DataSourceBridge do
   defp move_destination_id(_folder, _provider, _config_id),
     do: {:error, :invalid_move_destination}
 
-  defp authorize_move(bridge, config, source_id, destination_id, context) do
-    params = %{"file_id" => source_id, "destination_id" => destination_id}
+  defp authorize_move(bridge, config, params, destination_id, context) do
+    params = Map.put(params, "destination_id", destination_id)
 
     if bridge_owns_permission_checks?(bridge) do
       {:ok, params}
     else
-      with {:ok, %Record{id: ^source_id} = source} <-
-             current_move_record(bridge, config, source_id, context),
-           :ok <- authorize_record(bridge, source, [:move], context),
-           {:ok, %Record{kind: :folder} = target} <-
-             current_move_record(
-               bridge,
-               config,
-               destination_id || ProviderCatalog.root_folder_default(config.provider),
-               context
-             ),
-           true <- destination_id in [nil, target.id] || {:error, :stale_destination},
-           :ok <- authorize_record(bridge, target, [:read, :edit], context) do
-        {:ok,
-         Map.merge(params, %{
-           "destination_id" => target.id,
-           "source_name" => source.name,
-           "source_kind" => source.kind,
-           "source_parents" => source.parent_ids,
-           "destination_parents" => target.parent_ids
-         })}
-      else
-        {:ok, _record} -> {:error, :stale_move_record}
-        {:error, _} = error -> error
-      end
+      authorize_remote_move(bridge, config, params, context)
+    end
+  end
+
+  defp authorize_remote_move(bridge, config, params, context) do
+    %{"file_id" => source_id, "destination_id" => destination_id} = params
+    root = ProviderCatalog.root_folder_default(config.provider)
+    lookup_id = if destination_id == :root, do: root, else: destination_id
+
+    with {:ok, %Record{id: ^source_id, kind: kind} = source} when kind in [:file, :folder] <-
+           current_move_record(bridge, config, source_id, context),
+         :ok <- authorize_record(bridge, source, update_rights(params), context),
+         {:ok, %Record{kind: :folder} = target} <-
+           current_move_record(bridge, config, lookup_id, context),
+         true <- destination_id in [:root, root, target.id] || {:error, :stale_destination},
+         :ok <- authorize_record(bridge, target, [:read, :edit], context) do
+      {:ok,
+       Map.merge(params, %{
+         "destination_id" => target.id,
+         "source_name" => source.name,
+         "source_kind" => source.kind,
+         "source_parents" => source.parent_ids,
+         "destination_parents" => target.parent_ids
+       })}
+    else
+      {:ok, _record} -> {:error, :stale_move_record}
+      {:error, _} = error -> error
     end
   end
 
@@ -568,6 +551,21 @@ defmodule Zaq.Channels.DataSourceBridge do
     end
   end
 
+  @provider_move_fields [
+    :destination_id,
+    :source_name,
+    :source_kind,
+    :source_parents,
+    :destination_parents,
+    :add_parents,
+    :addParents,
+    :remove_parents,
+    :removeParents,
+    :parents
+  ]
+  @provider_move_fields @provider_move_fields ++
+                          Enum.map(@provider_move_fields, &Atom.to_string/1)
+
   @doc "Updates a provider file through the configured DataSource bridge."
   @spec update_file(Record.t(), map(), map() | TrustedContext.t()) ::
           {:ok, map()} | {:error, term()}
@@ -575,14 +573,20 @@ defmodule Zaq.Channels.DataSourceBridge do
 
   def update_file(%Record{} = record, params, context)
       when is_map(params) and is_map(context) do
+    context = TrustedContext.normalize(context)
+
     with {:ok, claims} <- Provenance.verify(record),
          {:ok, provider} <- claim_provider(claims),
-         params <- update_file_params(record, claims, params),
+         :ok <- validate_update_destination(record, claims, params),
+         params <-
+           params
+           |> Map.drop(@provider_move_fields)
+           |> then(&update_file_params(record, claims, &1)),
          {:ok, bridge} <- Bridge.resolve_bridge(provider),
-         {:ok, config} <- resolve_data_source_config(provider, params),
+         {:ok, config} <- resolve_update_config(provider, params),
          true <- supports_callback?(bridge, :update_file, 3) || {:error, :unsupported},
-         :ok <- authorize_record(bridge, record, update_rights(params), context) do
-      bridge.update_file(config, params, TrustedContext.normalize(context))
+         {:ok, params} <- authorize_update(bridge, config, record, params, context) do
+      bridge.update_file(config, params, context)
       |> seal_response(config)
     end
   end
@@ -599,6 +603,95 @@ defmodule Zaq.Channels.DataSourceBridge do
          true <- supports_callback?(bridge, :update_file, 3) || {:error, :unsupported} do
       bridge.update_file(config, params, TrustedContext.normalize(context))
       |> seal_response(config)
+    end
+  end
+
+  defp validate_move_source(%Record{kind: kind}, %{
+         "config_id" => id,
+         "provider_record_id" => source_id
+       })
+       when kind in [:file, :folder] and is_integer(id) and id > 0 and is_binary(source_id) and
+              source_id != "",
+       do: :ok
+
+  defp validate_move_source(_, _), do: {:error, :invalid_move_source}
+
+  defp validate_update_destination(record, claims, params) do
+    selectors =
+      Enum.count(~w(destination_record parent_id path), &MapUtils.present_value(params, &1))
+
+    case selectors do
+      0 -> :ok
+      1 -> validate_move_source(record, claims)
+      _ -> {:error, :conflicting_destinations}
+    end
+  end
+
+  defp resolve_update_config(provider, params) do
+    if present_update_value?(params, [
+         "destination_record",
+         :destination_record,
+         "parent_id",
+         :parent_id,
+         "path",
+         :path
+       ]) do
+      case Map.get(params, "config_id") do
+        id when is_integer(id) and id > 0 -> fetch_scoped_data_source_config(provider, id)
+        _ -> {:error, :invalid_move_source}
+      end
+    else
+      resolve_data_source_config(provider, params)
+    end
+  end
+
+  defp authorize_update(bridge, config, record, params, context) do
+    folder = MapUtils.present_value(params, "destination_record")
+    parent_id = MapUtils.present_value(params, "parent_id")
+    path = MapUtils.present_value(params, "path")
+
+    case {folder, parent_id, path} do
+      {nil, nil, nil} ->
+        with :ok <- authorize_record(bridge, record, update_rights(params), context),
+             do: {:ok, params}
+
+      {nil, nil, path} when is_binary(path) ->
+        authorize_path(bridge, config, params, path, context)
+
+      {folder, nil, nil} ->
+        with {:ok, target} <- move_destination_id(folder, config.provider, config.id) do
+          authorize_move(
+            bridge,
+            config,
+            Map.drop(params, ["destination_record", :destination_record]),
+            target,
+            context
+          )
+        end
+
+      {nil, id, nil} when is_binary(id) and byte_size(id) > 0 ->
+        authorize_move(bridge, config, Map.drop(params, ["parent_id", :parent_id]), id, context)
+
+      _other ->
+        {:error, :invalid_move_destination}
+    end
+  end
+
+  defp authorize_path(bridge, config, params, "/", context),
+    do: authorize_move(bridge, config, Map.drop(params, ["path", :path]), :root, context)
+
+  defp authorize_path(bridge, config, params, path, context) do
+    cond do
+      bridge_owns_permission_checks?(bridge) ->
+        {:ok, params}
+
+      supports_callback?(bridge, :resolve_folder, 3) ->
+        with {:ok, target} <- bridge.resolve_folder(config, path, context) do
+          authorize_move(bridge, config, Map.drop(params, ["path", :path]), target, context)
+        end
+
+      true ->
+        {:error, :unresolved_destination_path}
     end
   end
 
@@ -1135,9 +1228,9 @@ defmodule Zaq.Channels.DataSourceBridge do
          ]), do: [:edit | rights], else: rights
 
     rights =
-      if present_update_value?(params, ["path", :path, "parent_id", :parent_id]),
-        do: [:move | rights],
-        else: rights
+      if present_update_value?(params, ["path", :path, "parent_id", :parent_id, "destination_id"]),
+         do: [:move | rights],
+         else: rights
 
     Enum.uniq(rights)
   end
@@ -1168,6 +1261,9 @@ defmodule Zaq.Channels.DataSourceBridge do
     |> Map.put("file_id", Map.fetch!(claims, "provider_record_id"))
     |> maybe_put("config_id", Map.get(claims, "config_id"))
   end
+
+  # A folder path can name a real destination even when it matches the source label.
+  defp drop_copied_record_path(params, %Record{kind: :folder}), do: params
 
   defp drop_copied_record_path(params, %Record{} = record) do
     case Map.get(params, "path") || Map.get(params, :path) do

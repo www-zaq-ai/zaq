@@ -3,6 +3,7 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
 
   alias Zaq.Agent.Tools.DataSource.UpdateDocument
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
 
   defmodule StubNodeRouter do
@@ -17,6 +18,13 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
         Event.new(%{}, :channels)
         | response: {:ok, %{status: "updated", record: %{"id" => "f1"}}}
       }
+    end
+  end
+
+  defmodule PathNodeRouter do
+    def dispatch(%Event{opts: opts, request: %{record: record} = request} = event) do
+      send(self(), {opts[:action], request})
+      %{event | response: {:ok, %{record: record}}}
     end
   end
 
@@ -50,43 +58,37 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
                      %{"name" => "Renamed"}, nil, _opts}
   end
 
-  test "passes optional params when present" do
-    assert {:ok, _} =
-             UpdateDocument.run(
-               %{
-                 record: record(),
-                 changes: %{
-                   content: "hello",
-                   path: "/docs",
-                   parent_id: "p1",
-                   mime_type: "text/plain"
-                 }
-               },
-               %{node_router: StubNodeRouter}
-             )
+  test "passes optional content fields and an explicit parent without listing" do
+    {:ok, source} = Provenance.seal(record(), %{"provider" => "google_drive", "config_id" => 12})
+    changes = %{content: "hello", parent_id: "p1", mime_type: "text/plain"}
 
-    assert_received {:dispatch, :data_source_update_file, %Record{id: "f1"},
-                     %{
-                       "content" => "hello",
-                       "path" => "/docs",
-                       "parent_id" => "p1",
-                       "mime_type" => "text/plain"
-                     }, nil, _opts}
+    assert {:ok, %{record: ^source}} =
+             UpdateDocument.run(%{record: source, changes: changes}, %{
+               node_router: PathNodeRouter
+             })
+
+    assert_received {:data_source_update_file, %{record: ^source, params: params}}
+    assert params == %{"content" => "hello", "parent_id" => "p1", "mime_type" => "text/plain"}
+    refute_received {:data_source_list_files, _}
   end
 
-  test "ignores top-level mutation fields when changes is present" do
-    assert {:ok, _} =
+  test "ignores top-level mutation fields and delegates the requested path to Channels" do
+    {:ok, source} = Provenance.seal(record(), %{"provider" => "google_drive", "config_id" => 12})
+
+    assert {:ok, %{record: ^source}} =
              UpdateDocument.run(
                %{
-                 record: record(),
+                 record: source,
                  name: "Ignored top-level name",
                  changes: %{"name" => "Renamed", path: "/docs"}
                },
-               %{node_router: StubNodeRouter}
+               %{node_router: PathNodeRouter}
              )
 
-    assert_received {:dispatch, :data_source_update_file, %Record{id: "f1"},
-                     %{"name" => "Renamed", "path" => "/docs"}, nil, _opts}
+    assert_received {:data_source_update_file, %{record: ^source, params: params}}
+    assert params == %{"name" => "Renamed", "path" => "/docs"}
+    refute_received {:data_source_list_files, _}
+    refute_received {:data_source_update_file, _}
   end
 
   test "passes actor with the record dispatch" do
@@ -129,21 +131,43 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
              UpdateDocument.run(%{record: record(), changes: "Renamed"}, %{})
   end
 
-  test "formats datasource error reason" do
-    assert {:error, message} =
-             UpdateDocument.run(%{record: record(), changes: %{}}, %{
+  test "direct execution rejects conflicting destinations and malformed fields before dispatch" do
+    {:ok, source} = Provenance.seal(record(), %{"provider" => "google_drive", "config_id" => 12})
+
+    for {changes, expected} <- [
+          {%{}, :changes_required},
+          {%{path: "/", parent_id: "folder"}, :conflicting_destinations},
+          {%{destination_record: record(), path: "/"}, :conflicting_destinations},
+          {%{parent_id: ""}, :invalid_changes},
+          {%{name: 123}, :invalid_changes},
+          {%{path: Enum.join(List.duplicate("folder", 17), "/")}, :invalid_destination_path}
+        ] do
+      assert {:error, %{details: %{reason: ^expected, retry: false}}} =
+               UpdateDocument.run(%{record: source, changes: changes}, %{
+                 node_router: StubNodeRouter
+               })
+
+      refute_received {:dispatch, _, _, _, _, _}
+    end
+  end
+
+  test "an update timeout returns a non-retryable uncertain outcome" do
+    assert {:error, error} =
+             UpdateDocument.run(%{record: record(), changes: %{name: "Renamed"}}, %{
                node_router: ErrorNodeRouter
              })
 
-    assert message == "Data source document update failed: :timeout"
+    assert error.details == %{reason: :update_outcome_uncertain, retry: false}
+    assert Exception.message(error) =~ "Refresh before retrying"
   end
 
-  test "returns unexpected response error" do
-    assert {:error, message} =
-             UpdateDocument.run(%{record: record(), changes: %{}}, %{
+  test "returns a structured error for an unexpected update response" do
+    assert {:error, error} =
+             UpdateDocument.run(%{record: record(), changes: %{name: "Renamed"}}, %{
                node_router: UnexpectedNodeRouter
              })
 
-    assert message == "Unexpected data source response: :ok"
+    assert error.details == %{reason: :invalid_update_response, retry: false}
+    assert Exception.message(error) =~ "invalid_update_response"
   end
 end

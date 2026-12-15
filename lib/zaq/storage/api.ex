@@ -111,11 +111,6 @@ defmodule Zaq.Storage.Api do
     %{event | response: Storage.update_document(request, opts(event))}
   end
 
-  def handle_event(%Event{request: request} = event, :move_document, _context)
-      when is_map(request) do
-    %{event | response: Storage.move_document(request, opts(event))}
-  end
-
   def handle_event(%Event{request: %{file_id: file_id}} = event, :delete_document, _context)
       when is_binary(file_id) do
     %{event | response: Storage.delete_document(event.request, opts(event))}

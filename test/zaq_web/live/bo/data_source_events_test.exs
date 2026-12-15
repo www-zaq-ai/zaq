@@ -31,16 +31,16 @@ defmodule ZaqWeb.Live.BO.DataSourceEventsTest do
            }).response == {:error, {:service_unavailable, :agent}}
   end
 
-  test "builds a dedicated move event with trusted actor and reports an unavailable role" do
-    params = %{destination_path: "/"}
+  test "builds a dedicated update event with trusted actor and reports an unavailable role" do
+    params = %{changes: %{path: "/"}}
 
     event =
-      DataSourceEvents.build_move_document(params, %{person_id: 3, role: %{name: "super_admin"}})
+      DataSourceEvents.build_update_document(params, %{person_id: 3, role: %{name: "super_admin"}})
 
     assert event.request == params
     assert event.actor.person_id == 3
     assert event.opts[:skip_permissions]
-    assert event.opts[:action] == :move_data_source_document
+    assert event.opts[:action] == :update_data_source_document
     assert event.next_hop.destination == :agent
 
     assert NodeRouter.dispatch(event, %{node_list_fn: fn -> [] end, whereis_fn: fn _ -> nil end}).response ==

@@ -5,6 +5,7 @@ defmodule Zaq.Agent.ApiTest do
   alias Zaq.Agent.Api
   alias Zaq.Agent.MCP
   alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Engine.Messages.Incoming.RoutingContext
@@ -122,21 +123,34 @@ defmodule Zaq.Agent.ApiTest do
     assert NodeRouter.dispatch(event).response == {:error, {:channel_disabled, "google_drive"}}
   end
 
-  test "move event rejects unsigned and missing records before dispatching a mutation" do
+  test "update event rejects conflicting destinations before running a provider mutation" do
+    {:ok, source} = Provenance.seal(%Record{id: "source", kind: :file})
+
+    request = %{
+      record: source,
+      changes: %{path: "/", parent_id: "explicit-parent"}
+    }
+
+    event = Event.new(request, :agent, opts: [action: :update_data_source_document])
+
+    assert NodeRouter.dispatch(event).response == {:error, :conflicting_destinations}
+  end
+
+  test "update event rejects unsigned and missing records before dispatching a mutation" do
     opts = [event_opts: [data_source_bridge_module: ListingBridge]]
 
     for request <- [
-          %{destination_path: "/"},
+          %{changes: %{path: "/"}},
           %{
             record: %Record{id: "forged", kind: :file},
-            destination_path: "/",
+            changes: %{path: "/"},
             skip_permissions: true
           }
         ] do
-      event = DataSourceEvents.build_move_document(request, nil, opts)
+      event = DataSourceEvents.build_update_document(request, nil, opts)
 
       assert NodeRouter.dispatch(event).response ==
-               {:error, {:invalid_request, :invalid_move_params}}
+               {:error, {:invalid_request, :invalid_update_params}}
     end
 
     refute_received {:listing, _, _, _}

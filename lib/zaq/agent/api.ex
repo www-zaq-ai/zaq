@@ -33,7 +33,7 @@ defmodule Zaq.Agent.Api do
     Status
   }
 
-  alias Zaq.Agent.Tools.DataSource.{ListDocuments, MoveDocument}
+  alias Zaq.Agent.Tools.DataSource.{ListDocuments, UpdateDocument}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
@@ -60,7 +60,7 @@ defmodule Zaq.Agent.Api do
     `ListDocuments` and returns a RecordPage or the Channels error. Actor and
     runtime options come from the event envelope.
 
-  - `:move_data_source_document` — runs a validated MoveDocument request
+  - `:update_data_source_document` — runs a validated UpdateDocument request
     with the event actor and returns the updated record or move error.
 
   - `:invoke` — generic passthrough to `InternalBoundaries.invoke_request/1`.
@@ -114,8 +114,8 @@ defmodule Zaq.Agent.Api do
   def handle_event(%Event{} = event, :list_data_source_documents, _context),
     do: %{event | response: list_data_source_documents(event)}
 
-  def handle_event(%Event{} = event, :move_data_source_document, _context),
-    do: %{event | response: move_data_source_document(event)}
+  def handle_event(%Event{} = event, :update_data_source_document, _context),
+    do: %{event | response: update_data_source_document(event)}
 
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
@@ -373,21 +373,23 @@ defmodule Zaq.Agent.Api do
   defp list_data_source_documents(_event),
     do: {:error, {:invalid_request, :invalid_listing_params}}
 
-  defp move_data_source_document(%Event{request: params} = event) when is_map(params) do
+  defp update_data_source_document(%Event{request: %{record: _, changes: _} = params} = event)
+       when map_size(params) == 2 do
     context =
       event
       |> TrustedContext.from_event()
       |> Map.from_struct()
       |> Map.put(:event_opts, event.opts)
 
-    case Jido.Exec.run(MoveDocument, params, context, timeout: 0, max_retries: 0) do
+    case Jido.Exec.run(UpdateDocument, params, context, timeout: 0, max_retries: 0) do
       {:error, %ExecutionFailureError{details: %{reason: reason}}} -> {:error, reason}
-      {:error, %InvalidInputError{}} -> {:error, {:invalid_request, :invalid_move_params}}
+      {:error, %InvalidInputError{}} -> {:error, {:invalid_request, :invalid_update_params}}
       result -> result
     end
   end
 
-  defp move_data_source_document(_event), do: {:error, {:invalid_request, :invalid_move_params}}
+  defp update_data_source_document(_event),
+    do: {:error, {:invalid_request, :invalid_update_params}}
 
   defp normalize_action_error({:error, {:invalid_request, _} = reason}), do: {:error, reason}
   defp normalize_action_error({:error, reason}), do: {:error, {:action_failed, reason}}

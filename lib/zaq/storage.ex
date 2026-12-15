@@ -139,59 +139,36 @@ defmodule Zaq.Storage do
   def update_document(request, opts \\ []) when is_map(request) do
     with {:ok, opts} <- disk_config_opts(request, opts),
          {:ok, file_id} <- required(request, "file_id", :file_id_required),
-         {:ok, {volume_name, path}} <- resolve_entry_ref(file_id, opts),
+         {:ok, {volume_name, path}} <- update_source(file_id, opts),
          {:ok, %Entry{} = current_entry} <- file_info(volume_name, path, opts),
          :ok <- authorize_entry(current_entry, :update, opts),
-         {:ok, target} <- move_target(volume_name, path, request, opts),
-         :ok <- authorize_move_destination(volume_name, path, target, opts),
-         :ok <- write_content(volume_name, path, request, opts),
-         :ok <- move(volume_name, path, target, opts),
+         :ok <- validate_update_fields(request),
+         {:ok, target} <- update_target(volume_name, path, request, opts),
+         {:ok, content} <- update_content(request, current_entry),
+         :ok <- apply_update(volume_name, path, target, content, opts),
          {:ok, entry} <- file_info(volume_name, target, opts) do
       {:ok, %{status: "updated", entry: entry}}
     end
   end
 
-  @doc "Moves an existing entry within its volume, preserving its name and bytes."
-  @spec move_document(map(), keyword()) :: {:ok, map()} | {:error, term()}
-  def move_document(request, opts \\ []) do
-    with {:ok, opts} <- disk_config_opts(request, opts),
-         {:ok, file_id} <- required(request, "file_id", :file_id_required),
-         {:ok, {volume, path}} when is_binary(volume) <- resolve_entry_ref(file_id, opts),
-         {:ok, %Entry{id: ^file_id} = source} <- file_info(volume, path, opts),
-         :ok <- authorize_entry(source, :update, opts),
-         {:ok, directory} <-
-           move_directory(volume, MapUtils.present_value(request, "destination_id"), opts),
-         {:ok, target} <-
-           move_target(
-             volume,
-             path,
-             %{"path" => Path.join(volume, directory)},
-             opts
-           ),
-         :ok <- validate_move_target(path, directory, target),
-         :ok <- move_unoccupied(volume, path, target, opts),
-         {:ok, entry} <- file_info(volume, target, opts) do
-      {:ok, %{entry: entry}}
-    else
-      {:ok, _entry} -> {:error, :stale_move_record}
-      {:error, _} = error -> error
-    end
-  end
-
-  defp move_directory(volume, nil, opts), do: authorize_move_directory(volume, ".", nil, opts)
+  defp move_directory(volume, :root, opts), do: authorize_move_directory(volume, ".", :root, opts)
 
   defp move_directory(volume, id, opts) when is_binary(id) do
-    case resolve_entry_ref(id, opts) do
-      {:ok, {^volume, path}} -> authorize_move_directory(volume, path, id, opts)
-      {:ok, {nil, _path}} -> {:error, :destination_not_found}
-      {:ok, _other} -> {:error, :cross_volume_move_unsupported}
+    with true <- dashed_uuid?(id),
+         %EntryCatalog{volume: ^volume, relative_path: path} <- entry_catalog(opts).by_id(id) do
+      authorize_move_directory(volume, path, id, opts)
+    else
+      %EntryCatalog{} -> {:error, :cross_volume_move_unsupported}
+      _ -> {:error, :destination_not_found}
     end
   end
+
+  defp move_directory(_volume, _id, _opts), do: {:error, :destination_not_found}
 
   defp authorize_move_directory(volume, path, id, opts) do
     with {:ok, %Entry{type: :directory} = directory} <- file_info(volume, path, opts),
-         true <- id in [nil, directory.id] || {:error, :stale_destination},
-         :ok <- authorize_entry(directory, :read, opts),
+         true <- id in [nil, :root, directory.id] || {:error, :stale_destination},
+         :ok <- authorize_verified_destination(directory, id, opts),
          :ok <- authorize_entry(directory, :write, opts) do
       {:ok, path}
     else
@@ -199,6 +176,11 @@ defmodule Zaq.Storage do
       {:error, _} = error -> error
     end
   end
+
+  defp authorize_verified_destination(_directory, nil, _opts), do: :ok
+
+  defp authorize_verified_destination(directory, _id, opts),
+    do: authorize_entry(directory, :read, opts)
 
   defp validate_move_target(path, directory, target) do
     cond do
@@ -210,27 +192,6 @@ defmodule Zaq.Storage do
 
       true ->
         :ok
-    end
-  end
-
-  defp move_unoccupied(volume, path, target, opts) do
-    with {:ok, absolute} <- resolve_path(volume, target, opts),
-         result when result != :aborted <-
-           :global.trans({{__MODULE__, :move_document, absolute}, self()}, fn ->
-             move_to_free_target(volume, path, target, absolute, opts)
-           end) do
-      result
-    else
-      :aborted -> {:error, :move_unavailable}
-      {:error, _} = error -> error
-    end
-  end
-
-  defp move_to_free_target(volume, path, target, absolute, opts) do
-    case File.lstat(absolute) do
-      {:error, :enoent} -> move(volume, path, target, opts)
-      {:ok, _stat} -> {:error, :destination_exists}
-      {:error, _} = error -> error
     end
   end
 
@@ -809,43 +770,133 @@ defmodule Zaq.Storage do
 
   defp textual_mime?(_), do: false
 
-  defp write_content(volume_name, path, request, opts) do
-    case MapUtils.present_value(request, "content") do
-      nil ->
-        :ok
-
-      _content ->
-        with {:ok, content} <- decode_content(request),
-             {:ok, _absolute_path} <- save_file(volume_name, path, content, opts) do
-          :ok
-        end
+  defp update_source(file_id, opts) do
+    if dashed_uuid?(file_id) do
+      case entry_catalog(opts).by_id(file_id) do
+        %EntryCatalog{volume: volume, relative_path: path} -> {:ok, {volume, path}}
+        nil -> {:error, :stale_move_record}
+      end
+    else
+      resolve_entry_ref(file_id, opts)
     end
   end
 
-  defp move_target(volume_name, path, request, opts) do
+  defp update_target(volume, path, request, opts) do
     name = MapUtils.present_value(request, "name") || Path.basename(path)
+    destination = MapUtils.present_value(request, "destination_id")
+    parent_path = MapUtils.present_value(request, "path")
 
-    case MapUtils.present_value(request, "path") do
-      nil ->
-        {:ok, path |> Path.dirname() |> Path.join(name) |> SourcePath.normalize_relative()}
+    with :ok <- validate_entry_name(name),
+         {:ok, directory} <- update_directory(volume, path, destination, parent_path, opts),
+         target = SourcePath.normalize_relative(Path.join(directory, name)),
+         :ok <- validate_relocation(path, directory, target, destination || parent_path) do
+      {:ok, target}
+    end
+  end
 
-      new_path ->
-        case split_parent(new_path, opts) do
-          {^volume_name, dir} -> {:ok, dir |> Path.join(name) |> SourcePath.normalize_relative()}
-          {nil, dir} -> {:ok, dir |> Path.join(name) |> SourcePath.normalize_relative()}
-          {_other_volume, _dir} -> {:error, :cross_volume_move_unsupported}
-        end
+  defp validate_update_fields(request) do
+    destination =
+      MapUtils.present_value(request, "destination_id") || MapUtils.present_value(request, "path")
+
+    if destination && MapUtils.present_value(request, "mime_type"),
+      do: {:error, :unsupported_move_changes},
+      else: :ok
+  end
+
+  defp validate_entry_name(name) when is_binary(name) do
+    cond do
+      ".." in Path.split(name) -> {:error, :path_traversal}
+      name in ["", "."] or Path.basename(name) != name -> {:error, :invalid_name}
+      true -> :ok
+    end
+  end
+
+  defp validate_entry_name(_name), do: {:error, :invalid_name}
+
+  defp update_directory(_volume, path, nil, nil, _opts), do: {:ok, Path.dirname(path)}
+
+  defp update_directory(volume, _path, destination, nil, opts),
+    do: move_directory(volume, destination, opts)
+
+  defp update_directory(volume, _path, nil, parent_path, opts) when is_binary(parent_path) do
+    parent_path = String.trim_leading(parent_path, "/")
+    {target_volume, directory} = split_parent(parent_path, opts)
+
+    cond do
+      target_volume not in [volume, nil] ->
+        {:error, :cross_volume_move_unsupported}
+
+      ".." in Path.split(parent_path) ->
+        {:error, :path_traversal}
+
+      true ->
+        # A child named like its volume takes precedence over the optional volume prefix.
+        relative =
+          if target_volume == volume and is_binary(volume) and
+               match?({:ok, %Entry{type: :directory}}, file_info(volume, volume, opts)),
+             do: parent_path,
+             else: directory
+
+        canonical = relative |> Path.expand("/") |> Path.relative_to("/")
+        authorize_move_directory(volume, canonical, nil, opts)
+    end
+  end
+
+  defp update_directory(_volume, _path, _destination, _parent_path, _opts),
+    do: {:error, :conflicting_destinations}
+
+  defp validate_relocation(_path, _directory, _target, nil), do: :ok
+
+  defp validate_relocation(path, directory, target, _selector),
+    do: validate_move_target(path, directory, target)
+
+  defp update_content(request, entry) do
+    case MapUtils.present_value(request, "content") do
+      nil -> {:ok, nil}
+      _content when entry.type == :directory -> {:error, :eisdir}
+      _content -> decode_content(request)
+    end
+  end
+
+  defp apply_update(volume, path, target, nil, opts),
+    do: move(volume, path, target, opts)
+
+  defp apply_update(volume, path, path, content, opts) do
+    with {:ok, _absolute_path} <- save_file(volume, path, content, opts), do: :ok
+  end
+
+  defp apply_update(volume, path, target, content, opts) do
+    with {:ok, absolute} <- resolve_path(volume, target, opts),
+         :ok <- move(volume, path, target, opts) do
+      finish_content_update(replace_content(absolute, content), volume, path, target, opts)
+    end
+  end
+
+  defp finish_content_update(:ok, _volume, _path, _target, _opts), do: :ok
+
+  defp finish_content_update({:error, _reason} = error, volume, path, target, opts) do
+    case move(volume, target, path, opts) do
+      :ok -> error
+      {:error, _rollback_error} -> {:error, :update_rollback_failed}
+    end
+  end
+
+  defp replace_content(path, content) do
+    temporary = Path.join(Path.dirname(path), ".zaq-update-#{Ecto.UUID.generate()}")
+
+    try do
+      with {:ok, stat} <- File.stat(path),
+           :ok <- File.write(temporary, content, [:exclusive]),
+           :ok <- File.chmod(temporary, stat.mode) do
+        File.rename(temporary, path)
+      end
+    after
+      File.rm(temporary)
     end
   end
 
   defp move(_volume_name, path, path, _opts), do: :ok
-
-  defp move(volume_name, path, target, opts) do
-    case rename_entry(volume_name, path, target, opts) do
-      {:ok, _absolute_path} -> :ok
-      error -> error
-    end
-  end
+  defp move(volume_name, path, target, opts), do: rename_entry(volume_name, path, target, opts)
 
   defp delete_entry(volume_name, path, :directory, opts),
     do: delete_directory(volume_name, path, opts)
@@ -897,16 +948,6 @@ defmodule Zaq.Storage do
   defp authorize_create_in_parent(volume_name, dir, opts) do
     with {:ok, %Entry{} = parent} <- nearest_existing_entry(volume_name, dir, opts) do
       authorize_entry(parent, :write, opts)
-    end
-  end
-
-  defp authorize_move_destination(_volume_name, path, path, _opts), do: :ok
-
-  defp authorize_move_destination(volume_name, path, target, opts) do
-    if Path.dirname(path) == Path.dirname(target) do
-      :ok
-    else
-      authorize_create_in_parent(volume_name, Path.dirname(target), opts)
     end
   end
 

@@ -505,19 +505,19 @@ then returns the RecordPage or the provider error. The event envelope supplies t
 actor and allowed runtime options. In a split deployment, a reachable Agent role
 must be available alongside Channels for this route.
 
-`MoveDocument` accepts a signed source Record and exactly one signed destination
-folder Record or human-readable `destination_path`. A slash selects the source
-root. A folder Record goes directly to move authorization. For a path, the Action
-lists each directory through traced `ListDocuments` calls. It follows continuation
-cursors, checks exact folder names, and rejects ambiguous or incomplete searches.
-Disk supports moves within the source volume. Google Drive supports moves by
-canonical folder ID. Successful moves return the verified updated Record.
+`data_source.update_document` accepts a loaded Record and changes to its name,
+content, MIME type, or parent, subject to provider support. A move accepts one of
+`changes.destination_record` (a signed folder Record), `changes.parent_id` (an
+explicit folder ID), or `changes.path` (a human-readable folder path). A slash
+selects the source root. The Action passes the requested changes to Channels.
+Storage resolves Disk destinations within the source volume. Drive resolves folder
+names across pages and rejects ambiguous or incomplete listings. Channels enforces
+edit and move access independently. A successful move returns the updated Record
+with verified provenance.
 
-The Back Office `:move_data_source_document` event executes the Action with trusted
-actor context and mutation retries disabled. It requires a reachable Agent role.
-Configured agents can opt in through `data_source.move_document`. ReAct runs
-with this tool enabled use zero automatic tool retries because a timed-out move
-may already have completed.
+The Back Office `:update_data_source_document` event executes UpdateDocument with
+trusted actor context and mutation retries disabled. It requires a reachable
+Agent role. If a write times out, refresh the listing before retrying.
 
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through

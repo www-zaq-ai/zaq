@@ -6,6 +6,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
 
+  alias Jido.Connect.Google.Drive.Client.Response, as: DriveResponse
   alias Zaq.Accounts
   alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.DataSource.CreateDocument
@@ -2343,6 +2344,31 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     refute_received {:drive_move_update, _}
     assert DriveMoveCatalog.item("child")["parents"] == ["source-folder"]
     refute has_element?(view, ~s([phx-value-path="source-folder"]))
+
+    render_hook(view, "navigate", %{"path" => "."})
+    render_hook(view, "navigate", %{"path" => "report-two"})
+    assert has_element?(view, ~s([phx-value-path="source"]))
+    render_hook(view, "rename_item", %{"path" => "source"})
+    render_hook(view, "confirm_rename", %{"name" => "  Revised budget.pdf  "})
+
+    assert_received {:drive_move_update,
+                     %{"file_id" => "source", "name" => "Revised budget.pdf"} = update}
+
+    refute Map.has_key?(update, "add_parents")
+    refute Map.has_key?(update, "remove_parents")
+    refute_received {:drive_move_update, _}
+    assert DriveMoveCatalog.item("source")["parents"] == ["report-two"]
+    assert render(view) =~ "Revised budget.pdf"
+    refute has_element?(view, "#rename-modal")
+
+    timeout = DriveResponse.handle_file_response({:error, %Req.TransportError{reason: :timeout}})
+
+    DriveMoveCatalog.put_opt(:update_result, timeout)
+    render_hook(view, "rename_item", %{"path" => "source"})
+    render_hook(view, "confirm_rename", %{"name" => "Final.pdf"})
+    assert has_element?(view, "#rename-modal", "Refresh before retrying.")
+    assert_received {:drive_move_update, %{"file_id" => "source", "name" => "Final.pdf"}}
+    refute_received {:drive_move_update, _}
   end
 
   test "moves items and handles move validation branches", %{conn: conn, tmp_dir: tmp_dir} do

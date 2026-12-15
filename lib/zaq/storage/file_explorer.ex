@@ -367,9 +367,58 @@ defmodule Zaq.Storage.FileExplorer do
   def rename(volume_name, old_relative, new_relative, opts) when is_binary(volume_name) do
     with {:ok, old_full} <- resolve_path(volume_name, old_relative, opts),
          {:ok, new_full} <- resolve_path(volume_name, new_relative, opts) do
-      with :ok <- File.rename(old_full, new_full) do
-        rename_catalog(volume_name, old_relative, new_relative)
+      result =
+        :global.trans({{__MODULE__, :rename, new_full}, self()}, fn ->
+          rename_cataloged_entry(volume_name, old_relative, new_relative, old_full, new_full)
+        end)
+
+      case result do
+        :aborted -> {:error, :move_unavailable}
+        result -> result
       end
+    end
+  end
+
+  defp rename_cataloged_entry(_volume, _old, _new, path, path), do: File.rename(path, path)
+
+  defp rename_cataloged_entry(volume, old, new, old_full, new_full) do
+    with :ok <- validate_rename_target(old_full, new_full),
+         :ok <- File.rename(old_full, new_full) do
+      finish_catalog_rename(rename_catalog(volume, old, new), old_full, new_full)
+    end
+  end
+
+  defp finish_catalog_rename(:ok, _old_full, _new_full), do: :ok
+
+  defp finish_catalog_rename({:error, _reason} = error, old_full, new_full) do
+    with :ok <- validate_rename_target(new_full, old_full),
+         :ok <- File.rename(new_full, old_full) do
+      error
+    else
+      {:error, _reason} -> {:error, :move_rollback_failed}
+    end
+  end
+
+  defp validate_rename_target(source, target) do
+    case File.lstat(target) do
+      {:error, :enoent} -> :ok
+      {:ok, stat} -> check_rename_alias(source, target, stat)
+      {:error, _} = error -> error
+    end
+  end
+
+  # Case-insensitive mounts resolve both spellings before a case-only rename.
+  # A second directory entry is still a collision, even if it is a hard link.
+  defp check_rename_alias(source, target, %File.Stat{inode: inode}) do
+    directory = Path.dirname(source)
+
+    with true <- directory == Path.dirname(target),
+         {:ok, %File.Stat{inode: ^inode}} when inode > 0 <- File.lstat(source),
+         {:ok, entries} <- File.ls(directory),
+         true <- Path.basename(source) in entries and Path.basename(target) not in entries do
+      :ok
+    else
+      _ -> {:error, :destination_exists}
     end
   end
 
@@ -541,8 +590,10 @@ defmodule Zaq.Storage.FileExplorer do
     case EntryCatalog.rename(volume_name, old_relative, new_relative) do
       {:ok, _entry} -> :ok
       {:error, :not_found} -> :ok
-      {:error, _reason} -> :ok
+      {:error, _reason} -> {:error, :catalog_rename_failed}
     end
+  rescue
+    _error in [Postgrex.Error, DBConnection.ConnectionError] -> {:error, :catalog_rename_failed}
   end
 
   # Without a volume there is nothing to prefix — single-volume deployments store the bare

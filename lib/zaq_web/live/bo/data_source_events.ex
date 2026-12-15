@@ -23,10 +23,10 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
     build_event(:agent, :list_data_source_documents, request, current_user, opts)
   end
 
-  @doc "Builds the Agent event that runs the validated MoveDocument Action."
-  @spec build_move_document(map(), map() | nil, keyword()) :: Event.t()
-  def build_move_document(request, current_user, opts \\ []) when is_map(request) do
-    build_event(:agent, :move_data_source_document, request, current_user, opts)
+  @doc "Builds the Agent event that runs the validated UpdateDocument Action."
+  @spec build_update_document(map(), map() | nil, keyword()) :: Event.t()
+  def build_update_document(request, current_user, opts \\ []) when is_map(request) do
+    build_event(:agent, :update_data_source_document, request, current_user, opts)
   end
 
   defp build_event(role, action, request, current_user, opts) do

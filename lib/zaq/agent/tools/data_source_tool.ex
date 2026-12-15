@@ -4,6 +4,7 @@ defmodule Zaq.Agent.Tools.DataSourceTool do
   """
 
   alias Zaq.Agent.Tools.Error
+  alias Zaq.Contracts.Record
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
 
@@ -29,6 +30,32 @@ defmodule Zaq.Agent.Tools.DataSourceTool do
     )
     |> Map.fetch!(:response)
   end
+
+  @doc "Dispatches a document update and reports an uncertain result on timeout."
+  @spec update_document(Record.t(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def update_document(record, params, context) do
+    :data_source_update_file
+    |> dispatch_response(%{record: record, params: params}, context)
+    |> update_result(params)
+  end
+
+  defp update_result({:ok, %{record: %Record{}}} = result, _params), do: result
+
+  defp update_result({:ok, payload} = result, params)
+       when is_map(payload) and not is_map_key(params, "path") and
+              not is_map_key(params, "destination_record") and
+              not is_map_key(params, "parent_id"),
+       do: result
+
+  defp update_result({:error, reason} = error, _params) do
+    case reason do
+      :timeout -> {:error, :update_outcome_uncertain}
+      {:rpc_failed, _, :timeout} -> {:error, :update_outcome_uncertain}
+      _ -> error
+    end
+  end
+
+  defp update_result(_, _params), do: {:error, :invalid_update_response}
 
   @spec format_response(term(), String.t(), on_ok()) :: {:ok, map()} | {:error, String.t()}
   def format_response({:ok, payload}, _error_prefix, on_ok) when is_map(payload),

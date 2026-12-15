@@ -3,6 +3,7 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
 
   use Agent
 
+  alias Jido.Connect.Google.Drive
   alias Zaq.Engine.{ChannelConfig, Connect}
   alias Zaq.Repo
 
@@ -79,6 +80,9 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
     end
   end
 
+  def describe_tool({_provider, "google.drive.file.update" = id}, _opts),
+    do: Jido.Connect.action(Drive, id)
+
   def describe_tool({_provider, _action}, _opts), do: {:ok, %{input: [%{name: :fields}]}}
 
   def call_tool({_provider, "google.drive.file.get"}, params, _opts) do
@@ -95,31 +99,66 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
     send(owner, {:drive_move_list, params})
 
     cond do
+      state.opts[:list_result] -> state.opts[:list_result]
       state.opts[:repeat_cursor?] -> {:ok, %{files: [], next_page_token: "more"}}
       state.opts[:paginated?] -> paginated_files(state.items, params)
       true -> directory_files(state.items, params)
     end
   end
 
-  def call_tool({_provider, "google.drive.file.update"}, params, _opts) do
-    Agent.get_and_update(__MODULE__, fn state ->
-      send(state.owner, {:drive_move_update, params})
-      id = params["file_id"]
-      source = Map.fetch!(state.items, id)
+  def call_tool({_provider, "google.drive.file.update"} = ref, params, opts) do
+    {:ok, action} = describe_tool(ref, opts)
 
-      case state.opts[:update_result] do
-        :unconfirmed ->
-          {{:ok, %{file: source}}, state}
+    with {:ok, input} <- Zoi.parse(action.input_schema, params) do
+      action.handler.run(input, %{credentials: %{google_drive_client: __MODULE__}})
+    end
+  end
 
-        {:error, _} = error ->
-          {error, state}
+  def get_file(%{file_id: id}, _token) do
+    case item(id) do
+      nil -> {:error, :not_found}
+      file -> client_file(file)
+    end
+  end
 
-        nil ->
-          remaining = source["parents"] -- String.split(params["remove_parents"] || "", ",")
-          moved = %{source | "parents" => [params["add_parents"] | remaining]}
-          {{:ok, %{file: moved}}, put_in(state.items[id], moved)}
-      end
-    end)
+  def update_file(input, _token) do
+    params = Zaq.Utils.Map.stringify_keys(input)
+    Agent.get_and_update(__MODULE__, &apply_update(&1, params))
+  end
+
+  defp apply_update(state, params) do
+    send(state.owner, {:drive_move_update, params})
+    id = params["file_id"]
+    source = Map.fetch!(state.items, id)
+
+    case state.opts[:update_result] do
+      :unconfirmed ->
+        {client_file(source), state}
+
+      {:error, _} = error ->
+        {error, state}
+
+      nil ->
+        moved = update_metadata(source, params)
+        {client_file(moved), put_in(state.items[id], moved)}
+    end
+  end
+
+  defp client_file(file) do
+    {:ok,
+     %{
+       file_id: file["id"],
+       name: file["name"],
+       mime_type: file["mimeType"],
+       parents: file["parents"],
+       permissions: file["permissions"] || []
+     }}
+  end
+
+  defp update_metadata(source, params) do
+    remaining = source["parents"] -- String.split(params["remove_parents"] || "", ",")
+    parents = if params["add_parents"], do: [params["add_parents"] | remaining], else: remaining
+    %{source | "parents" => parents, "name" => params["name"] || source["name"]}
   end
 
   def item(id), do: Agent.get(__MODULE__, &Map.get(&1.items, id))
@@ -127,6 +166,10 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
   def put_opt(key, value),
     do:
       Agent.update(__MODULE__, &update_in(&1.opts, fn opts -> Keyword.put(opts, key, value) end))
+
+  def put_permissions(id, permissions) do
+    Agent.update(__MODULE__, &put_in(&1.items[id]["permissions"], permissions))
+  end
 
   defp paginated_files(items, %{"page_token" => "more"}),
     do: {:ok, %{files: [items["report-two"], items["archive"]]}}

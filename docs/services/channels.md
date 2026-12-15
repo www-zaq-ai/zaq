@@ -677,12 +677,15 @@ qualified with the selected volume resolve within it. A path or parent filter
 qualified for a different configured volume is rejected. An unscoped `/`
 lists immediate entries across available volumes, subject to Storage read grants.
 
-`:data_source_move_file` verifies the source and destination provenance, uses the
-source connection, and delegates to a move-capable bridge. Disk checks current
-source and destination grants, same-volume membership, and target occupancy in
-Storage. Drive checks current source move and destination edit access, confirms
+`:data_source_update_file` handles relocation using the signed source connection.
+Disk validates same-volume membership and target occupancy in Storage. It accepts
+an existing parent path, a folder catalog ID, or the source volume root. Combined
+content and location changes validate the destination before writing bytes.
+Drive checks current source move and destination read and edit access, confirms
 folder ancestry, and updates the parent collection through the connector. A
 Drive result must confirm the new parent before Channels seals the updated record.
+Drive can combine a rename with relocation. The connector rejects combinations
+that also change content or MIME type.
 
 Google Drive resolves a listing path of `/` to the catalog root. An explicit parent
 filter takes precedence at `/` for callers that select a folder through filters.
@@ -768,7 +771,7 @@ Channels action after locator and actor validation.
 - `:data_source_list_files`
 - `:data_source_create_file`
 - `:data_source_get_file` — returns a signed metadata Record.
-- `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`; Channels verifies record provenance, derives provider/config/file identity from signed claims, and forwards only update fields to the provider bridge. The agent-facing `update_document` tool requires mutations under `changes` (`name`, `content`, `path`, `parent_id`, `mime_type`); `path` means destination parent path and must be omitted for content-only edits and renames.
+- `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`. Channels derives source identity from signed provenance. For relocation it checks the destination Record or explicit parent ID in the source connection. Storage resolves Disk paths within the source volume. Drive uses permission-filtered listings to resolve each path segment before checking the target folder.
 - `:data_source_delete_file` — accepts `%{record: %Zaq.Contracts.Record{}}`; Channels translates the record to provider parameters at the data-source bridge boundary.
 - `:data_source_search_files`
 - `:data_source_list_permissions`

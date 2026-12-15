@@ -12,7 +12,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
   alias Zaq.Agent.ServerManager
   alias Zaq.Agent.Tools.DataSource.GetDocument
   alias Zaq.Agent.Tools.DataSource.ListDocuments
-  alias Zaq.Agent.Tools.DataSource.MoveDocument
+  alias Zaq.Agent.Tools.DataSource.UpdateDocument
   alias Zaq.Agent.Tools.Workflow.RunAgent
   alias Zaq.Contracts.RecordPage
   alias Zaq.Engine.ChannelConfig
@@ -253,8 +253,8 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     assert {:error, error} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: first_file, destination_record: second_folder},
+               UpdateDocument,
+               %{record: first_file, changes: %{destination_record: second_folder}},
                admin
              )
 
@@ -325,8 +325,8 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     assert {:ok, %{record: moved}} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: first_folder, destination_path: "first/nested"},
+               UpdateDocument,
+               %{record: first_folder, changes: %{path: "first/nested"}},
                admin
              )
 
@@ -373,7 +373,63 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     |> Map.put(:node_router, Zaq.NodeRouter)
   end
 
-  test "MoveDocument moves files by record and nonempty folders by path without rewriting bytes",
+  test "updating content and moving to an occupied path preserves both files", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    params = %{provider: "disk", config_id: context.config_id, path: context.path}
+
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, params, actor)
+
+    changes = %{path: Path.dirname(context.path) <> "/neighbor", content: "do not write"}
+
+    assert {:error, error} =
+             Jido.Exec.run(UpdateDocument, %{record: source, changes: changes}, actor)
+
+    assert inspect(error) =~ "destination_exists"
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+
+    assert File.read!(Path.join(context.neighbor, "source.md")) ==
+             "Unrelated document; leave unchanged."
+  end
+
+  test "moving a directory with wildcard characters preserves sibling catalog entries", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    root = Path.dirname(context.absolute_dir)
+    root_path = Path.dirname(context.path)
+    volume = context.source.volume
+    relative_root = Path.dirname(context.directory)
+
+    for {name, sibling} <- [{"work_space", "workXspace"}, {"draft%files", "draft-old-files"}] do
+      File.mkdir!(Path.join(root, name))
+      File.mkdir!(Path.join(root, sibling))
+      File.write!(Path.join([root, name, "kept.txt"]), name)
+      File.write!(Path.join([root, sibling, "unrelated.txt"]), sibling)
+
+      {:ok, child} = EntryCatalog.ensure(volume, "#{relative_root}/#{name}/kept.txt", :file)
+
+      {:ok, unrelated} =
+        EntryCatalog.ensure(volume, "#{relative_root}/#{sibling}/unrelated.txt", :file)
+
+      params = %{provider: "disk", config_id: context.config_id, path: root_path}
+      assert {:ok, %RecordPage{records: folders}} = Jido.Exec.run(ListDocuments, params, actor)
+      source = Enum.find(folders, &(&1.name == name))
+      changes = %{path: "#{root_path}/neighbor"}
+
+      assert {:ok, %{record: %{id: id}}} =
+               Jido.Exec.run(UpdateDocument, %{record: source, changes: changes}, actor)
+
+      assert id == source.id
+
+      assert EntryCatalog.by_id(child.id).relative_path ==
+               "#{relative_root}/neighbor/#{name}/kept.txt"
+
+      assert EntryCatalog.by_id(unrelated.id).relative_path == unrelated.relative_path
+      assert File.read!(Path.join([root, "neighbor", name, "kept.txt"])) == name
+      assert File.read!(Path.join([root, sibling, "unrelated.txt"])) == sibling
+      refute File.exists?(Path.join(root, name))
+    end
+  end
+
+  test "UpdateDocument moves files by record and nonempty folders by path without rewriting bytes",
        context do
     actor = listing_context(%{role: %{name: "super_admin"}})
     root_path = Path.dirname(context.path)
@@ -387,7 +443,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
              Jido.Exec.run(ListDocuments, %{params | path: context.path}, actor)
 
     assert {:error, error} =
-             Jido.Exec.run(MoveDocument, %{record: source, destination_record: neighbor}, actor)
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: source, changes: %{destination_record: neighbor}},
+               actor
+             )
 
     assert Exception.message(error) =~ "destination_exists"
     assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
@@ -402,12 +462,16 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     landing = Enum.find(children, &(&1.name == "landing"))
 
-    rejected = %{record: source, destination_record: landing, skip_permissions: true}
-    assert {:error, _} = Jido.Exec.run(MoveDocument, rejected, listing_context(nil))
+    rejected = %{record: source, changes: %{destination_record: landing}, skip_permissions: true}
+    assert {:error, _} = Jido.Exec.run(UpdateDocument, rejected, listing_context(nil))
     assert File.exists?(Path.join(context.absolute_dir, "source.md"))
 
     assert {:ok, %{record: moved}} =
-             Jido.Exec.run(MoveDocument, %{record: source, destination_record: landing}, actor)
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: source, changes: %{destination_record: landing}},
+               actor
+             )
 
     assert moved.id == source.id
     assert moved.name == "source.md"
@@ -419,8 +483,8 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     assert {:ok, %{record: moved}} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: workspace, destination_path: destination_path},
+               UpdateDocument,
+               %{record: workspace, changes: %{path: destination_path}},
                actor
              )
 

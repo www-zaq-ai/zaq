@@ -154,10 +154,12 @@ defmodule Zaq.Storage.EntryCatalog do
   end
 
   defp rename_descendants(volume, old_relative_path, new_relative_path) do
+    prefix = old_relative_path <> "/"
+
     from(e in __MODULE__,
       where:
         e.volume == ^volume and is_nil(e.deleted_at) and
-          like(e.relative_path, ^"#{old_relative_path}/%"),
+          fragment("starts_with(?, ?)", e.relative_path, ^prefix),
       update: [
         set: [
           relative_path:
@@ -170,7 +172,7 @@ defmodule Zaq.Storage.EntryCatalog do
         ]
       ]
     )
-    |> Repo.update_all([])
+    |> Repo.update_all([], mode: :savepoint)
   end
 
   def tombstone(volume, relative_path) do

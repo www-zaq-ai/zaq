@@ -575,20 +575,6 @@ defmodule Zaq.Channels.Api do
   end
 
   def handle_event(
-        %Event{request: %{record: %Record{} = record, destination: destination}} = event,
-        :data_source_move_file,
-        _context
-      ) do
-    data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
-    response = data_source_module.move_file(record, destination, TrustedContext.from_event(event))
-    %{event | response: response}
-  end
-
-  def handle_event(%Event{} = event, :data_source_move_file, _context) do
-    %{event | response: {:error, {:invalid_request, :record_required}}}
-  end
-
-  def handle_event(
         %Event{request: %{record: %Record{} = record}} = event,
         :data_source_delete_file,
         _context

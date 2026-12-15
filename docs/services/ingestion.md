@@ -195,8 +195,9 @@ watch-delivery intent. Router selection is a runtime dependency.
   The move picker uses the same route with its own folder selection and requests
   only the metadata needed to show possible destinations.
   Both file views use the record ID to attach status, sharing, and watch data.
-- Move confirmation sends the original listed source and the selected folder
-  Record to the Agent role's MoveDocument event. At the root it sends `/`.
+- Rename and move send the original listed Record to the Agent role's
+  UpdateDocument event. Rename sends only `changes.name`. Move sends the selected
+  folder under `changes.destination_record` or `changes.path` with `/` for root.
   Folder names are display labels, so identically named Drive folders keep
   distinct destinations. The button is available when the provider supports
   movement, and the browser refreshes after a confirmed move.

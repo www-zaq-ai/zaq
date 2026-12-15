@@ -3,9 +3,11 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   use ExUnitProperties
 
   alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
+  alias Jido.Connect.Google.Drive.Client.Response, as: DriveResponse
   alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
+  alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.DataSource.ListDocuments
-  alias Zaq.Agent.Tools.DataSource.MoveDocument
+  alias Zaq.Agent.Tools.DataSource.UpdateDocument
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.RecordPage
@@ -2053,7 +2055,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # list_files filter/projection branches
   # ---------------------------------------------------------------------------
 
-  test "MoveDocument changes Drive parents once and resolves paginated path ambiguity" do
+  test "UpdateDocument changes Drive parents once and resolves paginated path ambiguity" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -2089,20 +2091,29 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     destination = fetch.("report-two")
     opts = [timeout: 0]
 
+    assert {:error, _} =
+             DataSourceBridge.update_file(
+               source,
+               %{"parent_id" => "Reports"},
+               context
+             )
+
+    refute_received {:drive_move_update, _}
+
     for invalid <- [
           %{record: source},
-          %{record: source, destination_record: destination, destination_path: "/"},
+          %{record: source, changes: %{destination_record: destination, path: "/"}},
           %{record: source, destination_record: destination, name: "Renamed.pdf"}
         ] do
-      assert {:error, _} = Jido.Exec.run(MoveDocument, invalid, context, opts)
+      assert {:error, _} = Jido.Exec.run(UpdateDocument, invalid, context, opts)
       refute_received {:drive_move_update, _}
       refute_received {:drive_move_list, _}
     end
 
     assert {:ok, %{record: %Record{id: "source", parent_ids: ["report-two"], name: "Budget.pdf"}}} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: source, destination_record: destination},
+               UpdateDocument,
+               %{record: source, changes: %{destination_record: destination}},
                context,
                opts
              )
@@ -2119,13 +2130,14 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert fetch.("report-one").parent_ids == ["root"]
 
     for {params, tool_context, reason} <- [
-          {%{record: source, destination_record: destination}, context, :already_in_destination},
-          {%{record: source, destination_record: %{destination | id: "forged"}}, context,
-           :invalid},
-          {%{record: source, destination_path: "/"}, %{context | skip_permissions: false},
+          {%{record: source, changes: %{destination_record: destination}}, context,
+           :already_in_destination},
+          {%{record: source, changes: %{destination_record: %{destination | id: "forged"}}},
+           context, :invalid},
+          {%{record: source, changes: %{path: "/"}}, %{context | skip_permissions: false},
            :unauthorized}
         ] do
-      assert {:error, error} = Jido.Exec.run(MoveDocument, params, tool_context, opts)
+      assert {:error, error} = Jido.Exec.run(UpdateDocument, params, tool_context, opts)
       assert Exception.message(error) =~ to_string(reason)
       refute_received {:drive_move_update, _}
     end
@@ -2133,7 +2145,12 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     DriveMoveCatalog.put_opt(:update_result, :unconfirmed)
 
     assert {:error, error} =
-             Jido.Exec.run(MoveDocument, %{record: source, destination_path: "/"}, context, opts)
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: source, changes: %{path: "/"}},
+               context,
+               opts
+             )
 
     assert Exception.message(error) =~ "move_not_confirmed"
     assert_received {:drive_move_update, %{"file_id" => "source", "add_parents" => "root"}}
@@ -2141,17 +2158,11 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert DriveMoveCatalog.item("source")["parents"] == ["report-two"]
     DriveMoveCatalog.put_opt(:update_result, nil)
 
-    traced_context =
-      Map.merge(context, %{
-        tool_call_id: "move-parent",
-        on_tool_event: &send(self(), {:move_trace, &1})
-      })
-
     assert {:error, error} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: source, destination_path: "Reports"},
-               traced_context,
+               UpdateDocument,
+               %{record: source, changes: %{path: "Reports"}},
+               context,
                opts
              )
 
@@ -2159,21 +2170,24 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert_received {:drive_move_list, %{"path" => "/"}}
     assert_received {:drive_move_list, %{"page_token" => "more"}}
 
-    for _ <- 1..2 do
-      assert_received {:move_trace,
-                       %{kind: :tool_started, data: %{invocation_path: ["move-parent", _]}}}
-
-      assert_received {:move_trace, %{kind: :tool_completed, data: %{outcome: "succeeded"}}}
-    end
-
     refute_received {:drive_move_update, _}
+
+    DriveMoveCatalog.put_opt(:paginated?, false)
+
+    assert {:error, :destination_not_found} =
+             DataSourceBridge.update_file(source, %{"path" => "/Archive/Missing"}, context)
+
+    assert_received {:drive_move_list, %{"path" => "/"}}
+    assert_received {:drive_move_list, %{"path" => "archive"}}
+    refute_received {:drive_move_update, _}
+    DriveMoveCatalog.put_opt(:paginated?, true)
 
     source_folder = fetch.("source-folder")
 
     assert {:error, error} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: source_folder, destination_record: fetch.("nested")},
+               UpdateDocument,
+               %{record: source_folder, changes: %{destination_record: fetch.("nested")}},
                context,
                opts
              )
@@ -2185,8 +2199,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     assert {:error, error} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: source_folder, destination_path: "Archive"},
+               UpdateDocument,
+               %{record: source_folder, changes: %{path: "Archive"}},
                context,
                opts
              )
@@ -2197,8 +2211,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     assert {:ok, %{record: %Record{id: "source-folder", parent_ids: ["archive"]}}} =
              Jido.Exec.run(
-               MoveDocument,
-               %{record: source_folder, destination_path: "Archive"},
+               UpdateDocument,
+               %{record: source_folder, changes: %{path: "Archive"}},
                context,
                opts
              )
@@ -2211,6 +2225,138 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                      }}
 
     assert fetch.("nested").parent_ids == ["source-folder"]
+
+    assert {:error, :unsupported_move_changes} =
+             DataSourceBridge.update_file(
+               source,
+               %{"parent_id" => "root", "content" => "cannot write content with Drive metadata"},
+               context
+             )
+
+    refute_received {:drive_move_update, _}
+
+    assert {:ok, %{record: %Record{id: "source", parent_ids: ["root"], name: "Renamed.pdf"}}} =
+             DataSourceBridge.update_file(
+               source,
+               %{"parent_id" => "root", "name" => "Renamed.pdf"},
+               context
+             )
+
+    assert_received {:drive_move_update,
+                     %{
+                       "file_id" => "source",
+                       "add_parents" => "root",
+                       "remove_parents" => "report-two",
+                       "name" => "Renamed.pdf"
+                     }}
+
+    refute_received {:drive_move_update, _}
+
+    email = "drive-mover@example.test"
+    {:ok, actor} = People.create_person(%{full_name: "Drive mover", email: email})
+    actor_context = %{actor: %{person_id: actor.id}}
+    grant = %{"id" => "permission-id", "type" => "user", "emailAddress" => email}
+
+    for {source_rights, target_rights, changes} <- [
+          {["read"], ["writer"], %{}},
+          {["move"], ["read"], %{}},
+          {["move"], ["writer"], %{"name" => "Unauthorized rename"}}
+        ] do
+      DriveMoveCatalog.put_permissions("source", [Map.put(grant, "access_rights", source_rights)])
+
+      DriveMoveCatalog.put_permissions("report-two", [
+        Map.put(grant, "access_rights", target_rights)
+      ])
+
+      assert {:error, :unauthorized} =
+               DataSourceBridge.update_file(
+                 source,
+                 Map.put(changes, "parent_id", "report-two"),
+                 actor_context
+               )
+
+      refute_received {:drive_move_update, _}
+    end
+
+    assert {:ok, %{record: %Record{name: "Renamed.pdf", parent_ids: ["report-two"]}}} =
+             DataSourceBridge.update_file(source, %{"parent_id" => "report-two"}, actor_context)
+
+    assert_received {:drive_move_update, %{"file_id" => "source", "add_parents" => "report-two"}}
+    refute_received {:drive_move_update, _}
+  end
+
+  test "a forged source cannot start a listing and a provider timeout leaves the update uncertain" do
+    {config, source} = drive_timeout_fixture()
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+    forged = %{source | id: "forged"}
+
+    assert {:error, %{details: %{reason: :record_provenance_mismatch}}} =
+             UpdateDocument.run(%{record: forged, changes: %{path: "Destination"}}, context)
+
+    refute_received {:drive_move_list, _}
+    refute_received {:drive_move_update, _}
+
+    transport_timeout = {:error, %Req.TransportError{reason: :timeout}}
+    gateway_timeout = {:ok, %{status: 504, body: %{}}}
+    request_timeout = {:ok, %{status: 408, body: %{}}}
+
+    for response <- [transport_timeout, request_timeout, gateway_timeout] do
+      DriveMoveCatalog.put_opt(:update_result, DriveResponse.handle_file_response(response))
+
+      assert {:error, %{details: %{reason: :update_outcome_uncertain, retry: false}}} =
+               UpdateDocument.run(
+                 %{record: source, changes: %{parent_id: "destination"}},
+                 context
+               )
+
+      assert_received {:drive_move_update, _}
+      refute_received {:drive_move_update, _}
+    end
+
+    refused = {:error, %Req.TransportError{reason: :econnrefused}}
+    DriveMoveCatalog.put_opt(:update_result, DriveResponse.handle_file_response(refused))
+
+    assert {:error, %{details: %{reason: %{code: :provider_error}}}} =
+             UpdateDocument.run(%{record: source, changes: %{name: "New.pdf"}}, context)
+
+    assert_received {:drive_move_update, _}
+
+    for response <- [transport_timeout, request_timeout, gateway_timeout] do
+      DriveMoveCatalog.put_opt(:list_result, DriveResponse.handle_file_list_response(response))
+
+      assert {:error, %{details: %{reason: %{code: :provider_error}}}} =
+               UpdateDocument.run(%{record: source, changes: %{path: "Destination"}}, context)
+
+      assert_received {:drive_move_list, _}
+      refute_received {:drive_move_update, _}
+    end
+
+    DriveMoveCatalog.put_opt(:list_result, {:error, :timeout})
+    assert {:error, %{code: :provider_error}} = JidoConnectBridge.list_files(config, %{})
+  end
+
+  defp drive_timeout_fixture do
+    config = insert_data_source_config(:google_drive)
+    _grant = create_active_grant!(create_credential!(), config.id)
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, DriveMoveCatalog)
+    folder = "application/vnd.google-apps.folder"
+
+    nodes = [
+      {"root", "My Drive", folder, []},
+      {"destination", "Destination", folder, ["root"]},
+      {"source", "Budget.pdf", "application/pdf", ["root"]}
+    ]
+
+    start_supervised!({DriveMoveCatalog, {self(), nodes, []}})
+
+    assert {:ok, %{record: source}} =
+             DataSourceBridge.get_file(
+               "google_drive",
+               %{"config_id" => config.id, "file_id" => "source"},
+               %{skip_permissions: true}
+             )
+
+    {config, source}
   end
 
   test "list_files with standard list filters applies build_provider_list_query" do

@@ -796,6 +796,50 @@ defmodule Zaq.StorageTest do
     assert page.permissions_by_id[nil] == []
   end
 
+  test "combined updates preserve the source on catalog failure and support a root destination",
+       %{
+         root: root,
+         storage_opts: opts
+       } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+    File.mkdir!(Path.join(root, "origin"))
+    File.mkdir!(Path.join(root, "target"))
+    File.write!(Path.join(root, "origin/source.md"), "old bytes")
+    assert {:ok, source} = Storage.file_info("archives", "origin/source.md", opts)
+    assert {:ok, origin} = Storage.file_info("archives", "origin", opts)
+    assert {:ok, target} = Storage.file_info("archives", "target", opts)
+    assert {:ok, _stale} = EntryCatalog.ensure("archives", "target/source.md", :file)
+
+    request = %{"file_id" => source.id, "content" => "new bytes"}
+
+    assert {:error, :catalog_rename_failed} =
+             Storage.update_document(Map.put(request, "destination_id", target.id), opts)
+
+    assert File.read!(Path.join(root, "origin/source.md")) == "old bytes"
+    refute File.exists?(Path.join(root, "target/source.md"))
+    assert EntryCatalog.by_id(source.id).relative_path == "origin/source.md"
+
+    assert {:error, :already_in_destination} =
+             Storage.update_document(Map.put(request, "destination_id", origin.id), opts)
+
+    assert {:error, :enoent} =
+             Storage.update_document(Map.put(request, "path", "missing"), opts)
+
+    assert {:error, :unsupported_move_changes} =
+             Storage.update_document(
+               Map.merge(request, %{"destination_id" => :root, "mime_type" => "application/pdf"}),
+               opts
+             )
+
+    assert File.read!(Path.join(root, "origin/source.md")) == "old bytes"
+
+    changes = Map.merge(request, %{"destination_id" => :root, "name" => "renamed.md"})
+    assert {:ok, %{entry: moved}} = Storage.update_document(changes, opts)
+    assert moved.id == source.id
+    assert File.read!(Path.join(root, "renamed.md")) == "new bytes"
+    refute File.exists?(Path.join(root, "origin/source.md"))
+  end
+
   test "entries keep a stable id across ZAQ-managed rename", %{root: root, storage_opts: opts} do
     File.write!(Path.join(root, "before.md"), "a")
 
@@ -805,6 +849,11 @@ defmodule Zaq.StorageTest do
 
     assert after_entry.id == before.id
     assert after_entry.relative_path == "after.md"
+
+    assert :ok = Storage.rename_entry("archives", "after.md", "AFTER.md", opts)
+    assert {:ok, renamed} = Storage.file_info("archives", "AFTER.md", opts)
+    assert renamed.id == before.id
+    assert "AFTER.md" in File.ls!(root)
   end
 
   test "persist_document uses the default volume for an unqualified destination", %{
