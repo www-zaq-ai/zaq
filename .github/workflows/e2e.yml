@@ -26,7 +26,7 @@ jobs:
               || '[
                 {"browser":"chromium","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
                 {"browser":"firefox","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
-                {"browser":"webkit","runner":"macos-26-intel","postgres-image":""}
+                {"browser":"webkit","runner":"macos-26","postgres-image":""}
               ]'
           ) }}
 
@@ -87,6 +87,7 @@ jobs:
 
       - name: Set up PostgreSQL 18 and pgvector on macOS
         if: runner.os == 'macOS'
+        timeout-minutes: 10
         env:
           E2E_PGDATA: ${{ runner.temp }}/zaq-e2e-postgres
         run: |
