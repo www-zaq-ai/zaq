@@ -7,12 +7,12 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
   alias Zaq.Agent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.Skill
-  alias Zaq.Agent.Tools.Resources.Query
   alias Zaq.Agent.Tools.Resources.QueryResources
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.CommunicationFixtures
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
+  alias Zaq.Engine.Resources.Query
   alias Zaq.Permissions
   alias Zaq.Repo
 

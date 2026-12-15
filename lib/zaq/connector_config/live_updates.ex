@@ -9,6 +9,8 @@ defmodule Zaq.ConnectorConfig.LiveUpdates do
   keys and values are JSON-compatible, and unrelated connector settings stay opaque.
   """
 
+  use Boundary, top_level?: true
+
   @triggers ~w(stream_delta reasoning tool_call)
   @keys ~w(enabled throttle_enabled min_interval_ms triggers)
   @defaults %{

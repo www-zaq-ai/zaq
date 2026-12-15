@@ -38,11 +38,19 @@ defmodule Zaq.Ingestion.DocumentConversion do
   """
   @spec to_markdown(Record.t(), String.t() | nil) :: {:ok, map()} | {:error, atom()}
   def to_markdown(record, image_handling \\ nil) do
-    with {:ok, input} <- prepare(record, image_handling, %{}), do: convert_prepared(input)
+    convert(%{record: record, image_handling: image_handling}, %{})
   end
 
+  @doc "Converts a materialized Record with the limits and progress reporting of its caller."
+  def convert(%{record: record} = request, context) do
+    with {:ok, input} <- prepare(record, request[:image_handling], context),
+         do: convert_prepared(input, context)
+  end
+
+  def convert(_request, _context), do: {:error, :materialized_file_required}
+
   @doc """
-  Prepares private converter input before dispatching to the Ingestion role.
+  Prepares private converter input on the Ingestion role.
 
   Decoding inherits the parent Action's local audit context. Decoded bytes are
   private event input, never a workflow result.

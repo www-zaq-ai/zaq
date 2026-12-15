@@ -3,6 +3,8 @@ defmodule Zaq.Channels.EventNames do
   Channel-domain event naming helpers for workflow-visible NodeRouter events.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq.Engine.Messages]
+
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Engine.Messages.Incoming.RoutingContext
 

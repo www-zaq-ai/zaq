@@ -198,6 +198,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
             return_watch_item(provider, params)
           end
 
+        response when is_function(response, 1) ->
+          response.(params)
+
         response ->
           response
       end
@@ -4734,11 +4737,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         {:ok, %{resolved: %{list_items: true, watch_changes_webhook: true}}}
       )
 
-      Application.put_env(:zaq, :ingestion_call_module, IngestionCallStub)
-
-      Application.put_env(:zaq, :ingestion_call_responses, %{
-        mark_watch_active: {:error, :db_down}
-      })
+      Application.put_env(:zaq, :provider_browser_watch_response, fn params ->
+        params["target_source"] |> Document.get_by_source() |> Repo.delete!()
+        {:ok, %{status: "watched"}}
+      end)
 
       source = "data_source/google_drive/#{config.id}/file-1"
       create_document_with_chunk(source, %{watch_status: "unwatched"})

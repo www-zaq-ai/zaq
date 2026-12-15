@@ -7,6 +7,8 @@ defmodule Zaq.Materialization.Handle do
   with the current trusted execution context.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   alias Plug.Crypto.{KeyGenerator, MessageVerifier}
   alias Zaq.Helpers
 

@@ -274,8 +274,11 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
              projected_action(ConvertDocumentToMarkdown, %{"record" => visible}, context)
 
     assert markdown =~ "| Orchard | 15 |"
+    expect_ingestion(:chunk_content)
     assert {:ok, %{chunks: [chunk]}} = run(ChunkContent, %{content: markdown}, context)
     stub_embedding(chunk.embedding_input)
+
+    expect_ingestion(:generate_embeddings)
 
     assert {:ok, %{results: [embedding]}} =
              run(GenerateEmbeddings, %{texts: [chunk.embedding_input]}, context)

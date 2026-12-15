@@ -227,6 +227,13 @@ watch-delivery intent. Router selection is a runtime dependency.
 - `list_document_sources/1` — builds @-mention source choices from configured connectors + indexed document sources; supports name search and folder browse semantics
 
 **Watch state and provider deltas**
+- `SetDocumentWatch` sets the direct watch state for one signed file or folder
+  Record or a nonempty batch. Back Office passes an authenticated actor through
+  the Ingestion event boundary. Files must be indexed before watching; folders
+  may be watched before indexing. An inherited watch is removed at its parent.
+- A connector shares one provider webhook across its watched documents. Clearing
+  its final watch stops that webhook. A teardown failure is reported separately
+  from the document status, which stays unwatched.
 - `request_watch/1`, `clear_watch/1` — update user-facing document watch status for local or provider targets.
 - `mark_watch_active/2`, `mark_watch_error/2` — called after provider watch setup succeeds or fails.
 - `process_data_source_changes/1` — consumes metadata-only provider deltas from Engine, schedules watched changed records for async ingestion, and deletes removed watched records.
@@ -268,6 +275,9 @@ source provenance.
 
 ### NodeRouter Boundary (`Zaq.Ingestion.Api`)
 - Ingestion role boundary used by `Zaq.NodeRouter.dispatch/1`
+- Agent and workflow ingestion Actions dispatch to this boundary. The adapter
+  delegates directly to Ingestion operations; Oban workers reuse those
+  operations with their internal limits and progress reporting.
 - Uses shared internal boundary handling (`Zaq.InternalBoundaries.default_handle_event/3`)
 
 ### Oban Worker (`Zaq.Ingestion.IngestWorker`)

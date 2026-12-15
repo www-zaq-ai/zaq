@@ -2542,6 +2542,33 @@ defmodule Zaq.Engine.Conversations do
 
   def list_agent_history(_binding), do: []
 
+  @doc "Reads messages and the requested window for each conversation in an authorized search."
+  def agent_history_with_windows(options, limit) do
+    history =
+      options
+      |> list_conversations()
+      |> Enum.map(fn conversation ->
+        messages = list_messages(conversation)
+
+        %{
+          conversation: Map.take(conversation, [:id, :title, :updated_at]),
+          messages: messages,
+          window: agent_history_window(conversation, messages, limit)
+        }
+      end)
+
+    {:ok, history}
+  rescue
+    error in [Ecto.QueryError, Ecto.Query.CastError, DBConnection.ConnectionError] ->
+      {:error, Exception.message(error)}
+  end
+
+  defp agent_history_window(_conversation, messages, limit) when is_integer(limit) and limit >= 0,
+    do: Enum.take(messages, limit)
+
+  defp agent_history_window(conversation, _messages, limit),
+    do: list_messages(conversation, limit: limit)
+
   @doc "Fetches a message only within its supplied conversation parent."
   @spec get_conversation_message(struct(), term(), keyword()) :: struct() | nil
   def get_conversation_message(%Conversation{id: parent}, id, opts \\ []) do

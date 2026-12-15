@@ -1,4 +1,4 @@
-defmodule Zaq.Agent.Tools.Resources.Registry do
+defmodule Zaq.Engine.Resources.Registry do
   @moduledoc """
   Allowlist of Ecto resources exposed through the `resources.query` tool.
 

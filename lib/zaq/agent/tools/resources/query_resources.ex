@@ -9,6 +9,11 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
   resources with filters and pagination.
   """
 
+  alias Jido.Action.Tool
+  alias Zaq.Events.Helper
+  alias Zaq.MapUtils
+  alias Zaq.NodeRouter
+
   @resource_names ~w(agent mcp skill user person ai_provider channel_config incoming_message_routing_rule)
 
   @schema Zoi.object(%{
@@ -94,50 +99,23 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
     schema: @schema,
     output_schema: @output_schema
 
-  alias Jido.Action.Tool
-  alias Zaq.Agent.Tools.Resources.Query
-  alias Zaq.Agent.Tools.Resources.Registry
-
   @impl Jido.Action
-  def on_before_validate_params(params) when is_map(params) do
-    {:ok, Tool.convert_params_using_schema(params, schema())}
-  end
+  def on_before_validate_params(params) when is_map(params),
+    do: {:ok, Tool.convert_params_using_schema(params, @schema)}
 
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{mode: "describe", resource_type: resource_type}, _context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      {:ok, describe_response(resource_type, [Registry.describe(descriptor)])}
-    end
-  end
-
-  def run(%{mode: "describe"}, _context) do
-    {:ok, describe_response(nil, Registry.describe_all())}
-  end
-
-  def run(%{mode: "query", resource_type: resource_type} = params, context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      Query.run(descriptor, params, context)
-    end
-  end
-
-  def run(%{mode: "query"}, _context), do: {:error, :resource_type_required}
-
-  defp describe_response(resource_type, descriptions) do
-    %{
-      mode: "describe",
-      resource_type: resource_type,
-      descriptions: descriptions,
-      resources: [],
-      resource: nil,
-      found: descriptions != [],
-      count: length(descriptions),
-      total_count: length(descriptions),
-      limit: length(descriptions),
-      offset: 0
-    }
+  def run(params, context) do
+    :engine
+    |> Helper.build_and_dispatch_invoke_event(params, :query_resources,
+      actor: MapUtils.fetch(context, :actor),
+      node_router: context[:node_router] || NodeRouter,
+      event_opts: [
+        confidential: true,
+        skip_permissions: MapUtils.fetch(context, :skip_permissions) == true
+      ]
+    )
+    |> Map.fetch!(:response)
   end
 end

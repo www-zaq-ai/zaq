@@ -324,6 +324,12 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Tools.Ingestion.IndexDocument
     },
     %{
+      key: "ingestion.set_document_watch",
+      label: "Set document watch",
+      description: "Start or stop watching signed file or folder Records for changes",
+      module: Zaq.Agent.Tools.Ingestion.SetDocumentWatch
+    },
+    %{
       key: "basic.get_job_status",
       label: "Get background job status",
       description: "Monitor an authorized background job tree by root job ID",

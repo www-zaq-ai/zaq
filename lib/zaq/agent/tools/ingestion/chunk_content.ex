@@ -9,7 +9,8 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Ingestion.{DocumentChunker, DocumentConversion, DocumentProcessor}
+  alias Zaq.Ingestion.Events
+  alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
     name: "chunk_content",
@@ -45,30 +46,9 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{content: content, format: format}, context) do
-    limit = DocumentConversion.markdown_limit(context)
-
-    cond do
-      byte_size(content) > limit -> {:error, :content_too_large}
-      not String.valid?(content) -> {:error, :invalid_content}
-      true -> {:ok, %{chunks: split(content, format)}}
-    end
-  end
-
-  defp split(content, format) do
-    layout = if format == "text", do: :text, else: :markdown
-
-    content
-    |> DocumentChunker.indexed_chunks(layout)
-    |> Enum.map(fn {chunk, index} ->
-      %{
-        chunk_index: index,
-        content: chunk.content,
-        tokens: chunk.tokens,
-        section_path: chunk.section_path,
-        metadata: DocumentProcessor.build_metadata(chunk),
-        embedding_input: chunk.embedding_input
-      }
-    end)
+  def run(params, context) do
+    event = Events.build_processing_event(:chunk_content, params, actor: context[:actor])
+    router = context[:node_router] || NodeRouter
+    router.dispatch(event).response
   end
 end

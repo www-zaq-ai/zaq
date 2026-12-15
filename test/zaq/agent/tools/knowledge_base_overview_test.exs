@@ -10,7 +10,8 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewTest do
   defmodule PassthroughRouter do
     def dispatch(
           %Event{
-            request: %{function: :list_files_with_ingestion_status, args: [opts]}
+            opts: [action: :list_files_with_ingestion_status],
+            request: %{access_opts: opts}
           } = event
         ),
         do: %{event | response: DocumentAccess.list_files_with_ingestion_status(opts)}
@@ -118,7 +119,7 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewTest do
 
     test "returns error tuple when router returns error" do
       defmodule ErrorRouter do
-        def dispatch(%Event{request: %{function: :list_files_with_ingestion_status}} = event),
+        def dispatch(%Event{opts: [action: :list_files_with_ingestion_status]} = event),
           do: %{event | response: {:error, :simulated_failure}}
 
         def dispatch(%Event{} = event), do: %{event | response: :ok}

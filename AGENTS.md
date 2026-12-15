@@ -19,6 +19,7 @@ ZAQ is an AI-powered company brain built with Elixir/Phoenix. This file is the d
 - Prefer the smallest coherent change that fully satisfies the request; follow [minimal change surface](docs/code-quality.md#minimal-change-surface), the [function reuse decision](docs/code-quality.md#function-reuse-decision), and established patterns.
 - Never push directly to `main`; changes go through a PR. Commit/push/merge only when authorized.
 - All cross-service BO calls use `NodeRouter.dispatch/1` with `%Zaq.Event{}`, not direct module calls.
+- Agent and workflow Actions use the [same event boundary](docs/architecture.md#noderouter--critical) for cross-role operations. Agent dependencies are checked by Boundary.
 - Read a module's `@moduledoc` before adding a function; respect its responsibility.
 - Before touching keys, tokens, passwords or encrypted fields, read [system configuration](docs/services/system-config.md).
 - Before changing `lib/zaq/agent/`, read the [Agent service checks](docs/services/agent.md#harness-critical-checks-for-coding-agents) and applicable service sections. Nil identity is never implicit permission.

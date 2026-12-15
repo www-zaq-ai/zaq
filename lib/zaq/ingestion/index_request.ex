@@ -5,7 +5,7 @@ defmodule Zaq.Ingestion.IndexRequest do
 
   alias Zaq.Agent.Tools.DataSource.DownloadDocument
   alias Zaq.Channels.Materializers.DataSourceDocument
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.{DocumentSelection, Record}
 
   alias Zaq.Ingestion.{
     ChunkRefresh,
@@ -25,6 +25,14 @@ defmodule Zaq.Ingestion.IndexRequest do
 
   @max_encoded_bytes 28 * 1024 * 1024
   @max_batch_files 1_000
+
+  @doc "Validates cross-role admission and enqueues the selected signed Records."
+  def admit(request, context) do
+    case Zoi.parse(DocumentSelection.index_schema(), request) do
+      {:ok, params} -> enqueue(params, context)
+      {:error, _errors} -> {:error, :invalid_index_document_input}
+    end
+  end
 
   @doc "Reserves the signed source and returns a stable Oban root ID for the attempt."
   def enqueue(%{attempt_id: attempt, record: %Record{kind: :file} = record} = params, context)

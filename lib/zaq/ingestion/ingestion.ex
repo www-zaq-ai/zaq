@@ -36,16 +36,15 @@ defmodule Zaq.Ingestion do
     Document,
     ExternalPermissions,
     ExternalSource,
+    IndexRequest,
     IngestChunkJob,
     IngestJob,
     JobLifecycle,
-    ProcessingActions,
     RecordSource,
     SyncSourcePermissionsWorker
   }
 
   alias Zaq.Accounts.People
-  alias Zaq.Agent.Tools.Ingestion.IndexDocument
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Events.Helper
@@ -119,10 +118,9 @@ defmodule Zaq.Ingestion do
       selection = if match?([_], signed), do: %{record: hd(signed)}, else: %{records: signed}
 
       with {:ok, %{root_job_id: root_id}} <-
-             ProcessingActions.execute(
-               IndexDocument,
+             IndexRequest.enqueue(
                Map.put(selection, :attempt_id, Ecto.UUID.generate()),
-               %{ingestion_index: true, watch_delivery: true}
+               %{watch_delivery: true}
              ) do
         {:ok, root_id}
       end
@@ -588,18 +586,20 @@ defmodule Zaq.Ingestion do
   def clear_watch(targets) when is_list(targets), do: set_watch_status(targets, "unwatched")
 
   @doc "Counts directly watched provider documents for a data-source config."
-  def count_watched_provider_documents(provider, config_id)
+  def count_watched_provider_documents(provider, config_id, statuses \\ ["pending", "watched"])
+
+  def count_watched_provider_documents(provider, config_id, statuses)
       when is_binary(provider) and not is_nil(config_id) do
-    prefix = Enum.join(["data_source", provider, to_string(config_id)], "/") <> "/%"
+    prefix = "data_source/#{provider}/#{config_id}/"
 
     from(d in Document,
-      where: d.watch_status in ["pending", "watched"],
-      where: like(d.source, ^prefix)
+      where: d.watch_status in ^statuses,
+      where: fragment("starts_with(?, ?)", d.source, ^prefix)
     )
     |> Repo.aggregate(:count)
   end
 
-  def count_watched_provider_documents(_provider, _config_id), do: 0
+  def count_watched_provider_documents(_provider, _config_id, _statuses), do: 0
 
   @doc "Returns active inherited watch state for a provider record id, if any."
   def data_source_inherited_watch(provider, config_id, provider_record_id)
@@ -1321,7 +1321,7 @@ defmodule Zaq.Ingestion do
     if is_binary(source) do
       document = Document.get_by_source(source)
       parents = parent_ids.(document)
-      inherited = inherited_watch_for_parent_ids(provider, config_id, parents)
+      inherited = data_source_inherited_watch_for_parents(provider, config_id, parents)
       state = data_source_record_watch_state(document, inherited)
 
       data_source_record_watch_active?(state)
@@ -1374,7 +1374,8 @@ defmodule Zaq.Ingestion do
     status not in ["pending", "watched", "error"] and inherited_watch_active?(inherited_watch)
   end
 
-  defp inherited_watch_for_parent_ids(provider, config_id, parent_ids) do
+  @doc "Returns the nearest inherited watch from the Record's ordered parent IDs."
+  def data_source_inherited_watch_for_parents(provider, config_id, parent_ids) do
     parent_ids
     |> List.wrap()
     |> Enum.find_value(&data_source_inherited_watch(provider, config_id, &1))

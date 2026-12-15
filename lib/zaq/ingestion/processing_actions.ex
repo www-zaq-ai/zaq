@@ -2,7 +2,7 @@ defmodule Zaq.Ingestion.ProcessingActions do
   @moduledoc "Runs validated processing Actions with ingestion-owned retry and logging policies."
 
   alias Zaq.Agent.Tools.ActionContract
-  alias Zaq.Agent.Tools.Ingestion.{GenerateEmbeddings, StoreEmbeddedChunks}
+  alias Zaq.Ingestion.{EmbeddedChunkStorage, EmbeddingGeneration}
 
   @doc "Embeds the prepared text and stores its vector at the original chunk index."
   def store(
@@ -11,7 +11,7 @@ defmodule Zaq.Ingestion.ProcessingActions do
         context,
         setup \\ %{}
       ) do
-    with {:ok, %{results: [result]}} <- execute(GenerateEmbeddings, %{texts: [text]}, context),
+    with {:ok, %{results: [result]}} <- EmbeddingGeneration.generate(%{texts: [text]}),
          {:ok, embedding} <- embedding(result, index),
          params =
            Map.merge(setup, %{
@@ -19,7 +19,7 @@ defmodule Zaq.Ingestion.ProcessingActions do
              items: [%{chunk: Map.delete(chunk, :embedding_input), embedding: embedding}]
            }),
          {:ok, %{document_id: id, results: [result]}} <-
-           execute(StoreEmbeddedChunks, params, context) do
+           EmbeddedChunkStorage.store(params, context) do
       case result do
         %{status: status} when status in ["stored", "already_stored"] -> {:ok, id}
         %{error: error} -> {:error, reason(error)}

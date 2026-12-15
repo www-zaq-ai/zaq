@@ -4,65 +4,15 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
   insert have separate transactions so one failed item does not undo others.
   """
 
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.EmbeddedChunks
   alias Zaq.Ingestion.{ChunkRefresh, ChunkRefreshSource, DocumentProcessor}
 
-  @max_items 16
-  @max_chunk_index 2_147_483_647
   @metadata_keys ~w(section_id section_type section_level position tokens start end figure_title)
-
-  @doc "Defines the shared input contract for the Action and the Ingestion boundary."
-  @spec schema(Zoi.Type.t()) :: Zoi.Type.t()
-  def schema(vector_schema \\ Zoi.list() |> Zoi.max(4000)) do
-    chunk =
-      Zoi.object(%{
-        chunk_index: chunk_index_schema(),
-        content: Zoi.string() |> Zoi.min(1) |> Zoi.max(65_536),
-        section_path: Zoi.list(Zoi.string()),
-        metadata: Zoi.map()
-      })
-
-    embedding =
-      Zoi.object(%{
-        chunk_index: chunk_index_schema(),
-        model: Zoi.string(),
-        dimension: Zoi.integer(),
-        vector: vector_schema
-      })
-
-    Zoi.object(
-      %{
-        attempt_id: Zoi.string(description: "Stable UUID for the refresh"),
-        reservation_id:
-          Zoi.string(description: "Reservation returned by an early refresh request")
-          |> Zoi.optional(),
-        record:
-          Zoi.object(
-            %{provenance_ref: Zoi.string()},
-            coerce: true,
-            unrecognized_keys: :preserve,
-            metadata: [zaq_semantic_type: Record.semantic_type()],
-            description:
-              "DownloadDocument Record with verified source provenance; required on start"
-          )
-          |> Zoi.optional(),
-        markdown:
-          Zoi.string(description: "Converted content; required on start") |> Zoi.optional(),
-        items:
-          Zoi.list(Zoi.object(%{chunk: chunk, embedding: embedding}))
-          |> Zoi.min(1)
-          |> Zoi.max(@max_items)
-      },
-      unrecognized_keys: :error
-    )
-  end
-
-  defp chunk_index_schema, do: Zoi.integer() |> Zoi.positive() |> Zoi.max(@max_chunk_index)
 
   @doc "Starts or resumes a source refresh and returns outcomes in input order."
   @spec store(map(), map()) :: {:ok, map()} | {:error, term()}
   def store(input, context) do
-    case Zoi.parse(schema(), input) do
+    case Zoi.parse(EmbeddedChunks.schema(), input) do
       {:ok, params} -> store_validated(params, context)
       {:error, _errors} -> {:error, :invalid_chunk_storage_input}
     end

@@ -10,10 +10,19 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   import Ecto.Query
 
-  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown}
   alias Zaq.Engine.Telemetry
-  alias Zaq.Ingestion.{ChunkRefresh, IndexRequest, IngestChunkJob, IngestChunkWorker, IngestJob}
-  alias Zaq.Ingestion.{JobLifecycle, ProcessingActions}
+
+  alias Zaq.Ingestion.{
+    ChunkPreparation,
+    ChunkRefresh,
+    DocumentConversion,
+    IndexRequest,
+    IngestChunkJob,
+    IngestChunkWorker,
+    IngestJob,
+    JobLifecycle
+  }
+
   alias Zaq.Oban.JobTracking
   alias Zaq.Repo
 
@@ -73,11 +82,10 @@ defmodule Zaq.Ingestion.IngestWorker do
          {:ok, record, context} <- worker_record(job, input, context),
          mode = input["image_handling"],
          context = conversion_context(job, context, mode),
-         params = conversion_params(record, mode),
          {:ok, %{content: markdown}} <-
-           ProcessingActions.execute(ConvertDocumentToMarkdown, params, context),
+           DocumentConversion.convert(%{record: record, image_handling: mode}, context),
          {:ok, %{chunks: [_ | _] = chunks}} <-
-           ProcessingActions.execute(ChunkContent, %{content: markdown}, context) do
+           ChunkPreparation.prepare(%{content: markdown}, context) do
       staged = %{"record" => IndexRequest.input_metadata(record), "markdown" => markdown}
       persist_preparation(job, chunks, staged, dimensions)
     else
@@ -100,9 +108,6 @@ defmodule Zaq.Ingestion.IngestWorker do
       {:ok, record, context}
     end
   end
-
-  defp conversion_params(record, nil), do: %{record: record}
-  defp conversion_params(record, mode), do: %{record: record, image_handling: mode}
 
   defp conversion_context(job, context, mode) do
     Map.merge(context, %{

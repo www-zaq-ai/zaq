@@ -3,6 +3,8 @@ defmodule Zaq.Materialization do
   Issues and redeems JSON-safe materialization handles.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.MapUtils

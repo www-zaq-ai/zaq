@@ -64,6 +64,8 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
             permission_state <- member_of([:not_loaded, :empty, :loaded]),
             max_runs: 20
           ) do
+      config_id = "watch-config-#{System.unique_integer([:positive])}"
+
       {:ok, permission} =
         Provenance.seal(%Record{
           id: "reader",
@@ -91,14 +93,14 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
             parent_ids: ["watched-folder"],
             permissions: permissions,
             materialization_handle: "preserve-opaque-handle",
-            attributes: %{"provider" => "google_drive", "config_id" => "watch-config"}
+            attributes: %{"provider" => "google_drive", "config_id" => config_id}
           },
-          %{"provider" => "google_drive", "config_id" => "watch-config"}
+          %{"provider" => "google_drive", "config_id" => config_id}
         )
 
       {:ok, _} =
         Document.create(%{
-          source: "data_source/google_drive/watch-config/#{id}",
+          source: "data_source/google_drive/#{config_id}/#{id}",
           watch_status: "watched"
         })
 
@@ -111,7 +113,7 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
         assert {:ok, %{root_job_id: id, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
-                   config_id: "watch-config",
+                   config_id: config_id,
                    signals: [%{record: map, change_type: :updated}]
                  })
 
@@ -132,6 +134,8 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
             mutation <- member_of([:identity, :permissions, :signature, :missing]),
             max_runs: 20
           ) do
+      config_id = "watch-config-#{System.unique_integer([:positive])}"
+
       {:ok, record} =
         Provenance.seal(%Record{id: id, kind: :file, permissions: nil})
 
@@ -147,7 +151,7 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
 
       {:ok, _} =
         Document.create(%{
-          source: "data_source/google_drive/watch-config/#{map["id"]}",
+          source: "data_source/google_drive/#{config_id}/#{map["id"]}",
           watch_status: "watched"
         })
 
@@ -155,7 +159,7 @@ defmodule Zaq.Ingestion.RecordIngestionTest do
         assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
-                   config_id: "watch-config",
+                   config_id: config_id,
                    records: [map]
                  })
 

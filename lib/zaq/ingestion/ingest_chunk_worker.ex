@@ -141,7 +141,6 @@ defmodule Zaq.Ingestion.IngestChunkWorker do
 
   defp process_chunk(job, chunk_job) do
     with {:ok, context} <- IndexRequest.worker_context(job) do
-      context = Map.put(context, :ingestion_input, true)
       store_chunk(job, chunk_job, context, IndexRequest.read_input(job.root_job_id))
     end
   end

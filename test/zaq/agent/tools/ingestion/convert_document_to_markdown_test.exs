@@ -19,9 +19,9 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
   defmodule IngestionRouter do
     import ExUnit.Assertions
 
-    def dispatch(%Event{actor: actor, opts: opts, request: %{source: source}} = event) do
+    def dispatch(%Event{actor: actor, opts: opts, request: %{record: record}} = event) do
       assert opts[:confidential]
-      if source.record_id == "downloaded", do: assert(actor == %{person_id: "actor-1"})
+      if record.id == "downloaded", do: assert(actor == %{person_id: "actor-1"})
       Api.handle_event(event, opts[:action], %{})
     end
   end

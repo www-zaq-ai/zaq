@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
   alias Zaq.Engine.Actions.SaveEmailConnector
+  alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.ChannelHistoryAdmin
   alias Zaq.Engine.ChannelHistoryMembership
@@ -23,6 +24,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Connect.OAuthAttempts
   alias Zaq.Engine.ConnectorLifecycle
   alias Zaq.Engine.Conversations
+  alias Zaq.Engine.Conversations.MessageAuthor
   alias Zaq.Engine.Conversations.MessageDelivery
   alias Zaq.Engine.DataSources
   alias Zaq.Engine.EmailConnectorSettings
@@ -39,6 +41,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.PeopleAuthGateway
   alias Zaq.Engine.PeopleConversations
   alias Zaq.Engine.PeopleGateway
+  alias Zaq.Engine.Resources.Query, as: ResourcesQuery
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Workflows
   alias Zaq.Event
@@ -493,6 +496,55 @@ defmodule Zaq.Engine.Api do
   end
 
   def handle_event(%Event{} = event, :noop, _context), do: event
+
+  def handle_event(%Event{request: request} = event, :schedule_action, _context) do
+    %{event | response: ActionSchedules.schedule_action(request)}
+  end
+
+  def handle_event(%Event{request: request} = event, :query_resources, _context) do
+    context = %{actor: event.actor, skip_permissions: event.opts[:skip_permissions] == true}
+    %{event | response: ResourcesQuery.execute(request, context)}
+  end
+
+  def handle_event(%Event{request: binding} = event, :load_agent_history, _context) do
+    %{event | response: Conversations.list_agent_history(binding)}
+  end
+
+  def handle_event(
+        %Event{request: %{options: options, limit: limit}} = event,
+        :agent_conversation_history,
+        _context
+      ) do
+    %{event | response: Conversations.agent_history_with_windows(options, limit)}
+  end
+
+  def handle_event(
+        %Event{request: %Incoming{} = incoming} = event,
+        :agent_input_presentation,
+        _context
+      ) do
+    %{event | response: {:ok, MessageAuthor.from_input(incoming)}}
+  end
+
+  def handle_event(
+        %Event{request: %{key: key, value: value, dimensions: dimensions}} = event,
+        :record_telemetry,
+        _context
+      ) do
+    %{event | response: Telemetry.record(key, value, dimensions)}
+  end
+
+  def handle_event(%Event{request: %{agent_id: id}} = event, :agent_routing_usage, _context) do
+    %{event | response: {:ok, IncomingMessageRouting.agent_usage(id)}}
+  end
+
+  def handle_event(
+        %Event{request: %{platform: platform, config_id: config_id}} = event,
+        :person_channel_platform_valid,
+        _context
+      ) do
+    %{event | response: ChannelConfig.list_person_channel_configs(platform, config_id) != []}
+  end
 
   def handle_event(%Event{request: %Incoming{}} = event, :route_incoming_message, _context),
     do: IncomingMessageRouter.route(event)

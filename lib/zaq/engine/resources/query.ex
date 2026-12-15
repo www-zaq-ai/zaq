@@ -1,4 +1,4 @@
-defmodule Zaq.Agent.Tools.Resources.Query do
+defmodule Zaq.Engine.Resources.Query do
   @moduledoc """
   Safe Ecto query builder for the `resources.query` tool.
 
@@ -12,6 +12,7 @@ defmodule Zaq.Agent.Tools.Resources.Query do
   alias Zaq.Accounts.People
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Channels.RetrievalChannel
+  alias Zaq.Engine.Resources.Registry
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePermission
@@ -21,6 +22,43 @@ defmodule Zaq.Agent.Tools.Resources.Query do
 
   @type query_result ::
           {:ok, map()} | {:error, term()}
+
+  @doc "Describes available resource types or queries one through its allowlisted descriptor."
+  def execute(%{mode: "describe", resource_type: resource_type}, _context)
+      when is_binary(resource_type) do
+    with {:ok, descriptor} <- Registry.get(resource_type) do
+      {:ok, describe_response(resource_type, [Registry.describe(descriptor)])}
+    end
+  end
+
+  def execute(%{mode: "describe"}, _context) do
+    {:ok, describe_response(nil, Registry.describe_all())}
+  end
+
+  def execute(%{mode: "query", resource_type: resource_type} = params, context)
+      when is_binary(resource_type) do
+    with {:ok, descriptor} <- Registry.get(resource_type) do
+      run(descriptor, params, context)
+    end
+  end
+
+  def execute(%{mode: "query"}, _context), do: {:error, :resource_type_required}
+  def execute(_params, _context), do: {:error, :invalid_resource_query}
+
+  defp describe_response(resource_type, descriptions) do
+    %{
+      mode: "describe",
+      resource_type: resource_type,
+      descriptions: descriptions,
+      resources: [],
+      resource: nil,
+      found: descriptions != [],
+      count: length(descriptions),
+      total_count: length(descriptions),
+      limit: length(descriptions),
+      offset: 0
+    }
+  end
 
   @doc """
   Returns the descriptor's base Ecto query with the same private-resource

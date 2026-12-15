@@ -10,15 +10,15 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks do
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Event
-  alias Zaq.Ingestion.EmbeddedChunkStorage
+  alias Zaq.Contracts.EmbeddedChunks
+  alias Zaq.Ingestion.Events
   alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
     name: "store_embedded_chunks",
     description: "Index chunks and their precomputed vectors for a verified source document.",
     schema:
-      EmbeddedChunkStorage.schema(
+      EmbeddedChunks.schema(
         Zoi.union(
           [
             Zoi.list() |> Zoi.max(4000),
@@ -48,16 +48,8 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(params, %{ingestion_input: true} = context),
-    do: EmbeddedChunkStorage.store(params, context)
-
   def run(params, context) do
-    event =
-      Event.new(params, :ingestion,
-        actor: context[:actor],
-        opts: [action: :store_embedded_chunks, confidential: true]
-      )
-
+    event = Events.build_processing_event(:store_embedded_chunks, params, actor: context[:actor])
     router = context[:node_router] || NodeRouter
 
     case router.dispatch(event).response do

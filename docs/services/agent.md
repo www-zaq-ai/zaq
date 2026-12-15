@@ -491,6 +491,13 @@ Workflow and direct Action calls continue to use numeric lists.
 See the [ingestion contracts](ingestion.md)
 for the supported formats, bounds, and resume behavior.
 
+Enable `ingestion.set_document_watch` on an Agent to start or stop watching
+one signed file or folder Record or a nonempty batch. Pass the Records from
+Channels unchanged and set `watching` to `true` or `false`. The call requires a
+current Back Office actor with access to the selected Records. See
+[watch state and provider deltas](ingestion.md#public-api-zaqingestion) for eligibility
+and provider behavior.
+
 ### DataSource Success Payload Contract
 - Any successful DataSource bridge callback must return one of these shapes only:
   - `{:ok, %Zaq.Contracts.RecordPage{...}}`
@@ -1293,6 +1300,9 @@ authentication rejection; Channels owns appending the People credentials URL. Lo
 and post-login continuation remain People portal concerns.
 
 ### Harness-Critical Checks for Coding Agents
+- **Role boundary**: Agent Actions dispatch explicit events for foreign role
+  operations. Use the [Agent Boundary exports](../architecture.md#noderouter--critical)
+  for shared contracts and event builders.
 - **Doc ↔ code parity**: service docs must only reference real modules.
 - **Single execution path**: before implementing LLM calls, agent lifecycle or response builders, check `Factory`, `Executor`, `Outgoing` and `History`. Use/extend existing infrastructure, never create a parallel path; follow the Entry Point Decision Tree above.
 - **Provider ownership**: ProviderSpec orchestrates normalized runtime context; its
