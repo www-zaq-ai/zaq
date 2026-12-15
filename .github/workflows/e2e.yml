@@ -26,7 +26,7 @@ jobs:
               || '[
                 {"browser":"chromium","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
                 {"browser":"firefox","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
-                {"browser":"webkit","runner":"macos-15","postgres-image":""}
+                {"browser":"webkit","runner":"macos-26-intel","postgres-image":""}
               ]'
           ) }}
 
