@@ -24,6 +24,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   require Logger
 
   @max_pages_default 5
+  @unset_export_mime "__unset__"
 
   @impl true
   def mount(%{"provider" => provider}, _session, socket) do
@@ -230,7 +231,10 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   end
 
   def handle_event("validate", %{"form" => params}, socket) do
-    params = normalize_disk_form_params(params, socket.assigns.provider)
+    params =
+      params
+      |> normalize_disk_form_params(socket.assigns.provider)
+      |> omit_unset_export_defaults()
 
     changeset =
       socket.assigns.changeset.data
@@ -247,7 +251,10 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   end
 
   def handle_event("save", %{"form" => params}, socket) do
-    params = normalize_disk_form_params(params, socket.assigns.provider)
+    params =
+      params
+      |> normalize_disk_form_params(socket.assigns.provider)
+      |> omit_unset_export_defaults()
 
     previous_config =
       if socket.assigns.modal == :edit, do: socket.assigns.changeset.data, else: nil
@@ -670,15 +677,74 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     end
   end
 
-  def selected_export_mime_from_changeset(%Ecto.Changeset{} = changeset, native_mime_type) do
+  def selected_export_mime_from_changeset(
+        %Ecto.Changeset{} = changeset,
+        native_mime_type,
+        fallback \\ ""
+      ) do
+    case Map.fetch(configured_export_defaults(changeset), native_mime_type) do
+      {:ok, value} when is_binary(value) -> value
+      {:ok, _value} -> ""
+      :error -> fallback
+    end
+  end
+
+  defp configured_export_defaults(changeset) do
     changeset
     |> Ecto.Changeset.get_field(:settings, %{})
     |> Map.get("connect", %{})
     |> Map.get("export_defaults_by_native_mime", %{})
-    |> Map.get(native_mime_type)
-    |> case do
-      value when is_binary(value) -> value
-      _ -> ""
+  end
+
+  defp native_export_rows(changeset, export_options, modal) do
+    configured = configured_export_defaults(changeset)
+
+    available_formats =
+      Map.get(
+        export_options,
+        :export_formats_by_native_type,
+        Map.get(export_options, "export_formats_by_native_type", %{})
+      )
+
+    suggested_defaults =
+      if modal == :new, do: Map.get(export_options, :suggested_export_defaults, %{}), else: %{}
+
+    labels = Map.get(export_options, :export_format_labels, %{})
+
+    native_types =
+      (Map.keys(available_formats) ++ Map.keys(configured)) |> Enum.uniq() |> Enum.sort()
+
+    for native_mime <- native_types do
+      formats = Map.get(available_formats, native_mime, [])
+
+      selected =
+        selected_export_mime_from_changeset(
+          changeset,
+          native_mime,
+          suggested_defaults[native_mime]
+        )
+
+      formats = Enum.uniq(formats ++ List.wrap(selected)) -- [""]
+      options = Enum.map(formats, fn mime -> {mime, Map.get(labels, mime, mime)} end)
+      {native_mime, options, selected}
+    end
+  end
+
+  defp unset_export_mime, do: @unset_export_mime
+
+  defp omit_unset_export_defaults(params) do
+    path = ["settings", "connect", "export_defaults_by_native_mime"]
+
+    case get_in(params, path) do
+      defaults when is_map(defaults) ->
+        put_in(
+          params,
+          path,
+          Map.reject(defaults, fn {_native_mime, mime} -> mime == @unset_export_mime end)
+        )
+
+      _ ->
+        params
     end
   end
 
@@ -968,16 +1034,8 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     params = if is_nil(config_id), do: %{}, else: %{"config_id" => config_id}
 
     case dispatch_export_options(provider, params) do
-      {:ok, %{} = payload} ->
-        payload
-        |> Map.get(
-          :export_formats_by_native_type,
-          Map.get(payload, "export_formats_by_native_type", %{})
-        )
-        |> DataSourceBridge.normalize_export_formats_map()
-
-      _ ->
-        %{}
+      {:ok, %{} = payload} -> payload
+      _ -> %{}
     end
   end
 

@@ -15,6 +15,7 @@ defmodule Zaq.Agent do
           Zaq.Engine.Connect.ResolvedCredential,
           Zaq.Engine.Events,
           Zaq.Engine.Messages,
+          Zaq.Engine.Resources.Fields,
           Zaq.Engine.Workflows.Action,
           Zaq.Engine.Workflows.EdgeCondition,
           Zaq.Engine.Workflows.FactLookup,

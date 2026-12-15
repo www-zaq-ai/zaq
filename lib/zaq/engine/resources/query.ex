@@ -12,6 +12,7 @@ defmodule Zaq.Engine.Resources.Query do
   alias Zaq.Accounts.People
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Channels.RetrievalChannel
+  alias Zaq.Engine.Resources.Fields
   alias Zaq.Engine.Resources.Registry
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
   alias Zaq.Permissions
@@ -109,9 +110,7 @@ defmodule Zaq.Engine.Resources.Query do
 
   @spec run(map(), map(), map()) :: query_result()
   def run(descriptor, params, context) do
-    with :ok <- validate_requested_fields(descriptor, params),
-         :ok <- validate_filter_fields(descriptor, params),
-         :ok <- validate_sort_field(descriptor, params) do
+    with :ok <- Fields.validate(descriptor, params) do
       if present?(Map.get(params, :id)) do
         get_resource(descriptor, params, context)
       else
@@ -308,40 +307,6 @@ defmodule Zaq.Engine.Resources.Query do
     |> exclude(:order_by)
     |> Repo.aggregate(:count, :id)
   end
-
-  defp validate_requested_fields(descriptor, params) do
-    validate_field_names(descriptor.fields, Map.get(params, :fields, []), :unsupported_field)
-  end
-
-  defp validate_filter_fields(descriptor, params) do
-    filters = Map.get(params, :filters, %{}) || %{}
-
-    if is_map(filters) do
-      validate_field_names(descriptor.filter_fields, Map.keys(filters), :unsupported_filter)
-    else
-      {:error, :invalid_filters}
-    end
-  end
-
-  defp validate_sort_field(descriptor, params) do
-    case Map.get(params, :sort_by) do
-      nil -> :ok
-      field -> validate_field_names(descriptor.sort_fields, [field], :unsupported_sort)
-    end
-  end
-
-  defp validate_field_names(_allowed, [], _error), do: :ok
-
-  defp validate_field_names(allowed, requested, error) when is_list(requested) do
-    allowed_names = MapSet.new(Enum.map(allowed, &to_string/1))
-
-    case Enum.reject(requested, &(to_string(&1) in allowed_names)) do
-      [] -> :ok
-      fields -> {:error, {error, Enum.map(fields, &to_string/1)}}
-    end
-  end
-
-  defp validate_field_names(_allowed, _requested, error), do: {:error, error}
 
   defp requested_fields(descriptor, params) do
     case Map.get(params, :fields, []) do

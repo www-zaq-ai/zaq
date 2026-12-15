@@ -615,6 +615,10 @@ without safe permission mutation support return `:unsupported`.
   exception module and source module/function/arity; raw reasons and arguments are omitted.
   They return safe, non-retryable structured execution errors. Ordinary error strings remain compatible.
 
+### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
+- `Zaq.Engine.Resources.Fields` supplies the output, filter, search and sort field lists for the tool definition and validation. Agent dispatches both `describe` and `query` to Engine, which owns schema bindings, authorization and database access.
+- Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
+
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
 - Sends one subject/body to BO users selected with `resources.query` by dispatching a `:notify_users` event to the Engine node.
 - The tool accepts the `resources` list from `resources.query` with `resource_type: "user"`; only each user's `id` is trusted, and Engine resolves canonical account emails before Channels delivery.
@@ -972,6 +976,26 @@ The Action declares a 60-second agent-tool budget for source materialization and
 inference; Factory discovers it through the shared per-tool timeout contract.
 Success returns only `%{text: transcript}`; empty transcripts and failures return
 bounded `transcription_*` codes without provider payloads or audio.
+
+### Image transcription (`Zaq.Agent.Actions.TranscribeImage`)
+
+Use the `general.transcribe_image` agent tool or a workflow Action node with a
+`record` and a non-blank `prompt`. The prompt can ask for visible text, an image
+description, or other text grounded in the image. The Action sends the prompt
+and image to the model configured in **System Config → RAG → Image to text**.
+The model must support multimodal text generation through ReqLLM.
+
+The Action accepts a lazy file Record or a signed handle (including an agent's
+opaque alias). Lazy inputs use `DownloadDocument` under the caller's access
+rules. A workflow can also pass a trusted materialized file Record, including
+one restored from a completed step. Serialized inline bytes are rejected.
+
+The Action accepts PNG, JPEG, GIF, and WebP up to 25 MiB, subject to lower source
+and provider limits. Inference has a 30-second deadline and is not retried.
+Success returns `%{text: text}`. The Action rejects responses marked as incomplete
+or refused, even if they contain text. Invalid Action parameters return Jido
+input validation errors. Execution failures return `image_transcription_*`
+codes without image bytes, credentials, or provider payloads.
 
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition

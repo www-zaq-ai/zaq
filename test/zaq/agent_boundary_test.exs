@@ -11,6 +11,7 @@ defmodule Zaq.AgentBoundaryTest do
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Events, as: EngineEvents
   alias Zaq.Engine.Messages
+  alias Zaq.Engine.Resources.{Fields, Query, Registry}
   alias Zaq.Event
   alias Zaq.HttpRequest
   alias Zaq.Ingestion.Api, as: IngestionApi
@@ -60,6 +61,16 @@ defmodule Zaq.AgentBoundaryTest do
     ]
 
     assert rejected_targets(view, caller, allowed ++ forbidden) == Enum.sort(forbidden)
+  end
+
+  test "Agent shares resource field metadata without access to Engine schema bindings or queries" do
+    view = View.build()
+    caller = Zaq.Agent.Tools.Resources.QueryResources
+
+    assert rejected_targets(view, caller, [Fields, Query, Registry], :call) ==
+             Enum.sort([Query, Registry])
+
+    assert rejected_targets(view, Fields, [Repo, Registry], :call) == Enum.sort([Repo, Registry])
   end
 
   test "an event-builder boundary does not inherit Agent's repository or service grants" do

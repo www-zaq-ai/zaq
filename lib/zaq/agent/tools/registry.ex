@@ -74,6 +74,13 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Actions.TranscribeAudio
     },
     %{
+      key: "general.transcribe_image",
+      label: "Transcribe image",
+      description:
+        "Describe an authorized image Record or extract its text using a prompt and the configured image-to-text model",
+      module: Zaq.Agent.Actions.TranscribeImage
+    },
+    %{
       key: "general.decode_base64",
       label: "Decode Base64",
       description:
