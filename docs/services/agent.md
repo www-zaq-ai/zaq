@@ -597,6 +597,10 @@ without safe permission mutation support return `:unsupported`.
   exception module and source module/function/arity; raw reasons and arguments are omitted.
   They return safe, non-retryable structured execution errors. Ordinary error strings remain compatible.
 
+### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
+- The resource registry supplies the output, filter, search and sort field lists in the tool definition and in `mode: "describe"`.
+- Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
+
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
 - Sends one subject/body to BO users selected with `resources.query` by dispatching a `:notify_users` event to the Engine node.
 - The tool accepts the `resources` list from `resources.query` with `resource_type: "user"`; only each user's `id` is trusted, and Engine resolves canonical account emails before Channels delivery.

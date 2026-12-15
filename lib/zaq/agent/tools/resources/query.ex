@@ -11,6 +11,7 @@ defmodule Zaq.Agent.Tools.Resources.Query do
 
   alias Zaq.Accounts.People
   alias Zaq.Accounts.PersonChannel
+  alias Zaq.Agent.Tools.Resources.Registry
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
   alias Zaq.Permissions
@@ -71,14 +72,21 @@ defmodule Zaq.Agent.Tools.Resources.Query do
 
   @spec run(map(), map(), map()) :: query_result()
   def run(descriptor, params, context) do
-    with :ok <- validate_requested_fields(descriptor, params),
-         :ok <- validate_filter_fields(descriptor, params),
-         :ok <- validate_sort_field(descriptor, params) do
+    with :ok <- validate_fields(descriptor, params) do
       if present?(Map.get(params, :id)) do
         get_resource(descriptor, params, context)
       else
         list_resources(descriptor, params, context)
       end
+    end
+  end
+
+  @doc "Validates output fields, filter keys, and the sort field against a resource descriptor."
+  @spec validate_fields(Registry.descriptor(), map()) :: :ok | {:error, term()}
+  def validate_fields(descriptor, params) do
+    with :ok <- validate_requested_fields(descriptor, params),
+         :ok <- validate_filter_fields(descriptor, params) do
+      validate_sort_field(descriptor, params)
     end
   end
 
