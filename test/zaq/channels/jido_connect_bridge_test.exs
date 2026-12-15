@@ -1,6 +1,8 @@
 defmodule Zaq.Channels.JidoConnectBridgeTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
+  alias Jido.Connect.Google.Drive.Actions.{GetFile, ListFiles}
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
@@ -1475,6 +1477,63 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert String.contains?(fields, "permissions(")
   end
 
+  test "Google Drive browser listing passes the connector schema" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+
+    assert {:ok, _} =
+             JidoConnectBridge.list_files(config, %{
+               "config_id" => config.id,
+               "filters" => %{"parent" => "root"},
+               "include_permissions" => true
+             })
+
+    assert_received {:invoke_files, params, _opts}
+
+    assert {:ok, %{fields: fields, query: query}} = Zoi.parse(ListFiles.schema(), params)
+    assert fields =~ "permissions("
+    assert query =~ "'root' in parents"
+  end
+
+  property "Google Drive listing updates supplied parameter keys without adding aliases" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    schema = ListFiles.schema()
+
+    check all(
+            fields_key <- member_of([:fields, "fields"]),
+            query_key <- member_of([:query, "query"]),
+            supports_key <- member_of([:supports_all_drives, "supports_all_drives"]),
+            include_key <-
+              member_of([:include_items_from_all_drives, "include_items_from_all_drives"]),
+            all_drives? <- boolean(),
+            max_runs: 20
+          ) do
+      params = %{
+        "filters" => %{"parent" => "folder-1", "all_drives" => all_drives?},
+        "include_permissions" => true,
+        fields_key => "nextPageToken,files(id,name)",
+        query_key => "previous query",
+        supports_key => not all_drives?,
+        include_key => not all_drives?
+      }
+
+      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
+      assert_received {:invoke_files, request, _opts}
+
+      assert {:ok,
+              %{supports_all_drives: ^all_drives?, include_items_from_all_drives: ^all_drives?}} =
+               Zoi.parse(schema, request)
+
+      assert request[fields_key] =~ "files(id,name,permissions("
+      assert request[query_key] =~ "'folder-1' in parents"
+      assert request[supports_key] == all_drives?
+      assert request[include_key] == all_drives?
+    end
+  end
+
   test "list_files maps embedded struct permissions with permission_id" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
@@ -2129,6 +2188,28 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert String.contains?(fields, "permissions(")
     refute String.contains?(fields, "nextPageToken")
     refute String.contains?(fields, "files(")
+  end
+
+  test "Google Drive metadata projections retain the supplied fields key" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+
+    Application.put_env(
+      :zaq,
+      :jido_connect_bridge_jido_connect_module,
+      StubJidoConnectGetFileWithFields
+    )
+
+    for {params, fields_key, expected_fields} <- [
+          {%{"fields" => "id,name", "include_permissions" => true}, "fields", "permissions("},
+          {%{:fields => "id,name", "required_record_fields" => ["url"]}, :fields, "webViewLink"}
+        ] do
+      assert {:ok, _} = JidoConnectBridge.get_file(config, Map.put(params, "file_id", "f1"))
+      assert_received {:invoke_get_file, request, _opts}
+      assert {:ok, _} = Zoi.parse(GetFile.schema(), request)
+      assert request[fields_key] =~ expected_fields
+    end
   end
 
   # ---------------------------------------------------------------------------
