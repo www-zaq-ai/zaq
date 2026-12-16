@@ -27,6 +27,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.SystemConfigFixtures
 
   defmodule ProviderBrowserBridgeStub do
+    def signed_records(records) do
+      Enum.map(records, fn record ->
+        {:ok, signed} = Record.Provenance.seal(record)
+        signed
+      end)
+    end
+
     def list_files(provider, params, context) do
       if pid = Application.get_env(:zaq, :ingestion_provider_browser_test_pid) do
         send(pid, {:list_files, provider, params})
@@ -43,7 +50,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         end
 
       if response != :default do
-        response
+        with {:ok, %RecordPage{} = page} <- response do
+          {:ok, %{page | records: signed_records(page.records)}}
+        end
       else
         records =
           case params["path"] || get_in(params, ["filters", "parent"]) do
@@ -97,7 +106,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         {:ok,
          %RecordPage{
            resource_type: :item,
-           records: records,
+           records: signed_records(records),
            pagination: %{cursor: nil, has_more?: false},
            stats: %{scanned: length(records), returned: length(records)},
            filters: Map.get(params, "filters", %{}),
@@ -286,7 +295,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       {:ok,
        %RecordPage{
          resource_type: :item,
-         records: records,
+         records: ProviderBrowserBridgeStub.signed_records(records),
          pagination: %{cursor: nil, has_more?: false},
          stats: %{scanned: length(records), returned: length(records)},
          filters: Map.get(params, "filters", %{}),
@@ -655,10 +664,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       render_hook(view, "navigate", %{"path" => "folder-1"})
 
-      assert_received {:list_files, "google_drive",
-                       %{"filters" => %{"parent" => "folder-1", "include_shared" => false}},
+      assert_received {:list_files, "google_drive", %{"path" => "folder-1", "filters" => filters},
                        context}
 
+      assert filters == %{}
       assert context.actor.provider == "bo"
       assert context.skip_permissions == true
 
@@ -708,10 +717,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "root"}}}
+      root = %{"parent" => "root"}
+      child_filters = %{}
+      assert_received {:list_files, "google_drive", %{"path" => "/", "filters" => ^root}}
 
       render_hook(view, "navigate", %{"path" => "folder-1"})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "folder-1"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "filters" => ^child_filters}}
+
       assert has_element?(view, "button", "Nested Folder")
 
       render_hook(view, "show_new_folder_modal", %{})
@@ -719,11 +733,17 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert_received {:create_file, "google_drive", %{"parent_id" => "folder-1"}}
 
       render_hook(view, "navigate", %{"path" => "child-folder"})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "child-folder"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "child-folder", "filters" => ^child_filters}}
+
       render_hook(view, "go_back", %{})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "folder-1"}}}
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "filters" => ^child_filters}}
+
       render_hook(view, "go_back", %{})
-      assert_received {:list_files, "google_drive", %{"filters" => %{"parent" => "root"}}}
+      assert_received {:list_files, "google_drive", %{"path" => "/", "filters" => ^root}}
 
       render_hook(view, "show_new_folder_modal", %{})
       render_hook(view, "create_folder", %{"name" => "Root Folder"})
@@ -839,23 +859,28 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert_received {:list_files, "google_drive",
                        %{
                          "config_id" => config_id,
-                         "filters" => %{"parent" => nil},
+                         "path" => "/",
+                         "filters" => filters,
                          "include_permissions" => false
                        }}
 
+      assert filters == %{}
       assert config_id == config.id
     end
 
-    test "provider browsing dispatches root and nested shared filters distinctly", %{conn: conn} do
+    test "Drive browsing sends root and child paths without overriding shared filters", %{
+      conn: conn
+    } do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
 
       assert_received {:list_files, "google_drive", root_params}
+      assert root_params["path"] == "/"
       assert root_params["filters"] == %{}
 
       render_hook(view, "navigate", %{"path" => "folder-1"})
 
-      assert_received {:list_files, "google_drive",
-                       %{"filters" => %{"parent" => "folder-1", "include_shared" => false}}}
+      assert_received {:list_files, "google_drive", %{"path" => "folder-1", "filters" => filters}}
+      assert filters == %{}
     end
 
     test "disables provider watch when global base URL is not configured", %{
@@ -1656,7 +1681,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       state = :sys.get_state(view.pid)
 
-      assert state.socket.assigns.ingestion_map["Stale.pdf"].stale? == true
+      assert state.socket.assigns.ingestion_map[record.id].stale? == true
     end
   end
 
@@ -3480,7 +3505,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         })
 
       {:ok, view, html} = live(conn, ~p"/bo/ingestion")
-      status = :sys.get_state(view.pid).socket.assigns.ingestion_map["source-shared.md"]
+      status = :sys.get_state(view.pid).socket.assigns.ingestion_map[source.id]
 
       assert status.permissions_count == 1
       assert status.can_share?
@@ -3496,7 +3521,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       {:ok, _permission} = Permissions.grant_public(%StorageEntry{id: source.id})
 
       {:ok, view, html} = live(conn, ~p"/bo/ingestion")
-      status = :sys.get_state(view.pid).socket.assigns.ingestion_map["source-public.md"]
+      status = :sys.get_state(view.pid).socket.assigns.ingestion_map[source.id]
 
       assert status.permissions_count == 0
       assert status.is_public

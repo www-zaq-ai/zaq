@@ -485,11 +485,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
     test "renders shared and public indicators without ingested status" do
       html =
         render_component(&IngestionFileGridView.file_grid_view/1,
-          entries: [%{name: "draft.md", kind: :file, size: 10}],
+          entries: [%{id: "draft-id", name: "draft.md", kind: :file, size: 10}],
           selected: MapSet.new(),
           current_dir: ".",
           ingestion_map: %{
-            "draft.md" => %{permissions_count: 1, is_public: true, can_share?: false}
+            "draft-id" => %{permissions_count: 1, is_public: true, can_share?: false}
           }
         )
 
