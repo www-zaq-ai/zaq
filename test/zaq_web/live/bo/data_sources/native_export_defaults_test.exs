@@ -66,6 +66,10 @@ defmodule ZaqWeb.Live.BO.DataSources.NativeExportDefaultsTest do
 
     spreadsheet = export_select(@spreadsheet)
 
+    for native_mime <- [@document, @presentation, @spreadsheet, @drawing] do
+      assert has_element?(view, "#{export_select(native_mime)}[phx-no-unused-field]")
+    end
+
     assert has_element?(
              view,
              ~s(#{spreadsheet} option[value="#{@xlsx}"][selected]),
