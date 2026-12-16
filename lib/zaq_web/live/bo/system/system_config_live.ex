@@ -2573,14 +2573,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   end
 
   defp browse_source_folders(socket, source, parent_id) do
-    params = %{
-      provider: source.provider,
-      config_id: source.config_id,
-      scope_id: source.scope_id,
-      include_permissions: false
-    }
-
-    params = if parent_id in [nil, ""], do: params, else: Map.put(params, :parent_id, parent_id)
+    params = DataSourceBrowser.listing_params(source, parent_id, %{include_permissions: false})
 
     DataSourceEvents.list_documents(params, socket.assigns.current_user,
       node_router: node_router_module(),

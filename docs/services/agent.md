@@ -490,10 +490,14 @@ the provider delete succeeds. Runtime resource listing never scans directories.
 
 The `data_source.list_documents` Action lists one page of file and folder metadata.
 Use `config_id` and `scope_id` to select a source and `parent_id` to open a folder
-using its returned record ID. Existing `path` calls retain their provider behavior.
+using its returned record ID. Omit `parent_id` for the source root. Replace old
+`path` inputs with the folder's canonical ID when updating a workflow.
 When `pagination.has_more?` is true, pass `pagination.cursor` as `page_token`
 with the same listing arguments. A page can contain zero visible records and still
 have a continuation. `count` is the number of records in the current page.
+For `GetDocument`, pass the record's `id` as `document_id` with the same provider
+and configuration. Pass its `materialization_handle` to `DownloadDocument` or the
+complete signed record to update, permission, and delete Actions.
 
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through

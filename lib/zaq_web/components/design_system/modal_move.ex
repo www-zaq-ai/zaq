@@ -71,8 +71,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               </svg>
             </button>
             <button
-              phx-click="move_navigate"
-              phx-value-path="."
+              phx-click="move_root"
               class="zaq-text-accent hover:underline"
             >
               root

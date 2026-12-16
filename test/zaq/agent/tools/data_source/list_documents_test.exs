@@ -2,108 +2,42 @@ defmodule Zaq.Agent.Tools.DataSource.ListDocumentsTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Agent.Tools.DataSource.ListDocuments
-  alias Zaq.Contracts.RecordPage
-  alias Zaq.Event
+  alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Provenance
 
-  defmodule BrowseRouter do
-    def dispatch(%Event{opts: opts} = event) do
-      case opts[:action] do
-        :data_source_list_source_scopes ->
-          %{event | response: {:ok, [%{scope_id: "9", filters: %{"parent" => "root"}}]}}
+  test "returns signed records, count and the connector's pagination and stats" do
+    {:ok, record} = Provenance.seal(%Record{id: "d1", kind: :file})
+    page = %RecordPage{resource_type: :item, records: [record], stats: %{scanned: 2, returned: 1}}
+    stub_listing({:ok, page})
 
-        :data_source_list_files ->
-          send(self(), {:browse, event.request.params, event.actor, opts[:skip_permissions]})
+    assert {:ok, %{records: [^record], count: 1, stats: %{scanned: 2, returned: 1}}} =
+             browse(%{provider: "google_drive", config_id: "9"})
 
-          page = %RecordPage{
-            resource_type: :item,
-            records: [],
-            pagination: %{cursor: "next", has_more?: true, page_size: 10}
-          }
-
-          %{event | response: {:ok, page}}
-      end
-    end
-  end
-
-  defmodule StubNodeRouter do
-    def dispatch(%Event{request: %{provider: "google_drive", params: params}, opts: opts}) do
-      send(self(), {:dispatch, opts[:action], params})
-
-      %{Event.new(%{}, :channels) | response: {:ok, %{records: [%{"id" => "d1"}]}}}
-    end
-  end
-
-  defmodule StubNodeRouterOkPayload do
-    def dispatch(%Event{request: %{provider: "google_drive", params: params}, opts: opts}) do
-      send(self(), {:dispatch, opts[:action], params})
-
-      %{Event.new(%{}, :channels) | response: {:ok, %{status: "ok", source: "gdrive"}}}
-    end
-  end
-
-  defmodule StubNodeRouterError do
-    def dispatch(%Event{request: %{provider: "google_drive", params: params}, opts: opts}) do
-      send(self(), {:dispatch, opts[:action], params})
-
-      %{Event.new(%{}, :channels) | response: {:error, :unauthorized}}
-    end
-  end
-
-  defmodule StubNodeRouterTimeout do
-    def dispatch(%Event{request: %{provider: "google_drive", params: params}, opts: opts}) do
-      send(self(), {:dispatch, opts[:action], params})
-
-      %{Event.new(%{}, :channels) | response: :timeout}
-    end
-  end
-
-  test "dispatches datasource list_files action and adds count" do
-    assert {:ok, %{records: [%{"id" => "d1"}], count: 1}} =
-             ListDocuments.run(%{provider: "google_drive", path: "/docs"}, %{
-               node_router: StubNodeRouter
-             })
-
-    assert_received {:dispatch, :data_source_list_files, %{"path" => "/docs"}}
-  end
-
-  test "passes config_id when present" do
-    assert {:ok, _} =
-             ListDocuments.run(
-               %{provider: "google_drive", path: "/docs", config_id: "9"},
-               %{node_router: StubNodeRouter}
-             )
-
-    assert_received {:dispatch, :data_source_list_files, %{"path" => "/docs", "config_id" => "9"}}
-  end
-
-  test "returns ok payload unchanged when records are absent" do
-    result =
-      ListDocuments.run(%{provider: "google_drive", path: "/docs"}, %{
-        node_router: StubNodeRouterOkPayload
-      })
-
-    assert {:ok, %{status: "ok", source: "gdrive"}} = result
-    refute match?({:ok, %{count: _}}, result)
+    assert_received {:browse, %{"config_id" => "9", "filters" => %{"parent" => "root"}}, nil, nil}
   end
 
   test "continues a scoped folder even when the previous page had no visible records" do
+    page = %RecordPage{
+      resource_type: :item,
+      records: [],
+      pagination: %{cursor: "next", has_more?: true, page_size: 10}
+    }
+
+    stub_listing({:ok, page})
     actor = %{person_id: nil, provider: "bo"}
 
+    params = %{
+      provider: "google_drive",
+      config_id: 9,
+      scope_id: "9",
+      parent_id: "opaque-folder",
+      page_size: 10,
+      page_token: "previous",
+      include_permissions: false
+    }
+
     assert {:ok, %{records: [], count: 0, pagination: %{cursor: "next", has_more?: true}}} =
-             Jido.Exec.run(
-               ListDocuments,
-               %{
-                 provider: "google_drive",
-                 config_id: 9,
-                 scope_id: "9",
-                 parent_id: "opaque-folder",
-                 page_size: 10,
-                 page_token: "previous",
-                 include_permissions: false
-               },
-               %{node_router: BrowseRouter, actor: actor},
-               timeout: 0
-             )
+             browse(params, %{actor: actor})
 
     assert_received {:browse,
                      %{
@@ -115,38 +49,76 @@ defmodule Zaq.Agent.Tools.DataSource.ListDocumentsTest do
                      }, ^actor, nil}
   end
 
-  test "rejects ambiguous navigation and unknown scopes before listing" do
-    context = %{node_router: BrowseRouter}
-    params = %{provider: "google_drive", parent_id: "folder", path: "/name"}
+  test "an explicit folder without a scope does not require scope discovery" do
+    stub_listing({:ok, %RecordPage{resource_type: :item, records: []}})
 
-    assert {:error, _} = Jido.Exec.run(ListDocuments, params, context, timeout: 0)
+    assert {:ok, _} =
+             browse(%{
+               provider: "google_drive",
+               parent_id: "configured-root",
+               include_shared: true
+             })
 
-    assert {:error, _} =
-             Jido.Exec.run(
-               ListDocuments,
-               %{provider: "google_drive", scope_id: "unknown"},
-               context,
-               timeout: 0
-             )
+    assert_received {:browse,
+                     %{"filters" => %{"parent" => "configured-root", "include_shared" => true}},
+                     nil, nil}
+
+    refute_received :scope_lookup
+  end
+
+  test "rejects legacy identifiers and unknown scopes before listing" do
+    stub_listing(:unexpected)
+
+    for params <- [%{path: "/name"}, %{root_selector: "root"}, %{scope_id: "unknown"}] do
+      assert {:error, _} = browse(Map.put(params, :provider, "google_drive"))
+    end
 
     refute_received {:browse, _, _, _}
   end
 
-  test "formats explicit errors from the dispatcher" do
-    assert {:error, message} =
-             ListDocuments.run(%{provider: "google_drive", path: "/docs"}, %{
-               node_router: StubNodeRouterError
-             })
-
-    assert message == "Data source document listing failed: :unauthorized"
+  test "rejects malformed or unsigned pages" do
+    for page <- [
+          %{status: "ok"},
+          %RecordPage{resource_type: :item, records: [%Record{id: "unsigned", kind: :file}]},
+          %RecordPage{resource_type: :item, records: [], pagination: %{cursor: "missing-flag"}}
+        ] do
+      stub_listing({:ok, page})
+      assert {:error, _} = browse(%{provider: "google_drive"})
+    end
   end
 
-  test "formats unexpected dispatcher responses" do
-    assert {:error, message} =
-             ListDocuments.run(%{provider: "google_drive", path: "/docs"}, %{
-               node_router: StubNodeRouterTimeout
-             })
+  test "reports provider errors and unexpected responses" do
+    stub_listing({:error, :unauthorized})
+    assert {:error, %{message: ":unauthorized"}} = browse(%{provider: "google_drive"})
 
-    assert message == "Unexpected data source response: :timeout"
+    stub_listing(:timeout)
+
+    assert {:error, %{message: "Unexpected document listing response"}} =
+             browse(%{provider: "google_drive"})
+  end
+
+  defp browse(params, context \\ %{}) do
+    Jido.Exec.run(ListDocuments, params, Map.put(context, :node_router, Zaq.NodeRouterMock),
+      timeout: 0,
+      max_retries: 0
+    )
+  end
+
+  defp stub_listing(response) do
+    stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+      case event.opts[:action] do
+        :data_source_list_source_scopes ->
+          send(self(), :scope_lookup)
+          %{event | response: {:ok, [%{scope_id: "9", filters: %{"parent" => "root"}}]}}
+
+        :data_source_list_files ->
+          send(
+            self(),
+            {:browse, event.request.params, event.actor, event.opts[:skip_permissions]}
+          )
+
+          %{event | response: response}
+      end
+    end)
   end
 end

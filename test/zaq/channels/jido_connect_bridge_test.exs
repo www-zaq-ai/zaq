@@ -2223,8 +2223,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     source = DataSourceBrowser.source(config, scope)
 
     for {parent, expected} <- [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}] do
-      params = DataSourceBrowser.list_params(source, parent)
-      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
+      params = DataSourceBrowser.listing_params(source, parent)
+      assert {:ok, _} = DataSourceEvents.list_documents(params, nil)
       assert_received {:invoke_files, request, _opts}
       assert request[:query] =~ "'#{expected}' in parents"
       refute request[:query] =~ "'#{config.id}' in parents"

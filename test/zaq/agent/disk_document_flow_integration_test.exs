@@ -43,6 +43,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     {:ok, person} = People.create_person(%{full_name: "Reader #{directory}"})
     {:ok, folder} = EntryCatalog.ensure(volume, namespace, "directory")
+    {:ok, workspace} = EntryCatalog.ensure(volume, directory, "directory")
     {:ok, source} = EntryCatalog.ensure(volume, "#{directory}/source.md", "file")
     {:ok, _neighbor} = EntryCatalog.ensure(volume, "#{namespace}/neighbor/source.md", "file")
 
@@ -57,6 +58,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       path: path,
       absolute_dir: absolute_dir,
       neighbor: neighbor,
+      workspace_id: workspace.id,
       config_id: to_string(disk_config.id),
       person: person,
       source: source
@@ -81,16 +83,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     assert found["id"] == context.source.id
     assert found["name"] == "source.md"
     assert found["content"] == nil
-    handle = found["materialization_handle"]
-    assert is_binary(handle)
-    assert String.starts_with?(handle, "mat_")
-
-    downloaded =
-      ask(context, "Download disk document #{handle}", "download_document", %{
-        materialization_handle: handle
-      })
-
-    assert downloaded["record"]["content"] == @source_content
+    assert String.starts_with?(found["materialization_handle"], "mat_")
 
     created =
       ask(
@@ -115,13 +108,24 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       ask(context, "List disk documents", "list_documents", %{
         provider: "disk",
         config_id: context.config_id,
-        path: context.path
+        parent_id: context.workspace_id
       })
 
     assert listing["count"] == 2
 
     assert Map.new(listing["records"], &{&1["name"], &1["id"]}) ==
              %{"source.md" => found["id"], "created.md" => created["record"]["id"]}
+
+    listed_source = Enum.find(listing["records"], &(&1["id"] == found["id"]))
+    handle = listed_source["materialization_handle"]
+    assert String.starts_with?(handle, "mat_")
+
+    downloaded =
+      ask(context, "Download disk document #{handle}", "download_document", %{
+        materialization_handle: handle
+      })
+
+    assert downloaded["record"]["content"] == @source_content
 
     assert Enum.sort(File.ls!(context.absolute_dir)) == ["created.md", "source.md"]
     assert File.ls!(context.neighbor) == ["source.md"]
@@ -305,7 +309,9 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       %{
         match: &String.contains?(&1, "List disk documents"),
         tool: "list_documents",
-        arguments: fn _ -> common end
+        arguments: fn _ ->
+          Map.put(Map.delete(common, :path), :parent_id, context.workspace_id)
+        end
       }
     ]
 

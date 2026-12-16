@@ -27,6 +27,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.SystemConfigFixtures
 
   defmodule ProviderBrowserBridgeStub do
+    import Zaq.Test.DocumentListingFixtures
+
     def list_files(provider, params, context) do
       if pid = Application.get_env(:zaq, :ingestion_provider_browser_test_pid) do
         send(pid, {:list_files, provider, params})
@@ -35,67 +37,64 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       response = Application.get_env(:zaq, :provider_browser_list_response, :default)
 
-      if response != :default do
-        response
-      else
-        records =
-          case get_in(params, ["filters", "parent"]) do
-            "folder-1" ->
-              [
-                %Record{
-                  id: "child-folder",
-                  kind: :folder,
-                  name: "Nested Folder",
-                  path: nil,
-                  url: "https://drive.example/child-folder",
-                  icon: "https://drive.example/icons/folder.png"
-                },
-                %Record{
-                  id: "file-no-url",
-                  kind: :file,
-                  name: "No Preview.txt",
-                  path: nil,
-                  url: nil,
-                  icon: "https://drive.example/icons/text.png",
-                  mime_type: "text/plain",
-                  size: 456
-                }
-              ]
+      case response do
+        {:ok, %RecordPage{} = page} ->
+          {:ok, signed_listing_page(page)}
 
-            _ ->
-              [
-                %Record{
-                  id: "folder-1",
-                  kind: :folder,
-                  name: "Project Docs",
-                  path: nil,
-                  url: "https://drive.example/folder-1",
-                  icon: "https://drive.example/icons/folder.png"
-                },
-                %Record{
-                  id: "file-1",
-                  kind: :file,
-                  name: "Budget.pdf",
-                  path: nil,
-                  url: "https://drive.example/file-1",
-                  icon: "https://drive.example/icons/pdf.png",
-                  mime_type: "application/pdf",
-                  materialization_handle:
-                    "provider-handle-that-should-not-be-used-for-url-preview",
-                  size: 123
-                }
-              ]
-          end
+        :default ->
+          records =
+            case get_in(params, ["filters", "parent"]) do
+              "folder-1" ->
+                [
+                  %Record{
+                    id: "child-folder",
+                    kind: :folder,
+                    name: "Nested Folder",
+                    path: nil,
+                    url: "https://drive.example/child-folder",
+                    icon: "https://drive.example/icons/folder.png"
+                  },
+                  %Record{
+                    id: "file-no-url",
+                    kind: :file,
+                    name: "No Preview.txt",
+                    path: nil,
+                    url: nil,
+                    icon: "https://drive.example/icons/text.png",
+                    mime_type: "text/plain",
+                    size: 456
+                  }
+                ]
 
-        {:ok,
-         %RecordPage{
-           resource_type: :item,
-           records: records,
-           pagination: %{cursor: nil, has_more?: false},
-           stats: %{scanned: length(records), returned: length(records)},
-           filters: Map.get(params, "filters", %{}),
-           metadata: %{}
-         }}
+              _ ->
+                [
+                  %Record{
+                    id: "folder-1",
+                    kind: :folder,
+                    name: "Project Docs",
+                    path: nil,
+                    url: "https://drive.example/folder-1",
+                    icon: "https://drive.example/icons/folder.png"
+                  },
+                  %Record{
+                    id: "file-1",
+                    kind: :file,
+                    name: "Budget.pdf",
+                    path: nil,
+                    url: "https://drive.example/file-1",
+                    icon: "https://drive.example/icons/pdf.png",
+                    mime_type: "application/pdf",
+                    materialization_handle:
+                      "provider-handle-that-should-not-be-used-for-url-preview",
+                    size: 123
+                  }
+                ]
+            end
+
+          {:ok, signed_listing_page(records)}
+
+        response ->
+          response
       end
     end
 
@@ -256,6 +255,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   end
 
   defmodule ProviderBrowserCustomBridgeStub do
+    import Zaq.Test.DocumentListingFixtures
+
     def list_source_scopes(_provider, _params), do: {:ok, []}
 
     def capability_snapshot(_provider), do: {:ok, %{resolved: %{list_items: true}}}
@@ -276,15 +277,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       response = Application.get_env(:zaq, :provider_browser_response, [])
       records = if is_list(response), do: response, else: Map.get(response, :records, [])
 
-      {:ok,
-       %RecordPage{
-         resource_type: :item,
-         records: records,
-         pagination: %{cursor: nil, has_more?: false},
-         stats: %{scanned: length(records), returned: length(records)},
-         filters: Map.get(params, "filters", %{}),
-         metadata: %{}
-       }}
+      {:ok, signed_listing_page(records)}
     end
   end
 
@@ -758,7 +751,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert_received {:list_files, "google_drive",
                        %{
                          "config_id" => config_id,
-                         "filters" => %{"parent" => nil},
+                         "filters" => %{"kind" => "folder"},
                          "include_permissions" => false
                        }}
 
@@ -1464,7 +1457,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       Application.put_env(:zaq, :provider_browser_response, :unexpected)
       {:ok, unexpected_view, unexpected_html} = live(conn, ~p"/bo/ingestion/google_drive")
 
-      assert unexpected_html =~ "Failed to load provider records."
+      assert unexpected_html =~
+               "Failed to load provider records: Unexpected document listing response"
+
       unexpected_state = :sys.get_state(unexpected_view.pid)
       assert unexpected_state.socket.assigns.entries == []
       assert unexpected_state.socket.assigns.records_by_path == %{}
@@ -2173,17 +2168,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     render_hook(view, "confirm_move", %{})
     assert has_element?(view, "p", "Already in this folder.")
 
-    render_hook(view, "move_navigate", %{"path" => "target"})
+    target = source_entry("target", "directory")
+    view |> element(~s([phx-value-folder="#{target.id}"])) |> render_click()
     render_hook(view, "confirm_move", %{})
     assert File.exists?(Path.join(tmp_dir, "target/notes.txt"))
 
     render_hook(view, "move_item", %{"path" => "docs", "type" => "directory"})
-    render_hook(view, "move_navigate", %{"path" => "docs/sub"})
-    render_hook(view, "confirm_move", %{})
-    assert has_element?(view, "p", "Cannot move a folder into itself.")
-
-    render_hook(view, "move_go_back", %{})
-    assert has_element?(view, "span", "docs")
+    source_folder = source_entry("docs", "directory")
+    refute has_element?(view, ~s([phx-value-folder="#{source_folder.id}"]))
+    assert File.dir?(Path.join(tmp_dir, "docs/sub"))
   end
 
   test "opens and closes the jobs drawer from the monitor jobs button", %{conn: conn} do
@@ -2797,7 +2790,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
       render_hook(view, "move_item", %{"path" => "notes.txt", "type" => "file"})
-      render_hook(view, "move_navigate", %{"path" => "target"})
+      target = source_entry("target", "directory")
+      view |> element(~s([phx-value-folder="#{target.id}"])) |> render_click()
 
       File.rm!(Path.join(tmp_dir, "notes.txt"))
 
@@ -2862,14 +2856,19 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert has_element?(view, "h3", "Move")
     end
 
-    test "move_navigate to an invalid folder clears move folder options", %{conn: conn} do
+    test "move_navigate ignores an unknown folder id and keeps valid destinations", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
 
       render_hook(view, "move_item", %{"path" => "notes.txt", "type" => "file"})
-      render_hook(view, "move_navigate", %{"path" => "../outside"})
+      render_hook(view, "move_navigate", %{"folder" => "unknown-folder-id"})
 
-      state = :sys.get_state(view.pid)
-      assert state.socket.assigns.move_folders == []
+      target = source_entry("target", "directory")
+      assert has_element?(view, ~s([phx-value-folder="#{target.id}"]))
+      assert :sys.get_state(view.pid).socket.assigns.move_folder_stack == []
+
+      render_hook(view, "close_modal", %{})
+      render_hook(view, "move_navigate", %{"folder" => target.id})
+      assert :sys.get_state(view.pid).socket.assigns.move_folder_stack == []
     end
   end
 
@@ -2927,43 +2926,43 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   # ────────────────────────────────────────────────────────────────
 
   describe "format_size/1" do
-    alias ZaqWeb.Live.BO.AI.IngestionLive
+    alias ZaqWeb.Helpers.SizeFormat
 
     test "bytes < 1024 shows B suffix" do
-      assert IngestionLive.format_size(512) == "512 B"
+      assert SizeFormat.format_size(512) == "512 B"
     end
 
     test "bytes < 1 MB shows KB suffix" do
-      assert IngestionLive.format_size(2048) == "2.0 KB"
+      assert SizeFormat.format_size(2048) == "2.0 KB"
     end
 
     test "bytes >= 1 MB shows MB suffix" do
-      assert IngestionLive.format_size(2_097_152) == "2.0 MB"
+      assert SizeFormat.format_size(2_097_152) == "2.0 MB"
     end
   end
 
   describe "status_pill_classes/1" do
-    alias ZaqWeb.Live.BO.AI.IngestionLive
+    alias ZaqWeb.Components.DesignSystem.StatusPill
 
     test "pending returns elevated pill classes" do
-      assert "zaq-pill" in IngestionLive.status_pill_classes("pending")
-      assert "zaq-pill--elevated" in IngestionLive.status_pill_classes("pending")
+      assert "zaq-pill" in StatusPill.status_pill_classes("pending")
+      assert "zaq-pill--elevated" in StatusPill.status_pill_classes("pending")
     end
 
     test "processing returns accent pill classes" do
-      assert "zaq-pill--accent" in IngestionLive.status_pill_classes("processing")
+      assert "zaq-pill--accent" in StatusPill.status_pill_classes("processing")
     end
 
     test "completed returns success pill classes" do
-      assert "zaq-pill--success" in IngestionLive.status_pill_classes("completed")
+      assert "zaq-pill--success" in StatusPill.status_pill_classes("completed")
     end
 
     test "failed returns danger pill classes" do
-      assert "zaq-pill--danger" in IngestionLive.status_pill_classes("failed")
+      assert "zaq-pill--danger" in StatusPill.status_pill_classes("failed")
     end
 
     test "unknown status returns elevated fallback" do
-      assert "zaq-pill--elevated" in IngestionLive.status_pill_classes("unknown")
+      assert "zaq-pill--elevated" in StatusPill.status_pill_classes("unknown")
     end
   end
 
@@ -3396,10 +3395,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   # ────────────────────────────────────────────────────────────────
 
   describe "status_pill_classes/1 completed_with_errors" do
-    alias ZaqWeb.Live.BO.AI.IngestionLive
+    alias ZaqWeb.Components.DesignSystem.StatusPill
 
     test "completed_with_errors returns warning pill classes" do
-      assert "zaq-pill--warning" in IngestionLive.status_pill_classes("completed_with_errors")
+      assert "zaq-pill--warning" in StatusPill.status_pill_classes("completed_with_errors")
     end
   end
 
@@ -4639,7 +4638,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       {:ok, _failed, html} = live(conn, ~p"/bo/ingestion")
       refute html =~ "Google Drive"
 
-      Application.put_env(:zaq, :provider_browser_scopes_response, {:ok, [%{"id" => "scope-1"}]})
+      Application.put_env(
+        :zaq,
+        :provider_browser_scopes_response,
+        {:ok, [%{scope_id: "scope-1", filters: %{}}]}
+      )
+
       {:ok, _view, html} = live(conn, ~p"/bo/ingestion")
       assert html =~ "#{config.name} · #{config.provider}"
     end

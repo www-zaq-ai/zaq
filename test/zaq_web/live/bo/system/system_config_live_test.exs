@@ -16,7 +16,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.DiskBridge
-  alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
@@ -70,6 +70,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     :system_config_get_image_to_text_config,
     :system_config_embedding_ready
   ]
+
+  import Zaq.Test.DocumentListingFixtures
 
   defmodule MCPTestStub do
     def test_list_tools(_endpoint_id, _opts), do: {:ok, %{status: :ok}}
@@ -489,7 +491,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 ],
                 else: []
 
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :system_config_save_web_browsing_config ->
             %{event | response: System.save_web_browsing_config(event.request.attrs)}
@@ -742,7 +744,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %{records: [%Record{id: "#{name}-id", name: name, path: name, kind: :folder}]}}
+                   signed_listing_page([
+                     %Record{id: "#{name}-id", name: name, path: name, kind: :folder}
+                   ])}
             }
 
           action
@@ -881,7 +885,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
             assert event.request.params["config_id"] == source.id
             assert event.request.params["filters"]["parent"] == "root"
             assert event.actor.user_id == user.id
-            %{event | response: {:ok, %{records: []}}}
+            %{event | response: {:ok, signed_listing_page([])}}
 
           action
           when action in [:data_source_create_file, :system_config_save_web_browsing_config] ->
@@ -963,16 +967,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 event
                 | response:
                     {:ok,
-                     %{
-                       records: [
-                         %Record{
-                           id: "evidence",
-                           name: "Evidence",
-                           path: "Evidence",
-                           kind: :folder
-                         }
-                       ]
-                     }}
+                     signed_listing_page([
+                       %Record{
+                         id: "evidence",
+                         name: "Evidence",
+                         path: "Evidence",
+                         kind: :folder
+                       }
+                     ])}
               }
             end
 
@@ -1067,7 +1069,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               end
 
             send(caller, {:screenshot_folder_list, parent})
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :data_source_create_file ->
             assert event.next_hop.destination == :channels
@@ -1147,7 +1149,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
           :data_source_list_files ->
             records = [%Record{id: "parent", name: "Parent", path: "Parent", kind: :folder}]
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :data_source_create_file ->
             assert event.next_hop.destination == :channels
@@ -1292,16 +1294,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             %Zaq.Event{
               event
-              | response:
-                  {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: records,
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+              | response: {:ok, signed_listing_page(records)}
             }
 
           :system_config_save_skill_resource_config ->
@@ -1388,7 +1381,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 "opaque-folder" -> []
               end
 
-            %{event | response: {:ok, %RecordPage{resource_type: :item, records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :system_config_save_skill_resource_config ->
             %{event | response: System.save_skill_resource_config(event.request.attrs)}
@@ -1486,16 +1479,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             %Zaq.Event{
               event
-              | response:
-                  {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: records,
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+              | response: {:ok, signed_listing_page(records)}
             }
 
           :data_source_create_file ->
@@ -1922,7 +1906,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
             %Zaq.Event{event | response: {:ok, [config]}}
 
           :data_source_list_source_scopes ->
-            %Zaq.Event{event | response: {:ok, [%{"parent" => "main", "scope_id" => "main"}]}}
+            %Zaq.Event{
+              event
+              | response: {:ok, [%{scope_id: "main", filters: %{"parent" => "main"}}]}
+            }
 
           :data_source_list_files ->
             if :atomics.get(calls, 1) == 0 do
@@ -1938,16 +1925,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 event
                 | response:
                     {:ok,
-                     %RecordPage{
-                       resource_type: :item,
-                       records: [
-                         %Record{id: "parent", kind: :folder, name: "Parent", path: "Parent"}
-                       ],
-                       pagination: %{cursor: nil, has_more?: false},
-                       stats: %{},
-                       filters: %{},
-                       metadata: %{}
-                     }}
+                     signed_listing_page([
+                       %Record{id: "parent", kind: :folder, name: "Parent", path: "Parent"}
+                     ])}
               }
             end
 
@@ -1982,7 +1962,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               if event.request.params["config_id"] == broken.id do
                 {:error, :unavailable}
               else
-                {:ok, [%{"scope_id" => "main", "parent" => "main"}]}
+                {:ok, [%{scope_id: "main", filters: %{"parent" => "main"}}]}
               end
 
             %Zaq.Event{event | response: response}
@@ -1996,21 +1976,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: [
-                       %Record{
-                         id: "healthy-parent",
-                         kind: :folder,
-                         name: "Healthy Parent",
-                         path: "Healthy Parent"
-                       }
-                     ],
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+                   signed_listing_page([
+                     %Record{
+                       id: "healthy-parent",
+                       kind: :folder,
+                       name: "Healthy Parent",
+                       path: "Healthy Parent"
+                     }
+                   ])}
             }
 
           _ ->
@@ -2051,8 +2024,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             scopes =
               if config_id == archive.id,
-                do: [%{"scope_id" => "archive", "parent" => "archive"}],
-                else: [%{"scope_id" => "main", "parent" => "main"}]
+                do: [%{scope_id: "archive", filters: %{"parent" => "archive"}}],
+                else: [%{scope_id: "main", filters: %{"parent" => "main"}}]
 
             %Zaq.Event{event | response: {:ok, scopes}}
 
@@ -2064,21 +2037,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: [
-                       %Record{
-                         id: "archive-folder",
-                         kind: :folder,
-                         name: "Archive Only",
-                         path: "Archive Only"
-                       }
-                     ],
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+                   signed_listing_page([
+                     %Record{
+                       id: "archive-folder",
+                       kind: :folder,
+                       name: "Archive Only",
+                       path: "Archive Only"
+                     }
+                   ])}
             }
 
           _ ->
@@ -7364,10 +7330,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
             event
             | response:
                 {:ok,
-                 Enum.map(scopes, fn scope ->
-                   scope
-                   |> Map.put("config_id", config.id)
-                   |> Map.put_new("scope_id", "main")
+                 Enum.map(scopes, fn %{"parent" => parent} = filters ->
+                   %{config_id: config.id, scope_id: parent, filters: filters}
                  end)}
           }
 
@@ -7375,19 +7339,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
           parent = get_in(event.request, [:params, "filters", "parent"])
           records = records_fun.(parent)
 
-          %Zaq.Event{
-            event
-            | response:
-                {:ok,
-                 %RecordPage{
-                   resource_type: :item,
-                   records: records,
-                   pagination: %{cursor: nil, has_more?: false},
-                   stats: %{},
-                   filters: %{},
-                   metadata: %{}
-                 }}
-          }
+          %Zaq.Event{event | response: {:ok, signed_listing_page(records)}}
 
         _ ->
           unexpected_skill_router_action(event)

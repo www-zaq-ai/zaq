@@ -163,7 +163,7 @@ defmodule Zaq.Agent.Tools.Registry do
     %{
       key: "data_source.list_documents",
       label: "List documents",
-      description: "Browse file and folder metadata in a data source, one page at a time",
+      description: "Browse file and folder metadata by canonical folder ID, one page at a time",
       module: Zaq.Agent.Tools.DataSource.ListDocuments
     },
     %{

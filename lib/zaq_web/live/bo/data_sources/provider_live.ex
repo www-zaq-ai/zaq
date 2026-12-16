@@ -19,6 +19,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
+  alias ZaqWeb.Live.BO.DataSourceBrowser
   alias ZaqWeb.Live.BO.DataSourceEvents
   alias ZaqWeb.Live.BO.EngineDispatch
   require Logger
@@ -819,29 +820,31 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
          start_page_token,
          current_user
        ) do
-    base_params = %{provider: provider, config_id: config_id, include_permissions: true}
-
     base_params =
-      if is_binary(root_selector),
-        do: Map.put(base_params, :root_selector, root_selector),
-        else: base_params
-
-    Enum.reduce_while(1..max_pages, {[], start_page_token, 0, 0}, fn _page_index, state ->
-      {acc_folders, token, pages_loaded, scanned_entries} = state
-
-      params = with_page_token(base_params, token)
-
-      handle_root_folder_page_response(
-        DataSourceEvents.list_documents(params, current_user,
-          event_opts: [data_source_bridge_module: data_source_bridge_module()]
-        ),
-        provider,
-        config_id,
+      DataSourceBrowser.listing_params(
+        %{provider: provider, config_id: config_id},
         root_selector,
-        acc_folders,
-        pages_loaded,
-        scanned_entries
+        %{include_permissions: true, include_shared: true}
       )
+
+    Enum.reduce_while(1..max_pages, {[], start_page_token, 0, 0, MapSet.new()}, fn _page_index,
+                                                                                   state ->
+      {records, token, pages_loaded, scanned_entries, _used_tokens} = state
+      params = if token, do: Map.put(base_params, :page_token, token), else: base_params
+
+      case DataSourceEvents.list_documents(params, current_user,
+             event_opts: [data_source_bridge_module: data_source_bridge_module()]
+           ) do
+        {:ok, page} ->
+          continue_root_listing(page, state)
+
+        {:error, reason} ->
+          Logger.warning(
+            "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: #{inspect(reason)}"
+          )
+
+          {:halt, {:error, reason, records, pages_loaded, scanned_entries}}
+      end
     end)
     |> case do
       {:error, reason, acc_folders, pages_loaded, scanned_entries} ->
@@ -849,13 +852,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
 
         {dedupe_and_sort_records(acc_folders), format_stats_error(reason), meta}
 
-      {:unknown_error, acc_folders, pages_loaded, scanned_entries} ->
-        meta = errored_root_folder_meta(acc_folders, pages_loaded, scanned_entries, max_pages)
-
-        {dedupe_and_sort_records(acc_folders),
-         %{message: "Unknown provider error while fetching root folders."}, meta}
-
-      {acc_folders, next_token, pages_loaded, scanned_entries} ->
+      {acc_folders, next_token, pages_loaded, scanned_entries, _used_tokens} ->
         folders = dedupe_and_sort_records(acc_folders)
 
         meta = %{
@@ -872,93 +869,22 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     end
   end
 
-  defp with_page_token(base_params, token) when is_binary(token) and token != "",
-    do: Map.put(base_params, :page_token, token)
-
-  defp with_page_token(base_params, _token), do: base_params
-
-  defp maybe_continue_root_folder_listing(state, next_token)
-       when is_binary(next_token) and next_token != "",
-       do: {:cont, state}
-
-  defp maybe_continue_root_folder_listing(state, _next_token), do: {:halt, state}
-
-  defp handle_root_folder_page_response(
-         {:ok, %{records: records, pagination: pagination, stats: stats}},
-         _provider,
-         _config_id,
-         root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    folders = normalize_root_folders_from_records(records, root_selector)
-    next_token = pagination[:cursor]
-    scanned_count = stats.returned
+  defp continue_root_listing(page, {records, token, pages_loaded, scanned_entries, used_tokens}) do
+    used_tokens = if token, do: MapSet.put(used_tokens, token), else: used_tokens
+    next_token = DataSourceBrowser.next_page_token(page, used_tokens)
 
     next_state =
-      {acc_folders ++ folders, next_token, pages_loaded + 1, scanned_entries + scanned_count}
+      {records ++ page.records, next_token, pages_loaded + 1, scanned_entries + page.count,
+       used_tokens}
 
-    maybe_continue_root_folder_listing(next_state, next_token)
-  end
-
-  defp handle_root_folder_page_response(
-         {:error, %{details: %{reason: :unexpected_response}}},
-         provider,
-         config_id,
-         root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    handle_root_folder_page_response(
-      :unexpected_response,
-      provider,
-      config_id,
-      root_selector,
-      acc_folders,
-      pages_loaded,
-      scanned_entries
-    )
-  end
-
-  defp handle_root_folder_page_response(
-         {:error, reason},
-         provider,
-         config_id,
-         _root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    Logger.warning(
-      "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: #{inspect(reason)}"
-    )
-
-    {:halt, {:error, reason, acc_folders, pages_loaded, scanned_entries}}
-  end
-
-  defp handle_root_folder_page_response(
-         _unknown,
-         provider,
-         config_id,
-         _root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    Logger.warning(
-      "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: unknown response"
-    )
-
-    {:halt, {:unknown_error, acc_folders, pages_loaded, scanned_entries}}
+    if next_token, do: {:cont, next_state}, else: {:halt, next_state}
   end
 
   defp errored_root_folder_meta(acc_folders, pages_loaded, scanned_entries, max_pages) do
     %{
       pages_loaded: pages_loaded,
       scanned_entries: scanned_entries,
-      matched_folders: length(Enum.uniq_by(acc_folders, &record_key/1)),
+      matched_folders: length(Enum.uniq_by(acc_folders, & &1.id)),
       has_more?: false,
       next_page_token: nil,
       truncated: false,
@@ -966,23 +892,13 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     }
   end
 
-  defp normalize_root_folders_from_records(records, _root_selector) when is_list(records) do
-    records
-    |> Enum.filter(&match?(%Zaq.Contracts.Record{}, &1))
-  end
-
-  defp normalize_root_folders_from_records(_, _), do: []
-
   defp merge_records(left, right), do: dedupe_and_sort_records(left ++ right)
 
   defp dedupe_and_sort_records(records) do
     records
-    |> Enum.uniq_by(&record_key/1)
+    |> Enum.uniq_by(& &1.id)
     |> Enum.sort_by(&String.downcase(folder_name(&1)))
   end
-
-  defp record_key(%{id: id}) when is_binary(id), do: id
-  defp record_key(record), do: inspect(record)
 
   defp parse_int(value) when is_integer(value), do: value
 
@@ -995,23 +911,16 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
 
   defp parse_int(_), do: -1
 
-  defp format_stats_error(%{details: %{reason: nil}}), do: nil
-
   defp format_stats_error(%{message: message} = err) when is_binary(message) do
-    details = Map.get(err, :details) || err
+    details = Map.get(err, :details) || %{}
 
     %{
-      message: Map.get(err, :display_message) || Map.get(err, "display_message") || message,
+      message: message,
       code: Map.get(details, :code),
       provider: Map.get(details, :provider),
       status: Map.get(details, :status)
     }
   end
-
-  defp format_stats_error(nil), do: nil
-
-  defp format_stats_error(reason),
-    do: %{message: inspect(reason), code: nil, provider: nil, status: nil}
 
   defp load_capabilities(socket) do
     case dispatch_channel_capability_snapshot(socket.assigns.provider) do
