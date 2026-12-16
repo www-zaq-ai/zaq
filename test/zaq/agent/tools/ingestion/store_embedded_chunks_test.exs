@@ -4,11 +4,12 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
   import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
   alias Zaq.AccountsFixtures
-  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, StoreEmbeddedChunks}
+  alias Zaq.Agent.OpaqueAliases
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown, StoreEmbeddedChunks}
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
-  alias Zaq.Ingestion.{Api, Chunk, ChunkRefresh, EmbeddedChunkStorage}
+  alias Zaq.Ingestion.{Api, Chunk, ChunkRefresh, Document, EmbeddedChunkStorage}
   alias Zaq.NodeRouterMock
   alias Zaq.SystemConfigFixtures
 
@@ -70,6 +71,42 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
     end
 
     assert %{content: "Indexed content"} = Chunk.get_by_index(doc_id, max_index)
+  end
+
+  test "stores the exact Markdown carried by an Agent content reference", %{
+    context: context,
+    record: record
+  } do
+    :ok = Chunk.create_table(@dimension)
+    scope = make_ref()
+    context = Map.put(context, :opaque_alias_scope, scope)
+    on_exit(fn -> OpaqueAliases.clear_scope(scope) end)
+    markdown = String.duplicate("# Original\n\nVerbatim Markdown.\n\n", 550)
+    assert byte_size(markdown) > 16_384
+
+    assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: ConvertDocumentToMarkdown},
+               {:ok, %{content: markdown}, []},
+               context
+             )
+
+    {:ok, %{chunks: [chunk]}} = Jido.Exec.run(ChunkContent, %{content: "Verbatim Markdown."}, %{})
+
+    call = %{
+      action_module: StoreEmbeddedChunks,
+      arguments: %{
+        attempt_id: Ecto.UUID.generate(),
+        record: record,
+        markdown: reference,
+        items: [item(chunk, List.duplicate(0.1, @dimension))]
+      }
+    }
+
+    expect_role()
+    assert {:ok, %{arguments: input}} = OpaqueAliases.expand_tool_call(call, context)
+    assert {:ok, %{document_id: id}} = execute(input, context)
+    assert %Document{content: ^markdown} = Repo.get!(Document, id)
   end
 
   test "stores verbatim chunks, rejects individual invalid vectors, and retries only failures", %{

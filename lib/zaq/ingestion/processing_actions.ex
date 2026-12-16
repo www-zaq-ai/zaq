@@ -4,21 +4,19 @@ defmodule Zaq.Ingestion.ProcessingActions do
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Ingestion.{EmbeddedChunkStorage, EmbeddingGeneration}
 
-  @doc "Embeds the prepared text and stores its vector at the original chunk index."
-  def store(
-        attempt_id,
-        %{chunk_index: index, embedding_input: text} = chunk,
-        context,
-        setup \\ %{}
-      ) do
+  @doc "Embeds the prepared text and pairs the vector with its original chunk."
+  def embed(%{chunk_index: index, embedding_input: text} = chunk) do
     with {:ok, %{results: [result]}} <- EmbeddingGeneration.generate(%{texts: [text]}),
-         {:ok, embedding} <- embedding(result, index),
-         params =
-           Map.merge(setup, %{
-             attempt_id: attempt_id,
-             items: [%{chunk: Map.delete(chunk, :embedding_input), embedding: embedding}]
-           }),
-         {:ok, %{document_id: id, results: [result]}} <-
+         {:ok, embedding} <- embedding(result, index) do
+      {:ok, %{chunk: Map.delete(chunk, :embedding_input), embedding: embedding}}
+    end
+  end
+
+  @doc "Stores the embedded chunk at its original index."
+  def store(attempt_id, item, context, setup) do
+    params = Map.merge(setup, %{attempt_id: attempt_id, items: [item]})
+
+    with {:ok, %{document_id: id, results: [result]}} <-
            EmbeddedChunkStorage.store(params, context) do
       case result do
         %{status: status} when status in ["stored", "already_stored"] -> {:ok, id}

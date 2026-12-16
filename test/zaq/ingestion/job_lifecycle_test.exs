@@ -56,12 +56,12 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
       job = create_job(%{status: "processing", completed_at: nil})
       job_id = job.id
 
-      updated = JobLifecycle.mark_completed!(job, %{chunks_count: 3})
+      updated = JobLifecycle.mark_completed!(job, %{ingested_chunks: 3})
 
       assert updated.status == "completed"
-      assert updated.chunks_count == 3
+      assert updated.ingested_chunks == 3
       assert %DateTime{} = updated.completed_at
-      assert_receive {:job_updated, %{id: ^job_id, status: "completed", chunks_count: 3}}
+      assert_receive {:job_updated, %{id: ^job_id, status: "completed", ingested_chunks: 3}}
     end
 
     test "mark_failed/3 without completed flag keeps completed_at nil" do

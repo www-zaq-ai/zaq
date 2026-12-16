@@ -9,7 +9,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   alias Zaq.Ingestion
   alias Zaq.Ingestion.{Chunk, Document, IngestChunkJob, IngestJob, IngestWorker}
   alias Zaq.SystemConfigFixtures
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   defmodule ChannelsStub do
     def get_file(provider, %{"file_id" => id, "config_id" => config}, context) do
@@ -114,7 +114,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
     assert_received {:get_source, true}
     assert_received {:download_source, true}
-    assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks)
+    assert %{success: 1} = IndexingFixtures.drain_chunks()
 
     assert %IngestJob{id: attempt, status: "completed", document_id: document_id} =
              Repo.get_by!(IngestJob, root_job_id: id)

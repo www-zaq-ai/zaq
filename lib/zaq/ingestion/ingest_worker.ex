@@ -20,7 +20,8 @@ defmodule Zaq.Ingestion.IngestWorker do
     IngestChunkJob,
     IngestChunkWorker,
     IngestJob,
-    JobLifecycle
+    JobLifecycle,
+    JobReconciliation
   }
 
   alias Zaq.Oban.JobTracking
@@ -65,7 +66,7 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp start_preparation(job) do
     Repo.transaction(fn ->
-      locked_job = lock_job(job.id)
+      locked_job = JobReconciliation.lock_run(job.id)
 
       cond do
         JobTracking.sealed?(locked_job.root_job_id) -> :sealed
@@ -111,7 +112,6 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp conversion_context(job, context, mode) do
     Map.merge(context, %{
-      ingestion_input: true,
       on_progress: progress_reporter(job),
       require_image_descriptions: mode == "describe"
     })
@@ -119,7 +119,7 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp persist_preparation(job, chunks, staged, dimensions) do
     Repo.transaction(fn ->
-      locked_job = lock_job(job.id)
+      locked_job = JobReconciliation.lock_run(job.id)
 
       if JobTracking.sealed?(locked_job.root_job_id) do
         :ok
@@ -132,9 +132,6 @@ defmodule Zaq.Ingestion.IngestWorker do
       {:error, reason} -> {:error, reason}
     end
   end
-
-  defp lock_job(id),
-    do: Repo.one!(from j in IngestJob, where: j.id == ^id, lock: "FOR UPDATE")
 
   defp publish_preparation(job, chunks, staged, dimensions) do
     with "processing" <- job.status,
@@ -157,7 +154,6 @@ defmodule Zaq.Ingestion.IngestWorker do
       ingested_chunks: 0,
       failed_chunks: 0,
       failed_chunk_indices: [],
-      chunks_count: 0,
       error: nil
     })
 
@@ -167,7 +163,10 @@ defmodule Zaq.Ingestion.IngestWorker do
         order_by: chunk.chunk_index
       )
       |> Repo.all()
-      |> Enum.map(&{"index_chunk", IngestChunkWorker.new(IngestChunkWorker.args(&1))})
+      |> Enum.map(fn chunk ->
+        {"index_chunk", IngestChunkWorker.new(IngestChunkWorker.args(chunk)),
+         &IngestChunkJob.link_worker(chunk, &1)}
+      end)
 
     with :ok <- JobTracking.expand(job.root_job_id, children) do
       Telemetry.record("ingestion.chunk.scheduled.count", length(children), dimensions)
@@ -180,20 +179,46 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp handle_error(job, reason, attempt, max, dimensions) do
     error_msg = format_error(reason)
+    structural? = structural_error?(reason)
+    {attrs, metric, result} = preparation_failure(reason, error_msg, attempt, max, structural?)
 
-    if attempt >= max or structural_error?(reason) do
-      label =
-        if structural_error?(reason),
-          do: "Structural error (not retriable): #{error_msg}",
-          else: "Failed after #{max} attempts: #{error_msg}"
+    case Repo.transact(fn -> save_preparation_failure(job.id, attrs) end) do
+      {:ok, :ignored} ->
+        {:cancel, :job_terminal}
 
-      Telemetry.record("ingestion.document.failed.final.count", 1, dimensions)
-      JobLifecycle.mark_failed!(job, label, completed: true)
-      {:cancel, reason}
-    else
-      JobLifecycle.mark_pending_retry!(job, "Attempt #{attempt} failed: #{error_msg}")
-      Telemetry.record("ingestion.retry.count", 1, dimensions)
-      {:error, reason}
+      {:ok, updated} ->
+        JobLifecycle.notify(updated)
+        Telemetry.record(metric, 1, dimensions)
+        result
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp preparation_failure(reason, message, attempt, max, structural?)
+       when attempt >= max or structural? do
+    label =
+      if structural?,
+        do: "Structural error (not retriable): #{message}",
+        else: "Failed after #{max} attempts: #{message}"
+
+    {%{status: "failed", error: label, completed_at: DateTime.utc_now()},
+     "ingestion.document.failed.final.count", {:cancel, reason}}
+  end
+
+  defp preparation_failure(reason, message, attempt, _max, _structural?) do
+    {%{status: "pending", error: "Attempt #{attempt} failed: #{message}"},
+     "ingestion.retry.count", {:error, reason}}
+  end
+
+  defp save_preparation_failure(id, attrs) do
+    case JobReconciliation.lock_run(id) do
+      %IngestJob{status: status} = job when status in ["pending", "processing"] ->
+        JobLifecycle.save(job, attrs)
+
+      _ ->
+        {:ok, :ignored}
     end
   end
 

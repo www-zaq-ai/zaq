@@ -11,7 +11,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion.{Chunk, Document, IngestChunkWorker, IngestJob, IngestWorker}
   alias Zaq.SystemConfigFixtures
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   test "enqueues once and indexes through the workers without putting input in Oban" do
     SystemConfigFixtures.seed_embedding_config(%{model: "index-model", dimension: 1536})
@@ -60,6 +60,9 @@ defmodule Zaq.Ingestion.IndexRequestTest do
 
     assert :ok = IngestChunkWorker.perform(%{child | attempt: 1})
     assert :ok = IngestChunkWorker.perform(%{child | attempt: 2})
+    assert %{status: "processing"} = Repo.get!(IngestJob, attempt)
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert %{success: 1} = IndexingFixtures.drain_chunks()
 
     assert %{status: "completed", document_id: document_id, index_input: %{"owner_id" => _}} =
              Repo.get!(IngestJob, attempt)

@@ -393,6 +393,26 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
     end
   end
 
+  test "storage restores the original Markdown from a conversion reference", %{scope: scope} do
+    context = %{opaque_alias_scope: scope}
+    markdown = String.duplicate("# Original Markdown\n\n", 1_000)
+    producer = %{action_module: ConvertDocumentToMarkdown}
+
+    assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+             OpaqueAliases.alias_tool_result(producer, {:ok, %{content: markdown}, []}, context)
+
+    consumer = %{
+      action_module: Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks,
+      arguments: %{"markdown" => reference}
+    }
+
+    assert {:ok, %{arguments: %{"markdown" => ^markdown}}} =
+             OpaqueAliases.expand_tool_call(consumer, context)
+
+    assert {:error, {:unknown_opaque_alias, :document_content}} =
+             OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
+  end
+
   test "large communication media keeps its multimodal part when its Record is aliased", %{
     scope: scope
   } do

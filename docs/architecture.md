@@ -8,6 +8,9 @@ supervisors and the web endpoint are enabled per node; shared infrastructure
 The startup and dispatch maps live in `lib/zaq/application.ex`,
 `lib/zaq/node_roles.ex` and `lib/zaq/node_router.ex`.
 
+Oban owns the execution state of tracked jobs. Ingestion owns durable indexing
+outcomes and reconciles its summaries after Oban acknowledges worker results.
+
 ```
 ZAQ (single OTP application, distributed by role)
   Engine     — routing, conversations, workflows, coordination

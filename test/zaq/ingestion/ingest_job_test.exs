@@ -48,7 +48,6 @@ defmodule Zaq.Ingestion.IngestJobTest do
         error: nil,
         started_at: now,
         completed_at: now,
-        chunks_count: 42,
         total_chunks: 50,
         ingested_chunks: 42,
         failed_chunks: 8,

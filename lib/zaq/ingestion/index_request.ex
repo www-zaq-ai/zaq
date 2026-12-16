@@ -96,17 +96,23 @@ defmodule Zaq.Ingestion.IndexRequest do
   def validate_record(_record), do: {:error, :invalid_index_document_input}
 
   @doc "Loads the current actor or watch context for a queued file."
-  def worker_context(%IngestJob{index_input: %{"watch" => true}, source_record: source}) do
+  def worker_context(job) do
+    with {:ok, context} <- worker_authority(job) do
+      {:ok, Map.put(context, :ingestion_input, true)}
+    end
+  end
+
+  defp worker_authority(%IngestJob{index_input: %{"watch" => true}, source_record: source}) do
     with {:ok, record} <- Record.from_map(source),
          {:ok, _owner} <- ChunkRefreshSource.owner(%{watch_record: record}) do
       {:ok, %{watch_record: record, watch_delivery: true, skip_permissions: true}}
     end
   end
 
-  def worker_context(%IngestJob{index_input: %{"owner_id" => _} = input}),
+  defp worker_authority(%IngestJob{index_input: %{"owner_id" => _} = input}),
     do: batch_context(input)
 
-  def worker_context(_job), do: {:error, :invalid_index_document_input}
+  defp worker_authority(_job), do: {:error, :invalid_index_document_input}
 
   @doc "Reloads a lazy file through Channels using the current worker authority."
   def fetch_lazy(source, context) do
@@ -408,7 +414,10 @@ defmodule Zaq.Ingestion.IndexRequest do
   end
 
   defp tracked_child(job, payload) do
-    changeset = IngestWorker.new(IngestWorker.args(job.id), meta: %{"children_sealed" => false})
+    changeset =
+      IngestWorker.new(IngestWorker.args(job.id),
+        meta: %{"children_sealed" => false, "retention_hold" => true}
+      )
 
     {"index_file", changeset,
      fn child ->
@@ -440,7 +449,11 @@ defmodule Zaq.Ingestion.IndexRequest do
 
   defp enqueue_job(job, owner_id) do
     with {:ok, root} <-
-           JobTracking.insert_root(IngestWorker.new(IngestWorker.args(job.id)), owner_id, false),
+           JobTracking.insert_root(
+             IngestWorker.new(IngestWorker.args(job.id), meta: %{"retention_hold" => true}),
+             owner_id,
+             false
+           ),
          {:ok, _job} <- link_job(job, root.id) do
       {:ok, root}
     end

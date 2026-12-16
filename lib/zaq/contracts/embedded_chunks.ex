@@ -41,7 +41,11 @@ defmodule Zaq.Contracts.EmbeddedChunks do
           )
           |> Zoi.optional(),
         markdown:
-          Zoi.string(description: "Converted content; required on start") |> Zoi.optional(),
+          Zoi.string(
+            description: "Converted Markdown or its scoped content reference; required on start",
+            metadata: [zaq_semantic_type: :document_content]
+          )
+          |> Zoi.optional(),
         items:
           Zoi.list(Zoi.object(%{chunk: chunk, embedding: embedding}))
           |> Zoi.min(1)

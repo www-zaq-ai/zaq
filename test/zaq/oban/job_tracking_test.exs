@@ -3,7 +3,7 @@ defmodule Zaq.Oban.JobTrackingTest do
 
   alias Zaq.AccountsFixtures
   alias Zaq.Ingestion.{IngestChunkWorker, IngestWorker}
-  alias Zaq.Oban.JobTracking
+  alias Zaq.Oban.{JobTracking, PruneTrackedJobs}
 
   test "active-first details do not truncate totals and root completion does not close the tree" do
     owner = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
@@ -61,14 +61,34 @@ defmodule Zaq.Oban.JobTrackingTest do
     set_state(root, "completed")
     cutoff = DateTime.add(DateTime.utc_now(), 1, :day)
 
-    assert :ok = JobTracking.prune(cutoff)
+    assert {:ok, nil} = JobTracking.prune(cutoff)
     assert Repo.get!(Oban.Job, root.id)
     assert Repo.get!(Oban.Job, child.id)
 
     set_state(child, "completed")
-    assert :ok = JobTracking.prune(cutoff)
+    assert {:ok, nil} = JobTracking.prune(cutoff)
     refute Repo.get(Oban.Job, root.id)
     refute Repo.get(Oban.Job, child.id)
+  end
+
+  test "pruning continues past the first batch and respects a result retention hold" do
+    roots = for _ <- 1..102, do: set_state(insert_root(nil), "completed")
+    [held | removable] = roots
+    assert :ok = JobTracking.set_retention_hold(held.id, true)
+    cutoff = DateTime.add(DateTime.utc_now(), 1, :day)
+
+    args = %{"cutoff" => DateTime.to_iso8601(cutoff), "after_id" => 0}
+    assert :ok = PruneTrackedJobs.perform(%Oban.Job{args: args})
+
+    [next] = Oban.Testing.all_enqueued(repo: Repo, worker: PruneTrackedJobs)
+    assert next.args["after_id"] == Enum.at(removable, 99).id
+    assert Repo.get(Oban.Job, held.id)
+    assert Repo.get(Oban.Job, List.last(removable).id)
+    refute Repo.get(Oban.Job, hd(removable).id)
+
+    assert :ok = PruneTrackedJobs.perform(next)
+    refute Repo.get(Oban.Job, List.last(removable).id)
+    assert Repo.get(Oban.Job, held.id)
   end
 
   defp insert_root(owner_id) do

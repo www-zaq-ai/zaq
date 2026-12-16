@@ -9,7 +9,6 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
-  alias Zaq.Event
 
   alias Zaq.Ingestion.{
     Document,
@@ -24,7 +23,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias Zaq.NodeRouter
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
   alias ZaqWeb.Live.BO.DataSourceBrowser
 
   defmodule StubIntegration do
@@ -2360,11 +2359,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     assert %{status: "processing", error: nil, total_chunks: count} = Repo.get!(IngestJob, job.id)
     assert count > 0
-    assert %{success: ^count, failure: 0} = Oban.drain_queue(queue: :ingestion_chunks)
+    assert %{success: ^count, failure: 0} = IndexingFixtures.drain_chunks()
     assert %{status: "completed", error: nil} = Repo.get!(IngestJob, job.id)
 
-    assert %{status: "completed"} =
+    assert %{indexed_at: %DateTime{}, oban_job_id: worker_id} =
              Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: 1)
+
+    assert Repo.get!(Oban.Job, worker_id).state == "completed"
 
     assert %Document{content: content, chunk_refresh_id: ^attempt} =
              document =

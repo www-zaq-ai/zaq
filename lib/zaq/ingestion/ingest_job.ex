@@ -28,7 +28,6 @@ defmodule Zaq.Ingestion.IngestJob do
     field :mode, :string, default: "async"
     field :started_at, :utc_datetime_usec
     field :completed_at, :utc_datetime_usec
-    field :chunks_count, :integer, default: 0
     field :total_chunks, :integer, default: 0
     field :ingested_chunks, :integer, default: 0
     field :failed_chunks, :integer, default: 0
@@ -57,7 +56,6 @@ defmodule Zaq.Ingestion.IngestJob do
       :mode,
       :started_at,
       :completed_at,
-      :chunks_count,
       :total_chunks,
       :ingested_chunks,
       :failed_chunks,

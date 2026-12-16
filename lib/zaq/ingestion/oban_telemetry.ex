@@ -1,32 +1,36 @@
 defmodule Zaq.Ingestion.ObanTelemetry do
   @moduledoc """
-  Telemetry handler for Oban ingestion job events.
-  Marks IngestJob as failed when Oban discards the job after max retries.
+  Schedules ingestion reconciliation after Oban acknowledges terminal worker results.
   """
 
-  alias Zaq.Engine.Telemetry
-  alias Zaq.Ingestion.{IngestJob, JobLifecycle}
-  alias Zaq.Repo
+  require Logger
+
+  alias Zaq.Ingestion.{JobLifecycle, ReconcileJobsWorker}
+
+  @queue_version JobLifecycle.queue_version()
 
   def attach do
-    :telemetry.attach(
-      "oban-ingestion-discarded",
-      [:oban, :job, :exception],
+    :telemetry.attach_many(
+      "oban-ingestion-reconciliation",
+      [[:oban, :job, :stop], [:oban, :job, :exception]],
       &__MODULE__.handle_event/4,
       nil
     )
   end
 
-  def handle_event(_event, _measure, meta, _config) do
-    with true <- meta.job.worker == "Zaq.Ingestion.IngestWorker",
-         true <- meta.state == :discard,
-         job_id when not is_nil(job_id) <- meta.job.args["job_id"],
-         %IngestJob{status: status} = job when status != "failed" <- Repo.get(IngestJob, job_id),
-         {:ok, _updated} <-
-           JobLifecycle.mark_failed(job, "Max retries exhausted", completed: true) do
-      Telemetry.record("ingestion.discarded.count", 1, %{worker: meta.job.worker})
-    else
-      _ -> :ok
+  def handle_event(_event, _measure, %{job: job, state: state}, _config)
+      when state in [:success, :discard, :cancelled] and
+             job.worker in ["Zaq.Ingestion.IngestWorker", "Zaq.Ingestion.IngestChunkWorker"] do
+    if job.meta["tracking_version"] == 1 and job.args["version"] == @queue_version do
+      case ReconcileJobsWorker.enqueue(job.args["job_id"]) do
+        :ok -> :ok
+        {:error, _reason} -> Logger.warning("Could not schedule ingestion job reconciliation")
+      end
     end
+  rescue
+    _error in [DBConnection.ConnectionError, Postgrex.Error] ->
+      Logger.warning("Could not schedule ingestion job reconciliation")
   end
+
+  def handle_event(_event, _measure, _meta, _config), do: :ok
 end

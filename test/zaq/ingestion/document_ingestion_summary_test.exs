@@ -39,12 +39,15 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryTest do
   end
 
   defp create_run(statuses, languages) do
+    failed = for {"failed_final", index} <- Enum.with_index(statuses, 1), do: index
+
     job =
       %IngestJob{}
       |> IngestJob.changeset(%{
         file_path: "summary-#{Ecto.UUID.generate()}.md",
         total_chunks: length(statuses),
-        ingested_chunks: Enum.count(statuses, &(&1 == "completed"))
+        ingested_chunks: Enum.count(statuses, &(&1 == "completed")),
+        failed_chunk_indices: failed
       })
       |> Repo.insert!()
 
@@ -68,7 +71,7 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryTest do
       document_id: document_id,
       chunk_index: index,
       chunk_payload: %{"language" => language},
-      status: status,
+      indexed_at: if(status == "completed", do: DateTime.utc_now()),
       error: if(status == "failed_final", do: "Embedding failed")
     })
 

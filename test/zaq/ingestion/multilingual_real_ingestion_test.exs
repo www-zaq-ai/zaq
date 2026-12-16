@@ -148,7 +148,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
         )
 
       worker |> Ecto.Changeset.change(max_attempts: 1) |> Repo.update!()
-      assert %{success: 1, discard: 1} = Oban.drain_queue(queue: :ingestion_chunks)
+      assert %{success: 1, discard: 1} = IndexingFixtures.drain_chunks()
       assert_received {:embedded, input} when input == first.embedding_input
       assert_received {:embedded, input} when input == second.embedding_input
       refute_received {:embedded, _input}
@@ -177,7 +177,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
 
       assert retried_id == worker.id
       stub_recorded_embeddings(Map.take(responses, [second.embedding_input]))
-      assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks)
+      assert %{success: 1} = IndexingFixtures.drain_chunks()
       assert_received {:embedded, input} when input == second.embedding_input
       refute_received {:embedded, _input}
 

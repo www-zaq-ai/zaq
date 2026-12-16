@@ -35,6 +35,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
   alias Zaq.TestSupport.{
     DiskConfigFixture,
+    IndexingFixtures,
     IntegrationAgent,
     MultiAgentOpenAIStub,
     OpenAIStub,
@@ -567,7 +568,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
     assert %{success: 2} = Oban.drain_queue(queue: :ingestion)
-    assert %{success: 2} = Oban.drain_queue(queue: :ingestion_chunks)
+    assert %{success: 2} = IndexingFixtures.drain_chunks()
 
     assert {:ok, %{successful: true, total: 5}} =
              ActionContract.execute(GetJobStatus, %{root_job_id: id}, tool_context)

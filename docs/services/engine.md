@@ -661,7 +661,10 @@ Set `wait_ms` to at most 3,000, within the calling step's timeout. The
 Action returns as soon as the tree is terminal or returns the latest snapshot
 when the wait expires. `terminal` means every job has finished and no more
 children can be added; `successful` also requires every job to have completed.
-Terminal trees are retained for 30 days after the last job finishes.
+Terminal trees become eligible for pruning 30 days after the last job finishes.
+Ingestion retains execution rows until the durable summary has been reconciled.
+Pruning processes whole trees in bounded batches; historical ingestion results
+remain available after Oban status expires.
 
 ## Modules
 

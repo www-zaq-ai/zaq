@@ -37,9 +37,9 @@ defmodule Zaq.Ingestion do
     ExternalPermissions,
     ExternalSource,
     IndexRequest,
-    IngestChunkJob,
     IngestJob,
     JobLifecycle,
+    JobReconciliation,
     RecordSource,
     SyncSourcePermissionsWorker
   }
@@ -49,6 +49,7 @@ defmodule Zaq.Ingestion do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
+  alias Zaq.Oban.JobTracking
   alias Zaq.Permissions
   alias Zaq.Permissions.DocumentPermission, as: Permission
 
@@ -1134,39 +1135,46 @@ defmodule Zaq.Ingestion do
           | {:error, :not_found | :not_failed | :already_queued | Ecto.Changeset.t()}
   def retry_job(id) do
     with %IngestJob{} = job <- Repo.get(IngestJob, id),
-         :ok <- ensure_retryable(job) do
-      result = Repo.transaction(fn -> enqueue_retry(job) end)
-
-      # Lifecycle broadcasts aren't transactional. Restore subscribers to the
-      # persisted state if enqueueing rolled back the pending transition.
-      if match?({:error, _}, result), do: JobLifecycle.notify(Repo.get!(IngestJob, job.id))
-
-      result
+         :ok <- ensure_retryable(job),
+         {:ok, updated} <- Repo.transact(fn -> enqueue_retry(id) end) do
+      JobLifecycle.notify(updated)
+      {:ok, updated}
     else
       {:error, :not_retryable} -> {:error, :not_failed}
       nil -> {:error, :not_found}
-      error -> error
+      {:error, _reason} = error -> error
     end
   end
 
-  defp enqueue_retry(job) do
-    job = Repo.one!(from j in IngestJob, where: j.id == ^job.id, lock: "FOR UPDATE")
+  defp enqueue_retry(id) do
+    with %IngestJob{} = job <- JobReconciliation.lock_run(id),
+         :ok <- ensure_retryable(job),
+         :ok <- retry_oban_jobs(job) do
+      JobTracking.set_retention_hold(job.root_job_id, true)
 
-    with :ok <- ensure_retryable(job),
-         :ok <- retry_oban_jobs(job),
-         {:ok, updated_job} <-
-           JobLifecycle.transition(job, %{status: "pending", error: nil, completed_at: nil}) do
-      updated_job
+      JobLifecycle.save(job, %{
+        status: "pending",
+        error: nil,
+        completed_at: nil,
+        failed_chunks: 0,
+        failed_chunk_indices: []
+      })
     else
-      {:error, :not_retryable} -> Repo.rollback(:already_queued)
-      {:error, reason} -> Repo.rollback(reason)
+      nil -> {:error, :not_found}
+      {:error, :not_retryable} -> {:error, :already_queued}
+      {:error, _reason} = error -> error
     end
   end
 
-  defp retry_oban_jobs(%IngestJob{root_job_id: id} = job) do
-    case id && Repo.get(Oban.Job, id) do
-      %Oban.Job{args: %{"version" => @queue_version}, meta: %{"children_sealed" => true}} ->
-        retry_chunk_jobs(job)
+  defp retry_oban_jobs(%IngestJob{root_job_id: id}) do
+    case id && Repo.one(from j in Oban.Job, where: j.id == ^id, lock: "FOR UPDATE") do
+      %Oban.Job{
+        state: state,
+        args: %{"version" => @queue_version},
+        meta: %{"children_sealed" => true}
+      }
+      when state in ["completed", "cancelled", "discarded"] ->
+        retry_chunk_jobs(id)
 
       %Oban.Job{args: %{"version" => @queue_version}, state: state}
       when state in ["cancelled", "discarded"] ->
@@ -1180,21 +1188,29 @@ defmodule Zaq.Ingestion do
     end
   end
 
-  defp retry_chunk_jobs(job) do
-    identity = %{"job_id" => job.id, "version" => @queue_version}
+  defp retry_chunk_jobs(root_id) do
+    states =
+      root_id
+      |> JobReconciliation.chunk_workers()
+      |> order_by([job], job.id)
+      |> lock("FOR UPDATE")
+      |> select([job], {job.id, job.state})
+      |> Repo.all()
 
-    failed =
-      from j in Oban.Job,
-        where: j.queue == "ingestion_chunks" and j.state in ["cancelled", "discarded"],
-        where: fragment("? @> ?", j.args, ^identity)
+    failed_ids = for {id, state} <- states, state in ["cancelled", "discarded"], do: id
 
-    case Oban.retry_all_jobs(failed) do
-      {:ok, 0} ->
+    cond do
+      Enum.any?(states, fn {_id, state} ->
+        state not in ["completed", "cancelled", "discarded"]
+      end) ->
+        {:error, :already_queued}
+
+      failed_ids == [] ->
         {:error, :enqueue_again}
 
-      {:ok, _count} ->
-        IngestChunkJob.requeue_failed_final(job.id)
-        :ok
+      true ->
+        {:ok, count} = Oban.retry_all_jobs(from job in Oban.Job, where: job.id in ^failed_ids)
+        if count == length(failed_ids), do: :ok, else: {:error, :already_queued}
     end
   end
 
@@ -1215,9 +1231,31 @@ defmodule Zaq.Ingestion do
   @spec cancel_job(Ecto.UUID.t()) ::
           {:ok, IngestJob.t()} | {:error, :not_found | :not_cancellable | Ecto.Changeset.t()}
   def cancel_job(id) do
-    case Repo.get(IngestJob, id) do
+    stop_job(id, "Cancelled by user.")
+  end
+
+  def abort_job(%IngestJob{} = job, error_message) do
+    stop_job(job.id, error_message)
+  end
+
+  defp stop_job(id, error_message) do
+    with {:ok, updated} <- Repo.transact(fn -> cancel_run(id, error_message) end) do
+      JobLifecycle.notify(updated)
+      JobReconciliation.reconcile(id)
+      {:ok, updated}
+    end
+  end
+
+  defp cancel_run(id, error_message) do
+    case JobReconciliation.lock_run(id) do
       %IngestJob{status: status} = job when status in ["pending", "processing"] ->
-        stop_job(job, "Cancelled by user.")
+        with :ok <- cancel_oban_jobs(job.id) do
+          JobLifecycle.save(job, %{
+            status: "failed",
+            error: error_message,
+            completed_at: DateTime.utc_now()
+          })
+        end
 
       %IngestJob{} ->
         {:error, :not_cancellable}
@@ -1225,22 +1263,6 @@ defmodule Zaq.Ingestion do
       nil ->
         {:error, :not_found}
     end
-  end
-
-  def abort_job(%IngestJob{} = job, error_message) do
-    stop_job(job, error_message)
-  end
-
-  defp stop_job(job, error_message) do
-    Repo.transaction(fn ->
-      cancel_oban_jobs(job.id)
-      terminate_chunk_jobs(job.id, error_message)
-
-      case JobLifecycle.mark_failed(job, error_message) do
-        {:ok, updated} -> updated
-        {:error, changeset} -> Repo.rollback(changeset)
-      end
-    end)
   end
 
   defp cancel_oban_jobs(ingest_job_id) do
@@ -1252,16 +1274,6 @@ defmodule Zaq.Ingestion do
       |> Oban.cancel_all_jobs()
 
     Logger.info("[Ingestion] Cancelled #{count} Oban jobs for ingest_job=#{ingest_job_id}")
-    :ok
-  end
-
-  defp terminate_chunk_jobs(ingest_job_id, error_message) do
-    from(c in IngestChunkJob,
-      where: c.ingest_job_id == ^ingest_job_id,
-      where: c.status in ["pending", "processing"]
-    )
-    |> Repo.update_all(set: [status: "failed_final", error: error_message])
-
     :ok
   end
 

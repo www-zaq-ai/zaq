@@ -18,7 +18,8 @@ Canonical records or signed downloads
   → IngestWorker                           ← ConvertDocumentToMarkdown → ChunkContent
       → persist prepared chunks and enqueue children atomically
   → IngestChunkWorker                      ← GenerateEmbeddings → StoreEmbeddedChunks
-      → record chunk results and update IngestJob progress
+      → persist indexing results; Oban acknowledges worker completion
+  → ReconcileJobsWorker                    ← publish durable IngestJob progress
 ```
 
 ---
@@ -28,6 +29,11 @@ files are downloaded through Channels; signed materialized files reuse their
 supplied content. Disk sources also use Channels. `GetJobStatus` reports
 progress for the root and its descendants. Older queue payloads with an
 unsupported job version are cancelled and must be enqueued again.
+
+When upgrading an existing deployment, stop the application nodes before
+applying the migrations that remove the mirrored chunk state. Start all nodes
+with the new code before resuming the queues. The migrations retain existing
+ingestion summaries and link current-version jobs that are still in Oban.
 
 ## Convert a downloaded document without indexing
 
@@ -159,7 +165,9 @@ chunking, embedding and storage Actions available individually. Inputs live
 in private storage tied to their job; Oban arguments and status contain
 references and progress. Queued PDF conversion can fall back to text when
 image descriptions are unavailable unless `image_handling: "describe"` was
-explicitly supplied. Rate limits snooze the affected chunks. An empty
+explicitly supplied. Trusted workers accept up to 100 MiB of converted Markdown
+across preparation and storage; standalone processing keeps its 5 MiB limit.
+Rate limits snooze the affected chunks. An empty
 document fails before replacing the index. Incompatible queued jobs must be
 enqueued again.
 
@@ -209,7 +217,7 @@ watch-delivery intent. Router selection is a runtime dependency.
 **Job queries**
 - `list_jobs/1` — paginated job list with optional status filter
 - `get_job/1` — fetch a single job by ID
-- `retry_job/1` — re-queue a failed job, or failed chunks of a partially completed job. The pending transition and worker insertion are transactional; a uniqueness conflict returns `{:error, :already_queued}` without leaving the job pending. Explicit retries deduplicate incomplete document workers by worker and ingestion-job ID for their full lifetime, regardless of retry flags. Completed document workers do not block explicit retries.
+- `retry_job/1` — re-queue the existing failed file worker or its cancelled/discarded chunk workers. A still-active worker returns `{:error, :already_queued}` without changing the summary. Successful chunks are preserved. If the tracked jobs have expired or use the retired payload, enqueue the document again.
 - `cancel_job/1` — stop a pending or processing job, including queued and executing document/chunk Oban workers. The existing `failed` status is retained so the same job can be retried.
 - `subscribe/0` — subscribe to `"ingestion:jobs"` PubSub topic for real-time updates
 
@@ -291,14 +299,19 @@ source provenance.
   together with the prepared input.
 
 ### Oban Worker (`Zaq.Ingestion.IngestChunkWorker`)
-- Queue: `:ingestion_chunks`, max 5 attempts, unique per `{job_id, chunk_job_id}` args window
-- Processes one persisted chunk payload per job (`ingest_chunk_jobs`)
-- On success: marks chunk `completed` and recomputes parent `IngestJob` counters
-- On failure: marks chunk `pending` for retry; on final attempt marks `failed_final`
+- Queue: `:ingestion_chunks`, max 5 attempts, unique per file/chunk pair while retained.
+- Each worker handles one prepared chunk linked to its Oban job. A successful write records `indexed_at`; failed writes can leave a sanitized indexing diagnostic.
+- Oban owns worker status, attempts and retry scheduling.
 - On rate limit (`429`): snoozes retry delay using headers (`retry-after`, `ratelimit-reset`, `x-ratelimit-reset`), defaults to 60s
-- Parent job is terminal only when all chunk jobs are terminal:
-  - `completed` when all chunks succeeded
-  - `completed_with_errors` when at least one chunk is `failed_final`
+
+### Ingestion summaries
+
+After Oban commits a terminal transition, `ObanTelemetry` schedules a coalesced
+reconciliation for the file. `ReconcileJobsWorker` also revisits unreconciled
+runs periodically, including after a worker crash. Reconciliation reads
+committed execution state and durable chunk outcomes under the file run lock,
+then publishes changed summaries after commit. Pruning keeps job trees until
+their summaries have been reconciled.
 
 ### Job Lifecycle (`Zaq.Ingestion.JobLifecycle`)
 - Internal helper for all `IngestJob` state transitions + PubSub broadcast
@@ -471,14 +484,13 @@ or version-independent citation guarantee is implied.
 - `put_embedding/2` — separate changeset step for async embedding writes
 
 **`Zaq.Ingestion.IngestJob`**
-- Fields: `file_path`, `status`, `mode`, `error`, `started_at`, `completed_at`, `chunks_count`, `total_chunks`, `ingested_chunks`, `failed_chunks`, `failed_chunk_indices`, `document_id`, `volume_name`
+- Fields: `file_path`, `status`, `mode`, `error`, `started_at`, `completed_at`, `total_chunks`, `ingested_chunks`, `failed_chunks`, `failed_chunk_indices`, `document_id`, `volume_name`
 - Statuses: `pending | processing | completed | completed_with_errors | failed`
 - Execution mode: `async`
 - Primary key: UUID (`:binary_id`)
 
 **`Zaq.Ingestion.IngestChunkJob`**
-- Fields: `ingest_job_id`, `document_id`, `chunk_index`, `chunk_payload`, `status`, `attempts`, `error`
-- Statuses: `pending | processing | completed | failed_final`
+- Fields: `ingest_job_id`, `document_id`, `oban_job_id`, `chunk_index`, `chunk_payload`, `indexed_at`, `error`
 - Purpose: persisted chunk-level retries and resumable ingestion after restarts
 
 **`Zaq.Ingestion.Permission`**
@@ -526,10 +538,12 @@ lib/zaq/ingestion/
 ├── ingest_worker.ex              # Oban worker for async job processing
 ├── ingestion.ex                  # Public API: trigger, query, retry, cancel, delete, rename, permissions
 ├── job_lifecycle.ex              # IngestJob state transitions + PubSub broadcast
+├── job_reconciliation.ex         # Durable summaries derived from Oban and indexing outcomes
 ├── language_detector.ex          # Lingua-based chunk language detection
-├── oban_telemetry.ex             # Oban telemetry setup
+├── oban_telemetry.ex             # Post-acknowledgment reconciliation notifications
+├── reconcile_jobs_worker.ex      # Coalesced reconciliation and recovery scans
 ├── temporary_materialization_store.ex # Job-scoped temporary provider download files
-└── supervisor.ex                 # Starts Oban under the :ingestion role
+└── supervisor.ex                 # Starts the Ingestion role services
 
 lib/zaq/embedding/
 └── client.ex                     # Generic OpenAI-compatible embedding HTTP client

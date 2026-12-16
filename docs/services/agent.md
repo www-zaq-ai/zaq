@@ -488,6 +488,10 @@ Record from `GetDocument` to `DownloadDocument` to retain format metadata
 and signed ancestry. The Agent relays embedding vectors as scoped `vec_`
 aliases; pass the returned value unchanged to `StoreEmbeddedChunks`.
 Workflow and direct Action calls continue to use numeric lists.
+When composing conversion and storage, pass converted `content` unchanged as
+`StoreEmbeddedChunks.markdown`, including when the value is a scoped `doc_`
+reference. `IndexDocument` instead returns a `root_job_id`; enable
+`basic.get_job_status` to monitor indexing from the Agent.
 See the [ingestion contracts](ingestion.md)
 for the supported formats, bounds, and resume behavior.
 

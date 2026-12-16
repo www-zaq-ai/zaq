@@ -9,7 +9,17 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{ChunkRefresh, Document, IngestChunkJob, IngestChunkWorker, IngestJob}
+
+  alias Zaq.Ingestion.{
+    Chunk,
+    ChunkRefresh,
+    Document,
+    IndexRequest,
+    IngestChunkJob,
+    IngestChunkWorker,
+    IngestJob
+  }
+
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.OpenAIStub
 
@@ -41,13 +51,48 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     end)
 
     assert {:snooze, 7} = perform(child)
-    assert %{status: "pending", error: "Rate limited (429), retrying"} = chunk(child)
+    assert Repo.get!(Oban.Job, child.id).state == "available"
+    assert chunk(child).error == nil
+  end
+
+  test "stores prepared Markdown above the standalone limit", %{context: context} do
+    :ok = Chunk.create_table(1536)
+    {attempt, record, [child]} = prepare_job(context)
+    job = Repo.get!(IngestJob, attempt)
+    markdown = String.duplicate("Prepared searchable text.\n", 215_000)
+    assert byte_size(markdown) > 5 * 1024 * 1024
+
+    assert :ok =
+             IndexRequest.replace_input(job.root_job_id, %{
+               "record" => IndexRequest.input_metadata(record),
+               "markdown" => markdown
+             })
+
+    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+      Req.Test.json(conn, OpenAIStub.embedding_response(1536))
+    end)
+
+    assert %{success: 1, snoozed: 0} = Oban.drain_queue(queue: child.queue)
+    assert %Document{content: ^markdown} = Document.get_by_source(job.file_path)
   end
 
   test "an aborted parent fences queued chunks", %{context: context} do
     {attempt, _record, [child]} = prepare_job(context)
     assert {:ok, _} = Ingestion.cancel_job(attempt)
     assert {:cancel, :job_terminal} = perform(child)
+  end
+
+  test "cancelling while embedding prevents the queued chunk from writing", %{context: context} do
+    {attempt, _record, [child]} = prepare_job(context)
+
+    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+      assert {:ok, _} = Ingestion.cancel_job(attempt)
+      Req.Test.json(conn, OpenAIStub.embedding_response(1536))
+    end)
+
+    assert {:cancel, :job_terminal} = perform(child)
+    refute Document.get_by_source("data_source/disk/fixture/file")
+    assert Repo.get!(Oban.Job, child.id).state == "cancelled"
   end
 
   test "rejects a foreign chunk ID without mutating either job", %{context: context} do
@@ -58,8 +103,10 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     assert {:cancel, :not_found} = perform(%{child | args: args})
     assert Repo.get!(IngestJob, attempt).status == "processing"
     assert Repo.get!(IngestJob, other_id).status == "processing"
-    assert %{status: "pending"} = chunk(child)
-    assert %{status: "pending"} = chunk(other)
+    assert Repo.get!(Oban.Job, child.id).state == "available"
+    assert Repo.get!(Oban.Job, other.id).state == "available"
+    assert chunk(child).error == nil
+    assert chunk(other).error == nil
   end
 
   test "rejects old queued chunks instead of opening a filesystem path", %{context: context} do

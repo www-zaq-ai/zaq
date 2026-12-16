@@ -16,6 +16,7 @@ defmodule Zaq.Oban.JobTracking do
   @max_wait_ms 3_000
   @max_job_id 9_223_372_036_854_775_807
   @poll_ms 350
+  @prune_batch_size 100
 
   @doc "Inserts a root and initializes its self-reference before it can execute."
   def insert_root(changeset, owner_id, sealed?) do
@@ -103,6 +104,24 @@ defmodule Zaq.Oban.JobTracking do
     from(j in Job, where: j.id == ^job_id and fragment("?->>'tracking_version' = '1'", j.meta))
     |> update([j],
       set: [meta: fragment("jsonb_set(?, '{result}', ?)", j.meta, type(^result, :map))]
+    )
+    |> Repo.update_all([])
+
+    :ok
+  end
+
+  @doc "Keeps tracked execution rows until the caller releases its durable-result hold."
+  def set_retention_hold(job_id, held?) when is_boolean(held?) do
+    from(j in Job, where: j.id == ^job_id and fragment("?->>'tracking_version' = '1'", j.meta))
+    |> update([j],
+      set: [
+        meta:
+          fragment(
+            "jsonb_set(?, '{retention_hold}', to_jsonb(?))",
+            j.meta,
+            type(^held?, :boolean)
+          )
+      ]
     )
     |> Repo.update_all([])
 
@@ -223,11 +242,12 @@ defmodule Zaq.Oban.JobTracking do
     end
   end
 
-  @doc "Removes complete tracked trees whose jobs all ended before the retention cutoff."
-  def prune(cutoff) do
+  @doc "Prunes a batch of expired complete trees, returning a cursor when more remain."
+  def prune(cutoff, after_id \\ 0) do
     roots =
       from j in Job,
         as: :root,
+        where: j.id > ^after_id,
         where: j.state in @terminal,
         where: fragment("?->>'tracking_version' = '1'", j.meta),
         where: fragment("?->>'root_job_id' = CAST(? AS text)", j.meta, j.id),
@@ -239,6 +259,7 @@ defmodule Zaq.Oban.JobTracking do
                 fragment("?->>'root_job_id' = CAST(? AS text)", child.meta, parent_as(:root).id),
               where:
                 child.state not in @terminal or
+                  fragment("?->>'retention_hold' = 'true'", child.meta) or
                   fragment(
                     "COALESCE(GREATEST(?, ?, ?), ?) >= ?",
                     child.completed_at,
@@ -250,10 +271,21 @@ defmodule Zaq.Oban.JobTracking do
           ),
         select: j.id,
         order_by: j.id,
-        limit: 100
+        limit: @prune_batch_size + 1
 
-    roots |> Repo.all() |> Enum.each(&prune_tree(&1, cutoff))
-    :ok
+    {batch, more} = roots |> Repo.all() |> Enum.split(@prune_batch_size)
+
+    result =
+      Enum.reduce_while(batch, :ok, fn root_id, :ok ->
+        case prune_tree(root_id, cutoff) do
+          {:ok, _result} -> {:cont, :ok}
+          {:error, _reason} = error -> {:halt, error}
+        end
+      end)
+
+    with :ok <- result do
+      {:ok, if(more == [], do: nil, else: List.last(batch))}
+    end
   end
 
   defp prune_tree(root_id, cutoff) do
@@ -273,7 +305,8 @@ defmodule Zaq.Oban.JobTracking do
       |> Enum.reject(&is_nil/1)
       |> Enum.max(DateTime, fn -> job.inserted_at end)
 
-    job.state in @terminal and DateTime.before?(ended_at, cutoff)
+    job.state in @terminal and job.meta["retention_hold"] != true and
+      DateTime.before?(ended_at, cutoff)
   end
 
   defp tree(root_id) do

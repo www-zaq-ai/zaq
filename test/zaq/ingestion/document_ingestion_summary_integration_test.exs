@@ -10,10 +10,11 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
   end
 
   test "progress survives reload and clears errors once the same job retries" do
-    {document, job} = start_run("retry.md", %{total_chunks: 2, ingested_chunks: 1})
+    {document, job} =
+      start_run("retry.md", %{total_chunks: 2, ingested_chunks: 1, failed_chunk_indices: [2]})
 
-    child(job, 1, "completed", "french")
-    failed = child(job, 2, "failed_final", "arabic", "Embedding unavailable")
+    child(job, 1, "french")
+    failed = child(job, 2, "arabic", "Embedding unavailable")
     store_chunk(document.id, 1, "french", "simple")
     store_chunk(document.id, 1, "french", "simple")
 
@@ -28,8 +29,15 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
 
     assert job_id == job.id
     store_chunk(document.id, 2, "arabic", "arabic")
-    Repo.update!(IngestChunkJob.changeset(failed, %{status: "completed", error: nil}))
-    Repo.update!(IngestJob.changeset(job, %{status: "completed", ingested_chunks: 2}))
+    Repo.update!(IngestChunkJob.changeset(failed, %{error: nil, indexed_at: DateTime.utc_now()}))
+
+    Repo.update!(
+      IngestJob.changeset(job, %{
+        status: "completed",
+        ingested_chunks: 2,
+        failed_chunk_indices: []
+      })
+    )
 
     assert %{
              "job_id" => ^job_id,
@@ -43,21 +51,23 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
   end
 
   test "batch read matches the active generation even if another job is newer or retried later" do
-    {first, obsolete} = start_run("progress-isolation.md", %{total_chunks: 1})
-    failed = child(obsolete, 1, "failed_final", "japanese", "obsolete error")
+    {first, obsolete} =
+      start_run("progress-isolation.md", %{total_chunks: 1, failed_chunk_indices: [1]})
+
+    failed = child(obsolete, 1, "japanese", "obsolete error")
 
     {current, job} = start_run(first.source, %{total_chunks: 1, ingested_chunks: 1})
-    child(job, 1, "completed", "english")
+    child(job, 1, "english")
     store_chunk(current.id, 1, "english", "english")
 
     queued = create_job(current.source, %{document_id: current.id, total_chunks: 2})
-    child(queued, 1, "pending", "german")
+    child(queued, 1, "german")
 
-    Repo.update!(IngestChunkJob.changeset(failed, %{status: "pending", error: nil}))
-    Repo.update!(IngestJob.changeset(obsolete, %{status: "processing"}))
+    Repo.update!(IngestChunkJob.changeset(failed, %{error: nil}))
+    Repo.update!(IngestJob.changeset(obsolete, %{status: "processing", failed_chunk_indices: []}))
 
-    {other, other_job} = start_run("other.md", %{total_chunks: 1})
-    child(other_job, 1, "failed_final", "urdu", "other error")
+    {other, other_job} = start_run("other.md", %{total_chunks: 1, failed_chunk_indices: [1]})
+    child(other_job, 1, "urdu", "other error")
     assert {:ok, _grant} = Permissions.grant_public(current)
 
     current_source = current.source
@@ -123,18 +133,23 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     |> Repo.insert!()
   end
 
-  defp child(job, index, status, language, error \\ nil) do
+  defp child(job, index, language, error \\ nil) do
     Repo.insert!(%IngestChunkJob{
       ingest_job_id: job.id,
       document_id: job.document_id,
       chunk_index: index,
       chunk_payload: %{"language" => language},
-      status: status,
       error: error
     })
   end
 
   defp store_chunk(document_id, index, language, configuration) do
+    with %Document{chunk_refresh_id: run_id} <- Repo.get(Document, document_id),
+         %IngestChunkJob{} = chunk <-
+           Repo.get_by(IngestChunkJob, ingest_job_id: run_id, chunk_index: index) do
+      Repo.update!(IngestChunkJob.changeset(chunk, %{indexed_at: DateTime.utc_now()}))
+    end
+
     {:ok, _} =
       Chunk.create(%{
         document_id: document_id,

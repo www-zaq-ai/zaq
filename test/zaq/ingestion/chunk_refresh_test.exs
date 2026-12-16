@@ -365,6 +365,12 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
+    assert {:ok, %{chunk_refresh_id: ^id}} = ChunkRefresh.resume(id, context)
+    assert_received {:query, "documents", resume_query}
+    assert resume_query =~ "FOR UPDATE"
+    refute resume_query =~ ~s("content")
+    refute resume_query =~ ~s("metadata")
+
     assert {:ok, :already_stored} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
     assert_received {:query, "documents", lock_query}
     assert lock_query =~ "FOR UPDATE"

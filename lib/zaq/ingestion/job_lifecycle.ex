@@ -27,13 +27,19 @@ defmodule Zaq.Ingestion.JobLifecycle do
   @spec transition(IngestJob.t(), map()) :: {:ok, IngestJob.t()} | {:error, Ecto.Changeset.t()}
   def transition(%IngestJob{} = job, attrs) when is_map(attrs) do
     job
-    |> IngestJob.changeset(attrs)
-    |> clear_finished_preparation()
-    |> Repo.update()
+    |> save(attrs)
     |> tap(fn
       {:ok, updated} -> broadcast_update(updated)
       _ -> :ok
     end)
+  end
+
+  @doc "Persists a lifecycle change inside a transaction; notify subscribers after commit."
+  def save(job, attrs) do
+    job
+    |> IngestJob.changeset(attrs)
+    |> clear_finished_preparation()
+    |> Repo.update()
   end
 
   @spec transition!(IngestJob.t(), map()) :: IngestJob.t()

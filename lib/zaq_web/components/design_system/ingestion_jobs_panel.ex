@@ -83,7 +83,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanel do
               {job.ingested_chunks}/{job.total_chunks}
             </progress>
             <p :if={job.failed_chunks > 0}>Failed chunks: {job.failed_chunks}</p>
-            <p :if={job.total_chunks == 0 and job.chunks_count > 0}>Chunks: {job.chunks_count}</p>
             <.prep_indicator
               active={job.status == "processing" and job.total_chunks == 0}
               progress={Map.get(@prep_progress, job.id)}

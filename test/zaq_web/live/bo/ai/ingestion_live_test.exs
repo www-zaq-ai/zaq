@@ -25,7 +25,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Storage.StorageEntry
   alias Zaq.System, as: ZaqSystem
   alias Zaq.SystemConfigFixtures
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   defmodule ProviderBrowserBridgeStub do
     def list_files(provider, params, context) do
@@ -2577,7 +2577,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       end)
 
       assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
-      assert %{success: 1} = Oban.drain_queue(queue: :ingestion_chunks)
+      assert %{success: 1} = IndexingFixtures.drain_chunks()
 
       view
       |> element(~s(button[phx-click="open_ingestion_details"][phx-value-path="alpha.md"]))

@@ -74,7 +74,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   end
 
   defp check_reserved_target!(%__MODULE__{initialized: true} = attempt, user, config),
-    do: unwrap(current_document(attempt, user.id, attempt.source, config, &lock_version/1))
+    do: unwrap(current_document(attempt, user.id, attempt.source, config))
 
   defp check_reserved_target!(attempt, _user, _config),
     do: check_reserved_document!(attempt, lock_source_document(attempt.source))
@@ -95,7 +95,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     end
   end
 
-  @doc "Revalidates the current administrator and resolves the claimed attempt."
+  @doc "Revalidates the caller and returns the current document's refresh identity."
   @spec resume(String.t(), map(), String.t() | nil) :: {:ok, Document.t()} | {:error, term()}
   def resume(attempt_id, context, reservation_id \\ nil) do
     with {:ok, id} <- cast_id(attempt_id),
@@ -127,7 +127,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
       Repo.transaction(fn -> insert_for_attempt(id, user.id, context, index, insert_chunk) end)
       |> case do
         {:ok, :stored} = result ->
-          ChunkLanguages.invalidate()
+          invalidate_index_cache(context)
           result
 
         {:ok, {:error, _reason} = error} ->
@@ -146,8 +146,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     if attempt, do: lock_source(attempt.source)
 
     with :ok <- verify_watch_scope(attempt, context),
-         {:ok, document} <-
-           current_document(attempt, user_id, nil, configuration(context), &lock_version/1) do
+         {:ok, document} <- current_document(attempt, user_id, nil, configuration(context)) do
       insert_once(document, index, insert_chunk)
     end
   end
@@ -186,13 +185,16 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     end)
     |> case do
       {:ok, {document, deleted_count}} ->
-        if deleted_count > 0, do: ChunkLanguages.invalidate()
+        if deleted_count > 0, do: invalidate_index_cache(context)
         {:ok, document}
 
       error ->
         error
     end
   end
+
+  defp invalidate_index_cache(%{defer_index_cache_invalidation: true}), do: :ok
+  defp invalidate_index_cache(_context), do: ChunkLanguages.invalidate()
 
   defp start_standalone(id, identity, markdown, user, config) do
     initialize_refresh(identity, markdown, fn document ->
@@ -212,7 +214,8 @@ defmodule Zaq.Ingestion.ChunkRefresh do
          reservation_id
        ) do
     unwrap(check_supplied_reservation(reservation_id, attempt, user.id, identity.source, config))
-    {unwrap(current_document(attempt, user.id, identity.source, config)), 0}
+    document = unwrap(current_document(attempt, user.id, identity.source, config))
+    {Repo.get!(Document, document.id), 0}
   end
 
   defp start_existing(_attempt, _identity, _markdown, _user, _config, nil),
@@ -290,25 +293,22 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     {document, deleted_count}
   end
 
-  defp current_document(attempt, user_id, source, config, lock \\ &lock_document/1)
-
   defp current_document(
          %__MODULE__{initialized: true, user_id: user_id} = attempt,
          user_id,
          source,
-         config,
-         lock
+         config
        )
        when is_nil(source) or source == attempt.source do
     with {:ok, document} <-
-           check_current(lock.(attempt.document_id), attempt.id, attempt.source),
+           check_current(lock_version(attempt.document_id), attempt.id, attempt.source),
          :ok <- check_latest(attempt),
          :ok <- check_configuration(attempt, config) do
       {:ok, document}
     end
   end
 
-  defp current_document(_attempt, _user_id, _source, _config, _lock),
+  defp current_document(_attempt, _user_id, _source, _config),
     do: {:error, :refresh_not_found}
 
   defp check_configuration(
@@ -374,7 +374,12 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   end
 
   defp lock_source_document(source) do
-    Repo.one(from document in Document, where: document.source == ^source, lock: "FOR UPDATE")
+    Repo.one(
+      from document in Document,
+        where: document.source == ^source,
+        lock: "FOR UPDATE",
+        select: struct(document, [:id, :chunk_refresh_started_at])
+    )
   end
 
   defp lock_source(source) do
