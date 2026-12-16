@@ -60,6 +60,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   alias Jido.Connect.Google.ServiceAccount
   alias Zaq.Channels.Bridge
   alias Zaq.Channels.DataSourceBridge
+  alias Zaq.Channels.JidoConnectBridge.DriveFolderResolver
   alias Zaq.Channels.JidoConnectBridge.FieldNormalization
   alias Zaq.Channels.JidoConnectBridge.RuntimeMapper
   alias Zaq.Channels.JidoConnectBridge.WebhookWorker
@@ -1851,65 +1852,34 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
-  @max_folder_pages 20
-  @max_folder_depth 16
-
   @impl true
   def resolve_folder(%{provider: "google_drive", id: id}, path, context) do
-    segments = path |> String.trim_leading("/") |> String.split("/", parts: @max_folder_depth + 1)
+    list = fn parent, cursor ->
+      params = %{"config_id" => id, "path" => parent, "filters" => %{"include_shared" => false}}
+      params = maybe_put_attr(params, "page_token", cursor)
+      DataSourceBridge.list_files("google_drive", params, context)
+    end
 
-    if length(segments) > @max_folder_depth,
-      do: {:error, :invalid_destination_path},
-      else: drive_folder_path(segments, %{"config_id" => id, "path" => "/"}, context)
+    case DriveFolderResolver.resolve(path, list) do
+      {:error, {:destination_not_found, parent, missing}} ->
+        parent =
+          if parent == "/", do: ProviderCatalog.root_folder_default("google_drive"), else: parent
+
+        {:error,
+         %{
+           code: :destination_not_found,
+           provider: "google_drive",
+           config_id: to_string(id),
+           parent: %{parent_id: parent},
+           missing: missing
+         }}
+
+      result ->
+        result
+    end
   end
 
   def resolve_folder(_config, _path, _context), do: {:error, :unsupported}
-
-  defp drive_folder_path([], %{"path" => id}, _context), do: {:ok, id}
-
-  defp drive_folder_path([name | rest], params, context) do
-    with {:ok, id} <- drive_folder_id(params, name, context, MapSet.new(), nil) do
-      drive_folder_path(rest, %{params | "path" => id}, context)
-    end
-  end
-
-  defp drive_folder_id(params, name, context, seen, candidate) do
-    with {:ok, page} <- DataSourceBridge.list_files("google_drive", params, context) do
-      ids = for %Record{kind: :folder, name: ^name, id: id} <- page.records, do: id
-
-      case Enum.uniq(Enum.reject([candidate | ids], &is_nil/1)) do
-        [] -> next_drive_page(page.pagination, params, name, context, seen, nil)
-        [id] -> next_drive_page(page.pagination, params, name, context, seen, id)
-        _ -> {:error, :ambiguous_destination}
-      end
-    end
-  end
-
-  defp next_drive_page(pagination, params, name, context, seen, candidate) do
-    case pagination do
-      %{truncated?: true} ->
-        {:error, :incomplete_destination_listing}
-
-      %{has_more?: false, cursor: nil} ->
-        if candidate, do: {:ok, candidate}, else: {:error, :destination_not_found}
-
-      %{has_more?: true, cursor: cursor} when is_binary(cursor) and cursor != "" ->
-        if MapSet.member?(seen, cursor) or MapSet.size(seen) + 1 >= @max_folder_pages do
-          {:error, :incomplete_destination_listing}
-        else
-          drive_folder_id(
-            Map.put(params, "page_token", cursor),
-            name,
-            context,
-            MapSet.put(seen, cursor),
-            candidate
-          )
-        end
-
-      _ ->
-        {:error, :incomplete_destination_listing}
-    end
-  end
 
   defp scope_search(params, %{provider: "google_drive"}) do
     case param_get(params, :filters) do

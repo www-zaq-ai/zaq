@@ -3,7 +3,7 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocument do
   Edits, renames, or moves a loaded datasource document.
 
   A move can use a signed folder, an explicit provider parent ID, or a folder
-  path. Channels routes the update to the provider that owns the record.
+  path. Channels resolves and authorizes the destination in the source connection.
   """
 
   @schema Zoi.object(%{
@@ -52,13 +52,19 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocument do
     Edit, rename, or move a loaded datasource file or folder. For a move, supply one of
     changes.destination_record, changes.path, or changes.parent_id. Omit all three to
     keep the current parent. Returns the updated record.
+
+    If a path returns destination_not_found, you may offer to create the missing folder
+    when create_document is available. Wait for explicit user confirmation. Recheck
+    the path before creating anything. If it is still missing, use create_document with
+    kind folder, the same provider and config_id, and the returned parent parameters.
+    Verify each new folder before using it as a parent or move destination.
     """,
     schema: @schema
 
   alias Jido.Action.Error, as: ActionError
   alias Jido.Action.Tool
   alias Zaq.Agent.Tools.{DataSourceTool, Error}
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.{FolderPath, Record}
   alias Zaq.Utils.Map, as: MapUtils
 
   @edit_fields ~w(name content mime_type)
@@ -99,19 +105,15 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocument do
     end
   end
 
-  defp invalid_path?(path) when path in [nil, "/"], do: false
-
-  defp invalid_path?(path) do
-    segments = path |> String.trim_leading("/") |> String.split("/", parts: 17)
-    length(segments) > 16 or Enum.any?(segments, &(String.trim(&1) in ["", ".", ".."]))
-  end
-
   defp valid_change?({"destination_record", value}), do: match?(%Record{kind: :folder}, value)
 
   defp valid_change?({key, value}) when key in @destination_fields,
     do: is_binary(value) and String.valid?(value) and String.trim(value) != ""
 
   defp valid_change?({_key, value}), do: is_binary(value)
+
+  defp invalid_path?(nil), do: false
+  defp invalid_path?(path), do: match?({:error, _}, FolderPath.segments(path))
 
   defp update_error(:update_outcome_uncertain) do
     {:error,
@@ -122,6 +124,14 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocument do
          retry: false
        }
      )}
+  end
+
+  defp update_error(%{code: :destination_not_found} = reason) do
+    {:error,
+     ActionError.execution_error("Document update stopped at a missing destination folder.", %{
+       reason: reason,
+       retry: false
+     })}
   end
 
   defp update_error(reason) do

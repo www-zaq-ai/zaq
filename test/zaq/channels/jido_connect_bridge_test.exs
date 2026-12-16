@@ -2191,7 +2191,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     DriveMoveCatalog.put_opt(:paginated?, false)
 
-    assert {:error, :destination_not_found} =
+    config_id = to_string(config.id)
+
+    assert {:error,
+            %{
+              code: :destination_not_found,
+              provider: "google_drive",
+              config_id: ^config_id,
+              parent: %{parent_id: "archive"},
+              missing: ["Missing"]
+            }} =
              DataSourceBridge.update_file(source, %{"path" => "/Archive/Missing"}, context)
 
     assert_received {:drive_move_list, %{query: root_query}}
@@ -2353,6 +2362,84 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     DriveMoveCatalog.put_opt(:list_result, {:error, :timeout})
     assert {:error, %{code: :provider_error}} = JidoConnectBridge.list_files(config, %{})
+  end
+
+  test "Drive path moves cannot select a shared folder outside the requested root" do
+    config = insert_data_source_config(:google_drive)
+    _grant = create_active_grant!(create_credential!(), config.id)
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, DriveMoveCatalog)
+    folder = "application/vnd.google-apps.folder"
+
+    nodes = [
+      {"root", "My Drive", folder, []},
+      {"shared", "Reports", folder, ["external"]},
+      {"source", "Budget.pdf", "application/pdf", ["root"]}
+    ]
+
+    start_supervised!({DriveMoveCatalog, {self(), nodes, shared_with_me: ["shared"]}})
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+    params = %{"config_id" => config.id, "path" => "/"}
+
+    assert {:ok, page} = DataSourceBridge.list_files("google_drive", params, context)
+    assert Enum.any?(page.records, &(&1.id == "shared"))
+    source = Enum.find(page.records, &(&1.id == "source"))
+    request = %{record: source, changes: %{path: "/Reports"}}
+
+    assert {:error, %{details: %{reason: %{code: :destination_not_found}}}} =
+             Jido.Exec.run(UpdateDocument, request, context, max_retries: 0)
+
+    refute_received {:drive_move_update, _}
+    result = DataSourceBridge.update_file(source, %{"path" => "/Reports"}, context)
+    assert DriveMoveCatalog.item("source")["parents"] == ["root"]
+
+    assert result ==
+             {:error,
+              %{
+                code: :destination_not_found,
+                provider: "google_drive",
+                config_id: to_string(config.id),
+                parent: %{parent_id: "root"},
+                missing: ["Reports"]
+              }}
+
+    refute_received {:drive_move_update, _}
+  end
+
+  test "a Drive path move reports absence only after a complete visible listing" do
+    {config, source} = drive_timeout_fixture()
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+    missing_path = %{record: source, changes: %{path: "Destination/Reports/2026"}}
+
+    assert {:error, %{details: %{reason: missing} = details} = error} =
+             Jido.Exec.run(UpdateDocument, missing_path, context, timeout: 0, max_retries: 0)
+
+    assert missing == %{
+             code: :destination_not_found,
+             provider: "google_drive",
+             config_id: to_string(config.id),
+             parent: %{parent_id: "destination"},
+             missing: ["Reports", "2026"]
+           }
+
+    assert %{message: message, details: ^details, retryable?: false} =
+             Jido.AI.Error.normalize(error)
+
+    assert message =~ "missing destination folder"
+    assert_received {:drive_move_list, %{query: root_query}}
+    assert root_query =~ "'root' in parents"
+    refute root_query =~ "sharedWithMe"
+    assert_received {:drive_move_list, %{query: child_query}}
+    assert child_query =~ "'destination' in parents"
+    refute_received {:drive_move_update, _}
+
+    hidden_path = %{record: source, changes: %{path: "Destination"}}
+    anonymous = %{context | skip_permissions: false}
+
+    assert {:error, %{details: %{reason: :destination_unavailable}}} =
+             Jido.Exec.run(UpdateDocument, hidden_path, anonymous, timeout: 0, max_retries: 0)
+
+    refute_received {:drive_move_update, _}
+    assert DriveMoveCatalog.item("source")["parents"] == ["root"]
   end
 
   defp drive_timeout_fixture do

@@ -771,7 +771,7 @@ Channels action after locator and actor validation.
 - `:data_source_list_files`
 - `:data_source_create_file`
 - `:data_source_get_file` — returns a signed metadata Record.
-- `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`. Channels derives source identity from signed provenance. For relocation it checks the destination Record or explicit parent ID in the source connection. Storage resolves Disk paths within the source volume. Drive uses permission-filtered listings to resolve each path segment before checking the target folder.
+- `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`. Channels derives source identity from signed provenance and resolves the destination within that connection. Storage resolves Disk paths in the source volume with canonical Unicode equivalence and checks read and write access on the destination. Drive resolves exact names of direct children with bounded pagination. Ordinary Drive listings retain shared items. An explicit parent ID or signed folder can select a shared destination when the actor has access.
 - `:data_source_delete_file` — accepts `%{record: %Zaq.Contracts.Record{}}`; Channels translates the record to provider parameters at the data-source bridge boundary.
 - `:data_source_search_files`
 - `:data_source_list_permissions`

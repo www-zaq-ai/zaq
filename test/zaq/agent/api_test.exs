@@ -31,6 +31,11 @@ defmodule Zaq.Agent.ApiTest do
   end
 
   defmodule UpdateBridge do
+    def list_files(_provider, _params, _context) do
+      send(self(), :unexpected_listing)
+      {:error, :unexpected_listing}
+    end
+
     def update_file(%Record{} = record, params, context) do
       send(self(), {:update, record, params, context})
 
@@ -191,6 +196,8 @@ defmodule Zaq.Agent.ApiTest do
       event = DataSourceEvents.build_update_document(request, nil, opts)
 
       assert NodeRouter.dispatch(event).response == {:error, :invalid_update_response}
+
+      refute_received :unexpected_listing
       assert_received {:update, ^source, ^params, _context}
       refute_received {:update, _, _, _}
     end

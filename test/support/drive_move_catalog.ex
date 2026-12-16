@@ -104,7 +104,7 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
       state.opts[:list_result] -> state.opts[:list_result]
       state.opts[:repeat_cursor?] -> {:ok, %{files: [], next_page_token: "more"}}
       state.opts[:paginated?] -> paginated_files(state.items, params)
-      true -> directory_files(state.items, parsed.query)
+      true -> directory_files(state.items, parsed.query, state.opts[:shared_with_me] || [])
     end
   end
 
@@ -179,9 +179,15 @@ defmodule Zaq.TestSupport.DriveMoveCatalog do
   defp paginated_files(items, _params),
     do: {:ok, %{files: [items["report-one"]], next_page_token: "more"}}
 
-  defp directory_files(items, query) do
+  defp directory_files(items, query, shared_with_me) do
     [_, parent] = Regex.run(~r/'([^']+)' in parents/, query)
-    records = items |> Map.values() |> Enum.filter(&(parent in &1["parents"]))
+    shared_ids = if query =~ "sharedWithMe = true", do: shared_with_me, else: []
+
+    records =
+      items
+      |> Map.values()
+      |> Enum.filter(&(parent in &1["parents"] or &1["id"] in shared_ids))
+
     {:ok, %{files: Enum.sort_by(records, & &1["id"])}}
   end
 end

@@ -187,7 +187,9 @@ defmodule Zaq.Channels.DiskBridge do
   def update_file(config, params, context \\ %{})
       when is_map(config) and is_map(params) and is_map(context) do
     with {:ok, %{entry: entry} = result} <-
-           dispatch(:update_document, update_request(params), config, context) do
+           dispatch(:update_document, update_request(params), config, context,
+             verify_destination_path: true
+           ) do
       {:ok, %{status: Map.get(result, :status, "updated"), record: map_entry(entry, config)}}
     end
   end
@@ -563,7 +565,7 @@ defmodule Zaq.Channels.DiskBridge do
   # role boundary. The router is read off `config`, never off `params`: `params` is
   # caller-supplied data that reaches here verbatim from agent tools, and choosing the dispatch
   # target from it would make what runs a function of what the caller sent.
-  defp dispatch(action, request, config, context) do
+  defp dispatch(action, request, config, context, event_opts \\ []) do
     node_router = fetch(config, "node_router") || NodeRouter
     config_id = config_id(config)
 
@@ -571,7 +573,7 @@ defmodule Zaq.Channels.DiskBridge do
       TrustedContext.event_builder_opts(context,
         node_router: node_router,
         config: fetch(config, "config"),
-        event_opts: maybe_put([], :config_id, config_id)
+        event_opts: maybe_put(event_opts, :config_id, config_id)
       )
 
     Events.build_and_dispatch_event(action, request, event_builder_opts)

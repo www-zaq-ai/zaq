@@ -843,6 +843,45 @@ defmodule Zaq.StorageTest do
     refute File.exists?(Path.join(root, "origin/source.md"))
   end
 
+  test "a literal destination path can match another folder's catalog ID", %{
+    root: root,
+    storage_opts: opts
+  } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+    File.mkdir!(Path.join(root, "other"))
+    assert {:ok, other} = Storage.file_info("archives", "other", opts)
+    File.mkdir!(Path.join(root, other.id))
+    qualified = Path.join("archives", other.id)
+
+    for {path, name} <- [{qualified, "qualified.md"}, {other.id, "report.md"}] do
+      File.write!(Path.join(root, name), "report")
+      assert {:ok, source} = Storage.file_info("archives", name, opts)
+      request = %{"file_id" => source.id, "path" => path}
+      assert {:ok, %{entry: moved}} = Storage.update_document(request, opts)
+      assert moved.relative_path == Path.join(other.id, name)
+      assert moved.id == source.id
+      assert File.read!(Path.join(root, moved.relative_path)) == "report"
+      refute File.exists?(Path.join([root, "other", name]))
+    end
+  end
+
+  test "a relative destination containing a tilde keeps its literal spelling", %{
+    root: root,
+    storage_opts: opts
+  } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+    File.mkdir_p!(Path.join(root, "~/docs"))
+    File.write!(Path.join(root, "report.md"), "report")
+    assert {:ok, source} = Storage.file_info("archives", "report.md", opts)
+
+    request = %{"file_id" => source.id, "path" => "~/docs"}
+    assert {:ok, %{entry: moved}} = Storage.update_document(request, opts)
+    assert moved.relative_path == "~/docs/report.md"
+    assert moved.id == source.id
+    assert File.read!(Path.join(root, moved.relative_path)) == "report"
+    refute File.exists?(Path.join(root, "report.md"))
+  end
+
   property "qualified and relative destinations select the same directory", %{
     root: root,
     storage_opts: opts

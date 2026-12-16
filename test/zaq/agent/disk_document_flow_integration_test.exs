@@ -10,6 +10,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
   alias Zaq.Accounts.People
   alias Zaq.Agent.Executor
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Agent.Tools.DataSource.GetDocument
   alias Zaq.Agent.Tools.DataSource.ListDocuments
   alias Zaq.Agent.Tools.DataSource.UpdateDocument
@@ -398,6 +399,259 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
              "first"
 
     refute File.exists?(Path.join(root, "first/nested"))
+  end
+
+  test "a move to ~/docs selects the same literal folder as a signed destination" do
+    config = DiskConfigFixture.get_or_create!()
+    namespace = "agent-disk-tilde-#{Ecto.UUID.generate()}"
+    root = Path.join(VolumeConfig.base_path(), namespace)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    volumes = [%{"name" => "archive", "path" => namespace}]
+
+    config
+    |> ChannelConfig.changeset(%{settings: %{"volumes" => volumes}})
+    |> Repo.update!()
+
+    File.mkdir_p!(Path.join(root, "~/docs"))
+    File.write!(Path.join(root, "signed.md"), "signed")
+    File.write!(Path.join(root, "literal.md"), "literal")
+
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    params = %{provider: "disk", config_id: to_string(config.id), scope_id: "archive", path: "/"}
+    assert {:ok, %RecordPage{records: entries}} = Jido.Exec.run(ListDocuments, params, actor)
+    signed = Enum.find(entries, &(&1.name == "signed.md"))
+    literal = Enum.find(entries, &(&1.name == "literal.md"))
+
+    assert {:ok, %RecordPage{records: [docs]}} =
+             Jido.Exec.run(ListDocuments, %{params | path: "~"}, actor)
+
+    assert docs.name == "docs"
+
+    signed_move = %{record: signed, changes: %{destination_record: docs}}
+    assert {:ok, %{record: control}} = Jido.Exec.run(UpdateDocument, signed_move, actor)
+
+    assert control.parent_id == docs.id
+    assert File.read!(Path.join(root, "~/docs/signed.md")) == "signed"
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(UpdateDocument, %{record: literal, changes: %{path: "~/docs"}}, actor)
+
+    assert moved.id == literal.id
+    assert moved.parent_id == docs.id
+    assert File.read!(Path.join(root, "~/docs/literal.md")) == "literal"
+  end
+
+  test "a Disk path move uses the source volume and treats a catalog UUID as a name" do
+    config = DiskConfigFixture.get_or_create!()
+    namespace = "agent-disk-uuid-#{Ecto.UUID.generate()}"
+    directory = Path.join(VolumeConfig.base_path(), namespace)
+    root = Path.join(directory, "archive")
+    alternate = Path.join(directory, "alternate")
+    on_exit(fn -> File.rm_rf!(directory) end)
+
+    volumes = [
+      %{"name" => "archive", "path" => Path.join(namespace, "archive")},
+      %{"name" => "alternate", "path" => Path.join(namespace, "alternate")}
+    ]
+
+    config
+    |> ChannelConfig.changeset(%{settings: %{"volumes" => volumes}})
+    |> Repo.update!()
+
+    admin = listing_context(%{role: %{name: "super_admin"}})
+    File.mkdir_p!(Path.join(root, "other"))
+    File.write!(Path.join(root, "source.md"), @source_content)
+
+    {:ok, other} = EntryCatalog.ensure("archive", "other", :directory)
+    File.mkdir!(Path.join(root, other.id))
+    File.mkdir_p!(Path.join(alternate, other.id))
+
+    listing = %{provider: "disk", config_id: config.id, scope_id: "archive", path: "/"}
+    assert {:ok, %RecordPage{records: records}} = Jido.Exec.run(ListDocuments, listing, admin)
+    source = Enum.find(records, &(&1.name == "source.md"))
+
+    forged_scope = %{source | attributes: Map.put(source.attributes, "volume", "alternate")}
+
+    assert {:error, %{details: %{reason: :cross_volume_move_unsupported}}} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: forged_scope, changes: %{path: Path.join("alternate", other.id)}},
+               admin
+             )
+
+    assert {:ok, %{record: moved}} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: forged_scope, changes: %{path: other.id}},
+               admin
+             )
+
+    assert moved.id == source.id
+    assert moved.path == Path.join(other.id, source.name)
+    assert File.read!(Path.join([root, other.id, source.name])) == @source_content
+    refute File.exists?(Path.join([root, "other", source.name]))
+    refute File.exists?(Path.join([alternate, other.id, source.name]))
+
+    assert {:ok, %{record: moved_by_id}} =
+             Jido.Exec.run(
+               UpdateDocument,
+               %{record: moved, changes: %{parent_id: other.id}},
+               admin
+             )
+
+    assert moved_by_id.parent_id == other.id
+    assert File.read!(Path.join([root, "other", source.name])) == @source_content
+  end
+
+  test "Disk moves accept the same Unicode folder spelling as listings", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: context.path}
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    folder = Path.join(context.absolute_dir, "Café")
+    File.mkdir!(folder)
+    File.write!(Path.join(folder, "marker.md"), "marker")
+    [spelling] = File.ls!(context.absolute_dir) -- ["source.md"]
+    alternate = if spelling == "Café", do: "Cafe\u0301", else: "Café"
+    destination = Path.join(context.path, alternate)
+
+    assert {:ok, %RecordPage{records: [marker]}} =
+             Jido.Exec.run(ListDocuments, %{listing | path: destination}, actor)
+
+    assert marker.name == "marker.md"
+    request = %{record: source, changes: %{path: destination}}
+    assert {:ok, %{record: moved}} = Jido.Exec.run(UpdateDocument, request, actor, max_retries: 0)
+    assert moved.id == source.id
+    assert moved.parent_id == marker.parent_id
+    assert File.read!(Path.join(folder, "source.md")) == @source_content
+    refute File.exists?(Path.join(context.absolute_dir, "source.md"))
+  end
+
+  test "a missing Disk folder requires a separate create before the move", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: context.path}
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    destination = Path.join(context.path, "reports")
+    request = %{record: source, changes: %{path: destination}}
+
+    assert {:error, %{details: %{reason: missing}}} =
+             Jido.Exec.run(UpdateDocument, request, actor, max_retries: 0)
+
+    assert missing.code == :destination_not_found
+    assert missing.parent == %{path: context.path}
+    assert missing.missing == ["reports"]
+    refute File.exists?(Path.join(context.absolute_dir, "reports"))
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+
+    create =
+      missing
+      |> Map.take([:provider, :config_id])
+      |> Map.merge(missing.parent)
+      |> Map.merge(%{kind: "folder", name: "reports"})
+
+    assert {:ok, %{record: folder}} = Jido.Exec.run(CreateDocument, create, actor)
+    assert {:ok, %{record: moved}} = Jido.Exec.run(UpdateDocument, request, actor)
+    assert moved.parent_id == folder.id
+    assert moved.id == source.id
+    assert File.read!(Path.join(context.absolute_dir, "reports/source.md")) == @source_content
+  end
+
+  test "Disk path moves keep a write-only destination and its missing children private",
+       context do
+    {:ok, person} = People.create_person(%{full_name: "Disk mover #{context.directory}"})
+
+    {:ok, parent} =
+      EntryCatalog.ensure(
+        context.source.volume,
+        Path.dirname(context.directory) <> "/neighbor",
+        :directory
+      )
+
+    assert {:ok, _} =
+             Storage.grant_document_access(context.source.id, %{
+               person_id: person.id,
+               access_rights: ["read", "write"]
+             })
+
+    assert {:ok, _} =
+             Storage.grant_document_access(parent.id, %{
+               person_id: person.id,
+               access_rights: ["write"]
+             })
+
+    actor = listing_context(%{person_id: person.id, role: %{name: "staff"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: context.path}
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    destination = Path.join(Path.dirname(context.path), "neighbor")
+
+    for path <- [destination, Path.join(destination, "unknown/nested")] do
+      assert {:error, %{details: %{reason: :unauthorized}}} =
+               Jido.Exec.run(UpdateDocument, %{record: source, changes: %{path: path}}, actor)
+    end
+
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+
+    assert File.read!(Path.join(context.neighbor, "source.md")) ==
+             "Unrelated document; leave unchanged."
+
+    refute File.exists?(Path.join(context.neighbor, "unknown"))
+  end
+
+  test "Disk root absence returns the volume as the creation path", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: context.path}
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    volume = context.source.volume
+    first = "missing-#{Ecto.UUID.generate()}"
+    path = Path.join([volume, first, "child"])
+
+    assert {:error,
+            %{
+              details: %{
+                reason: %{
+                  code: :destination_not_found,
+                  parent: %{path: ^volume},
+                  missing: [^first, "child"]
+                }
+              }
+            }} =
+             Jido.Exec.run(UpdateDocument, %{record: source, changes: %{path: path}}, actor)
+
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+  end
+
+  test "a missing Disk descendant is rejected before creation is offered", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: Path.dirname(context.path)}
+    assert {:ok, %RecordPage{records: folders}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    source = Enum.find(folders, &(&1.name == "workspace"))
+    changes = %{path: Path.join(context.path, "missing")}
+
+    assert {:error, %{details: %{reason: :cannot_move_into_self}}} =
+             Jido.Exec.run(UpdateDocument, %{record: source, changes: changes}, actor)
+
+    refute File.exists?(Path.join(context.absolute_dir, "missing"))
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
+  end
+
+  test "a dangling Disk entry is not reported as a missing folder", context do
+    actor = listing_context(%{role: %{name: "super_admin"}})
+    listing = %{provider: "disk", config_id: context.config_id, path: context.path}
+    assert {:ok, %RecordPage{records: [source]}} = Jido.Exec.run(ListDocuments, listing, actor)
+
+    target = Path.join(context.absolute_dir, "unknown")
+    assert :ok = File.ln_s(target, Path.join(context.absolute_dir, "dangling"))
+    changes = %{path: Path.join(context.path, "dangling/child")}
+
+    assert {:error, %{details: %{reason: :destination_unavailable}}} =
+             Jido.Exec.run(UpdateDocument, %{record: source, changes: changes}, actor)
+
+    assert File.read!(Path.join(context.absolute_dir, "source.md")) == @source_content
   end
 
   test "validated disk listings use trusted access regardless of permission projection",

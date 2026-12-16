@@ -367,15 +367,7 @@ defmodule Zaq.Storage.FileExplorer do
   def rename(volume_name, old_relative, new_relative, opts) when is_binary(volume_name) do
     with {:ok, old_full} <- resolve_path(volume_name, old_relative, opts),
          {:ok, new_full} <- resolve_path(volume_name, new_relative, opts) do
-      result =
-        :global.trans({{__MODULE__, :rename, new_full}, self()}, fn ->
-          rename_cataloged_entry(volume_name, old_relative, new_relative, old_full, new_full)
-        end)
-
-      case result do
-        :aborted -> {:error, :move_unavailable}
-        result -> result
-      end
+      rename_cataloged_entry(volume_name, old_relative, new_relative, old_full, new_full)
     end
   end
 

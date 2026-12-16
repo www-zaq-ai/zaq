@@ -509,11 +509,18 @@ must be available alongside Channels for this route.
 content, MIME type, or parent, subject to provider support. A move accepts one of
 `changes.destination_record` (a signed folder Record), `changes.parent_id` (an
 explicit folder ID), or `changes.path` (a human-readable folder path). A slash
-selects the source root. The Action passes the requested changes to Channels.
-Storage resolves Disk destinations within the source volume. Drive resolves folder
-names across pages and rejects ambiguous or incomplete listings. Channels enforces
-edit and move access independently. A successful move returns the updated Record
-with verified provenance.
+selects the source root. The Action dispatches the requested changes once to
+Channels, which resolves destinations in the source connection and enforces edit
+and move access independently. A successful move returns the updated Record with
+verified provenance. Disk checks the filesystem in the source volume. Drive walks
+direct children across listing pages. See the [Channels update contract](channels.md#data-source-api-actions).
+
+When a complete listing confirms absence, `destination_not_found` identifies
+the missing path segments and the parent parameters for `CreateDocument`. The
+agent may offer to create the folder when that tool is enabled. Explicit user
+confirmation is required, followed by a fresh path check. Folder creation uses
+the same connection and its existing permissions. `UpdateDocument` performs only
+the requested update.
 
 The Back Office `:update_data_source_document` event executes UpdateDocument with
 trusted actor context and mutation retries disabled. It requires a reachable

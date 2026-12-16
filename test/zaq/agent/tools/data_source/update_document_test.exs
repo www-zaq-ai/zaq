@@ -23,9 +23,9 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
   end
 
   defmodule PathNodeRouter do
-    def dispatch(%Event{opts: opts, request: %{record: record} = request} = event) do
-      send(self(), {opts[:action], request})
-      %{event | response: {:ok, %{record: record}}}
+    def dispatch(%Event{opts: opts, request: request, actor: actor} = event) do
+      send(self(), {opts[:action], request, actor})
+      %{event | response: {:ok, %{record: request.record}}}
     end
   end
 
@@ -70,28 +70,33 @@ defmodule Zaq.Agent.Tools.DataSource.UpdateDocumentTest do
                node_router: PathNodeRouter
              })
 
-    assert_received {:data_source_update_file, %{record: ^source, params: params}}
+    assert_received {:data_source_update_file, %{record: ^source, params: params}, nil}
     assert params == %{"content" => "hello", "parent_id" => "p1", "mime_type" => "text/plain"}
-    refute_received {:data_source_list_files, _}
+    refute_received {:data_source_list_files, _, _}
   end
 
-  test "ignores top-level mutation fields and delegates the requested path to Channels" do
+  test "dispatches a path update once with the trusted actor" do
     {:ok, source} = Provenance.seal(record(), %{"provider" => "google_drive", "config_id" => 12})
+    actor = %{person_id: 123}
 
     assert {:ok, %{record: ^source}} =
-             UpdateDocument.run(
+             Jido.Exec.run(
+               UpdateDocument,
                %{
                  record: source,
                  name: "Ignored top-level name",
                  changes: %{"name" => "Renamed", path: "/docs"}
                },
-               %{node_router: PathNodeRouter}
+               %{node_router: PathNodeRouter, actor: actor},
+               timeout: 0,
+               max_retries: 0
              )
 
-    assert_received {:data_source_update_file, %{record: ^source, params: params}}
+    assert_received {:data_source_update_file, %{record: ^source, params: params}, ^actor}
     assert params == %{"name" => "Renamed", "path" => "/docs"}
-    refute_received {:data_source_list_files, _}
-    refute_received {:data_source_update_file, _}
+    refute_received {:data_source_get_file, _, _}
+    refute_received {:data_source_list_files, _, _}
+    refute_received {:data_source_update_file, _, _}
   end
 
   test "passes actor with the record dispatch" do

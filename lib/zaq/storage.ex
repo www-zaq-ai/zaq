@@ -172,27 +172,37 @@ defmodule Zaq.Storage do
          :ok <- authorize_entry(directory, :write, opts) do
       {:ok, path}
     else
-      {:ok, _entry} -> {:error, :invalid_move_destination}
+      {:ok, %Entry{} = entry} -> invalid_move_destination(entry, opts)
       {:error, _} = error -> error
     end
   end
 
-  defp authorize_verified_destination(_directory, nil, _opts), do: :ok
+  defp invalid_move_destination(entry, opts) do
+    with :ok <- authorize_verified_destination(entry, nil, opts),
+         do: {:error, :invalid_move_destination}
+  end
 
-  defp authorize_verified_destination(directory, _id, opts),
-    do: authorize_entry(directory, :read, opts)
+  defp authorize_verified_destination(directory, id, opts) do
+    if id != nil or Keyword.get(opts, :verify_destination_path, false),
+      do: authorize_entry(directory, :read, opts),
+      else: :ok
+  end
 
   defp validate_move_target(path, directory, target) do
     cond do
       path == target ->
         {:error, :already_in_destination}
 
-      directory == path or String.starts_with?(directory, path <> "/") ->
+      move_into_source?(path, directory) ->
         {:error, :cannot_move_into_self}
 
       true ->
         :ok
     end
+  end
+
+  defp move_into_source?(source, destination) do
+    destination == source or String.starts_with?(destination, source <> "/")
   end
 
   @doc "Deletes the storage entry named by source."
@@ -818,9 +828,9 @@ defmodule Zaq.Storage do
   defp update_directory(volume, _path, destination, nil, opts),
     do: move_directory(volume, destination, opts)
 
-  defp update_directory(volume, _path, nil, parent_path, opts) when is_binary(parent_path) do
+  defp update_directory(volume, source, nil, parent_path, opts) when is_binary(parent_path) do
     parent_path = String.trim_leading(parent_path, "/")
-    {target_volume, directory} = split_parent(parent_path, opts)
+    {target_volume, directory} = split_parent_path(parent_path, opts)
 
     cond do
       target_volume not in [volume, nil] ->
@@ -830,13 +840,57 @@ defmodule Zaq.Storage do
         {:error, :path_traversal}
 
       true ->
-        canonical = directory |> Path.expand("/") |> Path.relative_to("/")
-        authorize_move_directory(volume, canonical, nil, opts)
+        canonical = "/" |> Path.join(directory) |> Path.expand() |> Path.relative_to("/")
+        authorize_move_path(volume, canonical, source, opts)
     end
   end
 
   defp update_directory(_volume, _path, _destination, _parent_path, _opts),
     do: {:error, :conflicting_destinations}
+
+  defp authorize_move_path(volume, path, source, opts) do
+    result = authorize_move_directory(volume, path, nil, opts)
+
+    if result == {:error, :enoent} and path != "." and
+         Keyword.get(opts, :verify_destination_path, false),
+       do: missing_move_path(volume, path, source, opts),
+       else: result
+  end
+
+  defp missing_move_path(volume, path, source, opts) do
+    with false <- move_into_source?(source, path),
+         {:ok, parent} <- nearest_existing_entry(volume, Path.dirname(path), opts),
+         :ok <- authorize_entry(parent, :read, opts),
+         :ok <- authorize_entry(parent, :write, opts),
+         [first | _] = missing <- path |> Path.relative_to(parent.relative_path) |> Path.split(),
+         :ok <- verify_missing_child(volume, parent.relative_path, first, opts) do
+      parent_path =
+        if parent.relative_path == ".", do: volume, else: Path.join(volume, parent.relative_path)
+
+      {:error,
+       %{
+         code: :destination_not_found,
+         provider: "disk",
+         config_id: to_string(Keyword.fetch!(opts, :config_id)),
+         parent: %{path: parent_path},
+         missing: missing
+       }}
+    else
+      true -> {:error, :cannot_move_into_self}
+      [] -> {:error, :destination_unavailable}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp verify_missing_child(volume, parent, name, opts) do
+    with {:ok, absolute} <- resolve_path(volume, Path.join(parent, name), opts) do
+      case File.lstat(absolute) do
+        {:error, :enoent} -> :ok
+        {:ok, _stat} -> {:error, :destination_unavailable}
+        {:error, _} = error -> error
+      end
+    end
+  end
 
   defp validate_relocation(_path, _directory, _target, nil), do: :ok
 
@@ -1242,17 +1296,18 @@ defmodule Zaq.Storage do
 
   defp split_parent(parent, opts) do
     case resolve_entry_ref(parent, opts) do
-      {:ok, {volume, path}} when is_binary(volume) ->
-        {volume, path}
+      {:ok, {volume, path}} when is_binary(volume) -> {volume, path}
+      _ -> split_parent_path(parent, opts)
+    end
+  end
 
-      _ ->
-        volumes = list_volumes(opts)
+  defp split_parent_path(parent, opts) do
+    volumes = list_volumes(opts)
 
-        if Map.has_key?(volumes, parent) do
-          {parent, "."}
-        else
-          SourcePath.split_source(parent, nil, volumes, opts)
-        end
+    if Map.has_key?(volumes, parent) do
+      {parent, "."}
+    else
+      SourcePath.split_source(parent, nil, volumes, opts)
     end
   end
 
