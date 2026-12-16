@@ -57,8 +57,11 @@
         {@provider_error}
       </p>
       <.breadcrumb breadcrumbs={@breadcrumbs} current_dir={@current_dir} />
+      <p :if={@entries == [] and @provider_page_token} class="zaq-text-body-sm my-4 text-center">
+        No visible items on this page.
+      </p>
       <.file_list_view
-        :if={@view_mode == "list"}
+        :if={@view_mode == "list" and (@entries != [] or is_nil(@provider_page_token))}
         entries={@entries}
         selected={@selected}
         current_dir={@current_dir}
@@ -68,7 +71,7 @@
         watch_disabled_reason={@watch_disabled_reason}
       />
       <.file_grid_view
-        :if={@view_mode == "grid"}
+        :if={@view_mode == "grid" and (@entries != [] or is_nil(@provider_page_token))}
         entries={@entries}
         selected={@selected}
         current_dir={@current_dir}
@@ -77,6 +80,17 @@
         watch_supported={@watch_supported}
         watch_disabled_reason={@watch_disabled_reason}
       />
+      <div :if={@provider_page_token} class="mt-4 flex justify-center">
+        <ZaqWeb.Components.DesignSystem.Button.button
+          id="ingestion-load-more"
+          variant={:secondary}
+          phx-click="load_more_documents"
+          loading
+          loading_label="Loading documents…"
+        >
+          Load more
+        </ZaqWeb.Components.DesignSystem.Button.button>
+      </div>
     </div>
   </div>
 
@@ -144,6 +158,7 @@
     move_current_dir={@move_current_dir}
     move_breadcrumbs={@move_breadcrumbs}
     move_folders={@move_folders}
+    move_has_more={not is_nil(@move_page_token)}
   />
   <.modal_share
     :if={@modal == :share}

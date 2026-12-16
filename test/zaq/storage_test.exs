@@ -129,6 +129,33 @@ defmodule Zaq.StorageTest do
     assert second.pagination.cursor == nil
   end
 
+  test "folder-only pages apply the kind filter before pagination", %{
+    root: root,
+    storage_opts: opts
+  } do
+    original = Application.get_env(:zaq, Zaq.Storage)
+    Application.put_env(:zaq, Zaq.Storage, base_path: root, volumes: %{"archives" => root})
+    on_exit(fn -> Application.put_env(:zaq, Zaq.Storage, original || []) end)
+
+    File.write!(Path.join(root, "a.txt"), "")
+    File.mkdir!(Path.join(root, "b"))
+    File.write!(Path.join(root, "c.txt"), "")
+    File.mkdir!(Path.join(root, "d"))
+
+    params = %{"filters" => %{"parent" => "archives", "kind" => "folder"}, "page_size" => 1}
+    opts = Keyword.put(opts, :skip_permissions, true)
+
+    assert {:ok, first} = Storage.list_documents(params, opts)
+    assert Enum.map(first.entries, & &1.name) == ["b"]
+    assert first.pagination.has_more?
+
+    assert {:ok, second} =
+             Storage.list_documents(Map.put(params, "page_token", first.pagination.cursor), opts)
+
+    assert Enum.map(second.entries, & &1.name) == ["d"]
+    refute second.pagination.has_more?
+  end
+
   test "list_documents/1 omits a configured volume whose root does not exist", %{
     root: root,
     storage_opts: opts

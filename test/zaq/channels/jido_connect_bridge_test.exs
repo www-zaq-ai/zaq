@@ -2,15 +2,19 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   use Zaq.DataCase, async: false
   use ExUnitProperties
 
-  alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
+  alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles, UpdateFile}
   alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.StepRunner
   alias Zaq.Materialization.Handle
   alias Zaq.Repo
   alias ZaqWeb.Live.BO.DataSourceBrowser
+  alias ZaqWeb.Live.BO.DataSourceEvents
 
   defmodule StubIntegration do
   end
@@ -131,6 +135,51 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            ]
          }
        }}
+    end
+  end
+
+  defmodule StubDriveBrowsing do
+    def actions(_integration) do
+      {:ok, actions} = StubJidoConnect.actions(nil)
+
+      {:ok,
+       actions ++
+         [
+           %{id: "stub.file.get", resource: :file, verb: :get, auth_profile: :user},
+           %{id: "stub.file.update", resource: :file, verb: :update, auth_profile: :user}
+         ]}
+    end
+
+    def invoke(_integration, "stub.files.list", params, _opts) do
+      send(self(), {:drive_page_request, params})
+
+      case Zoi.parse(ListFiles.schema(), params) do
+        {:ok, %{page_token: "second"}} -> {:ok, %{files: [%{id: "record", name: "Report"}]}}
+        {:ok, _} -> {:ok, %{files: [], next_page_token: "second"}}
+        error -> error
+      end
+    end
+
+    def invoke(_integration, "stub.file.get", params, _opts) do
+      case Zoi.parse(GetFile.schema(), params) do
+        {:ok, %{file_id: "record", fields: "id,parents"}} ->
+          {:ok, %{file: %{id: "record", parents: ["current-parent"]}}}
+
+        {:ok, %{file_id: "new-parent"}} ->
+          {:ok,
+           %{
+             file: %{
+               id: "new-parent",
+               mime_type: "application/vnd.google-apps.folder",
+               permissions: []
+             }
+           }}
+      end
+    end
+
+    def invoke(_integration, "stub.file.update", params, _opts) do
+      send(self(), {:drive_update_request, params})
+      {:ok, %{file: %{id: "record", parents: ["new-parent"]}}}
     end
   end
 
@@ -1597,6 +1646,88 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       assert request[supports_key] == all_drives?
       assert request[include_key] == all_drives?
     end
+  end
+
+  test "Google Drive accepts and returns continuation tokens for a folder listing" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    params = %{
+      "filters" => %{"parent" => "folder-id", "include_shared" => false},
+      "page_size" => 5
+    }
+
+    assert {:ok, %{records: [], pagination: %{cursor: "second", has_more?: true}}} =
+             JidoConnectBridge.list_files(config, params)
+
+    assert_received {:drive_page_request, initial}
+    assert {:ok, %{page_size: 5}} = Zoi.parse(ListFiles.schema(), initial)
+
+    assert {:ok,
+            %{records: [%Record{id: "record"}], pagination: %{cursor: nil, has_more?: false}}} =
+             JidoConnectBridge.list_files(config, Map.put(params, "page_token", "second"))
+
+    assert_received {:drive_page_request, next}
+    assert {:ok, %{query: query, page_token: "second"}} = Zoi.parse(ListFiles.schema(), next)
+    assert query =~ "'folder-id' in parents"
+    refute query =~ "sharedWithMe"
+  end
+
+  test "Google Drive moves a record to the selected opaque folder ID" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    assert {:ok, %{record: %Record{id: "record"}}} =
+             JidoConnectBridge.update_file(
+               config,
+               %{"file_id" => "record", "parent_id" => "new-parent"},
+               %{skip_permissions: true}
+             )
+
+    assert_received {:drive_update_request, params}
+
+    assert {:ok,
+            %{file_id: "record", add_parents: "new-parent", remove_parents: "current-parent"}} =
+             Zoi.parse(UpdateFile.schema(), params)
+
+    assert {:error, :unauthorized} =
+             JidoConnectBridge.update_file(
+               config,
+               %{"file_id" => "record", "parent_id" => "new-parent"},
+               %{actor: %{person_id: nil}}
+             )
+
+    refute_received {:drive_update_request, _}
+  end
+
+  test "Drive continuation is identical for BO, the Action and a workflow step" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    stub(Zaq.NodeRouterMock, :dispatch, fn event -> event end)
+
+    params = %{provider: "google_drive", config_id: config.id, parent_id: "folder-id"}
+
+    assert {:ok, %{pagination: %{cursor: "second"}} = page} =
+             Jido.Exec.run(ListDocuments, params, %{}, timeout: 0)
+
+    assert {:ok, ^page} = DataSourceEvents.list_documents(params, nil)
+
+    assert {:ok, workflow} =
+             Workflows.create_workflow(%{
+               name: "Browse Drive",
+               steps: %{"nodes" => [], "edges" => []}
+             })
+
+    assert {:ok, run} = Workflows.create_run(workflow, %{})
+
+    step = %{wrapped_module: ListDocuments, run_id: run.id, step_name: "browse", step_index: 0}
+    assert {:ok, result} = StepRunner.run(Map.merge(step, params), %{})
+
+    assert Map.take(result, [:records, :pagination, :count]) ==
+             Map.take(page, [:records, :pagination, :count])
   end
 
   test "list_files maps embedded struct permissions with permission_id" do

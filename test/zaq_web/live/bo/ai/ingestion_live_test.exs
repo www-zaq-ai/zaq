@@ -570,6 +570,45 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       assert has_element?(view, "span", "No Preview.txt")
     end
 
+    test "load more appends a Drive page and stops at the last cursor", %{conn: conn} do
+      on_exit(fn -> Application.delete_env(:zaq, :provider_browser_list_response) end)
+      first = %Record{id: "first", kind: :file, name: "First.txt"}
+      second = %Record{id: "second", kind: :file, name: "Second.txt"}
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_list_response,
+        {:ok,
+         %RecordPage{
+           resource_type: :item,
+           records: [first],
+           pagination: %{cursor: "page-2", has_more?: true}
+         }}
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      assert has_element?(view, "#ingestion-load-more")
+
+      Application.put_env(:zaq, :provider_browser_list_response, {:error, :timeout})
+      view |> element("#ingestion-load-more") |> render_click()
+      assert_received {:list_files, "google_drive", %{"page_token" => "page-2"}, _}
+      assert has_element?(view, "span", "First.txt")
+      assert has_element?(view, "#ingestion-load-more")
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_list_response,
+        {:ok, %RecordPage{resource_type: :item, records: [first, second]}}
+      )
+
+      view |> element("#ingestion-load-more") |> render_click()
+      assert_received {:list_files, "google_drive", %{"page_token" => "page-2"}, _}
+      assert has_element?(view, "span", "First.txt")
+      assert has_element?(view, "span", "Second.txt")
+      refute has_element?(view, "#ingestion-load-more")
+      assert [%{id: "first"}, %{id: "second"}] = :sys.get_state(view.pid).socket.assigns.entries
+    end
+
     test "scoped provider roots preserve opaque child ids through navigation and creation", %{
       conn: conn,
       provider_config: config
@@ -736,6 +775,55 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       assert_received {:list_files, "google_drive",
                        %{"filters" => %{"parent" => "folder-1", "include_shared" => false}}}
+    end
+
+    test "the Move picker paginates independently and opens Drive folders by ID", %{conn: conn} do
+      on_exit(fn -> Application.delete_env(:zaq, :provider_browser_list_response) end)
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_capability_snapshot,
+        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      folder = %Record{id: "opaque-destination", kind: :folder, name: "Team / Archive"}
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_list_response,
+        {:ok,
+         %RecordPage{
+           resource_type: :item,
+           records: [],
+           pagination: %{cursor: "folders-next", has_more?: true}
+         }}
+      )
+
+      render_hook(view, "move_item", %{"path" => "file-1"})
+      assert has_element?(view, "#move-load-more")
+      refute has_element?(view, "#ingestion-load-more")
+
+      Application.put_env(
+        :zaq,
+        :provider_browser_list_response,
+        {:ok, %RecordPage{resource_type: :item, records: [folder]}}
+      )
+
+      view |> element("#move-load-more") |> render_click()
+      assert_received {:list_files, "google_drive", %{"page_token" => "folders-next"}, _}
+      refute has_element?(view, "#move-load-more")
+
+      view |> element(~s([phx-value-folder="opaque-destination"])) |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{
+                         "filters" => %{
+                           "parent" => "opaque-destination",
+                           "kind" => "folder",
+                           "include_shared" => false
+                         }
+                       }, _}
     end
 
     test "disables provider watch when global base URL is not configured", %{

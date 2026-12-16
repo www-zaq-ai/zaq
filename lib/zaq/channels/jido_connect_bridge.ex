@@ -71,8 +71,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
   }
 
   alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Authorization, as: RecordAuthorization
   alias Zaq.Engine.Connect
   alias Zaq.Event
+  alias Zaq.Events.TrustedContext
   alias Zaq.NodeRouter
   alias Zaq.Repo
   alias Zaq.Utils.Map, as: MapUtils
@@ -172,10 +174,74 @@ defmodule Zaq.Channels.JidoConnectBridge do
     do: maybe_embed_permissions_projection(params, config, :get_item_metadata)
 
   @impl true
-  def update_file(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    with {:ok, payload} <- invoke_intent(config, :update_item, provider_params(params)),
+  def update_file(config, params, context \\ %{}) when is_map(config) and is_map(params) do
+    with {:ok, params} <- update_item_params(config, provider_params(params), context),
+         {:ok, payload} <- invoke_intent(config, :update_item, params),
          {:ok, record} <- map_file_from_payload(payload) do
       {:ok, %{status: "updated", record: record}}
+    end
+  end
+
+  defp update_item_params(%{provider: "google_drive"} = config, params, context) do
+    case read_stringish(params, [:parent_id, "parent_id"]) do
+      nil ->
+        {:ok, params}
+
+      destination ->
+        with :ok <-
+               authorize_move_destination(config, destination, TrustedContext.normalize(context)) do
+          drive_move_params(config, params, destination)
+        end
+    end
+  end
+
+  defp update_item_params(_config, params, _context), do: {:ok, params}
+
+  defp authorize_move_destination(_config, _destination, %TrustedContext{skip_permissions: true}),
+    do: :ok
+
+  defp authorize_move_destination(config, destination, %TrustedContext{actor: actor}) do
+    params = %{
+      "file_id" => destination,
+      "include_permissions" => true,
+      "supports_all_drives" => true
+    }
+
+    case get_file(config, params) do
+      {:ok, %{record: %Record{kind: :folder} = folder}} ->
+        if RecordAuthorization.can?(actor, folder, :edit), do: :ok, else: {:error, :unauthorized}
+
+      {:error, _} = error ->
+        error
+
+      _ ->
+        {:error, :not_a_directory}
+    end
+  end
+
+  defp drive_move_params(config, params, destination) do
+    file_id = read_stringish(params, [:file_id, "file_id"])
+
+    with {:ok, %{record: record}} <-
+           get_file(config, %{
+             "file_id" => file_id,
+             "fields" => "id,parents",
+             "supports_all_drives" => true
+           }),
+         true <- destination not in record.parent_ids || {:error, :already_in_destination} do
+      move_params =
+        params
+        |> Map.drop([:parent_id, "parent_id"])
+        |> put_provider_param(:add_parents, destination)
+        |> put_provider_param(:supports_all_drives, true)
+
+      case record.parent_ids do
+        [] ->
+          {:ok, move_params}
+
+        parents ->
+          {:ok, put_provider_param(move_params, :remove_parents, Enum.join(parents, ","))}
+      end
     end
   end
 

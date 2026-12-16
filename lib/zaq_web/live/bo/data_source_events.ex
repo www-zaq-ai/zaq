@@ -1,6 +1,6 @@
 defmodule ZaqWeb.Live.BO.DataSourceEvents do
   @moduledoc """
-  Builds trusted BO data-source events for Channels dispatch.
+  Builds trusted BO context for data-source Actions and Channels events.
 
   BO actor identity is trusted by the LiveView boundary. Super-admin permission bypass is
   projected into allowlisted event options so downstream services do not need to inspect the
@@ -8,6 +8,7 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
   `event.opts[:skip_permissions]` as the transport location for bypass decisions.
   """
 
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias ZaqWeb.Live.BO.AI.BOActor
@@ -33,6 +34,20 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
     action
     |> build(request, current_user, opts)
     |> NodeRouter.dispatch()
+  end
+
+  @doc "Lists one document page with the authenticated BO user's identity."
+  def list_documents(params, current_user, opts \\ []) do
+    actor = BOActor.build(current_user)
+
+    context = %{
+      actor: actor,
+      node_router: Keyword.get(opts, :node_router, NodeRouter),
+      event_opts: maybe_put_skip_permissions(Keyword.get(opts, :event_opts, []), actor)
+    }
+
+    # NodeRouter owns the timeout for synchronous BO data-source requests.
+    Jido.Exec.run(ListDocuments, params, context, timeout: 0, max_retries: 0)
   end
 
   defp maybe_put_skip_permissions(opts, %{skip_permissions: true}),

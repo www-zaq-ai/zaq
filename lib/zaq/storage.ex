@@ -400,6 +400,7 @@ defmodule Zaq.Storage do
 
       ordered =
         entries
+        |> filter_list_kind(params)
         |> Enum.filter(&can_read_entry?(&1, permission_data, opts))
         |> Enum.sort_by(& &1.source)
 
@@ -430,6 +431,15 @@ defmodule Zaq.Storage do
         maybe_load_returned_permissions(permission_data, returned, include_permissions?, opts)
 
       {:ok, maybe_put_permissions(page, permission_data, include_permissions?, opts)}
+    end
+  end
+
+  defp filter_list_kind(entries, params) do
+    filters = MapUtils.present_value(params, "filters") || %{}
+
+    case MapUtils.present_value(filters, "kind") do
+      "folder" -> Enum.filter(entries, &(&1.type == :directory))
+      _ -> entries
     end
   end
 

@@ -669,7 +669,10 @@ SharePoint). Disk continues to expose one scope per volume. An explicit empty
 filter map is valid and must not be replaced with a parent inferred from the scope
 identity. BO browsers preserve these filters at the root and use canonical Record
 IDs, not joined display paths, when entering folders. Child listings disable
-shared-item inclusion; returning to the root restores the source filters.
+shared-item inclusion by default; returning to the root restores the source filters.
+BO document browsers use the `ListDocuments` Action, which dispatches source-scope
+and listing events through `NodeRouter`. The bridges own provider query translation
+and continuation tokens.
 
 Data-source file callbacks receive `%Zaq.Events.TrustedContext{}` separately from provider
 parameters. `Zaq.Channels.Api` derives it only from the incoming event envelope; bridges must

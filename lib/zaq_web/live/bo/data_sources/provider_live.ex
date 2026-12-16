@@ -801,12 +801,9 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     start_page_token = Keyword.get(opts, :page_token)
     current_user = Keyword.get(opts, :current_user)
 
-    filters = datasource_list_filters(root_selector)
-
     do_list_root_folders(
       provider,
       config_id,
-      filters,
       root_selector,
       max_pages,
       start_page_token,
@@ -817,18 +814,17 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   defp do_list_root_folders(
          provider,
          config_id,
-         filters,
          root_selector,
          max_pages,
          start_page_token,
          current_user
        ) do
-    base_params = %{
-      "config_id" => config_id,
-      "root_selector" => root_selector,
-      "filters" => filters,
-      "include_permissions" => true
-    }
+    base_params = %{provider: provider, config_id: config_id, include_permissions: true}
+
+    base_params =
+      if is_binary(root_selector),
+        do: Map.put(base_params, :root_selector, root_selector),
+        else: base_params
 
     Enum.reduce_while(1..max_pages, {[], start_page_token, 0, 0}, fn _page_index, state ->
       {acc_folders, token, pages_loaded, scanned_entries} = state
@@ -836,7 +832,9 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
       params = with_page_token(base_params, token)
 
       handle_root_folder_page_response(
-        dispatch_list_files(provider, params, current_user),
+        DataSourceEvents.list_documents(params, current_user,
+          event_opts: [data_source_bridge_module: data_source_bridge_module()]
+        ),
         provider,
         config_id,
         root_selector,
@@ -875,9 +873,9 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   end
 
   defp with_page_token(base_params, token) when is_binary(token) and token != "",
-    do: Map.put(base_params, "page_token", token)
+    do: Map.put(base_params, :page_token, token)
 
-  defp with_page_token(base_params, _token), do: Map.delete(base_params, "page_token")
+  defp with_page_token(base_params, _token), do: base_params
 
   defp maybe_continue_root_folder_listing(state, next_token)
        when is_binary(next_token) and next_token != "",
@@ -886,7 +884,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   defp maybe_continue_root_folder_listing(state, _next_token), do: {:halt, state}
 
   defp handle_root_folder_page_response(
-         {:ok, %Zaq.Contracts.RecordPage{} = page},
+         {:ok, %{records: records, pagination: pagination, stats: stats}},
          _provider,
          _config_id,
          root_selector,
@@ -894,15 +892,34 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
          pages_loaded,
          scanned_entries
        ) do
-    records = page.records || []
     folders = normalize_root_folders_from_records(records, root_selector)
-    next_token = get_in(page.pagination, [:cursor])
-    scanned_count = if is_list(records), do: length(records), else: 0
+    next_token = pagination[:cursor]
+    scanned_count = stats.returned
 
     next_state =
       {acc_folders ++ folders, next_token, pages_loaded + 1, scanned_entries + scanned_count}
 
     maybe_continue_root_folder_listing(next_state, next_token)
+  end
+
+  defp handle_root_folder_page_response(
+         {:error, %{details: %{reason: :unexpected_response}}},
+         provider,
+         config_id,
+         root_selector,
+         acc_folders,
+         pages_loaded,
+         scanned_entries
+       ) do
+    handle_root_folder_page_response(
+      :unexpected_response,
+      provider,
+      config_id,
+      root_selector,
+      acc_folders,
+      pages_loaded,
+      scanned_entries
+    )
   end
 
   defp handle_root_folder_page_response(
@@ -978,12 +995,16 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
 
   defp parse_int(_), do: -1
 
+  defp format_stats_error(%{details: %{reason: nil}}), do: nil
+
   defp format_stats_error(%{message: message} = err) when is_binary(message) do
+    details = Map.get(err, :details) || err
+
     %{
       message: Map.get(err, :display_message) || Map.get(err, "display_message") || message,
-      code: Map.get(err, :code),
-      provider: Map.get(err, :provider),
-      status: Map.get(err, :status)
+      code: Map.get(details, :code),
+      provider: Map.get(details, :provider),
+      status: Map.get(details, :status)
     }
   end
 
@@ -1004,15 +1025,6 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     _error -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
   catch
     _kind, _reason -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
-  end
-
-  defp dispatch_list_files(provider, params, current_user) do
-    DataSourceEvents.build_and_dispatch(
-      :data_source_list_files,
-      %{provider: provider, params: params},
-      current_user,
-      event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    ).response
   end
 
   defp data_source_bridge_module do
@@ -1067,15 +1079,6 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
       |> Map.put("credential_id", to_string(credential_id))
 
     Map.put(settings, "connect", connect)
-  end
-
-  defp datasource_list_filters(root_selector) do
-    %{
-      "parent" => root_selector,
-      "trashed" => false,
-      "include_shared" => true,
-      "all_drives" => true
-    }
   end
 
   defp root_folder_default(provider), do: ProviderCatalog.root_folder_default(to_string(provider))

@@ -31,6 +31,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
   alias ZaqWeb.Live.BO.DataSourceBrowser
+  alias ZaqWeb.Live.BO.DataSourceEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.AICredentialEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.ConnectEvents
@@ -2385,16 +2386,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
         assign(socket, :web_browsing_folder_entries, [])
 
       source ->
-        request = %{
-          provider: source.provider,
-          params: DataSourceBrowser.list_params(source, parent_id, false)
-        }
-
-        case dispatch_channels(
-               :data_source_list_files,
-               request,
-               BOActor.build(socket.assigns.current_user)
-             ) do
+        case browse_source_folders(socket, source, parent_id) do
           {:ok, %{records: records}} ->
             socket
             |> assign(
@@ -2403,10 +2395,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
             )
             |> assign(:web_browsing_folder_error, nil)
 
-          {:error, reason} ->
+          {:error, %{message: message}} ->
             socket
             |> assign(:web_browsing_folder_entries, [])
-            |> assign(:web_browsing_folder_error, "Could not load folders: #{inspect(reason)}")
+            |> assign(:web_browsing_folder_error, "Could not load folders: #{message}")
         end
     end
   end
@@ -2564,16 +2556,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     if is_nil(source) do
       assign(socket, :skill_resource_folder_entries, [])
     else
-      request = %{
-        provider: source.provider,
-        params: DataSourceBrowser.list_params(source, parent_id, false)
-      }
-
-      case dispatch_channels(
-             :data_source_list_files,
-             request,
-             BOActor.build(socket.assigns.current_user)
-           ) do
+      case browse_source_folders(socket, source, parent_id) do
         {:ok, %{records: records}} ->
           folders = DataSourceBrowser.folders_from_records(records)
 
@@ -2581,18 +2564,28 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
           |> assign(:skill_resource_folder_entries, folders)
           |> assign(:skill_resource_folder_error, nil)
 
-        {:error, reason} ->
+        {:error, %{message: message}} ->
           socket
           |> assign(:skill_resource_folder_entries, [])
-          |> assign(:skill_resource_folder_error, "Could not load folders: #{inspect(reason)}")
+          |> assign(:skill_resource_folder_error, "Could not load folders: #{message}")
       end
     end
   end
 
-  defp dispatch_channels(action, request, actor) do
-    Event.new(request, :channels, opts: [action: action], actor: actor)
-    |> node_router_module().dispatch()
-    |> Map.get(:response)
+  defp browse_source_folders(socket, source, parent_id) do
+    params = %{
+      provider: source.provider,
+      config_id: source.config_id,
+      scope_id: source.scope_id,
+      include_permissions: false
+    }
+
+    params = if parent_id in [nil, ""], do: params, else: Map.put(params, :parent_id, parent_id)
+
+    DataSourceEvents.list_documents(params, socket.assigns.current_user,
+      node_router: node_router_module(),
+      event_opts: [data_source_bridge_module: data_source_bridge_module()]
+    )
   end
 
   defp skill_resource_create_context(socket) do

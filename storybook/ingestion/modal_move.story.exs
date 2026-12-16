@@ -12,8 +12,8 @@ defmodule Storybook.Ingestion.ModalMove do
       |> assign(:modal_error, nil)
       |> assign(:modal_name, "quarterly-report.pdf")
       |> assign(:move_current_dir, "docs")
-      |> assign(:move_breadcrumbs, [%{name: "docs", path: "docs"}])
-      |> assign(:move_folders, [%{name: "archive"}, %{name: "drafts"}])
+      |> assign(:move_breadcrumbs, [%{name: "docs", id: "folder-docs"}])
+      |> assign(:move_folders, [%{name: "archive", id: "folder-archive"}, %{name: "drafts", id: "folder-drafts"}])
 
     ~H"""
     <div style="padding: var(--zaq-scale-32);">
@@ -23,6 +23,7 @@ defmodule Storybook.Ingestion.ModalMove do
         move_current_dir={@move_current_dir}
         move_breadcrumbs={@move_breadcrumbs}
         move_folders={@move_folders}
+        move_has_more={true}
       />
     </div>
     """
