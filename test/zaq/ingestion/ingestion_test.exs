@@ -134,7 +134,7 @@ defmodule Zaq.IngestionTest do
 
   setup :verify_on_exit!
 
-  defp create_job(attrs \\ %{}) do
+  defp create_job(attrs) do
     %IngestJob{}
     |> IngestJob.changeset(
       Map.merge(%{file_path: "docs/test.md", status: "pending", mode: "async"}, attrs)
@@ -744,10 +744,14 @@ defmodule Zaq.IngestionTest do
         assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
 
         assert {:ok, %{details: details}} =
-                 JobTracking.status(id, %{
-                   user_id:
-                     AccountsFixtures.super_admin_fixture(%{must_change_password: false}).id
-                 })
+                 JobTracking.status(
+                   id,
+                   %{
+                     user_id:
+                       AccountsFixtures.super_admin_fixture(%{must_change_password: false}).id
+                   },
+                   []
+                 )
 
         assert Enum.count(details, &(&1.step == "index_file")) == 2
 
@@ -1008,17 +1012,6 @@ defmodule Zaq.IngestionTest do
     end
   end
 
-  describe "get_job/1" do
-    test "returns job by id" do
-      job = create_job()
-      assert Ingestion.get_job(job.id).id == job.id
-    end
-
-    test "returns nil for unknown id" do
-      assert Ingestion.get_job(Ecto.UUID.generate()) == nil
-    end
-  end
-
   describe "retry_job/1" do
     defp track_job(job, state, sealed? \\ false) do
       {:ok, root} =
@@ -1066,7 +1059,7 @@ defmodule Zaq.IngestionTest do
 
       {job, worker} = track_job(job, "available")
 
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:error, :already_queued} = Ingestion.retry_job(job.id)
       assert Repo.get!(IngestJob, job.id).status == "failed"
@@ -1115,7 +1108,7 @@ defmodule Zaq.IngestionTest do
     test "retries a failed job" do
       job = create_job(%{status: "failed", error: "something broke"})
       {job, root} = track_job(job, "discarded")
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:ok, retried} = Ingestion.retry_job(job.id)
       assert Repo.get!(Oban.Job, root.id).state == "available"
@@ -1145,7 +1138,7 @@ defmodule Zaq.IngestionTest do
 
       first =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 2,
@@ -1155,7 +1148,7 @@ defmodule Zaq.IngestionTest do
 
       second =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 5,
@@ -1324,7 +1317,7 @@ defmodule Zaq.IngestionTest do
 
     test "cancels a pending job" do
       job = create_job(%{status: "pending"})
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:ok, cancelled} = Ingestion.cancel_job(job.id)
       job_id = job.id
@@ -1335,7 +1328,7 @@ defmodule Zaq.IngestionTest do
 
     test "cancels a processing job" do
       job = create_job(%{status: "processing"})
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:ok, cancelled} = Ingestion.cancel_job(job.id)
       job_id = job.id
@@ -1369,7 +1362,7 @@ defmodule Zaq.IngestionTest do
 
       pending_chunk =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 1,
@@ -1379,7 +1372,7 @@ defmodule Zaq.IngestionTest do
 
       processing_chunk =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 2,

@@ -34,13 +34,13 @@ defmodule Zaq.Oban.JobTrackingTest do
 
     set_state(ready, "completed")
     set_state(executing, "completed")
-    assert {:ok, %{terminal: true, successful: false}} = JobTracking.status(root.id, actor)
+    assert {:ok, %{terminal: true, successful: false}} = JobTracking.status(root.id, actor, [])
   end
 
   test "only an authorized root caller can monitor and a wait can expire successfully" do
     owner = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
     root = insert_root(owner.id)
-    assert {:error, :job_not_found} = JobTracking.status(root.id, nil)
+    assert {:error, :job_not_found} = JobTracking.status(root.id, nil, [])
 
     assert {:ok, %{terminal: false}} =
              JobTracking.status(root.id, %{user_id: owner.id}, wait_ms: 10)
@@ -48,7 +48,7 @@ defmodule Zaq.Oban.JobTrackingTest do
     set_state(root, "cancelled")
 
     assert {:ok, %{terminal: true, successful: false}} =
-             JobTracking.status(root.id, %{user_id: owner.id})
+             JobTracking.status(root.id, %{user_id: owner.id}, [])
   end
 
   test "pruning retains older completed roots with active descendants" do
@@ -61,12 +61,12 @@ defmodule Zaq.Oban.JobTrackingTest do
     set_state(root, "completed")
     cutoff = DateTime.add(DateTime.utc_now(), 1, :day)
 
-    assert {:ok, nil} = JobTracking.prune(cutoff)
+    assert {:ok, nil} = JobTracking.prune(cutoff, 0)
     assert Repo.get!(Oban.Job, root.id)
     assert Repo.get!(Oban.Job, child.id)
 
     set_state(child, "completed")
-    assert {:ok, nil} = JobTracking.prune(cutoff)
+    assert {:ok, nil} = JobTracking.prune(cutoff, 0)
     refute Repo.get(Oban.Job, root.id)
     refute Repo.get(Oban.Job, child.id)
   end

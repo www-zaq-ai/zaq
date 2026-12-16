@@ -31,17 +31,11 @@ defmodule Zaq.Ingestion.DocumentConversion do
   def markdown_limit(_context), do: @max_markdown_bytes
 
   @doc """
-  Returns Markdown content, a suggested filename and descriptive source metadata.
+  Converts a materialized Record with the limits and progress reporting of its caller.
 
   `image_handling` defaults to `describe` for PDF and `ignore` for Office. A
   caller-supplied mode must be supported by the downloaded format.
   """
-  @spec to_markdown(Record.t(), String.t() | nil) :: {:ok, map()} | {:error, atom()}
-  def to_markdown(record, image_handling \\ nil) do
-    convert(%{record: record, image_handling: image_handling}, %{})
-  end
-
-  @doc "Converts a materialized Record with the limits and progress reporting of its caller."
   def convert(%{record: record} = request, context) do
     with {:ok, input} <- prepare(record, request[:image_handling], context),
          do: convert_prepared(input, context)
@@ -109,8 +103,6 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
   @doc "Converts private input from `prepare/3` on the Ingestion node."
   @spec convert_prepared(map(), map()) :: {:ok, map()} | {:error, atom()}
-  def convert_prepared(input, context \\ %{})
-
   def convert_prepared(
         %{
           bytes: bytes,

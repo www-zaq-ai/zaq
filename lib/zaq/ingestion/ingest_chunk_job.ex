@@ -6,7 +6,7 @@ defmodule Zaq.Ingestion.IngestChunkJob do
   """
 
   use Ecto.Schema
-  import Ecto.Changeset
+  import Ecto.Changeset, only: [change: 2]
 
   alias Zaq.Repo
 
@@ -24,21 +24,6 @@ defmodule Zaq.Ingestion.IngestChunkJob do
     belongs_to :ingest_job, Zaq.Ingestion.IngestJob
 
     timestamps(type: :utc_datetime_usec)
-  end
-
-  def changeset(chunk_job, attrs) do
-    chunk_job
-    |> cast(attrs, [
-      :ingest_job_id,
-      :document_id,
-      :oban_job_id,
-      :chunk_index,
-      :chunk_payload,
-      :indexed_at,
-      :error
-    ])
-    |> validate_required([:ingest_job_id, :chunk_index, :chunk_payload])
-    |> unique_constraint([:ingest_job_id, :chunk_index])
   end
 
   @doc "Associates a prepared chunk with its published Oban worker."

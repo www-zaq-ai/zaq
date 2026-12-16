@@ -52,18 +52,6 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
       assert_receive {:job_updated, %{id: ^job_id, status: "processing"}}
     end
 
-    test "mark_completed!/2 sets status, completed_at and merged attrs" do
-      job = create_job(%{status: "processing", completed_at: nil})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_completed!(job, %{ingested_chunks: 3})
-
-      assert updated.status == "completed"
-      assert updated.ingested_chunks == 3
-      assert %DateTime{} = updated.completed_at
-      assert_receive {:job_updated, %{id: ^job_id, status: "completed", ingested_chunks: 3}}
-    end
-
     test "mark_failed/3 without completed flag keeps completed_at nil" do
       job = create_job(%{status: "processing", completed_at: nil})
       job_id = job.id
@@ -86,29 +74,6 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
       assert updated.error == "boom"
       assert %DateTime{} = updated.completed_at
       assert_receive {:job_updated, %{id: ^job_id, status: "failed", error: "boom"}}
-    end
-
-    test "mark_failed!/3 sets completed_at when requested" do
-      job = create_job(%{status: "processing", completed_at: nil})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_failed!(job, "fatal", completed: true)
-
-      assert updated.status == "failed"
-      assert updated.error == "fatal"
-      assert %DateTime{} = updated.completed_at
-      assert_receive {:job_updated, %{id: ^job_id, status: "failed", error: "fatal"}}
-    end
-
-    test "mark_pending_retry!/2 returns pending with error message" do
-      job = create_job(%{status: "failed"})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_pending_retry!(job, "Attempt 2 failed")
-
-      assert updated.status == "pending"
-      assert updated.error == "Attempt 2 failed"
-      assert_receive {:job_updated, %{id: ^job_id, status: "pending", error: "Attempt 2 failed"}}
     end
   end
 
@@ -194,7 +159,8 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
 
     property "late progress is ignored outside active preparation" do
       check all(
-              status <- member_of(IngestJob.statuses()),
+              status <-
+                member_of(~w(pending processing completed completed_with_errors failed cancelled)),
               chunks <- integer(0..2),
               finished? <- boolean(),
               max_runs: 20

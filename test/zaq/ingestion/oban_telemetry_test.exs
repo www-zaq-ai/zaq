@@ -6,7 +6,7 @@ defmodule Zaq.Ingestion.ObanTelemetryTest do
   alias Zaq.TestSupport.IndexingFixtures
 
   test "coalesces terminal events and publishes the committed result" do
-    Zaq.Ingestion.subscribe()
+    Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
     {run, worker} = create_run()
     id = run.id
 

@@ -170,7 +170,7 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
     on_exit(fn -> OpaqueAliases.clear_scope(scope) end)
 
     folder = signed_record("folder", :folder)
-    assert {:ok, model_record} = OpaqueAliases.alias_record_metadata(folder, scope)
+    assert {:ok, model_record} = OpaqueAliases.alias_metadata(Record.metadata(folder), scope)
     model_record = model_record |> Jason.encode!() |> Jason.decode!()
     assert %{"provenance_ref" => "prov_" <> _} = model_record
 

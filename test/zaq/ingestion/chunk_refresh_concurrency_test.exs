@@ -44,7 +44,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
     end)
 
     assert {:ok, doc} =
-             independently(fn -> ChunkRefresh.start(first, source, "Original", ctx) end)
+             independently(fn -> ChunkRefresh.start(first, source, "Original", ctx, nil) end)
 
     old_insert =
       Task.async(fn ->
@@ -63,7 +63,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
       Task.async(fn ->
         independently(fn ->
           send(test_process, :next_refresh_started)
-          ChunkRefresh.start(second, source, "Replacement", ctx)
+          ChunkRefresh.start(second, source, "Replacement", ctx, nil)
         end)
       end)
 
@@ -104,7 +104,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
 
     doc =
       independently(fn ->
-        {:ok, doc} = ChunkRefresh.start(indexed, source, "Original", context)
+        {:ok, doc} = ChunkRefresh.start(indexed, source, "Original", context, nil)
         {:ok, _chunk} = Chunk.create(%{document_id: doc.id, chunk_index: 1, content: "Original"})
         {:ok, ^older} = ChunkRefresh.reserve(older, source, context)
         doc
@@ -163,7 +163,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
       end)
 
     context = %{actor: %{user_id: user.id}}
-    {:ok, doc} = independently(fn -> ChunkRefresh.start(id, source, "Original", context) end)
+    {:ok, doc} = independently(fn -> ChunkRefresh.start(id, source, "Original", context, nil) end)
     test_process = self()
     Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:chunk_languages")
 
@@ -218,7 +218,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
     replacement =
       Task.async(fn ->
         independently(fn ->
-          ChunkRefresh.start(replacement_id, source, "Replacement", context)
+          ChunkRefresh.start(replacement_id, source, "Replacement", context, nil)
         end)
       end)
 

@@ -44,9 +44,6 @@ defmodule Zaq.Ingestion.IngestJob do
 
   @type t :: %__MODULE__{}
 
-  def statuses, do: @statuses
-  def modes, do: @modes
-
   def changeset(job, attrs) do
     job
     |> cast(attrs, [

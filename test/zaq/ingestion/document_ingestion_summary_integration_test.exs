@@ -29,7 +29,7 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
 
     assert job_id == job.id
     store_chunk(document.id, 2, "arabic", "arabic")
-    Repo.update!(IngestChunkJob.changeset(failed, %{error: nil, indexed_at: DateTime.utc_now()}))
+    Repo.update!(Ecto.Changeset.change(failed, error: nil, indexed_at: DateTime.utc_now()))
 
     Repo.update!(
       IngestJob.changeset(job, %{
@@ -63,7 +63,7 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     queued = create_job(current.source, %{document_id: current.id, total_chunks: 2})
     child(queued, 1, "german")
 
-    Repo.update!(IngestChunkJob.changeset(failed, %{error: nil}))
+    Repo.update!(Ecto.Changeset.change(failed, error: nil))
     Repo.update!(IngestJob.changeset(obsolete, %{status: "processing", failed_chunk_indices: []}))
 
     {other, other_job} = start_run("other.md", %{total_chunks: 1, failed_chunk_indices: [1]})
@@ -147,7 +147,7 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
     with %Document{chunk_refresh_id: run_id} <- Repo.get(Document, document_id),
          %IngestChunkJob{} = chunk <-
            Repo.get_by(IngestChunkJob, ingest_job_id: run_id, chunk_index: index) do
-      Repo.update!(IngestChunkJob.changeset(chunk, %{indexed_at: DateTime.utc_now()}))
+      Repo.update!(Ecto.Changeset.change(chunk, indexed_at: DateTime.utc_now()))
     end
 
     {:ok, _} =

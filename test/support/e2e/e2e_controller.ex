@@ -171,7 +171,7 @@ defmodule ZaqWeb.E2EController do
           %{error: "Embedding unavailable", indexed_at: nil}
         end
 
-      Repo.update!(IngestChunkJob.changeset(child, attrs))
+      Repo.update!(Ecto.Changeset.change(child, attrs))
     end)
   end
 

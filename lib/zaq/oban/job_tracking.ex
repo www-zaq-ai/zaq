@@ -177,8 +177,6 @@ defmodule Zaq.Oban.JobTracking do
   end
 
   @doc "Reads an authorized tree, optionally waiting briefly for completion."
-  def status(root_id, actor, opts \\ [])
-
   def status(root_id, actor, opts) when is_integer(root_id) and root_id in 1..@max_job_id do
     wait_ms = opts |> Keyword.get(:wait_ms, 0) |> min(@max_wait_ms) |> max(0)
     limit = opts |> Keyword.get(:limit, 25) |> min(100) |> max(1)
@@ -243,7 +241,7 @@ defmodule Zaq.Oban.JobTracking do
   end
 
   @doc "Prunes a batch of expired complete trees, returning a cursor when more remain."
-  def prune(cutoff, after_id \\ 0) do
+  def prune(cutoff, after_id) do
     roots =
       from j in Job,
         as: :root,

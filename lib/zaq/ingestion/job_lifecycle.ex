@@ -60,12 +60,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
     })
   end
 
-  @spec mark_completed!(IngestJob.t(), map()) :: IngestJob.t()
-  def mark_completed!(%IngestJob{} = job, attrs) when is_map(attrs) do
-    attrs = Map.merge(%{status: "completed", completed_at: DateTime.utc_now()}, attrs)
-    transition!(job, attrs)
-  end
-
   @spec mark_failed(IngestJob.t(), String.t(), keyword()) ::
           {:ok, IngestJob.t()} | {:error, Ecto.Changeset.t()}
   def mark_failed(%IngestJob{} = job, error_message, opts \\ []) when is_binary(error_message) do
@@ -79,25 +73,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
       end
 
     transition(job, attrs)
-  end
-
-  @spec mark_failed!(IngestJob.t(), String.t(), keyword()) :: IngestJob.t()
-  def mark_failed!(%IngestJob{} = job, error_message, opts \\ []) when is_binary(error_message) do
-    attrs = %{status: "failed", error: error_message}
-
-    attrs =
-      if Keyword.get(opts, :completed, false) do
-        Map.put(attrs, :completed_at, DateTime.utc_now())
-      else
-        attrs
-      end
-
-    transition!(job, attrs)
-  end
-
-  @spec mark_pending_retry!(IngestJob.t(), String.t()) :: IngestJob.t()
-  def mark_pending_retry!(%IngestJob{} = job, error_message) when is_binary(error_message) do
-    transition!(job, %{status: "pending", error: error_message})
   end
 
   @doc """

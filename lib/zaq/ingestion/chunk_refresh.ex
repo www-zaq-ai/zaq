@@ -81,11 +81,11 @@ defmodule Zaq.Ingestion.ChunkRefresh do
 
   @doc """
   Sets up a refresh from an authenticated source Record and converted Markdown.
-  Reusing the same ID resumes the current attempt rather than clearing chunks.
+  Reusing the same ID returns the current refresh identity without reloading Markdown or clearing chunks.
   """
   @spec start(String.t(), map(), String.t(), map(), String.t() | nil) ::
           {:ok, Document.t()} | {:error, term()}
-  def start(attempt_id, record, markdown, context, reservation_id \\ nil) do
+  def start(attempt_id, record, markdown, context, reservation_id) do
     with {:ok, id} <- cast_id(attempt_id),
          :ok <- validate_reservation_id(id, reservation_id),
          {:ok, identity} <- ChunkRefreshSource.identity(record),
@@ -97,7 +97,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
 
   @doc "Revalidates the caller and returns the current document's refresh identity."
   @spec resume(String.t(), map(), String.t() | nil) :: {:ok, Document.t()} | {:error, term()}
-  def resume(attempt_id, context, reservation_id \\ nil) do
+  def resume(attempt_id, context, reservation_id) do
     with {:ok, id} <- cast_id(attempt_id),
          :ok <- validate_reservation_id(id, reservation_id),
          {:ok, user} <- ChunkRefreshSource.owner(context) do
@@ -215,7 +215,7 @@ defmodule Zaq.Ingestion.ChunkRefresh do
        ) do
     unwrap(check_supplied_reservation(reservation_id, attempt, user.id, identity.source, config))
     document = unwrap(current_document(attempt, user.id, identity.source, config))
-    {Repo.get!(Document, document.id), 0}
+    {document, 0}
   end
 
   defp start_existing(_attempt, _identity, _markdown, _user, _config, nil),

@@ -94,24 +94,27 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
           {"report.csv", "ignore"}
         ] do
       record = %Record{id: "file", kind: :file, name: name, content: "not parseable"}
-      assert {:error, :unsupported_image_handling} = DocumentConversion.to_markdown(record, mode)
+
+      assert {:error, :unsupported_image_handling} =
+               DocumentConversion.convert(%{record: record, image_handling: mode}, %{})
     end
   end
 
   test "does not redeem an unmaterialized Record or accept arbitrary input types" do
     lazy = %Record{id: "image", kind: :file, name: "report.pdf", materialization_handle: "unused"}
 
-    assert {:error, :materialized_file_required} = DocumentConversion.to_markdown(lazy)
+    assert {:error, :materialized_file_required} =
+             DocumentConversion.convert(%{record: lazy}, %{})
+
+    image = %{lazy | name: "image.png", content: "not a picture"}
 
     assert {:error, :unsupported_document_format} =
-             DocumentConversion.to_markdown(%{lazy | name: "image.png", content: "not a picture"})
+             DocumentConversion.convert(%{record: image}, %{})
+
+    invalid_encoding = %{lazy | content: "***", attributes: %{"encoding" => "base64"}}
 
     assert {:error, :invalid_document_encoding} =
-             DocumentConversion.to_markdown(%{
-               lazy
-               | content: "***",
-                 attributes: %{"encoding" => "base64"}
-             })
+             DocumentConversion.convert(%{record: invalid_encoding}, %{})
   end
 
   test "explicit PDF description fails before invoking Python when configuration is absent" do
@@ -228,10 +231,10 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
       content: :binary.copy("a", 20 * 1024 * 1024 + 1)
     }
 
-    assert {:error, :document_too_large} = DocumentConversion.to_markdown(record)
+    assert {:error, :document_too_large} = DocumentConversion.convert(%{record: record}, %{})
 
     smaller = %{record | content: binary_part(record.content, 0, 5 * 1024 * 1024 + 1)}
-    assert {:error, :markdown_too_large} = DocumentConversion.to_markdown(smaller)
+    assert {:error, :markdown_too_large} = DocumentConversion.convert(%{record: smaller}, %{})
   end
 
   defp convert(record),

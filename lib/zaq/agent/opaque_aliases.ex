@@ -81,14 +81,6 @@ defmodule Zaq.Agent.OpaqueAliases do
     :ok
   end
 
-  @doc "Returns JSON-safe Record metadata with signed values scoped to short aliases."
-  @spec alias_record_metadata(Record.t(), term()) :: {:ok, map()} | {:error, term()}
-  def alias_record_metadata(%Record{} = record, scope) do
-    record
-    |> Record.metadata()
-    |> alias_metadata(scope)
-  end
-
   @doc "Aliases a serialized Record metadata map for model-facing history text."
   @spec alias_metadata(map(), term()) :: {:ok, map()} | {:error, term()}
   def alias_metadata(metadata, scope) when is_map(metadata) do

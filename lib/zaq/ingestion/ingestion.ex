@@ -60,8 +60,6 @@ defmodule Zaq.Ingestion do
 
   require Logger
 
-  @pubsub Zaq.PubSub
-  @topic "ingestion:jobs"
   @max_permission_pages 100
   @queue_version JobLifecycle.queue_version()
 
@@ -1118,8 +1116,6 @@ defmodule Zaq.Ingestion do
     |> Repo.all()
   end
 
-  def get_job(id), do: Repo.get(IngestJob, id)
-
   # --- Job actions ---
 
   @doc """
@@ -1276,10 +1272,6 @@ defmodule Zaq.Ingestion do
     Logger.info("[Ingestion] Cancelled #{count} Oban jobs for ingest_job=#{ingest_job_id}")
     :ok
   end
-
-  # --- PubSub ---
-
-  def subscribe, do: Phoenix.PubSub.subscribe(@pubsub, @topic)
 
   # --- Private ---
 

@@ -316,7 +316,7 @@ their summaries have been reconciled.
 ### Job Lifecycle (`Zaq.Ingestion.JobLifecycle`)
 - Internal helper for all `IngestJob` state transitions + PubSub broadcast
 - `transition/2`, `transition!/2` — generic changeset-based update + broadcast
-- `mark_processing!/1`, `mark_completed!/2`, `mark_failed/3`, `mark_failed!/3`, `mark_pending_retry!/2`
+- `mark_processing!/1` starts preparation. Reconciliation saves terminal summaries before notifying subscribers.
 - Broadcasts `{:job_updated, job}` to `"ingestion:jobs"` on every transition
 - `report_preparation_progress/2` saves a timestamped snapshot on the active `IngestJob` before broadcasting `{:job_progress, job_id, payload}`. Progress arriving after the job leaves preparation is ignored. Malformed supported fields return `{:error, :invalid_preparation_progress}` without writing or broadcasting.
 - BO restores unexpired snapshots after refresh through the existing job query. Restored snapshots retain their original age for the preparation timeout. New attempts and transitions out of preparation clear the snapshot, including updates made from stale worker structs.

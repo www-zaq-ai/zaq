@@ -98,7 +98,7 @@ defmodule Zaq.Ingestion.RecordSourceTest do
       assert {:ok, %{extension: ".docx"} = input} =
                DocumentConversion.prepare(downloaded, nil, %{})
 
-      assert {:ok, %{content: markdown}} = DocumentConversion.convert_prepared(input)
+      assert {:ok, %{content: markdown}} = DocumentConversion.convert_prepared(input, %{})
       assert markdown =~ "ZAQ issue 568 genuine DOCX regression"
       refute String.starts_with?(markdown, "PK")
       refute markdown =~ "[Content_Types].xml"

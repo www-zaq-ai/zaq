@@ -28,7 +28,7 @@ defmodule Zaq.Ingestion.JobReconciliationTest do
       for index <- [1, 2] do
         chunk =
           %IngestChunkJob{}
-          |> IngestChunkJob.changeset(%{
+          |> Ecto.Changeset.change(%{
             ingest_job_id: run.id,
             chunk_index: index,
             chunk_payload: %{"content" => "prepared"}
@@ -52,7 +52,7 @@ defmodule Zaq.Ingestion.JobReconciliationTest do
     assert :ok = JobReconciliation.reconcile(run.id)
     assert %{status: "processing", completed_at: nil} = Repo.get!(IngestJob, run.id)
 
-    second |> IngestChunkJob.changeset(%{indexed_at: DateTime.utc_now()}) |> Repo.update!()
+    second |> Ecto.Changeset.change(indexed_at: DateTime.utc_now()) |> Repo.update!()
     set_state(second.oban_job_id, "discarded")
     assert :ok = JobReconciliation.reconcile(run.id)
 
@@ -62,7 +62,7 @@ defmodule Zaq.Ingestion.JobReconciliationTest do
     assert :ok = JobReconciliation.reconcile(run.id)
     assert Repo.get!(IngestJob, run.id).completed_at == finished.completed_at
 
-    assert {:ok, nil} = JobTracking.prune(DateTime.add(DateTime.utc_now(), 1, :day))
+    assert {:ok, nil} = JobTracking.prune(DateTime.add(DateTime.utc_now(), 1, :day), 0)
     refute Repo.get(Oban.Job, file.id)
     refute Repo.get(IngestJobInput, file.id)
     assert Repo.get!(IngestChunkJob, first.id).oban_job_id == nil
