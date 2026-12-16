@@ -110,14 +110,14 @@ profile. Each command has a 20-second deadline plus a 5-second kill grace inside
 the container; the workflow also bounds the whole step. The profile is cleaned up
 on success or failure. Its stdout/stderr is retained as a seven-day artifact.
 
-Mix runs on the CI host while the browser runs as UID/GID 1000 in Docker. CI sets
-host `TMPDIR` to a run-scoped, shared writable staging directory under
-`$RUNNER_TEMP` and bind-mounts it at the same absolute path in the container.
+Mix runs on the CI host while the browser runs in Docker with the host runner's
+UID/GID. CI bind-mounts `TMPDIR` for screenshots and `AGENT_BROWSER_SOCKET_DIR`
+for request-owned socket directories at the same absolute paths in the container.
 The Disk datasource itself is **not** mounted into the browser container; the
 stored PNG assertions therefore prove a real upload. To run the suite through
-`test/support/bin/agent-browser-container` locally, arrange the same mount and
-`TMPDIR` before invoking the `mix test` command above. Use a unique staging
-directory per run; CI removes its directory after container cleanup.
+`test/support/bin/agent-browser-container` locally, set both variables and use
+matching mounts and permissions before running `mix test`. Use a short socket
+root so the session paths fit within the Unix socket path limit.
 On Docker Desktop for macOS, container `127.0.0.1` does not reach the host fixture.
 Set `ZAQ_BROWSER_FIXTURE_HOST=host.docker.internal` on the host test process and
 set the container's `AGENT_BROWSER_ALLOWED_DOMAINS=host.docker.internal` instead.

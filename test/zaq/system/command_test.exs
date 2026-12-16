@@ -111,6 +111,63 @@ defmodule Zaq.System.CommandTest do
 
       assert String.starts_with?(output, "started\nchunk")
     end
+
+    test "terminates the CLI after a timeout even when it ignores TERM" do
+      bin = fake_bin("#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\"\nwhile :; do :; done\n")
+
+      assert {:error, %{exit_code: :timeout, output: pid}} =
+               Command.run(bin, [], timeout_ms: 500)
+
+      assert pid =~ ~r/^\d+$/
+      assert_process_stopped(pid)
+    end
+  end
+
+  @tag :tmp_dir
+  test "terminates the CLI when its command caller dies", %{tmp_dir: dir} do
+    pid_file = Path.join(dir, "command-pid")
+
+    bin =
+      fake_bin(~S"""
+      #!/bin/sh
+      trap '' TERM
+      echo "$$" > "$1"
+      while :; do :; done
+      """)
+
+    {caller, ref} = spawn_monitor(fn -> Command.run(bin, [pid_file], timeout_ms: :infinity) end)
+    assert_eventually(fn -> match?({:ok, <<_, _::binary>>}, File.read(pid_file)) end)
+    pid = pid_file |> File.read!() |> String.trim()
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
+    assert_process_stopped(pid)
+  end
+
+  test "supports per-command environment and an infinite deadline" do
+    assert {:ok, "override"} =
+             Command.run("/bin/sh", ["-c", "printf '%s' \"$ZAQ_COMMAND_TEST\""],
+               env: [{"ZAQ_COMMAND_TEST", "override"}],
+               timeout_ms: :infinity
+             )
+
+    refute System.get_env("ZAQ_COMMAND_TEST") == "override"
+  end
+
+  defp assert_process_stopped(pid) do
+    assert_eventually(fn ->
+      {_, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+      status != 0
+    end)
+  end
+
+  defp assert_eventually(fun, attempts \\ 100)
+  defp assert_eventually(fun, 0), do: assert(fun.())
+
+  defp assert_eventually(fun, attempts) do
+    unless fun.() do
+      Process.sleep(20)
+      assert_eventually(fun, attempts - 1)
+    end
   end
 
   describe "captured combined output" do

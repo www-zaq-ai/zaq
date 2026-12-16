@@ -16,6 +16,10 @@ import Config
 #
 # Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
 # script that automatically sets the env var above.
+if lifecycle_engine = System.get_env("ZAQ_RESOURCE_LIFECYCLE_ENGINE_NODE") do
+  config :zaq, :resource_lifecycle_engine_node, lifecycle_engine
+end
+
 if System.get_env("PHX_SERVER") do
   config :zaq, ZaqWeb.Endpoint, server: true
 end

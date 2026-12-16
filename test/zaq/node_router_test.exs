@@ -83,6 +83,71 @@ defmodule Zaq.NodeRouterTest do
   end
 
   describe "dispatch/1" do
+    test "a confidential RPC budget bounds both discovery and execution" do
+      runtime = %{
+        current_node_fn: fn -> :local@host end,
+        node_list_fn: fn -> [:remote@host] end,
+        rpc_call_with_timeout_fn: fn
+          :remote@host, Process, :whereis, [Zaq.Engine.Supervisor], timeout ->
+            send(self(), {:discovery_timeout, timeout})
+            self()
+
+          :remote@host, Zaq.Engine.Api, :handle_event, [_event, :test_action, nil], timeout ->
+            send(self(), {:execution_timeout, timeout})
+            {:badrpc, :timeout}
+        end
+      }
+
+      event =
+        Event.new(%{}, :engine,
+          target_node: :remote@host,
+          opts: [confidential: true, action: :test_action, rpc_timeout_ms: 5_000]
+        )
+
+      assert %{response: {:error, {:rpc_failed, :remote@host, :timeout}}} =
+               NodeRouter.dispatch(event, runtime)
+
+      assert_received {:discovery_timeout, discovery}
+      assert_received {:execution_timeout, execution}
+      assert discovery in 1..5_000
+      assert execution in 1..discovery
+    end
+
+    test "confidential hops can select an exact node without falling back to the local role" do
+      runtime = %{
+        current_node_fn: fn -> :local@host end,
+        node_list_fn: fn -> [:remote@host] end,
+        whereis_fn: fn _ -> self() end,
+        rpc_call_fn: fn
+          :remote@host, Process, :whereis, [Zaq.Agent.Supervisor] ->
+            self()
+
+          :remote@host, Zaq.Agent.Api, :handle_event, [event, :test_action, nil] ->
+            %{event | response: :remote}
+        end
+      }
+
+      event =
+        Event.new(%{}, :agent,
+          target_node: :remote@host,
+          opts: [confidential: true, action: :test_action]
+        )
+
+      assert NodeRouter.dispatch(event, runtime).response == :remote
+
+      for target <- [:missing@host, :only] do
+        unavailable = put_in(event.next_hop.target_node, target)
+
+        assert NodeRouter.dispatch(unavailable, runtime).response ==
+                 {:error, {:service_unavailable, :agent}}
+      end
+
+      untrusted = %{event | opts: [action: :test_action]}
+
+      assert NodeRouter.dispatch(untrusted, runtime).response ==
+               {:error, {:service_unavailable, :agent}}
+    end
+
     test "dispatches invoke events locally" do
       event =
         Event.new(%{module: String, function: :upcase, args: ["hello"]}, :bo,

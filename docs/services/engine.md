@@ -69,6 +69,25 @@ The Engine runs under the `:engine` role. The top-level `Zaq.Engine.Supervisor` 
 
 Telemetry is a separate concern — see `docs/services/telemetry.md`.
 
+### Resource lifecycle
+
+`Zaq.Engine.ResourceLifecycle.Supervisor` runs under `Zaq.Engine.Supervisor`.
+Callers use `Zaq.ResourceLifecycle.Events` and `NodeRouter.dispatch/1` to register
+resource incarnations and to finish or release holders. Holders may live on
+different nodes. A shared resource is cleaned up when its last holder releases
+it, finishes, or loses its monitored owner. Registration can admit an
+invocation atomically; holder completion prevents new invocations, and
+cleanup waits for admitted invocations to settle.
+
+Use the same `ZAQ_RESOURCE_LIFECYCLE_ENGINE_NODE` node name on all nodes in a
+multi-Engine deployment. A deployment with one Engine can omit it. Routing
+rejects an unavailable authority rather than falling back to another Engine.
+The service dispatches the registered cleanup event to its exact destination
+with bounded retries. The callback owns the external shutdown operation.
+
+Registrations are in memory. Loss of the coordinator or Engine node can lose
+them; the lifecycle service does not recover unreachable browser daemons.
+
 **Important**: BO LiveViews must never call `Zaq.Engine.Conversations` directly.
 New cross-service calls use `NodeRouter.dispatch/1` with `%Zaq.Event{}` and a
 supported domain action. See the [dispatch contract](../architecture.md#noderouter--critical)

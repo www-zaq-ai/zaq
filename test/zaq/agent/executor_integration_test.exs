@@ -13,6 +13,7 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
   alias Zaq.Agent.HistorySync
   alias Zaq.Agent.RequestControl
   alias Zaq.Agent.ServerManager
+  alias Zaq.Agent.Tools.Web.CloseBrowserSession
   alias Zaq.Channels.CommunicationBridge
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
@@ -30,6 +31,7 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
   alias Zaq.Permissions
   alias Zaq.Permissions.ChannelHistoryResource
   alias Zaq.Repo
+  alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
   alias Zaq.System.AIProviderCredential
   alias Zaq.Utils.DateUtils
 
@@ -455,8 +457,10 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
   defmodule FencedHandleFactory do
     def ask_with_config(runtime, content, configured_agent, opts) do
       result = Factory.ask_with_config(runtime, content, configured_agent, opts)
+      {:ok, %{request: request}} = result
       {server_id, ^runtime, token} = opts[:tool_context].execution_history.lease_ref
       send(Process.get(:followup_owner), {:native_handle_fenced, runtime, server_id})
+      send(Process.get(:followup_owner), {:submitted_request, request.id})
       :ok = ServerManager.abort_history_request(server_id, token)
       result
     end
@@ -655,10 +659,37 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
       )
 
     assert_received {:native_handle_fenced, old_runtime, server_id}
+    assert_received {:submitted_request, request_id}
     assert outgoing.metadata.error == true
     refute outgoing.body == "Followup answer"
     assert Repo.get!(ExecutionRecord, binding.execution_id).public_answer_message_id == nil
     assert Jido.AgentServer.whereis(Jido.registry_name(Zaq.Agent.Jido), server_id) != old_runtime
+
+    cleanup =
+      CloseBrowserSession.event(%{
+        name: "unused",
+        binary: "agent-browser",
+        socket_dir: Path.join(System.tmp_dir!(), request_id)
+      })
+
+    registration =
+      ResourceEvents.register(
+        {:test_resource, make_ref(), make_ref()},
+        {:jido_request, request_id},
+        cleanup,
+        [self()]
+      )
+
+    assert Enum.any?(1..100, fn _ ->
+             case NodeRouter.dispatch(registration).response do
+               {:error, :holder_closed} ->
+                 true
+
+               {:ok, _} ->
+                 Process.sleep(10)
+                 false
+             end
+           end)
 
     HistorySync.with_session(fn session ->
       recovered =

@@ -101,6 +101,17 @@ defmodule Zaq.Agent.Api do
   def handle_event(%Event{} = event, :processing_status, _context),
     do: %{event | response: RequestControl.processing_status(event), next_hop: nil}
 
+  def handle_event(%Event{} = event, :close_browser_session, _context) do
+    response =
+      if event.opts[:confidential] == true and is_map(event.request) do
+        Jido.Exec.run(Zaq.Agent.Tools.Web.CloseBrowserSession, event.request, %{}, max_retries: 0)
+      else
+        {:error, :invalid_cleanup_event}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
 

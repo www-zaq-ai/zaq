@@ -110,6 +110,12 @@ Zaq.NodeRouter.dispatch(event).response
 Materialization handles do not target exact nodes; their trusted handlers build fixed events
 for the owning role, and `NodeRouter` routes to any node running that role.
 
+A confidential hop can specify `target_node` when it addresses node-local state.
+The target must be connected and run the destination role; a failed lookup never
+falls back to a different node. `:only` requires exactly one discovered node for
+the role. Resource lifecycle events use these options to address the authoritative
+Engine and the resource's execution node.
+
 Event envelope fields:
 
 - `request`

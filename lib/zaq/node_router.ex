@@ -15,6 +15,9 @@ defmodule Zaq.NodeRouter do
   failures are sanitized. The flag must remain on subsequent hops; it does not
   authenticate the caller.
 
+  Confidential hops may set `:rpc_timeout_ms` to bound the combined wait for
+  remote discovery and execution. This does not cancel work already delivered.
+
   This module does not own service business logic; each role API handles its
   own actions.
 
@@ -80,7 +83,10 @@ defmodule Zaq.NodeRouter do
   def dispatch_all(%Event{} = event), do: dispatch_all(event, %{})
 
   @spec dispatch_all(Event.t(), map()) :: {:ok, [Event.t()]} | {:error, term()}
-  def dispatch_all(%Event{next_hop: %EventHop{destination: role}} = event, runtime)
+  def dispatch_all(
+        %Event{next_hop: %EventHop{destination: role, target_node: nil}} = event,
+        runtime
+      )
       when is_map(runtime) do
     broadcast_event(event)
     {event, hop_type} = consume_current_hop(event)
@@ -245,7 +251,18 @@ defmodule Zaq.NodeRouter do
     |> then(& &1.(supervisor))
   end
 
-  defp rpc_call(runtime, n, mod, fun, args, timeout) do
+  defp rpc_call(%{rpc_deadline: deadline} = runtime, n, mod, fun, args, timeout) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    if remaining > 0,
+      do: do_rpc_call(runtime, n, mod, fun, args, min(timeout, remaining)),
+      else: {:badrpc, :timeout}
+  end
+
+  defp rpc_call(runtime, n, mod, fun, args, timeout),
+    do: do_rpc_call(runtime, n, mod, fun, args, timeout)
+
+  defp do_rpc_call(runtime, n, mod, fun, args, timeout) do
     cond do
       callback = Map.get(runtime, :rpc_call_with_timeout_fn) ->
         callback.(n, mod, fun, args, timeout)
@@ -276,10 +293,11 @@ defmodule Zaq.NodeRouter do
   defp action_for(_event), do: :invoke
 
   defp prepare_dispatch(%Event{} = event, role, runtime) when is_map(runtime) and is_atom(role) do
-    {event, hop_type} = consume_current_hop(event)
     supervisor = Map.fetch!(@supervisor_map, role)
+    runtime = put_rpc_deadline(event, runtime)
+    target = dispatch_target(event.next_hop.target_node, event, supervisor, runtime)
+    {event, hop_type} = consume_current_hop(event)
     current = current_node(runtime)
-    target = find_node(supervisor, runtime)
 
     {:ok,
      %{
@@ -293,6 +311,43 @@ defmodule Zaq.NodeRouter do
        runtime: runtime
      }}
   end
+
+  defp put_rpc_deadline(%Event{opts: opts} = event, runtime) when is_list(opts) do
+    timeout = opts[:rpc_timeout_ms]
+
+    if confidential?(event) and is_integer(timeout) and timeout > 0 do
+      Map.put_new(runtime, :rpc_deadline, System.monotonic_time(:millisecond) + timeout)
+    else
+      runtime
+    end
+  end
+
+  defp put_rpc_deadline(_event, runtime), do: runtime
+
+  defp dispatch_target(nil, _event, supervisor, runtime), do: find_node(supervisor, runtime)
+
+  defp dispatch_target(target, event, supervisor, runtime) do
+    if confidential?(event), do: confidential_target(target, supervisor, runtime)
+  end
+
+  defp confidential_target(:only, supervisor, runtime) do
+    case discover_nodes(supervisor, runtime) do
+      {:ok, [target]} -> target
+      _ -> nil
+    end
+  end
+
+  defp confidential_target(target, supervisor, runtime)
+       when is_atom(target) or is_binary(target) do
+    runtime
+    |> then(&[current_node(&1) | node_list(&1)])
+    |> Enum.find(fn candidate ->
+      (candidate == target or Atom.to_string(candidate) == target) and
+        supervisor_running?(candidate, supervisor, runtime)
+    end)
+  end
+
+  defp confidential_target(_target, _supervisor, _runtime), do: nil
 
   defp do_dispatch(%{target: nil, event: event, role: role}) do
     %{event | response: {:error, {:service_unavailable, role}}}
