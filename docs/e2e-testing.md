@@ -2,7 +2,7 @@
 
 ## Overview
 
-E2E tests use [Playwright](https://playwright.dev/) and live in `test/e2e/`. The server runs on port `4002` with `MIX_ENV=test E2E=1`, which enables special `/e2e/*` endpoints for direct DB seeding.
+E2E journeys are ExUnit tests on [playwright_ex](https://hex.pm/packages/playwright_ex) (`Playwright.*`), tagged `:e2e`, and live in `test/e2e_pw/`. Plain `mix test` excludes them. With `MIX_ENV=test E2E=1`, the endpoint serves on port `4002` inside the test VM, and each test runs in its own Ecto SQL sandbox, which the browser joins: tests create their data through the app's contexts, as unit tests do.
 
 For **when to author tests**, follow the authoritative
 [feature E2E approval gate](testing-approach.md#feature-e2e-approval-gate): track
@@ -17,7 +17,7 @@ uses ExUnit and the production `agent-browser` CLI, not the Playwright journey s
 Storybook checks use the dev server on port `4000`. In dev, `mix assets.build`
 builds both the production `app.css` and the separate `app.dev.css` preview bundle;
 the dev server watches both. Storybook loads `app.dev.css`, so the production
-asset build performed by `npm test` cannot overwrite its sandbox/theme styles.
+asset build performed by `mix e2e` cannot overwrite its sandbox/theme styles.
 Keep those output paths separate when changing asset profiles.
 
 The dev-only Storybook entry also guards PhoenixStorybook 1.3's delayed iframe
@@ -27,18 +27,29 @@ JavaScript errors are not suppressed. Its lifecycle checks use a controlled
 scheduler in `test/e2e/support/storybook-iframes.test.cjs`.
 
 ```
-test/e2e/
-├── playwright.config.js     # Playwright config (port, timeout, browser)
-├── support/
-│   ├── bo.js                # Shared page helpers — add ALL reusable functions here
-│   └── global-setup.js      # One-time startup: asset check + /e2e/health
-└── specs/
-    ├── agents.spec.js
-    ├── ingestion.spec.js
-    ├── people.spec.js
-    ├── system_config.spec.js
-    └── ...
+test/
+├── test_helper.exs          # E2E=1: asset check, baseline, fakes, then ExUnit.start(timeout: 30_000)
+├── support/e2e_pw/
+│   ├── case.ex              # Zaq.E2EPw.Case: sandbox, logged-in admin, page, context, browser
+│   ├── fixtures.ex          # Zaq.E2EPw.Fixtures: test data through the contexts
+│   ├── baseline.ex          # Zaq.E2EPw.Baseline: the read-only state every test starts from
+│   └── bo.ex                # Shared page helpers — add ALL reusable functions here
+├── support/e2e/             # Sandbox plug/hook, fake LLM server, portal stub, fake processor
+├── e2e_pw/
+│   ├── agents_test.exs
+│   ├── ingestion_test.exs
+│   ├── people_test.exs
+│   ├── system_config_test.exs
+│   └── ...
+└── e2e/                     # JS: Storybook project, :real_browser runners, node --test units
+    ├── playwright.config.js
+    ├── storybook-specs/
+    └── support/
 ```
+
+Browser config (base URL, artifacts, `SLOW`, expect timeout) is the `if e2e?`
+block of `config/test.exs`; the project (`journeys-<browser>`, its device) comes from
+`E2E_AUTH_BROWSER` (`chromium`, `firefox` or `webkit`) in `Zaq.E2EPw.Case.project/0`.
 
 ---
 
@@ -474,279 +485,298 @@ MIX_ENV=test mix coveralls.json \
 
 1. **PostgreSQL** reachable at `localhost:5432` (same as CI and `docker compose` in this repo). With `E2E=1`, the app re-applies DB settings **after** `config/test.secret.exs`, so a worktree-specific repo port in that file does not apply to the E2E server. Override only when intentional: `E2E_DB_HOST`, `E2E_DB_PORT`, `E2E_DB_USER`, `E2E_DB_PASSWORD`.
 
-2. Build assets (first time or after asset changes):
+2. Build assets (first time or after asset changes; `mix e2e` does this on every run):
    ```bash
    mix assets.setup && mix assets.build
    ```
 
-3. Install Playwright dependencies (first time):
+3. Install the Playwright driver and browser for the journeys (first time; `firefox` and
+   `webkit` likewise):
    ```bash
-   cd test/e2e && npm install
+   mix playwright.install chromium
    ```
+
+   The JS parts of `test/e2e` (Storybook, the `:real_browser` runners, `node --test` units)
+   still need `npm --prefix test/e2e install`; the journeys do not.
 
 ### Run all tests
 
 ```bash
-cd test/e2e
-npx playwright test
+mix e2e
 ```
 
-### Run a single spec (standard)
+### Run a single module (standard)
 
 ```bash
-cd test/e2e
-npx playwright test specs/agents.spec.js
+mix e2e test/e2e_pw/agents_test.exs
 ```
 
-### Debug a failing spec
+### Debug a failing test
 
-Use `--reporter=line` for compact, readable failure output:
+Run it by line and read its `error-context.md` (see [Viewing Failure Artifacts](#viewing-failure-artifacts)):
 
 ```bash
-cd test/e2e
-npx playwright test specs/agents.spec.js --reporter=line
+mix e2e test/e2e_pw/agents_test.exs:42
 ```
 
 ### Watch with headed browser (slow motion)
 
 ```bash
-cd test/e2e
-SLOW=1 npx playwright test specs/agents.spec.js --reporter=line
+SLOW=1 mix e2e test/e2e_pw/agents_test.exs
 ```
 
 Set `SLOW=500` (ms) to control the slow-mo delay.
 
 ### Run a single test by title
 
+Pass the full ExUnit test name:
+
 ```bash
-cd test/e2e
-npx playwright test specs/agents.spec.js --reporter=line -g "add tools and MCP endpoint"
+mix e2e test/e2e_pw/agents_test.exs --only test:"test add tools and MCP endpoint for a tool-capable model"
 ```
 
 ### CI mode
 
-In CI, the server is always started fresh (`reuseExistingServer: false`). Locally, Playwright reuses an already-running server on port 4002.
+CI (`.github/workflows/e2e.yml`) runs one browser per matrix leg (`E2E_AUTH_BROWSER`), installs
+it with `mix playwright.install <browser> --with-deps`, migrates the database and runs
+`mix test test/e2e_pw`.
 
 ---
 
 ## How the Server Boots
 
-`playwright.config.js` starts the Phoenix server automatically:
+There is no separate `mix phx.server`: the app server runs in the test VM. `mix e2e [mix test
+args]` (`defp e2e/1` in `mix.exs`) builds the assets, migrates the E2E database, then runs
+`mix test` on `test/e2e_pw` (or on the `test/` paths given), passing the other args on, with
+`PORT=4002 MIX_ENV=test E2E=1 MIX_BUILD_PATH=_build/test-e2e`. With `E2E=1`,
+`test/test_helper.exs` checks the assets, starts the fakes (`Zaq.E2E.FakeLLM`,
+`Zaq.E2E.ProcessorState`), commits the baseline (`Zaq.E2EPw.Baseline`), puts the sandbox in
+manual mode and starts ExUnit with the 30 s test timeout.
 
-```js
-webServer: {
-  command: "sh -c 'cd ../.. && PORT=4002 MIX_ENV=test E2E=1 MIX_BUILD_PATH=_build/test-e2e mix phx.server'",
-  url: "http://localhost:4002/bo/login",
-  reuseExistingServer: !process.env.CI,
-}
-```
+Because the server runs in the test VM, its log lines and crashes print next to the test's
+output, and `dbg/1` works in app code. The sandbox plug and hook also adopt each request and
+LiveView for its test (`Playwright.Test.ServerTrace`): a failed test's trace and
+`error-context.md` (`# Server log`) include the log lines of the server processes that
+served it.
 
-The `E2E=1` flag enables the `/e2e/*` API routes used for DB seeding. Without it, those endpoints return 404 and tests fail.
+`E2E=1` also compiles the sandbox in (`config :zaq, :sql_sandbox`): the endpoint's
+`Zaq.E2E.Sandbox` plug and LiveView hook allow each request and LiveView into the sandbox of
+the test whose metadata the browser sends as its user agent.
 
 ---
 
-## Test Philosophy: Seed via API, Not via UI
+## Isolation and Async Tests
 
-**Each spec tests one page.** It must not navigate to other pages to set up prerequisites.
+Each test gets a sandbox of its own (`Zaq.E2EPw.Case`), so nothing a test writes outlives it,
+and no test resets the database. `async: true` modules run at once, each test in a private
+sandbox. A module is `async: false` only when it needs state no sandbox isolates, with a
+comment saying which:
+
+- node-wide processes: the chat's agents (`Zaq.Agent.ServerManager`), the add-on store
+  (`Zaq.Addons.FeatureStore`);
+- the documents volume (`tmp/e2e_documents`): files on disk, their catalog in the database.
+  Files and folders an `async: false` test adds are removed when it ends;
+- app-wide rows that several modules write (system config, model selections, the embedding
+  model, whose change recreates the `chunks` table, and singletons such as the ZAQ Router
+  credential): a test's insert or update locks the row until its sandbox rolls back, so two
+  async modules writing one row would wait on each other. At most one `async: true` module
+  may write such a row (today the agents journeys provision the ZAQ Router credential, and
+  the version badge journey saves its setting); the others are `async: false`.
+
+`async: false` tests run one at a time, after the async ones, in a shared sandbox that every
+process uses, as in `Zaq.DataCase`.
+
+Oban runs in manual mode, as in the unit tests. A test that needs background jobs runs the
+queues in its sandbox: `run_queues([:ingestion, :ingestion_chunks])` drains them every 100 ms
+until the test ends. The telemetry buffer is stopped: the dashboards read seeded rollups.
+
+External services are fakes in the test VM: `Zaq.E2E.FakeLLM` (an OpenAI-compatible server
+on a port of its own; `fake_llm_url/1`), the user portal as a per-test `Req.Test` stub
+(`Zaq.E2E.PortalStub.stub/1`: `offline: true`, `conflicts: [email]`) and the document
+processor (`Zaq.E2E.DocumentProcessorFake`; `Zaq.E2E.ProcessorState.fail_next(file_name)`
+fails a file's next ingestion).
+
+---
+
+## Test Philosophy: Seed in Setup, Not via UI
+
+**Each test module tests one page.** It must not navigate to other pages to set up prerequisites.
 
 ### Wrong — navigating to System Config to create a credential before testing the Agent page
 
-```js
-// DON'T DO THIS
-await page.goto("/bo/system-config")
-await page.click('[phx-value-tab="ai_credentials"]')
-await page.click('[phx-click="new_ai_credential"]')
-// ... fill form, save ...
-await page.goto("/bo/agents")
-// now finally test the agent page
+```elixir
+# DON'T DO THIS
+Page.goto!(page, "/bo/system-config")
+page |> Page.locator(~s|[phx-value-tab="ai_credentials"]|) |> Locator.click!()
+page |> Page.locator(~s|[phx-click="new_ai_credential"]|) |> Locator.click!()
+# ... fill form, save ...
+Page.goto!(page, "/bo/agents")
+# now finally test the agent page
 ```
 
-This is slow, fragile, and tests the wrong thing. If System Config is broken, the Agent spec fails for unrelated reasons.
+This is slow, fragile, and tests the wrong thing. If System Config is broken, the Agent tests fail for unrelated reasons.
 
-### Right — seed the DB directly via the E2E API, then go straight to the page under test
+### Right — create the data through the contexts, then go straight to the page under test
 
-```js
-// DO THIS
-await loginToBackOffice(page)
-const credential = await createE2EAiCredential(page, {
-  name: `E2E Cred ${Date.now()}`,
-  provider: "OpenRouter",
-  endpoint: "https://openrouter.ai/api/v1",
-  api_key: `e2e-key-${Date.now()}`,
-  description: "Seeded for agents spec",
-})
-// Now test the Agent page directly
+```elixir
+# DO THIS
+credential =
+  ai_credential!(%{
+    name: "E2E Cred #{System.unique_integer([:positive])}",
+    provider: "openrouter",
+    endpoint: "https://openrouter.ai/api/v1",
+    api_key: "e2e-key"
+  })
+
+login_to_back_office(page, return_to: "/bo/agents")
+# Now test the Agent page directly
 ```
 
-The `/e2e/*` endpoints insert records directly into the test DB via Ecto — no page navigation, no form fills, no flakiness from unrelated UI.
-
-### Benefits
-
-- **Speed** — seeding via API takes milliseconds vs. seconds of UI interaction
-- **Isolation** — a bug in System Config UI does not break the Agent spec
-- **Clarity** — each spec tests exactly one page's behaviour
-- **Stability** — fewer moving parts = fewer race conditions
+The data is in the test's sandbox, which its browser shares, and is rolled back when it ends.
 
 ---
 
-## DB Seeding API
+## Test Data
 
-These functions are in `test/e2e/support/bo.js` and hit the `/e2e/*` endpoints:
+`Zaq.E2EPw.Fixtures` (`test/support/e2e_pw/fixtures.ex`, imported by the case) creates
+records through the app's contexts: `admin!/1`, `conversation!/2`,
+`unsupported_source_conversation!/1`, `channel_history!/0`, `ai_credential!/1`, `agent!/1`,
+`answering_agent!/0`, `mcp_endpoint!/1`, `zaq_router_credential!/1`, `system_config!/2`,
+`prompt_template_defaults!/0`, `addon_package!/1`, `people_connectors!/0`,
+`bootstrap_admin!/0`, `declined_portal_user!/1`, `llm_performance!/1`,
+`multilingual_summary!/2`. Add new ones there.
 
-| Function | What it does |
-|---|---|
-| `resetE2EState(request)` | Truncates test tables and resets to baseline. Call in `beforeAll`. |
-| `setE2ESystemConfig(request, key, value)` | Sets a system config key directly in DB. |
-| `createE2EAiCredential(page, attrs)` | Inserts an AI provider credential through the authenticated BO session. Returns `{ id, name, provider }`. |
-| `createE2EConversation(request, attrs)` | Inserts a conversation for the E2E admin user. Body: required `channel_type`; optional `title`, `channel_user_id`, `status` (`active` / `archived`), `user_id`. Returns `{ ok, id, title, channel_type, status }`. |
-| `createE2EMcpEndpoint(request, attrs)` | Inserts an MCP endpoint record. Returns the created record. |
+`Zaq.E2EPw.Baseline` commits, once per run, the app-wide state every test reads: the embedding
+configuration, the indexed seed documents (and their files), the retrieval and answering
+prompts and the dashboard's telemetry. Tests change it only in their sandbox, so the database
+holds nothing else: a database that an older version of the suite left data in (before the
+sandbox) makes the run stop and asks to reset it once with
+`MIX_ENV=test E2E=1 MIX_BUILD_PATH=_build/test-e2e mix ecto.reset`.
 
-`loginToBackOffice` uses the authenticated browser state created in global setup.
-`createE2EAiCredential` must receive a logged-in page; it reads the CSRF token from
-that page and posts with `page.request` so the token and BO session cookie stay in
-the same browser context. See [Logging In](#logging-in).
+```elixir
+defmodule Zaq.E2EPw.AgentsTest do
+  use Zaq.E2EPw.Case, async: true
 
-### Pattern: reset in `beforeAll`, log in, then seed once
+  import Zaq.E2EPw.BO
 
-```js
-const { createE2EAiCredential, resetE2EState, loginToBackOffice } = require("../support/bo")
+  setup %{page: page} do
+    credential =
+      ai_credential!(%{
+        name: "E2E Credential #{System.unique_integer([:positive])}",
+        provider: "custom",
+        endpoint: "http://localhost:11434/v1",
+        api_key: "e2e-key"
+      })
 
-test.describe("Agent page", () => {
-  let credential
+    login_to_back_office(page, return_to: "/bo/agents")
+    %{credential: credential}
+  end
 
-  test.beforeAll(async ({ playwright }) => {
-    const request = await playwright.request.newContext()
-    await resetE2EState(request)                    // clean slate
-    await request.dispose()
-  })
-
-  test.beforeEach(async ({ page }) => {
-    await loginToBackOffice(page)
-
-    credential ||= await createE2EAiCredential(page, {
-      name: "E2E Credential",
-      provider: "OpenRouter",
-      endpoint: "https://openrouter.ai/api/v1",
-      api_key: "e2e-key",
-      description: "Seeded",
-    })
-  })
-
-  test("creates an agent", async ({ page }) => {
-    // test the agent page directly
-  })
-})
+  test "creates an agent", %{page: page, credential: credential} do
+    # test the agent page directly
+  end
+end
 ```
+
+Tests run in random order and, in `async: true` modules, at once with other modules' tests:
+give records that must be unique a unique name (`System.unique_integer([:positive])`).
 
 ---
 
 ## Logging In
 
-Global setup signs in once through the regular BO login form, saves the resulting
-Phoenix session cookie to Playwright storage state at
-`test/e2e/.auth/bo-admin.json`. Journey projects load that state for every page,
-so `loginToBackOffice(page)` normally just navigates to the target BO route.
-Authenticated E2E setup requests should use `page.request` after `loginToBackOffice`
-so they reuse that page's current session cookie and CSRF token without repeating
-the login flow.
+Each test has an `admin` of its own (`admin!/1`, password `password/0`), signed in on its
+`context` by the case (`log_in!/3` posts the login form's request), so
+`login_to_back_office(page)` just navigates to the target BO route:
 
-```js
-await loginToBackOffice(page)                              // cached regular-login session
-await loginToBackOffice(page, { returnTo: "/bo/people" })  // land straight on the page
+```elixir
+login_to_back_office(page)                           # /bo/dashboard
+login_to_back_office(page, return_to: "/bo/people")  # land straight on the page
 ```
 
-If a destructive flow invalidates the cached session, `loginToBackOffice` falls
-back to the regular login form for the default E2E admin and refreshes the saved
-storage state.
+The real login form is used when you pass a `:password` — **passing one means you
+want it verified** — or set `real_login: true` explicitly:
 
-The real login form is used when you pass a `password` — **passing one means you
-want it verified** — or set `realLogin: true` explicitly:
-
-```js
-// onboarding.spec.js — the login journey IS the subject here
-await loginToBackOffice(page, { username: user.username, password: user.password })
+```elixir
+# onboarding_test.exs — the login journey IS the subject here
+login_to_back_office(page, username: user.username, password: password())
 ```
 
-Do not remove the explicit form path from those specs: password verification and
+Do not remove the explicit form path from those tests: password verification and
 the `must_change_password` redirect are part of what they cover.
 
 ---
 
-## Shared Helpers: `support/bo.js`
+## Shared Helpers: `test/support/e2e_pw/bo.ex`
 
-**Any function used across more than one spec must live in `test/e2e/support/bo.js`.**
+**Any function used by more than one test module must live in `Zaq.E2EPw.BO` (`test/support/e2e_pw/bo.ex`).**
 
-Do not define helpers inline inside a spec file if they could be reused. Move them to `bo.js` and export them.
+Do not define private helpers inside a test module if they could be reused. Move them to `bo.ex` as public functions.
 
 ### Adding a new helper
 
-1. Write the function in `bo.js`
-2. Add it to the `module.exports` block at the bottom of `bo.js`
-3. Import it in the spec: `const { myHelper } = require("../support/bo")`
+1. Write a public function in `bo.ex`
+2. Use it in the module, which already has `import Zaq.E2EPw.BO`
 
-### Current exports
+### Current helpers
 
-Use `expectFlashDuringAction(page, text, action)` for positive success-notification
+Use `expect_flash_during_action(page, text, action)` for positive success-notification
 assertions. It observes rendered flashes in the browser before the action and
 retains their appearance after auto-dismissal, including across navigation. Stale
 notifications are excluded by recording their existing DOM identity/text before observation starts. Keep durable reload/state
 assertions; use the clock-controlled test for auto-dismissal itself. Negative
 validation and security assertions are not replaced by this helper.
 
-```js
-module.exports = {
-  loginToBackOffice,
-  gotoBackOfficeLive,
-  waitForLiveViewConnected,
-  waitForLiveViewSettled,
-  waitForServerRoundTrip,
-  dismissFlash,
-  expectFlashDuringAction,
-  pickSearchableSelect,
-  pickFirstSearchableSelectOption,
-  createAiCredential,       // UI-based (legacy) — prefer createE2EAiCredential
-  resetE2EState,            // POST /e2e/reset
-  setE2ESystemConfig,       // POST /e2e/system-config
-  createE2EAiCredential,    // POST /e2e/ai-credential
-  createE2EConversation,    // POST /e2e/conversations
-  createE2EMcpEndpoint,     // POST /e2e/mcp-endpoint
-}
+```elixir
+# Page and LiveView
+login_to_back_office(page, opts)            login_via_form(page, opts)
+goto_back_office_live(page, path, opts)     wait_for_live_view_connected(page, opts)
+wait_for_live_view_settled(page, opts)      wait_for_server_round_trip(page)
+dismiss_flash(page)                         expect_flash_during_action(page, text, action, opts)
+pick_searchable_select(page, container_sel, option_label, opts)
+select_person_channel_connector(page, platform, connector_id)
+select_e2e_chat_agent(page, agent)          open_prompt_template(page, slug)
+create_ai_credential(page, overrides)       # through the System Config form
 ```
 
-> `createAiCredential` (no `E2E` prefix) drives the UI form on System Config — it exists for legacy reasons. Prefer `createE2EAiCredential` (API-based) in all new tests.
+> `create_ai_credential` drives the UI form on System Config. Prefer `ai_credential!/1`
+> (`Zaq.E2EPw.Fixtures`) in tests of other pages.
 
 ---
 
-## What Each Spec Tests
+## What Each Test Module Tests
 
-| Spec file | Page under test |
+| Test module | Page under test |
 |---|---|
-| `agents.spec.js` | `/bo/agents` — Agent creation, credential selection, model picker, tools, MCP endpoints |
-| `ingestion.spec.js` | `/bo/ingestion` — File ingestion pipeline |
-| `multilingual_ingestion.spec.js` | `/bo/ingestion` — details modal, extracted Markdown and partial/recovered language-neutral progress display. The E2E-only `/e2e/ingestion/multilingual_summary` fixture updates the fake processor's persisted summary; real detection, indexing and retry behavior are verified by `test/zaq/ingestion/multilingual_real_ingestion_test.exs`, not by this browser fixture. |
-| `people.spec.js` | `/bo/people` — User/team management |
-| `system_config.spec.js` | `/bo/system-config` — AI credentials, MCP config, system settings |
-| `knowledge_ops_lead.spec.js` | Knowledge operations lead flow |
-| `history.spec.js` | `/bo/history` — tabs, filters, bulk selection, conversation table |
-| `version_badge.spec.js` | Version badge display |
+| `agents_test.exs` | `/bo/agents` — Agent creation, credential selection, model picker, tools, MCP endpoints |
+| `ingestion_test.exs` | `/bo/ingestion` — File ingestion pipeline |
+| `multilingual_ingestion_test.exs` | `/bo/ingestion` — details modal, extracted Markdown and partial/recovered language-neutral progress display. The `multilingual_summary!/2` fixture updates the fake processor's persisted summary; real detection, indexing and retry behavior are verified by `test/zaq/ingestion/multilingual_real_ingestion_test.exs`, not by this browser fixture. |
+| `people_test.exs` | `/bo/people` — User/team management |
+| `system_config_test.exs` | `/bo/system-config` — AI credentials, MCP config, system settings |
+| `knowledge_ops_lead_test.exs` | Knowledge operations lead flow |
+| `history_test.exs` | `/bo/history` — tabs, filters, bulk selection, conversation table |
+| `version_badge_test.exs` | Version badge display |
 
 ---
 
 ## Flakiness Rules
 
-- **Retries are set to 0.** Do not bump retries to hide a flaky test — fix the race.
-- Use `waitForLiveViewSettled(page)` after any Phoenix LiveView event.
-- Use `waitForServerRoundTrip(page)` when you need to confirm a phx event was processed.
-- Never use hard `page.waitForTimeout(ms)` — use explicit element assertions instead.
+- **Retries are 0** (ExUnit has none). Do not add retries or `--failed` reruns to hide a flaky test — fix the race.
+- Tests and modules run in random order (`--seed`), async modules at once: set up each test's
+  state in its `setup`, and keep a module `async: false` only for the reasons in
+  [Isolation and Async Tests](#isolation-and-async-tests).
+- Use `wait_for_live_view_settled(page)` after any Phoenix LiveView event.
+- Use `wait_for_server_round_trip(page)` when you need to confirm a phx event was processed.
+- Never use hard `Page.wait_for_timeout!(page, ms)` — use explicit element assertions instead.
 - Traces, screenshots, and videos are captured on failure (`retain-on-failure`).
 
 ---
 
 ## Viewing Failure Artifacts
 
-After a failure, Playwright saves traces in `test/e2e/test-results/`. Open with:
+After a failure, each failed test gets `test-results/<test>/` at the repo root with
+`error-context.md` (read it first), `trace.zip`, a screenshot and a video. Open the trace with:
 
 ```bash
-cd test/e2e
-npx playwright show-trace test-results/<test-name>/trace.zip
+mix playwright.cli show-trace test-results/<test>/trace.zip
 ```

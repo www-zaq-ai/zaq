@@ -32,9 +32,13 @@ defmodule ZaqWeb.Endpoint do
                        else: []
                      )
 
+  # The browser journeys (E2E=1) send their test's sandbox metadata as the user agent.
+  @sql_sandbox Application.compile_env(:zaq, :sql_sandbox, false)
+  @live_connect_info if(@sql_sandbox, do: [:user_agent], else: []) ++ [session: @session_options]
+
   socket "/live", Phoenix.LiveView.Socket,
-    websocket: [connect_info: [session: @session_options]],
-    longpoll: [connect_info: [session: @session_options]]
+    websocket: [connect_info: @live_connect_info],
+    longpoll: [connect_info: @live_connect_info]
 
   # Serve at "/" the static files from "priv/static" directory.
   #
@@ -56,6 +60,10 @@ defmodule ZaqWeb.Endpoint do
     plug Phoenix.LiveReloader
     plug Phoenix.CodeReloader
     plug Phoenix.Ecto.CheckRepoStatus, otp_app: :zaq
+  end
+
+  if @sql_sandbox do
+    plug Zaq.E2E.Sandbox
   end
 
   plug Phoenix.LiveDashboard.RequestLogger,

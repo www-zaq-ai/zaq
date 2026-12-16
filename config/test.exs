@@ -59,8 +59,8 @@ config :zaq, Oban,
   repo: Zaq.Repo,
   # Inline delivery would run transactional Connect notifications before commit.
   # Tests needing other workers inline must explicitly scope that execution.
-  # The E2E server uses real asynchronous queues; the notification queue remains absent.
-  testing: if(e2e?, do: :disabled, else: :manual)
+  # The browser journeys too: they run the queues they need in their sandbox (Zaq.E2EPw.Case).
+  testing: :manual
 
 # We don't run a server during test. If one is required,
 # you can enable the server option below.
@@ -83,11 +83,11 @@ config :zaq,
   node_router: Zaq.NodeRouterMock
 
 if e2e? do
-  # E2E exercises the real portal client (real Req HTTP), but pointed at loopback
-  # stub endpoints served by the e2e server itself (ZaqWeb.E2EController :portal_*).
-  # Responses are deterministic and fast — no external network, no DNS, no retries
-  # — same idea as the fake LLM endpoint at /e2e/llm.
-  config :zaq, :user_portal_base_url, "http://127.0.0.1:4002/e2e/portal"
+  # The browser journeys exercise the real portal client (real Req requests), with each test's
+  # own Req.Test stub (Zaq.E2E.PortalStub) in place of the network.
+  config :zaq, :user_portal_base_url, "http://user-portal.test"
+
+  config :zaq, Zaq.UserPortal.Client, req_options: [plug: {Req.Test, Zaq.UserPortal.Client}]
 else
   # The portal client is always ClientMock in unit/integration tests. ConnCase
   # installs a per-process default stub (Mox.stub_with(ClientMock, ClientStub))
@@ -131,9 +131,6 @@ config :phoenix_live_view,
 config :phoenix,
   sort_verified_routes_query_params: true
 
-# E2E observability routes and log collector are always available in test env
-config :zaq, e2e: true
-
 config :zaq, :workflows_enabled, true
 
 # Make FileExplorer's existing default volume base explicit for real Disk
@@ -141,9 +138,9 @@ config :zaq, :workflows_enabled, true
 config :zaq, Zaq.Storage, base_path: "priv/documents"
 
 if e2e? do
-  config :zaq, Zaq.Repo,
-    pool: DBConnection.ConnectionPool,
-    pool_size: 10
+  # Each journey runs in its own SQL sandbox, which the browser's requests and LiveViews join
+  # (Zaq.E2E.Sandbox).
+  config :zaq, :sql_sandbox, true
 
   config :zaq,
     node_router: Zaq.NodeRouter,
@@ -152,7 +149,26 @@ if e2e? do
 
   config :zaq, Zaq.Storage, base_path: "tmp/e2e_documents"
   config :zaq, :storage_volume_import, volumes: %{"default" => "."}
-  config :zaq, e2e_routes: true
+
+  # The browser suite (test/e2e_pw). SLOW=1 (or SLOW=<ms> from 100) runs headed with a delay of
+  # 1 s (or <ms>) per action.
+  slow = System.get_env("SLOW", "")
+
+  slow_mo =
+    case Integer.parse(slow) do
+      _ when slow == "" -> 0
+      {ms, _} when ms >= 100 -> ms
+      _ -> 1000
+    end
+
+  config :playwright, :test,
+    base_url: "http://localhost:4002",
+    trace: :retain_on_failure,
+    screenshot: :only_on_failure,
+    video: :retain_on_failure,
+    headless: slow == "",
+    launch_options: [slow_mo: slow_mo],
+    expect: [timeout: if(System.get_env("CI"), do: 20_000, else: 15_000)]
 end
 
 if File.exists?("config/test.secret.exs"), do: import_config("test.secret.exs")

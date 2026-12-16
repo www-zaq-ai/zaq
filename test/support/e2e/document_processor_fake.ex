@@ -12,12 +12,12 @@ defmodule Zaq.E2E.DocumentProcessorFake do
 
   @impl true
   def prepare_file_chunks(file_path, opts) do
-    case ProcessorState.check_and_consume() do
-      :fail ->
-        {:error, "Structural error: simulated e2e failure"}
+    # Ingestion materializes a file under a temporary name: its title is the file's name.
+    name = Keyword.get(opts, :document_title) || Path.basename(file_path)
 
-      :ok ->
-        prepare_document(file_path, opts)
+    case ProcessorState.check_and_consume(name) do
+      :fail -> {:error, "Structural error: simulated e2e failure"}
+      :ok -> prepare_document(file_path, opts)
     end
   end
 

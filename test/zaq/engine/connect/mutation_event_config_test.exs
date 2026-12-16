@@ -27,9 +27,9 @@ defmodule Zaq.Engine.Connect.MutationEventConfigTest do
     System.put_env("E2E", "1")
     e2e = Config.Reader.read!("config/config.exs", env: :test, target: :host)
       |> Keyword.fetch!(:zaq) |> Keyword.fetch!(Oban)
-    unless e2e[:testing] == :disabled, do: raise("E2E must use real asynchronous queues")
-    unless e2e[:queues][:connect_credential_notifications] == 1,
-      do: raise("E2E must consume credential notifications")
+    # The browser journeys run each test in a SQL sandbox, which Oban's own queues can't
+    # reach: a journey drains the queues it needs in its sandbox, as unit tests do.
+    unless e2e[:testing] == :manual, do: raise("E2E must defer queues to its tests")
     IO.puts("runtime queues enabled and unit-test queues deferred")
     """
 

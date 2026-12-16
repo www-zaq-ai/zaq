@@ -54,6 +54,10 @@ defmodule ZaqWeb do
     quote do
       use Phoenix.LiveView
 
+      if Application.compile_env(:zaq, :sql_sandbox, false) do
+        on_mount Zaq.E2E.Sandbox
+      end
+
       unquote(html_helpers())
     end
   end
