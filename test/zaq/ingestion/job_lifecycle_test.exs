@@ -12,6 +12,35 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
     :ok
   end
 
+  test "uses the persisted queue protocol version" do
+    assert JobLifecycle.queue_version() == 2
+  end
+
+  test "obsolete queued jobs do not overwrite terminal outcomes" do
+    for status <- ~w(completed completed_with_errors failed cancelled) do
+      job =
+        create_job(%{
+          status: status,
+          error: "original outcome",
+          completed_at: ~U[2026-01-01 00:00:00.000000Z]
+        })
+
+      before = Repo.get!(IngestJob, job.id)
+      job_id = job.id
+      assert {:cancel, :unsupported_job_version} = JobLifecycle.reject_obsolete_job(job_id)
+      assert Repo.get!(IngestJob, job_id) == before
+      refute_received {:job_updated, ^job_id, _}
+    end
+  end
+
+  test "obsolete queued jobs for missing records are ignored" do
+    job_id = Ecto.UUID.generate()
+    assert is_nil(Repo.get(IngestJob, job_id))
+    assert {:cancel, :unsupported_job_version} = JobLifecycle.reject_obsolete_job(job_id)
+    assert is_nil(Repo.get(IngestJob, job_id))
+    refute_received {:job_updated, ^job_id, _}
+  end
+
   describe "transition/2 and transition!/2" do
     test "updates job and broadcasts on transition/2" do
       job = create_job(%{status: "pending"})
@@ -102,6 +131,39 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
   end
 
   describe "durable preparation progress" do
+    test "rolls back a snapshot when the persisted job fails validation" do
+      original_snapshot = %{
+        "payload" => %{"current" => 1},
+        "reported_at" => "2026-01-01T00:00:00Z"
+      }
+
+      job =
+        create_job(%{
+          status: "processing",
+          total_chunks: 0,
+          completed_at: nil,
+          preparation_progress: original_snapshot
+        })
+
+      assert {1, _} =
+               Repo.update_all(
+                 from(job in IngestJob, where: job.id == ^job.id),
+                 set: [file_path: ""]
+               )
+
+      before = Repo.get!(IngestJob, job.id)
+      assert before.file_path == ""
+      assert before.preparation_progress == original_snapshot
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               JobLifecycle.report_preparation_progress(job.id, %{"current" => 2, "total" => 5})
+
+      assert errors_on(changeset) == %{file_path: ["can't be blank"]}
+      assert Repo.get!(IngestJob, job.id) == before
+      job_id = job.id
+      refute_received {:job_progress, ^job_id, _}
+    end
+
     test "rejects malformed fields without replacing a valid snapshot or broadcasting" do
       job = create_job(%{status: "processing"})
       job_id = job.id

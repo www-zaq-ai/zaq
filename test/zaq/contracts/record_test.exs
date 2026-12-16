@@ -691,4 +691,50 @@ defmodule Zaq.Contracts.RecordTest do
   defp permission(id, attributes) do
     %Record{id: id, kind: :permission, attributes: attributes}
   end
+
+  test "trusted snapshots reject permissions in a non-list container" do
+    assert Record.from_trusted_snapshot(%{
+             "id" => "file-1",
+             "kind" => "file",
+             "permissions" => %{"id" => "grant-1", "kind" => "permission"}
+           }) == {:error, :invalid_record}
+  end
+
+  property "trusted snapshots preserve permission order and reject invalid entries" do
+    check all(
+            permission_numbers <-
+              uniq_list_of(integer(1..100), min_length: 2, max_length: 5),
+            max_runs: 30
+          ) do
+      permissions =
+        Enum.map(permission_numbers, fn number ->
+          %{"id" => "grant-#{number}", "kind" => "permission"}
+        end)
+
+      snapshot = %{"id" => "file-1", "kind" => "file", "permissions" => permissions}
+
+      assert {:ok, %Record{id: "file-1", kind: :file, permissions: rebuilt_permissions}} =
+               Record.from_trusted_snapshot(snapshot)
+
+      assert Enum.map(rebuilt_permissions, &{&1.id, &1.kind}) ==
+               Enum.map(permission_numbers, &{"grant-#{&1}", :permission})
+
+      for invalid_entry <- [
+            %{"id" => "not-a-grant", "kind" => "folder"},
+            "not-a-grant"
+          ] do
+        malformed_snapshot = %{
+          snapshot
+          | "permissions" => List.insert_at(permissions, 1, invalid_entry)
+        }
+
+        assert Record.from_trusted_snapshot(malformed_snapshot) == {:error, :invalid_record}
+      end
+    end
+  end
+
+  test "Zoi refinement preserves the missing provenance reason" do
+    assert Record.validate_zoi_type(record(%{provenance_ref: nil}), []) ==
+             {:error, "invalid Record provenance: :missing_record_provenance"}
+  end
 end

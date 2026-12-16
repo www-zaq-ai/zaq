@@ -156,6 +156,11 @@ defmodule Zaq.MarkdownTest do
     assert html =~ ~s(class="language-html")
   end
 
+  test "returns Markdown option validation failures as errors" do
+    assert {:error, %NimbleOptions.ValidationError{key: :smart, value: :invalid}} =
+             Markdown.to_html("Hello", smart: :invalid)
+  end
+
   defp attribute(html, selector, name) do
     html |> LazyHTML.from_fragment() |> LazyHTML.query(selector) |> LazyHTML.attribute(name)
   end

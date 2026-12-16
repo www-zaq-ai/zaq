@@ -232,6 +232,38 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
     assert list_chunks_by_document(id) == []
   end
 
+  test "preserves non-map values for parameter validation" do
+    assert {:ok, "not a parameter map"} =
+             StoreEmbeddedChunks.on_before_validate_params("not a parameter map")
+  end
+
+  test "normalizes structured router errors to a chunk storage failure", %{context: context} do
+    request = %{
+      attempt_id: Ecto.UUID.generate(),
+      items: [
+        item(
+          %{chunk_index: 1, content: "text", section_path: [], metadata: %{}},
+          List.duplicate(0.1, @dimension)
+        )
+      ]
+    }
+
+    actor = context.actor
+
+    expect(NodeRouterMock, :dispatch, fn %Event{
+                                           request: ^request,
+                                           actor: ^actor,
+                                           next_hop: %{destination: :ingestion},
+                                           opts: opts
+                                         } = event ->
+      assert opts[:action] == :store_embedded_chunks
+      assert opts[:confidential] == true
+      %{event | response: {:error, {:storage_unavailable, "adapter details"}}}
+    end)
+
+    assert {:error, :chunk_storage_failed} = StoreEmbeddedChunks.run(request, context)
+  end
+
   defp item(chunk, vector) do
     %{
       chunk: chunk,

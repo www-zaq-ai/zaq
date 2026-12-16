@@ -720,6 +720,27 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
   end
 
   describe "validation" do
+    test "post-validation preserves an unstructured field-validation error" do
+      assert {:error, :invalid_filters} =
+               QueryResources.on_after_validate_params(%{
+                 mode: "query",
+                 resource_type: "agent",
+                 filters: "invalid"
+               })
+    end
+
+    test "describe mode bypasses query-only field validation" do
+      assert {:ok, %{mode: "describe", resource_type: "agent", fields: ["unknown_projection"]}} =
+               Runtime.validate_params(
+                 %{
+                   "mode" => "describe",
+                   "resource_type" => "agent",
+                   "fields" => ["unknown_projection"]
+                 },
+                 QueryResources
+               )
+    end
+
     test "pre-validation preserves non-map params" do
       assert {:ok, :raw_params} = QueryResources.on_before_validate_params(:raw_params)
       assert {:ok, nil} = QueryResources.on_before_validate_params(nil)

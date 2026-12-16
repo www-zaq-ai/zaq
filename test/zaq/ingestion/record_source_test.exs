@@ -122,6 +122,20 @@ defmodule Zaq.Ingestion.RecordSourceTest do
              RecordSource.download_bytes(%{source | content: "YWJjZA=="}, 3, %{})
   end
 
+  property "rejects unsupported document encoding labels" do
+    check all(suffix <- string(:alphanumeric, min_length: 1, max_length: 12), max_runs: 30) do
+      record = %Record{
+        id: "unsupported-encoding",
+        kind: :file,
+        content: "YWJjZA==",
+        attributes: %{"encoding" => "unsupported-" <> suffix}
+      }
+
+      assert {:error, :invalid_document_encoding} =
+               RecordSource.download_bytes(record, 8, %{})
+    end
+  end
+
   test "renders row exports as Markdown without leaking Elixir inspect syntax" do
     assert RecordSource.rows_to_markdown([
              %{"Name" => "Ada", "Score" => 10},
@@ -134,6 +148,7 @@ defmodule Zaq.Ingestion.RecordSourceTest do
     assert RecordSource.rows_to_markdown(["alpha", 123, %{bad: :shape}]) ==
              "alpha\n123\n{\"bad\":\"shape\"}"
 
+    assert RecordSource.rows_to_markdown(["alpha", nil, "omega"]) == "alpha\n\nomega"
     assert RecordSource.rows_to_markdown([:draft, {:unsupported, :tuple}]) == "draft\n"
 
     markdown =
@@ -149,6 +164,12 @@ defmodule Zaq.Ingestion.RecordSourceTest do
     assert markdown =~ "[\"elixir\",42,true,null]"
     assert markdown =~ "\"host\":\"example.test\""
     refute markdown =~ "%URI{"
+  end
+
+  test "a directly constructed record without attributes is read as plain text" do
+    record = %Record{id: "no-attributes", kind: :file, content: "plain text", attributes: nil}
+
+    assert {:ok, "plain text"} = RecordSource.download_bytes(record, 10, %{})
   end
 
   defp assert_artifact(source, name, mime_type, extension) do

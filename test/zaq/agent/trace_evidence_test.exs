@@ -45,6 +45,58 @@ defmodule Zaq.Agent.TraceEvidenceTest do
     end
   end
 
+  test "arguments preserve nil attachment slots and replace unsupported values" do
+    file = %{id: "att-1", kind: :file, name: "notes.txt", content: "unpublished notes"}
+
+    assert TraceEvidence.arguments("workflow.run_agent", %{
+             "attachments" => [nil, file, 42]
+           }) == %{
+             "attachments" => [
+               nil,
+               %{"id" => "att-1", "kind" => "file", "name" => "notes.txt"},
+               "[omitted]"
+             ]
+           }
+
+    assert TraceEvidence.arguments("run_agent", %{attachments: nil}) == %{attachments: nil}
+  end
+
+  test "externalization normalizes timeout representations to fixed evidence" do
+    timeout_error = ActionError.timeout_error("upstream timeout details", %{timeout: 123})
+
+    for reason <- [
+          timeout_error,
+          %{__struct__: ActionError.TimeoutError, message: "UPSTREAM TIMEOUT DETAILS"},
+          %{
+            "type" => "Elixir.Jido.Action.Error.TimeoutError",
+            "message" => "upstream timeout details"
+          }
+        ] do
+      assert TraceEvidence.externalize(
+               {:error, reason, [:internal_effect]},
+               "call",
+               "ingestion.index_document",
+               false
+             ) == {%{stage: "execution", code: "timeout", message: "The Action timed out."}, []}
+    end
+  end
+
+  test "externalization normalizes known bare document failure codes" do
+    for reason <- [:invalid_document_encoding, "invalid_document_encoding"] do
+      assert TraceEvidence.externalize(
+               {:error, reason},
+               "call",
+               "convert_document_to_markdown",
+               false
+             ) ==
+               {%{
+                  stage: "execution",
+                  code: "invalid_document_encoding",
+                  message: "The downloaded content does not match its encoding."
+                }, []}
+    end
+  end
+
   property "document failure evidence never copies arbitrary error text, data or effects" do
     check all(payload <- string(:alphanumeric, min_length: 8)) do
       for reason <- [
@@ -74,6 +126,30 @@ defmodule Zaq.Agent.TraceEvidenceTest do
                    false
                  )
                ) =~ payload
+      end
+    end
+  end
+
+  property "unrecognized document failures return fixed generic evidence" do
+    check all(suffix <- string(:alphanumeric, min_length: 1, max_length: 32)) do
+      unrecognized = "unrecognized-" <> suffix
+
+      for reason <- [
+            %{
+              type: :execution_error,
+              details: %{reason: 42, value: unrecognized},
+              message: unrecognized
+            },
+            {:unexpected_provider_error, unrecognized},
+            unrecognized
+          ] do
+        assert TraceEvidence.externalize(
+                 {:error, reason, [unrecognized]},
+                 "call",
+                 "ingestion.store_embedded_chunks",
+                 true
+               ) ==
+                 {%{stage: "execution", code: "action_failed", message: "The Action failed."}, []}
       end
     end
   end

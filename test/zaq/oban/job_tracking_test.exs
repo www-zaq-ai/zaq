@@ -1,5 +1,6 @@
 defmodule Zaq.Oban.JobTrackingTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Zaq.AccountsFixtures
   alias Zaq.Ingestion.{IngestChunkWorker, IngestWorker}
@@ -89,6 +90,139 @@ defmodule Zaq.Oban.JobTrackingTest do
     assert :ok = PruneTrackedJobs.perform(next)
     refute Repo.get(Oban.Job, List.last(removable).id)
     assert Repo.get(Oban.Job, held.id)
+  end
+
+  test "root insertion rejects an existing untracked unique job" do
+    args = %{"job_id" => Ecto.UUID.generate()}
+    assert {:ok, original} = Oban.insert(IngestWorker.new(args))
+    refute Map.has_key?(original.meta, "tracking_version")
+
+    assert {:error, :job_insert_conflict} =
+             JobTracking.insert_root(IngestWorker.new(args), nil, false)
+
+    persisted = Repo.get!(Oban.Job, original.id)
+    assert persisted.meta == original.meta
+    refute Map.has_key?(persisted.meta, "tracking_version")
+  end
+
+  test "a terminal unsealed parent cannot be expanded" do
+    root = insert_root(nil)
+    set_state(root, "discarded")
+
+    child =
+      IngestChunkWorker.new(%{
+        "job_id" => Ecto.UUID.generate(),
+        "chunk_job_id" => Ecto.UUID.generate()
+      })
+
+    assert {:error, :job_not_expandable} =
+             JobTracking.expand(root.id, [{"index", child}], %{"indexed" => 1})
+
+    assert children_for(root.id) == []
+    persisted = Repo.get!(Oban.Job, root.id)
+    assert persisted.meta["children_sealed"] == false
+    refute Map.has_key?(persisted.meta, "result")
+  end
+
+  test "a link callback failure rolls back the complete expansion" do
+    root = insert_root(nil)
+    job_id = Ecto.UUID.generate()
+
+    first_args = %{
+      "job_id" => job_id,
+      "chunk_job_id" => Ecto.UUID.generate()
+    }
+
+    second_args = %{
+      "job_id" => job_id,
+      "chunk_job_id" => Ecto.UUID.generate()
+    }
+
+    link = fn %Oban.Job{id: linked_id, args: ^second_args} ->
+      assert is_integer(linked_id)
+      {:error, :link_failed}
+    end
+
+    children = [
+      {"first", IngestChunkWorker.new(first_args)},
+      {"second", IngestChunkWorker.new(second_args), link}
+    ]
+
+    assert {:error, :link_failed} =
+             JobTracking.expand(root.id, children, %{"indexed" => 2})
+
+    assert children_for(root.id) == []
+    persisted = Repo.get!(Oban.Job, root.id)
+    assert persisted.meta["children_sealed"] == false
+    refute Map.has_key?(persisted.meta, "result")
+  end
+
+  test "a unique child belonging to another tree cannot be adopted" do
+    first_root = insert_root(nil)
+    second_root = insert_root(nil)
+    args = %{"job_id" => Ecto.UUID.generate(), "chunk_job_id" => Ecto.UUID.generate()}
+
+    assert :ok =
+             JobTracking.expand(
+               first_root.id,
+               [{"index", IngestChunkWorker.new(args)}],
+               %{"indexed" => 1}
+             )
+
+    [original_child] = children_for(first_root.id)
+
+    assert {:error, :job_insert_conflict} =
+             JobTracking.expand(
+               second_root.id,
+               [{"index", IngestChunkWorker.new(args)}],
+               %{"indexed" => 1}
+             )
+
+    assert [persisted_child] = children_for(first_root.id)
+    assert persisted_child.id == original_child.id
+    assert persisted_child.meta["root_job_id"] == first_root.id
+    assert persisted_child.meta["parent_job_id"] == first_root.id
+
+    assert children_for(second_root.id) == []
+    persisted_second_root = Repo.get!(Oban.Job, second_root.id)
+    assert persisted_second_root.meta["children_sealed"] == false
+    refute Map.has_key?(persisted_second_root.meta, "result")
+  end
+
+  test "root insertion returns Oban validation failures without enqueueing a job" do
+    args = %{"job_id" => Ecto.UUID.generate()}
+    changeset = IngestWorker.new(args, max_attempts: 0)
+
+    assert {:error, %Ecto.Changeset{valid?: false, errors: errors}} =
+             JobTracking.insert_root(changeset, nil, false)
+
+    assert {_message, options} = errors[:max_attempts]
+    assert options[:validation] == :number
+    assert options[:kind] == :greater_than
+    assert options[:number] == 0
+
+    assert Oban.Testing.all_enqueued(repo: Repo, worker: IngestWorker, args: args) == []
+  end
+
+  test "an absent parent is not sealed" do
+    assert JobTracking.sealed?(nil) == false
+  end
+
+  property "invalid root IDs always return job_not_found" do
+    for id <- [0, 9_223_372_036_854_775_808, nil, "1", 1.0] do
+      assert JobTracking.status(id, nil, []) == {:error, :job_not_found}
+    end
+
+    invalid_ids =
+      StreamData.one_of([
+        StreamData.integer(-10_000..-1),
+        StreamData.integer(9_223_372_036_854_775_808..9_223_372_036_854_785_808),
+        StreamData.integer(1..10_000) |> StreamData.map(&Integer.to_string/1)
+      ])
+
+    check all(id <- invalid_ids, max_runs: 20) do
+      assert JobTracking.status(id, nil, []) == {:error, :job_not_found}
+    end
   end
 
   defp insert_root(owner_id) do

@@ -220,6 +220,39 @@ defmodule Zaq.Agent.HistoryLoaderTest do
     assert HistoryLoader.merge_projection(merged, [a, d]) == merged
   end
 
+  test "binding a completed answer does not reach past the latest user entry" do
+    context =
+      AIContext.new(system_prompt: "System")
+      |> AIContext.append_assistant("Earlier answer", [], refs: %{message_id: "old-answer-id"})
+      |> AIContext.append_user("Next question")
+
+    [latest_user, earlier_assistant] = context.entries
+    assert latest_user.role == :user
+    assert earlier_assistant.role == :assistant
+
+    assert HistoryLoader.bind_completed_answer(context, "new-answer-id", "Persisted replacement") ==
+             context
+  end
+
+  property "binding a completed answer without a binary persisted id is a no-op" do
+    context =
+      AIContext.new(system_prompt: "System")
+      |> AIContext.append_assistant("Native answer", [], refs: %{message_id: "old-answer-id"})
+
+    check all(
+            id <-
+              one_of([
+                constant(nil),
+                integer(),
+                atom(:alphanumeric),
+                tuple({constant(:error), integer()})
+              ]),
+            max_runs: 25
+          ) do
+      assert HistoryLoader.bind_completed_answer(context, id, "Persisted replacement") == context
+    end
+  end
+
   defp projection_message(transcript_id, content, position),
     do: %{
       message_id: Ecto.UUID.generate(),
@@ -308,6 +341,26 @@ defmodule Zaq.Agent.HistoryLoaderTest do
       result = HistoryLoader.load_for_conversation("")
       assert %AIContext{} = result
       assert AIContext.empty?(result)
+    end
+
+    test "raises when Engine history discovery is unavailable" do
+      conversation_id = "00000000-0000-4000-8000-000000000001"
+      engine = Process.whereis(Zaq.Engine.Supervisor)
+      assert is_pid(engine)
+      assert Process.unregister(Zaq.Engine.Supervisor)
+      on_exit(fn -> restore_runtime_store(Zaq.Engine.Supervisor, engine) end)
+
+      try do
+        assert_raise RuntimeError,
+                     "Engine history unavailable: {:service_unavailable, :engine}",
+                     fn ->
+                       HistoryLoader.load_for_conversation(conversation_id)
+                     end
+      after
+        restore_runtime_store(Zaq.Engine.Supervisor, engine)
+      end
+
+      assert Process.whereis(Zaq.Engine.Supervisor) == engine
     end
 
     test "returns only messages from the given conversation" do

@@ -1,7 +1,15 @@
 defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
   use Zaq.DataCase, async: false
 
-  alias Zaq.Ingestion.{Chunk, Document, DocumentIngestionSummary, IngestChunkJob, IngestJob}
+  alias Zaq.Ingestion.{
+    Chunk,
+    Document,
+    DocumentIngestionSummary,
+    FTSBackend,
+    IngestChunkJob,
+    IngestJob
+  }
+
   alias Zaq.Permissions
   alias Zaq.Repo
 
@@ -110,6 +118,120 @@ defmodule Zaq.Ingestion.DocumentIngestionSummaryIntegrationTest do
       Repo.update!(Ecto.Changeset.change(document, chunk_refresh_id: Ecto.UUID.generate()))
 
     assert DocumentIngestionSummary.current(replacement) == nil
+  end
+
+  test "omits requested documents that are not readable" do
+    {document, job} = start_run("private-summary.md", %{total_chunks: 1})
+    source = document.source
+
+    assert %{
+             ^source => %{
+               "job_id" => job_id,
+               "total_chunks_detected" => 1
+             }
+           } =
+             DocumentIngestionSummary.for_sources([document.source], %{skip_permissions: true})
+
+    assert job_id == job.id
+    assert DocumentIngestionSummary.for_sources([document.source], %{}) == %{}
+  end
+
+  test "uses saved progress for a markerless document only when its job is not live" do
+    saved_job_id = Ecto.UUID.generate()
+
+    legacy = %{
+      "job_id" => saved_job_id,
+      "total_chunks_detected" => 9,
+      "detected_languages" => ["french"]
+    }
+
+    assert {:ok, document} =
+             Document.create(%{
+               source: "legacy-summary-with-job.md",
+               metadata: %{"ingestion" => legacy}
+             })
+
+    job = create_job(document.source, %{document_id: document.id, total_chunks: 2})
+    child(job, 1, "german")
+
+    assert DocumentIngestionSummary.current(document) == legacy
+
+    live_legacy = Map.put(legacy, "job_id", job.id)
+
+    document =
+      Repo.update!(Ecto.Changeset.change(document, metadata: %{"ingestion" => live_legacy}))
+
+    assert %{
+             "job_id" => job_id,
+             "total_chunks_detected" => 2,
+             "detected_languages" => ["german"]
+           } = DocumentIngestionSummary.current(document)
+
+    assert job_id == job.id
+  end
+
+  test "uses the job matching a timestamp-only generation marker" do
+    assert {:ok, document} =
+             Document.create(%{
+               source: "timestamp-only-summary.md",
+               metadata: %{"ingestion" => %{"total_chunks_detected" => 9}}
+             })
+
+    matching_job =
+      create_job(document.source, %{document_id: document.id, total_chunks: 1})
+
+    newer_job =
+      create_job(document.source, %{document_id: document.id, total_chunks: 2})
+
+    matching_time = ~U[2026-01-02 03:04:05.000000Z]
+    newer_time = ~U[2026-01-02 03:04:06.000000Z]
+    matching_job = Repo.update!(Ecto.Changeset.change(matching_job, inserted_at: matching_time))
+    newer_job = Repo.update!(Ecto.Changeset.change(newer_job, inserted_at: newer_time))
+    child(matching_job, 1, "english")
+    child(newer_job, 1, "french")
+
+    document =
+      Repo.update!(
+        Ecto.Changeset.change(document, chunk_refresh_started_at: matching_job.inserted_at)
+      )
+
+    assert %{
+             "job_id" => job_id,
+             "total_chunks_detected" => 1,
+             "detected_languages" => ["english"]
+           } = DocumentIngestionSummary.current(document)
+
+    assert job_id == matching_job.id
+
+    stale_document =
+      Repo.update!(
+        Ecto.Changeset.change(document,
+          chunk_refresh_started_at: DateTime.add(matching_job.inserted_at, -1, :second)
+        )
+      )
+
+    assert DocumentIngestionSummary.current(stale_document) == nil
+  end
+
+  test "reports the cached ParadeDB backend in the current summary" do
+    {document, job} = start_run("paradedb-summary.md", %{total_chunks: 1})
+    cached_backend = :persistent_term.get({FTSBackend, :backend}, :missing)
+
+    on_exit(fn ->
+      case cached_backend do
+        :missing -> :persistent_term.erase({FTSBackend, :backend})
+        backend -> :persistent_term.put({FTSBackend, :backend}, backend)
+      end
+    end)
+
+    :persistent_term.put({FTSBackend, :backend}, FTSBackend.ParadeDB)
+
+    assert %{
+             "job_id" => job_id,
+             "index_backend" => "parade_db"
+           } = DocumentIngestionSummary.current(document)
+
+    assert job_id == job.id
   end
 
   defp start_run(source, attrs) do

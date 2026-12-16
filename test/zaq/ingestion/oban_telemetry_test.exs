@@ -30,6 +30,19 @@ defmodule Zaq.Ingestion.ObanTelemetryTest do
     refute Repo.exists?(worker_query(ReconcileJobsWorker))
   end
 
+  test "logs when enqueue rejects an invalid tracked job ID" do
+    {_run, worker} = create_run()
+    invalid_worker = %{worker | args: Map.put(worker.args, "job_id", "not-a-uuid")}
+
+    log =
+      ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+        assert :ok = notify(invalid_worker, :discard)
+      end)
+
+    assert log =~ "Could not schedule ingestion job reconciliation"
+    refute Repo.exists?(worker_query(ReconcileJobsWorker))
+  end
+
   test "recovers a discard with no telemetry and preserves a recorded failure reason" do
     {run, worker} = create_run(%{status: "failed", error: "Existing failure"})
     assert :ok = ReconcileJobsWorker.perform(%Oban.Job{args: %{}})

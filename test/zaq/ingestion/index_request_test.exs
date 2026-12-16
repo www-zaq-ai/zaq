@@ -1,5 +1,6 @@
 defmodule Zaq.Ingestion.IndexRequestTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   import Ecto.Query
 
@@ -9,9 +10,231 @@ defmodule Zaq.Ingestion.IndexRequestTest do
   alias Zaq.Agent.Tools.Ingestion.IndexDocument
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
-  alias Zaq.Ingestion.{Chunk, Document, IngestChunkWorker, IngestJob, IngestWorker}
+
+  alias Zaq.Ingestion.{
+    Chunk,
+    Document,
+    IngestChunkWorker,
+    IngestJob,
+    IngestJobInput,
+    IngestWorker
+  }
+
+  alias Zaq.Ingestion
+  alias Zaq.Ingestion.IndexRequest
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
+
+  test "rejects empty index admission without persisting jobs or inputs" do
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    context = %{actor: %{user_id: user.id}, node_router: Zaq.NodeRouter}
+    before = private_index_state()
+
+    assert {:error, :invalid_index_document_input} =
+             IndexRequest.admit(%{attempt_id: Ecto.UUID.generate(), records: []}, context)
+
+    assert private_index_state() == before
+  end
+
+  test "rejects malformed stored record payloads" do
+    assert {:error, :invalid_index_document_input} = IndexRequest.record(%{"content" => "%%%"})
+
+    assert {:error, :invalid_index_document_input} =
+             IndexRequest.record(%{"record" => %{}, "content" => "%%%"})
+
+    assert {:error, :invalid_index_document_input} =
+             IndexRequest.record(%{"content" => nil})
+  end
+
+  test "passes binary and row-list records through download without authority" do
+    record = %Record{id: "download", kind: :file, content: "unchanged"}
+    assert {:ok, ^record} = IndexRequest.download(record, %{})
+
+    row_record = %Record{id: "rows", kind: :file, content: [%{"text" => "row"}]}
+    assert {:ok, ^row_record} = IndexRequest.download(row_record, %{})
+  end
+
+  test "rejects malformed attempt IDs for a signed file" do
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    context = %{actor: %{user_id: user.id}, node_router: Zaq.NodeRouter}
+
+    {:ok, record} =
+      Provenance.seal(
+        %Record{id: "bad-attempt", kind: :file, content: "private"},
+        %{"provider" => "disk", "config_id" => "fixture"}
+      )
+
+    before_record = private_index_state()
+
+    assert {:error, :invalid_attempt_id} =
+             IndexRequest.enqueue(%{attempt_id: "bad-uuid", record: record}, context)
+
+    assert private_index_state() == before_record
+
+    before_records = private_index_state()
+
+    assert {:error, :invalid_attempt_id} =
+             IndexRequest.enqueue(%{attempt_id: "bad-uuid", records: [record]}, context)
+
+    assert private_index_state() == before_records
+  end
+
+  test "rejects legacy worker authority" do
+    assert {:error, :invalid_index_document_input} =
+             IndexRequest.worker_context(%IngestJob{index_input: nil})
+  end
+
+  property "restores signed record bytes and provenance" do
+    check all(content <- binary(max_length: 128), max_runs: 20) do
+      {:ok, signed} =
+        Provenance.seal(
+          %Record{id: "roundtrip", kind: :file, content: content},
+          %{"provider" => "disk", "config_id" => "fixture"}
+        )
+
+      payload = %{
+        "record" => IndexRequest.input_metadata(signed),
+        "content" => Base.encode64(content)
+      }
+
+      assert {:ok, restored} = IndexRequest.record(payload)
+      assert restored.content == content
+      assert {:ok, _claims} = Provenance.verify(restored)
+    end
+  end
+
+  test "rejects changed replays and reports a pruned root as expired" do
+    {context, record} = signed_index_request("replay", "original")
+    attempt = Ecto.UUID.generate()
+    request = %{attempt_id: attempt, record: record}
+    assert {:ok, %{root_job_id: root_id}} = IndexRequest.enqueue(request, context)
+    original = IndexRequest.read_input(root_id)
+
+    changed = %{record | content: "changed"}
+
+    assert {:error, :invalid_index_attempt} =
+             IndexRequest.enqueue(%{request | record: changed}, context)
+
+    assert IndexRequest.read_input(root_id) == original
+
+    assert {1, _} = Repo.delete_all(from j in Oban.Job, where: j.id == ^root_id)
+    assert IndexRequest.read_input(root_id) == nil
+    assert Repo.get!(IngestJob, attempt).root_job_id == root_id
+
+    assert {:error, :job_expired} = IndexRequest.enqueue(request, context)
+    refute Repo.exists?(from j in Oban.Job, where: j.id == ^root_id)
+  end
+
+  test "batch payload is private and missing private input cannot be replaced or replayed" do
+    {context, record} = signed_index_request("batch", "batch bytes")
+    attempt = Ecto.UUID.generate()
+
+    assert {:ok, %{root_job_id: root_id}} =
+             IndexRequest.enqueue(%{attempt_id: attempt, records: [record]}, context)
+
+    payload = IndexRequest.read_input(root_id)
+
+    assert payload["records"] |> hd() |> IndexRequest.record() ==
+             {:ok, %{record | content: "batch bytes"}}
+
+    assert :ok = IndexRequest.release_input(root_id)
+    assert {:error, :index_input_missing} = IndexRequest.replace_input(root_id, payload)
+
+    assert {:error, :invalid_index_attempt} =
+             IndexRequest.enqueue(%{attempt_id: attempt, records: [record]}, context)
+
+    assert Repo.get!(Oban.Job, root_id)
+    assert IndexRequest.read_input(root_id) == nil
+  end
+
+  test "rejects batch payloads exceeding the aggregate byte limit without a root" do
+    {context, first} = signed_index_request("large-a", "small")
+
+    {:ok, second} =
+      Provenance.seal(
+        %Record{id: "large-b", kind: :file, content: :binary.copy("b", 14 * 1024 * 1024 + 1)},
+        %{"provider" => "disk", "config_id" => "fixture"}
+      )
+
+    first = %{first | content: :binary.copy("a", 14 * 1024 * 1024)}
+    before = private_index_state()
+
+    assert {:error, :invalid_index_document_input} =
+             IndexRequest.enqueue(
+               %{attempt_id: Ecto.UUID.generate(), records: [first, second]},
+               context
+             )
+
+    assert private_index_state() == before
+  end
+
+  test "rolls back batch publication when a signed file is outside the active watch" do
+    folder_source = "data_source/google_drive/watch-config/folder"
+    assert {:ok, _} = Ingestion.mark_watch_active(%{source: folder_source, kind: :folder}, %{})
+    context = %{watch_delivery: true}
+    watched = signed_watch_record("watched", ["folder"])
+    outside = signed_watch_record("outside", ["elsewhere"])
+
+    assert {:ok, %{root_job_id: root_id}} =
+             IndexRequest.enqueue(
+               %{attempt_id: Ecto.UUID.generate(), records: [watched]},
+               context
+             )
+
+    batch = IndexRequest.read_input(root_id)
+    before_payload = batch
+
+    files = %{
+      "data_source/google_drive/watch-config/watched" => watched,
+      "data_source/google_drive/watch-config/outside" => outside
+    }
+
+    assert {:error, :watch_no_longer_active} =
+             IndexRequest.publish_batch(root_id, files, batch, context)
+
+    assert IndexRequest.read_input(root_id) == before_payload
+
+    assert Repo.all(
+             from j in Oban.Job,
+               where: fragment("?->>'parent_job_id' = ?", j.meta, ^to_string(root_id))
+           ) == []
+
+    assert Repo.get!(Oban.Job, root_id).meta["children_sealed"] != true
+  end
+
+  test "publishes an authorized batch idempotently" do
+    folder_source = "data_source/google_drive/watch-config/folder"
+    assert {:ok, _} = Ingestion.mark_watch_active(%{source: folder_source, kind: :folder}, %{})
+    context = %{watch_delivery: true}
+    record = signed_watch_record("idempotent", ["folder"])
+
+    assert {:ok, %{root_job_id: root_id}} =
+             IndexRequest.enqueue(%{attempt_id: Ecto.UUID.generate(), records: [record]}, context)
+
+    batch = IndexRequest.read_input(root_id)
+    files = %{"data_source/google_drive/watch-config/idempotent" => record}
+
+    assert :ok = IndexRequest.publish_batch(root_id, files, batch, context)
+
+    children =
+      Repo.all(
+        from j in Oban.Job,
+          where: fragment("?->>'parent_job_id' = ?", j.meta, ^to_string(root_id)),
+          select: j.id
+      )
+
+    refute children == []
+    payload = IndexRequest.read_input(root_id)
+    assert :ok = IndexRequest.publish_batch(root_id, files, batch, context)
+
+    assert Repo.all(
+             from j in Oban.Job,
+               where: fragment("?->>'parent_job_id' = ?", j.meta, ^to_string(root_id)),
+               select: j.id
+           ) == children
+
+    assert IndexRequest.read_input(root_id) == payload
+  end
 
   test "enqueues once and indexes through the workers without putting input in Oban" do
     SystemConfigFixtures.seed_embedding_config(%{model: "index-model", dimension: 1536})
@@ -93,6 +316,42 @@ defmodule Zaq.Ingestion.IndexRequestTest do
     assert {:snooze, 5} = IngestChunkWorker.perform(%{next_child | attempt: 1})
     assert Repo.get!(Document, document_id).content == content
     assert Chunk.count_by_document(document_id) == 1
+  end
+
+  defp signed_index_request(id, content) do
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    context = %{actor: %{user_id: user.id}, node_router: Zaq.NodeRouter}
+
+    {:ok, record} =
+      Provenance.seal(
+        %Record{id: id, kind: :file, content: content, name: "#{id}.md"},
+        %{"provider" => "disk", "config_id" => "fixture"}
+      )
+
+    {context, record}
+  end
+
+  defp signed_watch_record(id, parents) do
+    {:ok, record} =
+      Provenance.seal(
+        %Record{
+          id: id,
+          kind: :file,
+          name: "#{id}.md",
+          parent_id: List.first(parents),
+          parent_ids: parents,
+          attributes: %{"provider" => "google_drive", "config_id" => "watch-config"}
+        },
+        %{"provider" => "google_drive", "config_id" => "watch-config"}
+      )
+
+    record
+  end
+
+  defp private_index_state do
+    jobs = Repo.all(from job in Oban.Job, select: job.id) |> MapSet.new()
+    inputs = Repo.all(from input in IngestJobInput, select: input.root_job_id) |> MapSet.new()
+    {jobs, inputs}
   end
 
   test "rejects jobs with obsolete arguments and instructs the caller to enqueue again" do

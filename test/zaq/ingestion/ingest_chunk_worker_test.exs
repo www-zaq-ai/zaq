@@ -1,5 +1,6 @@
 defmodule Zaq.Ingestion.IngestChunkWorkerTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   import Ecto.Query
 
@@ -116,6 +117,91 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     assert {:cancel, :unsupported_job_version} = perform(old)
     assert %{status: "failed", error: error} = Repo.get!(IngestJob, attempt)
     assert error =~ "enqueue the document again"
+  end
+
+  test "ignores a queued chunk without its parent ID", %{context: context} do
+    {attempt, _record, [child]} = prepare_job(context)
+
+    assert {:cancel, :unsupported_job_version} =
+             perform(%{child | args: Map.delete(child.args, "job_id")})
+
+    parent = Repo.get!(IngestJob, attempt)
+    assert parent.status == "processing"
+    assert parent.error == nil
+    assert parent.document_id == nil
+    assert Repo.get!(Oban.Job, child.id).state == "available"
+    assert chunk(child).indexed_at == nil
+    assert chunk(child).error == nil
+    refute Document.get_by_source(parent.file_path)
+  end
+
+  property "rejects prepared input missing required fields for bounded missing-key sets",
+           %{context: context} do
+    {attempt, _record, [child]} = prepare_job(context)
+    parent = Repo.get!(IngestJob, attempt)
+    prepared = IndexRequest.read_input(parent.root_job_id)
+    assert is_map(prepared)
+    assert Map.has_key?(prepared, "record")
+    assert Map.has_key?(prepared, "markdown")
+
+    assert :ok =
+             IndexRequest.replace_input(parent.root_job_id, Map.delete(prepared, "markdown"))
+
+    assert {:error, :invalid_index_document_input} = perform(child)
+    assert %{error: "invalid_index_document_input", indexed_at: nil} = chunk(child)
+
+    chunk(child)
+    |> Ecto.Changeset.change(error: nil)
+    |> Repo.update!()
+
+    check all(
+            missing_keys <-
+              member_of([["markdown"], ["record"], ["record", "markdown"]]),
+            extra <- string(:alphanumeric, max_length: 6),
+            max_runs: 12
+          ) do
+      payload = prepared |> Map.drop(missing_keys) |> Map.put("extra", extra)
+      assert :ok = IndexRequest.replace_input(parent.root_job_id, payload)
+
+      assert {:error, :invalid_index_document_input} = perform(child)
+      reloaded = Repo.get!(IngestJob, attempt)
+      assert reloaded.status == "processing"
+      assert reloaded.error == nil
+      assert reloaded.document_id == nil
+      assert %{state: "available"} = Repo.get!(Oban.Job, child.id)
+      assert %{error: "invalid_index_document_input", indexed_at: nil} = chunk(child)
+      refute Document.get_by_source(parent.file_path)
+
+      chunk(child)
+      |> Ecto.Changeset.change(error: nil)
+      |> Repo.update!()
+    end
+  end
+
+  test "fails the parent when the provider returns a vector with the wrong dimension", %{
+    context: context
+  } do
+    {attempt, _record, [child]} = prepare_job(context)
+
+    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+      Req.Test.json(conn, OpenAIStub.embedding_response(2))
+    end)
+
+    assert {:cancel, :fatal_error} = perform(child)
+    parent = Repo.get!(IngestJob, attempt)
+    assert parent.status == "failed"
+    assert %DateTime{} = parent.completed_at
+
+    assert parent.error ==
+             "Embedding dimension mismatch — the AI model configuration may have changed."
+
+    assert Repo.get!(Oban.Job, child.id).state == "cancelled"
+    assert chunk(child).error == nil
+    assert chunk(child).indexed_at == nil
+    assert parent.ingested_chunks == 0
+    assert parent.failed_chunks == 1
+    assert parent.failed_chunk_indices == [chunk(child).chunk_index]
+    refute Document.get_by_source(parent.file_path)
   end
 
   defp prepare_job(context, id \\ "file") do

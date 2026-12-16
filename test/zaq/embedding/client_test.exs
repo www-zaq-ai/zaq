@@ -1,8 +1,34 @@
 defmodule Zaq.Embedding.ClientTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   alias Zaq.Embedding.Client
   alias Zaq.SystemConfigFixtures
+
+  defmodule RawRateLimitAdapter do
+    def run(request) do
+      headers =
+        case Process.get({__MODULE__, :headers}, :missing) do
+          :missing -> raise "raw rate-limit headers were not configured"
+          headers -> headers
+        end
+
+      owner =
+        case Process.get({__MODULE__, :owner}, :missing) do
+          owner when is_pid(owner) -> owner
+          _ -> raise "raw rate-limit adapter owner was not configured"
+        end
+
+      send(owner, {:raw_rate_limit_request, request.url.path})
+
+      {request,
+       %Req.Response{
+         status: 429,
+         headers: headers,
+         body: %{"error" => "rate limited"}
+       }}
+    end
+  end
 
   defmodule RealHTTPStub do
     import Plug.Conn
@@ -335,6 +361,110 @@ defmodule Zaq.Embedding.ClientTest do
       end)
 
       assert {:ok, [0.1]} = Client.embed("test")
+    end
+  end
+
+  describe "raw rate-limit headers" do
+    setup do
+      previous_config = Application.fetch_env(:zaq, Client)
+
+      on_exit(fn ->
+        case previous_config do
+          {:ok, config} -> Application.put_env(:zaq, Client, config)
+          :error -> Application.delete_env(:zaq, Client)
+        end
+      end)
+
+      Application.put_env(:zaq, Client,
+        req_options: [
+          adapter: RawRateLimitAdapter,
+          retry: false,
+          redirect: false,
+          http_errors: :return
+        ]
+      )
+
+      :ok
+    end
+
+    test "skips malformed entries and uses the first value of the preferred mixed-case header" do
+      headers = [
+        :malformed_entry,
+        {"X-Other", "1"},
+        {"rEtRy-AfTeR", ["7", "99"]},
+        {"ratelimit-reset", ["31"]}
+      ]
+
+      assert [
+               %{
+                 index: 1,
+                 status: "error",
+                 error: "rate_limited",
+                 http_status: 429,
+                 retry_after_seconds: 7
+               },
+               %{
+                 index: 2,
+                 status: "not_attempted",
+                 error: "rate_limited",
+                 retry_after_seconds: 7
+               }
+             ] = raw_rate_limit(headers, ["first", "second"])
+
+      assert_receive {:raw_rate_limit_request, "/embeddings"}
+      refute_receive {:raw_rate_limit_request, _path}, 0
+    end
+
+    test "defaults when the response header collection is unavailable" do
+      assert [
+               %{
+                 index: 1,
+                 status: "error",
+                 error: "rate_limited",
+                 http_status: 429,
+                 retry_after_seconds: 60
+               }
+             ] = raw_rate_limit(:unavailable, ["first"])
+    end
+
+    property "trims direct retry-after seconds and prefers them to reset" do
+      check all(
+              delay_seconds <- integer(0..3600),
+              prefix_spaces <- integer(0..3),
+              suffix_spaces <- integer(0..3),
+              max_runs: 25
+            ) do
+        retry_after =
+          String.duplicate(" ", prefix_spaces) <>
+            Integer.to_string(delay_seconds) <>
+            String.duplicate(" ", suffix_spaces)
+
+        assert [
+                 %{
+                   index: 1,
+                   status: "error",
+                   error: "rate_limited",
+                   http_status: 429,
+                   retry_after_seconds: ^delay_seconds
+                 }
+               ] =
+                 raw_rate_limit(
+                   %{"retry-after" => retry_after, "x-ratelimit-reset" => ["5000"]},
+                   ["first"]
+                 )
+      end
+    end
+  end
+
+  defp raw_rate_limit(headers, inputs) do
+    Process.put({RawRateLimitAdapter, :headers}, headers)
+    Process.put({RawRateLimitAdapter, :owner}, self())
+
+    try do
+      Client.embed_batch(inputs)
+    after
+      Process.delete({RawRateLimitAdapter, :headers})
+      Process.delete({RawRateLimitAdapter, :owner})
     end
   end
 

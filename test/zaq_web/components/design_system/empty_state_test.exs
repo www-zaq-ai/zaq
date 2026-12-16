@@ -53,4 +53,36 @@ defmodule ZaqWeb.Components.DesignSystem.EmptyStateTest do
     assert html =~ "1 hour"
     assert html =~ "Back to Sign In"
   end
+
+  test "empty_state/1 default variant renders rich details instead of the plain hint" do
+    html =
+      render_component(&EmptyState.empty_state/1,
+        title: "No teams yet.",
+        hint: "Plain hint should not appear.",
+        details: [
+          %{
+            inner_block: fn _, _ ->
+              Phoenix.HTML.raw(
+                "<strong id=\"empty-state-details\">Create a team</strong> to get started."
+              )
+            end
+          }
+        ]
+      )
+
+    dom = LazyHTML.from_fragment(html)
+    title = LazyHTML.query(dom, ".zaq-empty-state .zaq-text-body")
+    strong = LazyHTML.query(dom, ".zaq-empty-state #empty-state-details")
+    wrapper = LazyHTML.query(dom, ".zaq-empty-state div:has(> #empty-state-details)")
+
+    assert String.trim(LazyHTML.text(title)) == "No teams yet."
+    assert LazyHTML.query(strong, "strong") |> Enum.count() == 1
+    assert String.trim(LazyHTML.text(strong)) == "Create a team"
+    refute LazyHTML.text(dom) =~ "Plain hint should not appear."
+    assert Enum.count(wrapper) == 1
+
+    assert Enum.all?(["class", "style"], fn name ->
+             Enum.all?(LazyHTML.attribute(wrapper, name), &(String.trim(&1) == ""))
+           end)
+  end
 end

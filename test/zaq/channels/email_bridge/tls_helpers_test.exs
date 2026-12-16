@@ -58,4 +58,17 @@ defmodule Zaq.Channels.EmailBridge.TlsHelpersTest do
       end
     )
   end
+
+  test "default_cacerts returns empty list when public_key throws" do
+    with_public_key_stub(
+      ~S"""
+      -module(public_key).
+      -export([cacerts_get/0]).
+      cacerts_get() -> throw(unavailable).
+      """,
+      fn ->
+        assert TlsHelpers.default_cacerts() == []
+      end
+    )
+  end
 end

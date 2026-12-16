@@ -20,7 +20,7 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
 
   defmodule WatchBridge do
     def capability_snapshot(_provider, _params),
-      do: {:ok, %{resolved: %{watch_changes_webhook: true}}}
+      do: Process.get(:capability_response, {:ok, %{resolved: %{watch_changes_webhook: true}}})
 
     def watch_item(_provider, params) do
       send(self(), {:watch_item, params})
@@ -34,7 +34,7 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
 
     def get_file(_provider, _params, context) do
       send(self(), {:read_context, context})
-      {:error, :unauthorized}
+      Process.get(:get_file_response, {:error, :unauthorized})
     end
   end
 
@@ -248,6 +248,206 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
     end
   end
 
+  test "an invalid watch request does not create a document or call the provider", %{
+    context: context
+  } do
+    assert {:error, :invalid_watch_input} =
+             DocumentWatch.set(%{record: signed_record("invalid-input", :folder)}, context)
+
+    refute Document.get_by_source("#{@scope}/invalid-input")
+    refute_received {:watch_item, _}
+    refute_received {:unwatch_item, _}
+  end
+
+  test "a Record with an unsupported kind is skipped without provider calls", %{
+    context: context
+  } do
+    record = signed_record("permission-record", :permission)
+
+    assert {:ok,
+            %{
+              updated: 0,
+              skipped: 1,
+              results: [
+                %{id: "permission-record", status: "skipped", reason: "invalid_source_record"}
+              ],
+              teardown_errors: []
+            }} = DocumentWatch.set([record], true, context)
+
+    refute Document.get_by_source("#{@scope}/permission-record")
+    refute_received {:watch_item, _}
+  end
+
+  test "decimal connector claims are canonicalized and raw capability replies are accepted", %{
+    context: context
+  } do
+    Process.put(:capability_response, {:ok, %{resolved: %{"watch_changes_webhook" => true}}})
+    folder = signed_record("string-config", :folder, [], "00123")
+
+    assert {:ok,
+            %{
+              updated: 1,
+              skipped: 0,
+              teardown_errors: [],
+              results: [
+                %{
+                  id: "string-config",
+                  source: "#{@scope}/string-config",
+                  status: "watched"
+                }
+              ]
+            }} = DocumentWatch.set([folder], true, context)
+
+    assert Document.get_by_source("#{@scope}/string-config").watch_status == "watched"
+    refute Document.get_by_source("data_source/google_drive/00123/string-config")
+
+    assert_received {:watch_item,
+                     %{
+                       "config_id" => @config_id,
+                       "kind" => "folder",
+                       "target_source" => "#{@scope}/string-config",
+                       "webhook_url" =>
+                         "https://zaq.example/channels/webhook/data_source/google_drive/123"
+                     }}
+
+    refute_received {:watch_item, _}
+  end
+
+  property "malformed connector claims cannot allocate a watch", %{context: context} do
+    check all(n <- integer(1..10_000), max_runs: 20) do
+      malformed_claims = ["#{n}junk", "0", "-#{n}", %{"id" => n}]
+
+      for claim <- malformed_claims do
+        record = signed_record("bad-connector", :folder, [], claim)
+        assert {:ok, claims} = Provenance.verify(record)
+        assert claims["config_id"] == claim
+
+        assert {:ok,
+                %{
+                  updated: 0,
+                  skipped: 1,
+                  teardown_errors: [],
+                  results: [
+                    %{id: "bad-connector", status: "skipped", reason: "invalid_source_record"}
+                  ]
+                }} = DocumentWatch.set([record], true, context)
+
+        refute Document.get_by_source("#{@scope}/bad-connector")
+
+        unless is_map(claim) do
+          refute Document.get_by_source("data_source/google_drive/#{claim}/bad-connector")
+        end
+
+        refute_received {:watch_item, _}
+        refute_received {:unwatch_item, _}
+        refute_received {:read_context, _}
+      end
+    end
+  end
+
+  test "regular users use freshly authorized ancestry when deciding inherited watches", %{
+    context: context
+  } do
+    parent = signed_record("fresh-parent", :folder)
+    assert {:ok, %{updated: 1}} = DocumentWatch.set([parent], true, context)
+    assert_received {:watch_item, _}
+
+    insert_file("moved-file")
+    selection = signed_record("moved-file", :file)
+    authorized = signed_record("moved-file", :file, ["fresh-parent"])
+    Process.put(:get_file_response, {:ok, %{record: authorized}})
+
+    user = user_fixture(%{must_change_password: false})
+    user_context = %{context | actor: %{user_id: user.id}}
+
+    assert {:ok,
+            %{
+              updated: 0,
+              skipped: 1,
+              teardown_errors: [],
+              results: [
+                %{
+                  id: "moved-file",
+                  source: "#{@scope}/moved-file",
+                  status: "skipped",
+                  reason: "watch_inherited"
+                }
+              ]
+            }} = DocumentWatch.set([selection], true, user_context)
+
+    assert_received {:read_context, %{skip_permissions: false}}
+    assert Document.get_by_source("#{@scope}/moved-file").watch_status == "unwatched"
+    assert Document.get_by_source("#{@scope}/fresh-parent").watch_status == "watched"
+    refute_received {:watch_item, _}
+    refute_received {:unwatch_item, _}
+  end
+
+  test "an absent provider watcher is an idempotent successful teardown", %{context: context} do
+    folder = signed_record("already-gone", :folder)
+    assert {:ok, %{updated: 1}} = DocumentWatch.set([folder], true, context)
+    assert_received {:watch_item, _}
+    Process.put(:unwatch_response, {:error, :watch_channel_not_found})
+
+    assert {:ok,
+            %{
+              updated: 1,
+              skipped: 0,
+              teardown_errors: [],
+              results: [%{id: "already-gone", status: "unwatched"}]
+            }} = DocumentWatch.set([folder], false, context)
+
+    assert Document.get_by_source("#{@scope}/already-gone").watch_status == "unwatched"
+    assert_received {:unwatch_item, %{"config_id" => @config_id, "target_source" => @scope}}
+    refute_received {:unwatch_item, _}
+  end
+
+  test "clearing an absent document skips without tearing down the connector", %{context: context} do
+    folder = signed_record("missing-on-clear", :folder)
+
+    assert {:ok,
+            %{
+              updated: 0,
+              skipped: 1,
+              teardown_errors: [],
+              results: [
+                %{
+                  id: "missing-on-clear",
+                  source: "#{@scope}/missing-on-clear",
+                  status: "skipped",
+                  reason: "not_found"
+                }
+              ]
+            }} = DocumentWatch.set([folder], false, context)
+
+    refute Document.get_by_source("#{@scope}/missing-on-clear")
+    refute_received {:watch_item, _}
+    refute_received {:unwatch_item, _}
+  end
+
+  test "a structured authorization read error is reported without creating a watch", %{
+    context: context
+  } do
+    user = user_fixture(%{must_change_password: false})
+    context = %{context | actor: %{user_id: user.id}}
+    record = signed_record("read-failed", :file)
+    Process.put(:get_file_response, {:error, {:provider_unavailable, 503}})
+
+    assert {:ok,
+            %{
+              updated: 0,
+              skipped: 1,
+              teardown_errors: [],
+              results: [
+                %{id: "read-failed", status: "skipped", reason: "source_access_failed"}
+              ]
+            }} = DocumentWatch.set([record], true, context)
+
+    assert_received {:read_context, %{skip_permissions: false}}
+    refute Document.get_by_source("#{@scope}/read-failed")
+    refute_received {:watch_item, _}
+    refute_received {:unwatch_item, _}
+  end
+
   defp execute(input, context) do
     ProcessingActions.execute(
       SetDocumentWatch,
@@ -257,6 +457,10 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
   end
 
   defp signed_record(id, kind, parents \\ []) do
+    signed_record(id, kind, parents, @config_id)
+  end
+
+  defp signed_record(id, kind, parents, config_id) do
     record = %Record{
       id: id,
       kind: kind,
@@ -265,7 +469,7 @@ defmodule Zaq.Ingestion.DocumentWatchTest do
       parent_id: List.first(parents)
     }
 
-    {:ok, record} = Provenance.seal(record, %{"provider" => @provider, "config_id" => @config_id})
+    {:ok, record} = Provenance.seal(record, %{"provider" => @provider, "config_id" => config_id})
     record
   end
 

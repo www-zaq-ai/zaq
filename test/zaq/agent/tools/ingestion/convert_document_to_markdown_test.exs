@@ -1,5 +1,6 @@
 defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, DownloadDocument}
   alias Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown
@@ -235,6 +236,58 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
 
     smaller = %{record | content: binary_part(record.content, 0, 5 * 1024 * 1024 + 1)}
     assert {:error, :markdown_too_large} = DocumentConversion.convert(%{record: smaller}, %{})
+  end
+
+  property "preserves and rejects non-map parameters without routing" do
+    params =
+      StreamData.one_of([
+        StreamData.constant(nil),
+        StreamData.integer(),
+        StreamData.string(:alphanumeric, max_length: 24),
+        StreamData.list_of(StreamData.integer(), max_length: 5)
+      ])
+
+    check all(params <- params, max_runs: 30) do
+      assert {:ok, ^params} = ConvertDocumentToMarkdown.on_before_validate_params(params)
+
+      assert {:error, :materialized_file_required} =
+               ConvertDocumentToMarkdown.run(params, %{node_router: Zaq.NodeRouterMock})
+    end
+  end
+
+  test "requires a Record before dispatching" do
+    assert {:error, :materialized_file_required} =
+             ConvertDocumentToMarkdown.run(%{}, %{node_router: Zaq.NodeRouterMock})
+  end
+
+  test "normalizes non-atom ingestion errors" do
+    record = %Record{
+      id: "notes",
+      kind: :file,
+      name: "notes.md",
+      mime_type: "text/markdown",
+      content: "# Notes"
+    }
+
+    actor = %{person_id: "actor-1"}
+
+    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Event{
+                                                   request: %{record: ^record},
+                                                   actor: ^actor,
+                                                   next_hop: %Zaq.EventHop{
+                                                     destination: :ingestion
+                                                   }
+                                                 } = event ->
+      assert event.opts[:action] == :convert_document_to_markdown
+      assert event.opts[:confidential] == true
+      %{event | response: {:error, {:converter_failed, "internal detail"}}}
+    end)
+
+    assert {:error, :document_conversion_failed} =
+             ConvertDocumentToMarkdown.run(
+               %{record: record},
+               %{node_router: Zaq.NodeRouterMock, actor: actor}
+             )
   end
 
   defp convert(record),

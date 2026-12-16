@@ -41,6 +41,18 @@ defmodule Zaq.System.UpdateBadgeWorkerTest do
     assert "true" == System.get_config("ui.update_badge_enabled")
   end
 
+  test "direct invocation checks the running release and clears an enabled badge" do
+    assert {:ok, _} = System.set_config("ui.update_badge_enabled", "true")
+    current = Application.spec(:zaq, :vsn) |> to_string()
+
+    Req.Test.expect(HTTP, fn conn ->
+      Req.Test.json(conn, %{"tag_name" => "v#{current}"})
+    end)
+
+    assert :ok = UpdateBadgeWorker.perform(nil)
+    assert System.get_config("ui.update_badge_enabled") == "false"
+  end
+
   test "force execution checks and resets badge when current version is latest" do
     assert {:ok, _} = System.set_config("ui.update_badge_enabled", "true")
     current = :zaq |> Application.spec(:vsn) |> to_string()
