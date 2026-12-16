@@ -70,9 +70,9 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   @spec ping() :: :ok | {:error, String.t()}
   def ping do
     cfg = Zaq.System.get_image_to_text_config()
-    args = [api_key: cfg.api_key, endpoint: cfg.endpoint, model: cfg.model]
+    opts = [api_key: cfg.api_key, endpoint: cfg.endpoint, model: cfg.model]
 
-    case Runner.run("image_to_text.py", ["--ping"] ++ build_args(args)) do
+    case run_converter("image_to_text.py", ["--ping"], opts) do
       {:ok, _} -> :ok
       {:error, %{output: output}} -> {:error, output}
     end
@@ -91,25 +91,36 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   end
 
   def run_single(image_path, output_json, opts) when is_list(opts) do
-    Runner.run(
-      "image_to_text.py",
-      [image_path, "--output", output_json] ++ build_args(opts)
-    )
+    run_converter("image_to_text.py", [image_path, "--output", output_json], opts)
   end
 
   def run_single(image_path, output_json, api_key) when is_binary(api_key) do
     run_single(image_path, output_json, api_key: api_key)
   end
 
-  @doc "Runs an image-description converter with vision options and progress callbacks."
+  @doc "Runs a converter with vision options and rejects system prompts read from stdin."
   def run_converter(script, args, opts) do
-    if opts[:describe_images] == true and opts[:endpoint] not in [nil, false, ""] and
-         not usable_api_key?(opts[:api_key]) do
-      {:error, :image_description_unavailable}
-    else
-      Runner.run(script, args ++ build_args(opts), Keyword.take(opts, [:on_progress]))
+    cond do
+      "-" in Keyword.get_values(opts, :system_prompt_file) ->
+        {:error, :unsupported_prompt_stdin}
+
+      opts[:describe_images] == true and opts[:endpoint] not in [nil, false, ""] and
+          not usable_api_key?(opts[:api_key]) ->
+        {:error, :image_description_unavailable}
+
+      true ->
+        Runner.run(script, args ++ build_args(opts),
+          on_progress: opts[:on_progress],
+          redact: api_key_for_redaction(opts[:api_key])
+        )
     end
   end
+
+  defp api_key_for_redaction(key) when key in [nil, false, ""] do
+    System.get_env("SCALEWAY_API_KEY")
+  end
+
+  defp api_key_for_redaction(key), do: key
 
   defp usable_api_key?(key), do: is_binary(key) and String.trim(key) != ""
 

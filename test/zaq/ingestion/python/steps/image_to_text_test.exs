@@ -15,7 +15,7 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
     test "passes folder, output, options, and progress callback to the script", %{
       tmp_dir: tmp_dir
     } do
-      with_fake_image_to_text_script()
+      with_fake_image_to_text_script(expected_api_key: "test-api-key")
 
       output = Path.join(tmp_dir, "descriptions.json")
       test_pid = self()
@@ -33,7 +33,8 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
       assert returned_output =~ "ARGS:"
       assert returned_output =~ "--folder /tmp/images"
       assert returned_output =~ "--output #{output}"
-      assert returned_output =~ "--api-key test-api-key"
+      assert returned_output =~ "--api-key [REDACTED]"
+      refute returned_output =~ "test-api-key"
       assert returned_output =~ "--api-url https://vision.example.test/v1"
       assert returned_output =~ "--model vision-model"
       assert returned_output =~ "--prompt Describe the image"
@@ -64,7 +65,7 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
 
   describe "run_single/3" do
     test "passes single image, output, and options to the script", %{tmp_dir: tmp_dir} do
-      with_fake_image_to_text_script()
+      with_fake_image_to_text_script(expected_api_key: "test-api-key")
 
       output = Path.join(tmp_dir, "single.json")
 
@@ -78,7 +79,8 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
 
       assert returned_output =~ "ARGS:/tmp/image.png"
       assert returned_output =~ "--output #{output}"
-      assert returned_output =~ "--api-key test-api-key"
+      assert returned_output =~ "--api-key [REDACTED]"
+      refute returned_output =~ "test-api-key"
       assert returned_output =~ "--api-url https://vision.example.test/v1"
       assert returned_output =~ "--model vision-model"
       assert returned_output =~ "--prompt Describe one"
@@ -93,6 +95,41 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
     test "returns a two-element tagged tuple" do
       result = ImageToText.run_single("/tmp/nonexistent.jpg", "/tmp/output.json", "some-key")
       assert match?({:ok, _}, result) or match?({:error, _}, result)
+    end
+  end
+
+  test "rejects stdin for single images and folders" do
+    opts = [system_prompt_file: "/tmp/prompt.txt", system_prompt_file: "-"]
+
+    assert {:error, :unsupported_prompt_stdin} =
+             ImageToText.run_single("/tmp/image.png", "/tmp/descriptions.json", opts)
+
+    assert {:error, :unsupported_prompt_stdin} =
+             ImageToText.run("/tmp/images", "/tmp/descriptions.json", system_prompt_file: "-")
+  end
+
+  test "redacts a key inherited by Python without sending it as an argument" do
+    variable = "SCALEWAY_API_KEY"
+    previous = System.get_env(variable)
+    System.put_env(variable, "synthetic-python-key")
+
+    on_exit(fn ->
+      if previous, do: System.put_env(variable, previous), else: System.delete_env(variable)
+    end)
+
+    File.write!(Path.join(Runner.scripts_dir(), "image_to_text.py"), """
+    import os
+    import sys
+
+    key = os.environ["SCALEWAY_API_KEY"]
+    assert key not in sys.argv
+    print("provider rejected " + key, file=sys.stderr)
+    sys.exit(23)
+    """)
+
+    for opts <- [[], [api_key: ""]] do
+      assert {:error, %{exit_code: 23, output: "provider rejected [REDACTED]"}} =
+               ImageToText.run_single("/tmp/image.png", "/tmp/descriptions.json", opts)
     end
   end
 
@@ -142,10 +179,14 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
     path = Path.join(scripts_dir, "image_to_text.py")
 
     exit_on_ping = Keyword.get(opts, :exit_on_ping, 0)
+    expected_api_key = Jason.encode!(Keyword.get(opts, :expected_api_key, ""))
 
     File.write!(path, """
     import sys
 
+    expected_api_key = #{expected_api_key}
+    if expected_api_key:
+        assert sys.argv[sys.argv.index("--api-key") + 1] == expected_api_key
     print("ARGS:" + " ".join(sys.argv[1:]))
     print('ZAQ_PROGRESS {"stage": "image_to_text", "status": "completed"}')
     if "--ping" in sys.argv:

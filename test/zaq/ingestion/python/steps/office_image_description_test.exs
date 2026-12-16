@@ -77,6 +77,40 @@ defmodule Zaq.Ingestion.Python.Steps.OfficeImageDescriptionTest do
     end
   end
 
+  describe "system prompts from stdin" do
+    setup do
+      opts = [
+        describe_images: true,
+        api_key: "office-test-key",
+        endpoint: "http://127.0.0.1:1/v1",
+        system_prompt_file: "-"
+      ]
+
+      {:ok, opts: opts}
+    end
+
+    test "single-file conversion rejects stdin", %{root: root, opts: opts} do
+      output = Path.join(root, "sample.md")
+
+      for {converter, extension, _} <- @converters do
+        assert {:error, :unsupported_prompt_stdin} =
+                 converter.run(fixture(extension), output, opts)
+      end
+    end
+
+    test "folder conversion rejects stdin", %{root: root, opts: opts} do
+      input = Path.join(root, "input")
+      File.mkdir_p!(input)
+
+      for {converter, extension, _} <- @converters do
+        File.cp!(fixture(extension), Path.join(input, "sample.#{extension}"))
+
+        assert {:error, :unsupported_prompt_stdin} =
+                 converter.run_folder(input, Path.join(root, "output"), opts)
+      end
+    end
+  end
+
   test "folder conversion writes caller-selected reports for each format", %{root: root} do
     {_server, endpoint} =
       OpenAIStub.start!(

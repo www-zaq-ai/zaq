@@ -97,9 +97,9 @@ defmodule Zaq.Ingestion.Python.Pipeline do
     {:ok, :skipped}
   end
 
-  defp maybe_inject_descriptions(_opts, md_path, descriptions_json) do
+  defp maybe_inject_descriptions(opts, md_path, descriptions_json) do
     if File.exists?(descriptions_json) do
-      InjectDescriptions.run(md_path, descriptions_json)
+      InjectDescriptions.run(md_path, descriptions_json, redact: opts[:api_key])
     else
       Logger.info("[Pipeline] No descriptions.json found — skipping injection")
       {:ok, :skipped}

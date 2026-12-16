@@ -7,7 +7,7 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
-  alias Zaq.Ingestion.{Api, Document, DocumentConversion, IngestJob}
+  alias Zaq.Ingestion.{Api, Document, DocumentConversion, DocumentProcessor, IngestJob}
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.OpenAIStub
 
@@ -238,6 +238,38 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     assert automatic =~ "image description failed"
     assert automatic =~ "invalid credential"
     refute automatic =~ "zaq-office-report-"
+  end
+
+  test "Office failure diagnostics omit the API key echoed by a provider", %{root: root} do
+    key = "office-test-#{System.unique_integer([:positive])}"
+
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn conn, _body ->
+          assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer #{key}"]
+          {401, %{"error" => %{"message" => "invalid credential #{key}"}}}
+        end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{api_key: key, endpoint: endpoint})
+    path = Path.join(root, "rejected.docx")
+    report = Path.join(root, "rejected.json")
+    File.cp!(fixture("docx"), path)
+
+    {result, log} =
+      ExUnit.CaptureLog.with_log(fn ->
+        DocumentProcessor.prepare_file_chunks(path, report: report)
+      end)
+
+    assert {:error, %{output: output}} = result
+    assert output =~ "image description failed"
+    assert output =~ "invalid credential [REDACTED]"
+    assert output =~ "see #{report}: "
+    assert File.regular?(report)
+    assert_received {:openai_request, "POST", "/v1/chat/completions", "", _}
+    refute output =~ key
+    refute log =~ key
   end
 
   test "Office conversion retains an explicitly requested report", %{root: root} do

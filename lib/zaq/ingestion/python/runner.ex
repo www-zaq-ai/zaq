@@ -24,6 +24,8 @@ defmodule Zaq.Ingestion.Python.Runner do
 
     * `:on_progress` - 1-arity function invoked with the decoded JSON map for
       every `ZAQ_PROGRESS` line the script emits. Defaults to a no-op.
+    * `:redact` - sensitive value replaced with `[REDACTED]` in script logs and
+      returned output.
 
   ## Examples
 
@@ -56,11 +58,11 @@ defmodule Zaq.Ingestion.Python.Runner do
             :stderr_to_stdout
           ])
 
-        collect_output(port, _partial = "", _lines = [], on_progress)
+        collect_output(port, _partial = "", _lines = [], on_progress, opts[:redact])
     end
   end
 
-  defp collect_output(port, partial, lines, on_progress) do
+  defp collect_output(port, partial, lines, on_progress, sensitive_value) do
     receive do
       {^port, {:data, {:eol, chunk}}} ->
         line = partial <> chunk
@@ -68,21 +70,22 @@ defmodule Zaq.Ingestion.Python.Runner do
         case maybe_emit_progress(line, on_progress) do
           :progress ->
             # Progress lines are consumed: kept out of Logger and returned output.
-            collect_output(port, "", lines, on_progress)
+            collect_output(port, "", lines, on_progress, sensitive_value)
 
           :malformed_progress ->
             # A line carried the progress sentinel but failed to decode. We never
             # log its raw contents (it may carry secrets) nor keep it in output.
             Logger.warning("[Python] discarded malformed ZAQ_PROGRESS line")
-            collect_output(port, "", lines, on_progress)
+            collect_output(port, "", lines, on_progress, sensitive_value)
 
           :not_progress ->
+            line = redact(line, sensitive_value)
             log_line(line)
-            collect_output(port, "", [line | lines], on_progress)
+            collect_output(port, "", [line | lines], on_progress, sensitive_value)
         end
 
       {^port, {:data, {:noeol, chunk}}} ->
-        collect_output(port, partial <> chunk, lines, on_progress)
+        collect_output(port, partial <> chunk, lines, on_progress, sensitive_value)
 
       {^port, {:exit_status, 0}} ->
         output = lines |> Enum.reverse() |> Enum.join("\n")
@@ -102,13 +105,19 @@ defmodule Zaq.Ingestion.Python.Runner do
     end
   end
 
+  defp redact(line, sensitive_value) when is_binary(sensitive_value) and sensitive_value != "" do
+    :binary.replace(line, sensitive_value, "[REDACTED]", [:global])
+  end
+
+  defp redact(line, _sensitive_value), do: line
+
   defp normalize_on_progress(fun) when is_function(fun, 1), do: fun
   defp normalize_on_progress(_), do: fn _payload -> :ok end
 
   # Decodes and forwards a `ZAQ_PROGRESS {json}` line. A line carrying the
   # sentinel but failing to decode to a map is reported as `:malformed_progress`
   # so the caller can drop it without logging its raw contents (it may carry
-  # secrets) — see `collect_output/4`.
+  # secrets) — see `collect_output/5`.
   defp maybe_emit_progress(@progress_sentinel <> json, on_progress) do
     case Jason.decode(json) do
       {:ok, payload} when is_map(payload) ->
