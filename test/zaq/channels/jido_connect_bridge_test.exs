@@ -1146,35 +1146,69 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert descriptor.confirmation == :required_for_ai
   end
 
-  describe "sheet_format_range through the real connector catalog" do
+  defp setup_connector_catalog(scope) do
+    original_req = Application.get_env(:jido_connect_google, :google_req_options)
+
+    Application.put_env(:jido_connect_google, :google_req_options,
+      plug: {Req.Test, __MODULE__},
+      retry: false
+    )
+
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, Catalog)
+
+    on_exit(fn ->
+      if original_req,
+        do: Application.put_env(:jido_connect_google, :google_req_options, original_req),
+        else: Application.delete_env(:jido_connect_google, :google_req_options)
+    end)
+
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    grant = create_active_grant!(credential, config.id)
+
+    grant
+    |> Ecto.Changeset.change(
+      scopes: [scope],
+      metadata: %{"auth_profile_id" => "user"}
+    )
+    |> Repo.update!()
+
+    {:ok, config: config, grant: grant}
+  end
+
+  describe "Drive listing through the real connector catalog" do
     setup do
-      original_req = Application.get_env(:jido_connect_google, :google_req_options)
+      owner = self()
 
-      Application.put_env(:jido_connect_google, :google_req_options,
-        plug: {Req.Test, __MODULE__},
-        retry: false
-      )
-
-      Application.put_env(:zaq, :jido_connect_bridge_catalog_module, Catalog)
-
-      on_exit(fn ->
-        if original_req,
-          do: Application.put_env(:jido_connect_google, :google_req_options, original_req),
-          else: Application.delete_env(:jido_connect_google, :google_req_options)
+      Req.Test.stub(__MODULE__, fn conn ->
+        query = URI.decode_query(conn.query_string)
+        send(owner, {:drive_list, conn.method, conn.request_path, query})
+        Req.Test.json(conn, %{"files" => []})
       end)
 
-      config = insert_data_source_config(:google_drive)
-      credential = create_credential!()
-      grant = create_active_grant!(credential, config.id)
+      setup_connector_catalog("https://www.googleapis.com/auth/drive.readonly")
+    end
 
-      grant
-      |> Ecto.Changeset.change(
-        scopes: ["https://www.googleapis.com/auth/spreadsheets"],
-        metadata: %{"auth_profile_id" => "user"}
-      )
-      |> Repo.update!()
+    test "ordinary listing projects permissions", %{config: config} do
+      assert {:ok, _} = JidoConnectBridge.list_files(config, %{"include_permissions" => true})
+      assert_received {:drive_list, "GET", "/drive/v3/files", query}
+      assert query["fields"] =~ "permissions("
+    end
 
-      {:ok, config: config, grant: grant}
+    test "folder listing translates filters into a Drive query", %{config: config} do
+      params = %{filters: %{kind: "folder", parent: "folder-1", all_drives: true}}
+      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
+      assert_received {:drive_list, "GET", "/drive/v3/files", query}
+      assert query["q"] =~ "'folder-1' in parents"
+      assert query["q"] =~ "application/vnd.google-apps.folder"
+      assert query["supportsAllDrives"] == "true"
+      assert query["includeItemsFromAllDrives"] == "true"
+    end
+  end
+
+  describe "sheet_format_range through the real connector catalog" do
+    setup do
+      setup_connector_catalog("https://www.googleapis.com/auth/spreadsheets")
     end
 
     test "copies between exact quoted tabs with zero as source or destination", %{config: config} do
