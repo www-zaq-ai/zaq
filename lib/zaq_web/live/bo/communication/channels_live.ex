@@ -1363,7 +1363,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   defp merge_partial_file_form(_socket, params), do: params
 
   defp configuration_params(socket, params) do
-    params = FileDeliverySettings.form_params(params, ["settings", "file_delivery"])
+    params =
+      FileDeliverySettings.draft_params(params, ["settings", "file_delivery"], socket.assigns)
+
     params = merge_partial_file_form(socket, params)
     raw_token = Map.get(params, "token")
 

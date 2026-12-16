@@ -252,11 +252,36 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
       )
       |> Repo.update!()
 
-    remove_capability_bridge(:email)
+    channels = remove_capability_bridge(:email)
     {:ok, view, _} = live(conn, "/bo/channels/retrieval/email/smtp")
     assert has_element?(view, "#smtp-file-delivery button", "Retry capabilities")
     refute has_element?(view, "#smtp-file-delivery-clear-stored")
     assert Repo.reload!(config).settings == config.settings
+
+    unavailable_channels = Application.fetch_env!(:zaq, :channels)
+    Application.put_env(:zaq, :channels, channels)
+    view |> element("#smtp-file-delivery button", "Retry capabilities") |> render_click()
+
+    view
+    |> form("#smtp-config-form", email_config: %{file_delivery: %{max_attachment_mb: "2"}})
+    |> render_change()
+
+    assert has_element?(view, "#smtp-file-delivery-max_attachment_mb[value='2']")
+    Application.put_env(:zaq, :channels, unavailable_channels)
+    view |> form("#smtp-config-form") |> render_submit()
+    assert has_element?(view, "#smtp-file-delivery-unavailable")
+    refute has_element?(view, "#smtp-file-delivery-max_attachment_mb")
+
+    view
+    |> form("#smtp-config-form", email_config: %{relay: "retry.example.com"})
+    |> render_change()
+
+    Application.put_env(:zaq, :channels, channels)
+    view |> element("#smtp-file-delivery button", "Retry capabilities") |> render_click()
+    assert has_element?(view, "#smtp-file-delivery-max_attachment_mb")
+    assert has_element?(view, "input[name='email_config[relay]'][value='retry.example.com']")
+    assert Repo.reload!(config).settings == config.settings
+    assert has_element?(view, "#smtp-file-delivery-max_attachment_mb[value='2']")
   end
 
   test "SMTP tabs retain credentials, false policy and inactive advanced controls on save", %{

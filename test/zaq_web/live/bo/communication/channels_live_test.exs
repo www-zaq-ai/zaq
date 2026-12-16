@@ -699,6 +699,33 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert Repo.reload!(config).name == config.name
   end
 
+  test "Retry restores file edits after a Main change during a failed Save lookup", %{conn: conn} do
+    file_tab_capabilities()
+
+    config =
+      insert_channel_config(%{settings: %{"file_delivery" => %{"send_on_file_failure" => false}}})
+
+    {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
+    view |> element("#edit-config-#{config.id}") |> render_click()
+
+    view
+    |> form("#config-form", form: %{settings: %{file_delivery: %{max_attachment_mb: "2"}}})
+    |> render_change()
+
+    assert has_element?(view, "#channel-file-delivery-max_attachment_mb[value='2']")
+    BridgeFake.put(:capability_snapshot, {:error, :unavailable})
+    view |> form("#config-form") |> render_submit()
+    assert has_element?(view, "#channel-file-delivery-unavailable")
+    refute has_element?(view, "#channel-file-delivery-max_attachment_mb")
+    view |> form("#config-form", form: %{name: "Retry draft"}) |> render_change()
+
+    file_tab_capabilities()
+    view |> element("#channel-file-delivery button", "Retry capabilities") |> render_click()
+    assert has_element?(view, "input[name='form[name]'][value='Retry draft']")
+    assert Repo.reload!(config).settings == config.settings
+    assert has_element?(view, "#channel-file-delivery-max_attachment_mb[value='2']")
+  end
+
   test "failed selected capability lookup is recoverable and preserves all drafts", %{conn: conn} do
     file_tab_capabilities()
     config = insert_channel_config(%{})

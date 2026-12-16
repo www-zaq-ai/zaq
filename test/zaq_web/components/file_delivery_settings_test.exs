@@ -1,9 +1,45 @@
 defmodule ZaqWeb.Components.FileDeliverySettingsTest do
   use ZaqWeb.ConnCase, async: true
+  use ExUnitProperties
 
   import Phoenix.LiveViewTest
 
   alias ZaqWeb.Components.FileDeliverySettings
+
+  test "partial widget drafts retain omitted file fields without copying unrelated inputs" do
+    files = %{"max_attachment_mb" => "2", "send_on_file_failure" => "true"}
+    form = %{params: %{"file_delivery" => files, "name" => "Existing"}}
+    params = %{"file_delivery" => %{"max_attachment_mb" => "", "_unused_max_attachment_mb" => ""}}
+
+    assert FileDeliverySettings.draft_params(params, ["file_delivery"], {:partial, form}) ==
+             %{"file_delivery" => %{files | "max_attachment_mb" => ""}}
+  end
+
+  property "outages restore only omitted file fields and respect explicit clears" do
+    check all(limit <- string(:alphanumeric), policy <- member_of(["true", "false"])) do
+      files = %{"max_attachment_mb" => limit, "send_on_file_failure" => policy}
+      draft = %{"settings" => %{"file_delivery" => files}, "name" => "Old"}
+      assigns = %{capabilities_error: true, form: %{params: draft}}
+      path = ["settings", "file_delivery"]
+      params = %{"name" => "New"}
+
+      restored = FileDeliverySettings.draft_params(params, path, assigns)
+      assert restored == %{draft | "name" => "New"}
+
+      clear = %{"settings" => %{"file_delivery" => %{"max_attachment_mb" => ""}}}
+
+      assert get_in(FileDeliverySettings.draft_params(clear, path, assigns), path) ==
+               %{files | "max_attachment_mb" => ""}
+
+      malformed = %{"settings" => "invalid"}
+      assert FileDeliverySettings.draft_params(malformed, path, assigns) == malformed
+
+      assert FileDeliverySettings.draft_params(params, path, %{
+               assigns
+               | capabilities_error: false
+             }) == params
+    end
+  end
 
   test "lost file support retains only explicit whole-map clearing until stored settings are removed" do
     for stored <- [

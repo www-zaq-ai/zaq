@@ -56,6 +56,26 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
 
   def form_params(params, _path), do: params
 
+  def draft_params(params, path, %{capabilities_error: true, form: form}),
+    do: draft_params(params, path, {:partial, form})
+
+  def draft_params(params, path, {:partial, form}) do
+    params
+    |> form_params(path)
+    |> merge_file_draft(path, get_in(form.params, path))
+  end
+
+  def draft_params(params, path, _assigns), do: form_params(params, path)
+
+  defp merge_file_draft(params, [], draft) when is_map(params) and is_map(draft),
+    do: Map.merge(draft, params)
+
+  defp merge_file_draft(params, [key | path], draft) when is_map(params) and is_map(draft) do
+    Map.put(params, key, merge_file_draft(Map.get(params, key, %{}), path, draft))
+  end
+
+  defp merge_file_draft(params, _path, _draft), do: params
+
   defp clean_file_params(params) when is_map(params), do: Map.drop(params, @usage_markers)
   defp clean_file_params(params), do: params
 

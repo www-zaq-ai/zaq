@@ -138,7 +138,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   @impl true
   def handle_event("save", %{"email_config" => params}, socket) do
     config = current_email_config(socket)
-    params = FileDeliverySettings.form_params(params, ["file_delivery"])
+    params = FileDeliverySettings.draft_params(params, ["file_delivery"], socket.assigns)
     # Preserve the current enabled state — it's controlled by activate/deactivate
     params_with_enabled = Map.put(params, "enabled", to_string(config.enabled))
 
@@ -333,7 +333,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLive do
   end
 
   defp validate_draft(socket, params) do
-    params = FileDeliverySettings.form_params(params, ["file_delivery"])
+    params = FileDeliverySettings.draft_params(params, ["file_delivery"], socket.assigns)
     changeset = EmailConfig.changeset(current_email_config(socket), params)
     file_settings = Ecto.Changeset.get_field(changeset, :file_delivery) || %{}
 

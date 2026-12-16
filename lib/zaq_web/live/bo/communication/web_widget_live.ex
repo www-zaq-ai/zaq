@@ -134,7 +134,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   def handle_event("validate", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
-    params = FileDeliverySettings.form_params(params, ["file_delivery"])
+    params = widget_draft_params(socket.assigns.form, params)
 
     changed =
       case Map.get(event, "_target") do
@@ -145,7 +145,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
           socket.assigns.changed_settings
       end
 
-    params = merge_draft_params(socket.assigns.form.params, params)
     target = event |> Map.get("_target", []) |> List.last()
     socket = assign(socket, :changed_settings, changed)
 
@@ -158,14 +157,9 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   def handle_event("save", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    draft = widget_draft_params(socket.assigns.form, params)
+    socket = assign(socket, :form, to_form(draft, as: :widget))
     params = FileDeliverySettings.form_params(params, ["file_delivery"])
-
-    socket =
-      assign(
-        socket,
-        :form,
-        to_form(merge_draft_params(socket.assigns.form.params, params), as: :widget)
-      )
 
     case widget_routing_params(params, socket) do
       {:ok, params} ->
@@ -537,17 +531,9 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     }
   end
 
-  defp merge_draft_params(existing, params) do
-    params =
-      case {Map.get(existing, "file_delivery"), Map.get(params, "file_delivery")} do
-        {current, submitted} when is_map(current) and is_map(submitted) ->
-          Map.put(params, "file_delivery", Map.merge(current, submitted))
-
-        _ ->
-          params
-      end
-
-    Map.merge(existing, params)
+  defp widget_draft_params(form, params) do
+    draft = FileDeliverySettings.draft_params(params, ["file_delivery"], {:partial, form})
+    Map.merge(form.params, draft)
   end
 
   defp split_origins(value) when is_binary(value),
