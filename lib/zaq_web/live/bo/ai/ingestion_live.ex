@@ -615,28 +615,32 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          move_current_dir: ".",
          move_breadcrumbs: []
        )
-       |> load_move_folders(".")}
+       |> load_move_folders(nil)}
     else
       {:noreply, put_flash(socket, :info, "This data source does not support move operations.")}
     end
   end
 
+  def handle_event("move_navigate", params, %{assigns: %{provider: "google_drive"}} = socket) do
+    case params do
+      %{"folder-id" => id} -> {:noreply, navigate_drive_move_folder(socket, id)}
+      %{"path" => "."} -> {:noreply, load_drive_move_folder(socket, [])}
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_event("move_navigate", %{"path" => path}, socket) do
-    {:noreply,
-     socket
-     |> assign(move_current_dir: path)
-     |> assign_move_breadcrumbs(path)
-     |> load_move_folders(path)}
+    {:noreply, navigate_move_path(socket, path)}
+  end
+
+  def handle_event("move_go_back", _params, %{assigns: %{provider: "google_drive"}} = socket) do
+    {:noreply, load_drive_move_folder(socket, Enum.drop(socket.assigns.move_breadcrumbs, -1))}
   end
 
   def handle_event("move_go_back", _params, socket) do
     parent = parent_dir(socket.assigns.move_current_dir)
 
-    {:noreply,
-     socket
-     |> assign(move_current_dir: parent)
-     |> assign_move_breadcrumbs(parent)
-     |> load_move_folders(parent)}
+    {:noreply, navigate_move_path(socket, parent)}
   end
 
   def handle_event("confirm_move", _params, socket) do
@@ -2544,10 +2548,42 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     Enum.count(jobs, &(&1.status in ~w(pending processing)))
   end
 
-  defp load_move_folders(socket, dir) do
+  defp navigate_move_path(socket, path) do
     destination =
-      if dir in [nil, "", "."], do: nil, else: %{record_id: data_source_parent(socket, dir)}
+      if path in [nil, "", "."], do: nil, else: %{record_id: data_source_parent(socket, path)}
 
+    socket
+    |> assign(move_current_dir: path)
+    |> assign_move_breadcrumbs(path)
+    |> load_move_folders(destination)
+  end
+
+  defp navigate_drive_move_folder(socket, id) do
+    stack = socket.assigns.move_breadcrumbs
+
+    cond do
+      index = Enum.find_index(stack, &(&1.record_id == id)) ->
+        load_drive_move_folder(socket, Enum.take(stack, index + 1))
+
+      folder = Enum.find(socket.assigns.move_folders, &(&1.id == id)) ->
+        path = Path.join(socket.assigns.move_current_dir, folder.name)
+        load_drive_move_folder(socket, stack ++ [%{record_id: id, name: folder.name, path: path}])
+
+      true ->
+        socket
+    end
+  end
+
+  defp load_drive_move_folder(socket, stack) do
+    destination = List.last(stack)
+    path = if destination, do: destination.path, else: "."
+
+    socket
+    |> assign(move_current_dir: path, move_breadcrumbs: stack)
+    |> load_move_folders(destination)
+  end
+
+  defp load_move_folders(socket, destination) do
     moving_path = socket.assigns.modal_path
 
     case dispatch_document_listing(socket, destination, :move_picker) do

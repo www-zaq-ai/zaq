@@ -841,6 +841,146 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
                        }}
     end
 
+    test "Drive move picker lists the clicked folder by ID", %{conn: conn} do
+      Application.put_env(
+        :zaq,
+        :provider_browser_capability_snapshot,
+        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      render_hook(view, "move_item", %{"path" => "file-1", "type" => "file"})
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "/", "include_permissions" => false}}
+
+      view |> element("[phx-click=move_navigate]", "Project Docs") |> render_click()
+
+      assert_received {:list_files, "google_drive", %{"include_permissions" => false} = params}
+      assert params["path"] == "folder-1"
+      assert has_element?(view, "[phx-click=move_navigate]", "Nested Folder")
+    end
+
+    test "Drive move picker uses folder IDs for nested, Back, breadcrumb, and root navigation", %{
+      conn: conn
+    } do
+      Application.put_env(
+        :zaq,
+        :provider_browser_capability_snapshot,
+        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      view |> element("button[phx-click=navigate]", "Project Docs") |> render_click()
+      assert_received {:list_files, "google_drive", %{"path" => "folder-1"}}
+
+      render_hook(view, "move_item", %{"path" => "file-no-url", "type" => "file"})
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "/", "include_permissions" => false}}
+
+      view |> element("div[phx-click=move_navigate]", "Project Docs") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "include_permissions" => false}}
+
+      view |> element("div[phx-click=move_navigate]", "Nested Folder") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "child-folder", "include_permissions" => false}}
+
+      assert has_element?(view, "button[phx-click=move_navigate]", "Nested Folder")
+      assert has_element?(view, "p", "Project Docs/Nested Folder")
+
+      view |> element("button[phx-click=move_go_back]") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "include_permissions" => false}}
+
+      refute has_element?(view, "button[phx-click=move_navigate]", "Nested Folder")
+
+      view |> element("div[phx-click=move_navigate]", "Nested Folder") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "child-folder", "include_permissions" => false}}
+
+      view |> element("button[phx-click=move_navigate]", "Project Docs") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "folder-1", "include_permissions" => false}}
+
+      view |> element("button[phx-click=move_navigate]", "root") |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "/", "include_permissions" => false}}
+
+      refute has_element?(view, "button[phx-click=move_go_back]")
+      assert has_element?(view, "div[phx-click=move_navigate]", "Project Docs")
+
+      view |> element("button[phx-click=close_modal]", "Cancel") |> render_click()
+      assert has_element?(view, "button[phx-click=navigate]", "Nested Folder")
+      refute_received {:create_file, _, _}
+      refute_received {:delete_file, _}
+    end
+
+    test "Drive move picker distinguishes destination folders with the same name", %{conn: conn} do
+      Application.put_env(
+        :zaq,
+        :provider_browser_capability_snapshot,
+        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+      )
+
+      original_response = Application.fetch_env(:zaq, :provider_browser_list_response)
+      first = %Record{id: "reports-1", name: "Reports", kind: :folder}
+      second = %{first | id: "reports-2"}
+      source = %Record{id: "file-1", name: "Budget.pdf", kind: :file}
+
+      Application.put_env(:zaq, :provider_browser_list_response, %{
+        "/" => {:ok, %RecordPage{resource_type: :item, records: [first, second, source]}},
+        "reports-1" =>
+          {:ok,
+           %RecordPage{
+             resource_type: :item,
+             records: [%{first | id: "current", name: "Current"}]
+           }},
+        "reports-2" =>
+          {:ok,
+           %RecordPage{
+             resource_type: :item,
+             records: [%{second | id: "archive", name: "Archive"}]
+           }}
+      })
+
+      on_exit(fn ->
+        case original_response do
+          {:ok, value} -> Application.put_env(:zaq, :provider_browser_list_response, value)
+          :error -> Application.delete_env(:zaq, :provider_browser_list_response)
+        end
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      render_hook(view, "move_item", %{"path" => "file-1", "type" => "file"})
+
+      view
+      |> element(~s(div[phx-click=move_navigate][phx-value-folder-id="reports-1"]), "Reports")
+      |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "reports-1", "include_permissions" => false}}
+
+      assert has_element?(view, "div[phx-click=move_navigate]", "Current")
+      view |> element("button[phx-click=move_go_back]") |> render_click()
+
+      view
+      |> element(~s(div[phx-click=move_navigate][phx-value-folder-id="reports-2"]), "Reports")
+      |> render_click()
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "reports-2", "include_permissions" => false}}
+
+      assert has_element?(view, "div[phx-click=move_navigate]", "Archive")
+    end
+
     test "provider move folder browser keeps the selected config", %{
       conn: conn,
       provider_config: config

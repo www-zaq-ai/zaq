@@ -54,7 +54,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
 
           <div class="flex items-center gap-1.5 mb-3 font-mono text-[0.72rem]">
             <button
-              :if={@move_current_dir != "."}
+              :if={@move_current_dir != "." or @move_breadcrumbs != []}
               phx-click="move_go_back"
               class="flex items-center justify-center w-5 h-5 rounded-md bg-black/5 text-black/40 hover:bg-black/10 hover:text-black/60 transition-colors shrink-0 mr-0.5"
               title="Go back"
@@ -81,6 +81,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               <button
                 phx-click="move_navigate"
                 phx-value-path={crumb.path}
+                phx-value-folder-id={Map.get(crumb, :record_id)}
                 class="zaq-text-accent hover:underline"
               >
                 {crumb.name}
@@ -92,7 +93,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
             <p class="font-mono text-[0.7rem] text-indigo-600">
               Move to:
               <span class="font-semibold">
-                {if @move_current_dir == ".", do: "root", else: @move_current_dir}
+                {move_destination_label(@move_current_dir, @move_breadcrumbs)}
               </span>
             </p>
           </div>
@@ -105,6 +106,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               :for={folder <- @move_folders}
               phx-click="move_navigate"
               phx-value-path={Path.join(@move_current_dir, folder.name)}
+              phx-value-folder-id={folder.id}
               class="flex items-center gap-2.5 px-4 py-2.5 cursor-pointer transition-colors border-b border-black/[0.04] last:border-0 hover:bg-black/[0.02]"
             >
               <svg class="w-4 h-4 text-amber-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
@@ -142,4 +144,12 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
     </div>
     """
   end
+
+  defp move_destination_label(".", []), do: "root"
+
+  defp move_destination_label(_path, [%{record_id: _} | _] = breadcrumbs) do
+    Enum.map_join(breadcrumbs, "/", & &1.name)
+  end
+
+  defp move_destination_label(path, _breadcrumbs), do: path
 end

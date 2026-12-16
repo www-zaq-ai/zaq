@@ -497,7 +497,10 @@ listing inputs. Each page retains its records, resource type, pagination, and st
 projection controlled by `include_permissions`. Visibility comes from trusted caller context.
 For Disk, pass `scope_id` with `path: "/"` to list a single volume's root.
 Pass a positive integer or decimal string for `config_id`. Omit it to allow
-automatic connection selection. Explicit invalid IDs fail at validation.
+automatic connection selection. Validated execution through `Jido.Exec`, including
+the Back Office route below, rejects invalid explicit IDs. Workflow action steps
+call `run/2` directly and may fall back to automatic selection when given an invalid
+ID. See [issue #706](https://github.com/www-zaq-ai/zaq/issues/706).
 
 Back Office dispatches `:list_data_source_documents` to the Agent role with these
 parameters as the event request. The role validates and runs `ListDocuments` once,
