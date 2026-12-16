@@ -447,9 +447,9 @@ or version-independent citation guarantee is implied.
 - `XlsxToMd` — converts XLSX to Markdown
 - `ImageDedup` — removes duplicate extracted images
 - `CleanMd` — post-processes raw Markdown output
-- `ImageToText` — generates image descriptions using the configured vision model.
-  PDF, DOCX, PPTX and XLSX converters use [`ImageToText.document_options/1`](../../lib/zaq/ingestion/python/steps/image_to_text.ex)
-  to resolve the API key, endpoint, model and active prompt.
+- [`ImageToText`](../../lib/zaq/ingestion/python/steps/image_to_text.ex) resolves the model, endpoint and prompt with
+  `ImageToText.document_options/1` for PDF and `office_document_options/1` for DOCX, PPTX and XLSX.
+  Office can use the saved API key for the configured endpoint and requires an explicit key for other endpoints.
 - `InjectDescriptions` — injects image descriptions into Markdown
 
 ### Schemas

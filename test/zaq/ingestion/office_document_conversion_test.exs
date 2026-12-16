@@ -213,6 +213,33 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     assert successful_report != failed_report
   end
 
+  test "Office errors only direct callers to reports they can still read", %{root: root} do
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {401, %{"error" => %{"message" => "invalid credential"}}} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{api_key: "invalid-key", endpoint: endpoint})
+
+    path = Path.join(root, "failure.docx")
+    report = Path.join(root, "requested-report.json")
+    File.cp!(fixture("docx"), path)
+
+    assert {:error, %{exit_code: code, output: requested}} =
+             DocumentConversion.read_file(path, report: report)
+
+    assert File.regular?(report)
+    assert requested =~ "see #{report}: "
+
+    assert {:error, %{exit_code: ^code, output: automatic}} =
+             DocumentConversion.read_file(path, [])
+
+    assert automatic =~ "image description failed"
+    assert automatic =~ "invalid credential"
+    refute automatic =~ "zaq-office-report-"
+  end
+
   test "Office conversion retains an explicitly requested report", %{root: root} do
     {_server, endpoint} =
       OpenAIStub.start!(

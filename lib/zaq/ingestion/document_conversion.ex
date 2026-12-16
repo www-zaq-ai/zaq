@@ -175,13 +175,23 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
     with :ok <- File.mkdir(directory) do
       try do
-        with :ok <- File.chmod(directory, 0o700),
-             do: convert.(Path.join(directory, "report.json"))
+        with :ok <- File.chmod(directory, 0o700) do
+          report = Path.join(directory, "report.json")
+          convert.(report) |> omit_temporary_report_reference(report)
+        end
       after
         File.rm_rf(directory)
       end
     end
   end
+
+  defp omit_temporary_report_reference({:error, %{output: output} = error}, report)
+       when is_binary(output) do
+    output = String.replace(output, "; see #{report}: ", ": ", global: false)
+    {:error, %{error | output: output}}
+  end
+
+  defp omit_temporary_report_reference(conversion, _report), do: conversion
 
   defp office_options(opts) do
     if opts[:describe_images] == false do
