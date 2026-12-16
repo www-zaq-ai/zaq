@@ -187,6 +187,43 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRangeTest do
     refute event.opts[:skip_permissions]
   end
 
+  test "invalid connection IDs fail before either formatting mode dispatches" do
+    copy = @params |> Map.delete(:format) |> Map.put(:source_range, "Sheet1!A1")
+
+    invalid_ids = [
+      nil,
+      27,
+      "",
+      " 27",
+      "27\n",
+      "not-an-integer",
+      "000",
+      "-1",
+      "12x",
+      "9223372036854775808"
+    ]
+
+    for params <- [@params, copy], id <- invalid_ids do
+      params = params |> Map.put(:config_id, id) |> Jason.encode!() |> Jason.decode!()
+
+      assert {:error, %Jido.Action.Error.InvalidInputError{message: message}} =
+               Jido.Exec.run(FormatSheetRange, params, %{node_router: NodeRouterMock})
+
+      assert message =~ "config_id"
+    end
+
+    refute_received {:format_event, _}
+  end
+
+  property "valid scoped connection ID strings keep their original representation" do
+    check all(id <- integer(1..9_223_372_036_854_775_807), leading_zeros <- integer(0..3)) do
+      config_id = String.duplicate("0", leading_zeros) <> Integer.to_string(id)
+
+      assert {:ok, %{config_id: ^config_id}} =
+               FormatSheetRange.validate_params(Map.put(@params, :config_id, config_id))
+    end
+  end
+
   test "schema rejects unsafe and malformed input before dispatch" do
     for format <- [
           %{},

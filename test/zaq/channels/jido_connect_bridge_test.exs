@@ -1139,6 +1139,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     end
   end
 
+  test "the Sheets formatting operation requires confirmation for AI callers" do
+    assert {:ok, descriptor} =
+             Catalog.describe_tool({:google_sheets, "google.sheets.range.format"})
+
+    assert descriptor.confirmation == :required_for_ai
+  end
+
   describe "sheet_format_range through the real connector catalog" do
     setup do
       original_req = Application.get_env(:jido_connect_google, :google_req_options)

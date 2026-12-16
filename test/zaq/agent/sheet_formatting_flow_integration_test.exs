@@ -318,6 +318,23 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     assert_preserved_copy(state, before_copy)
   end
 
+  test "malformed connection IDs cannot select the default connection", context do
+    params = %{formatting_params(context, "s1", %{bold: true}) | config_id: "not-an-integer"}
+
+    assert {:error, %Jido.Action.Error.InvalidInputError{message: message}} =
+             Jido.Exec.run(FormatSheetRange, params, %{})
+
+    assert message =~ "config_id"
+    refute_received {:google_request, _, _, _}
+  end
+
+  test "omitting the connection ID permits the single enabled connection", context do
+    params = formatting_params(context, "s1", %{bold: true}) |> Map.delete(:config_id)
+    assert {:ok, %{status: "formatted"}} = Jido.Exec.run(FormatSheetRange, params, %{})
+    assert_received {:google_request, "GET", "/v4/spreadsheets/s1", nil}
+    assert_received {:google_request, "POST", "/v4/spreadsheets/s1:batchUpdate", _}
+  end
+
   test "copy Exec rejects a provider that does not match the scoped configuration", context do
     assert {:error, _} =
              Jido.Exec.run(

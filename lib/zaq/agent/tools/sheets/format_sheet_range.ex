@@ -20,7 +20,13 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRange do
             %{
               provider: @nonempty_string,
               spreadsheet_id: @nonempty_string,
-              config_id: @nonempty_string |> Zoi.optional(),
+              config_id:
+                Zoi.string(
+                  description:
+                    "Optional scoped data source config ID as a positive integer string"
+                )
+                |> Zoi.refine({__MODULE__, :validate_config_id, []})
+                |> Zoi.optional(),
               range:
                 Zoi.string(
                   description:
@@ -100,6 +106,15 @@ defmodule Zaq.Agent.Tools.Sheets.FormatSheetRange do
         "Data source sheet formatting failed",
         &validate_sheet_response/1
       )
+    end
+  end
+
+  @doc "Validates a supplied data source config ID against the database ID range."
+  @spec validate_config_id(String.t(), keyword()) :: :ok | {:error, String.t()}
+  def validate_config_id(config_id, _opts) do
+    case Integer.parse(config_id) do
+      {id, ""} when id > 0 and id <= 9_223_372_036_854_775_807 -> :ok
+      _ -> {:error, "expected a positive 64-bit integer string"}
     end
   end
 
