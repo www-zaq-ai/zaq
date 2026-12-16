@@ -95,10 +95,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileGridView do
 
   defp grid_folder_body(assigns) do
     folder_stats =
-      Map.merge(
-        %{watch_status: "unwatched", watch_error: nil, watchable?: false},
-        Map.get(assigns.ingestion_map, assigns.entry.name, %{})
-      )
+      folder_ingestion_status(assigns.ingestion_map, assigns.entry)
 
     assigns = assign(assigns, :folder_stats, folder_stats)
 
@@ -135,12 +132,12 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileGridView do
         class="zaq-text-caption mt-0.5 text-center"
         style="color: var(--zaq-text-color-body-tertiary)"
       >
-        {if @folder_stats && @folder_stats.total_size > 0,
+        {if @folder_stats.total_size > 0,
           do: SizeFormat.format_size(@folder_stats.total_size),
           else: "—"}
       </span>
       <span
-        :if={@folder_stats && @folder_stats.file_count > 0}
+        :if={@folder_stats.file_count > 0}
         class={[
           StatusPill.folder_count_pill_classes(
             @folder_stats.ingested_count == @folder_stats.file_count
@@ -206,7 +203,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileGridView do
         {SizeFormat.format_size(@entry.size)}
       </span>
       <.grid_file_status entry={@entry} ingestion_map={@ingestion_map} />
-      <% status = file_ingestion_status(@ingestion_map, @entry.name) %>
+      <% status = file_ingestion_status(@ingestion_map, record_status_key(@entry)) %>
       <span class="mt-2">
         <.watch_status_dot
           path={record_path(@entry)}
@@ -226,7 +223,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileGridView do
   attr :ingestion_map, :map, required: true
 
   defp grid_file_status(assigns) do
-    status = file_ingestion_status(assigns.ingestion_map, assigns.entry.name)
+    status = file_ingestion_status(assigns.ingestion_map, record_status_key(assigns.entry))
     assigns = assign(assigns, :status, status)
 
     ~H"""

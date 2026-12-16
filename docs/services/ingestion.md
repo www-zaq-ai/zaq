@@ -189,6 +189,12 @@ watch-delivery intent. Router selection is a runtime dependency.
 
 **Data-source record consumption**
 - Ingestion consumes canonical `%Zaq.Contracts.Record{}` values from Channels bridges.
+- The Back Office browser calls the Agent role's validated document listing event.
+  It passes the selected connection and source, using `/` at the root, Drive folder
+  IDs for Drive child listings, and volume-qualified source paths for Disk.
+  The move picker uses the same route with its own folder selection and requests
+  only the metadata needed to show possible destinations.
+  Both file views use the record ID to attach status, sharing, and watch data.
 - Disk is treated like any other data source: `Zaq.Channels.DiskBridge` returns stable
   provider records and Storage-owned materialization handles.
 - Ingestion identifies indexed records by the generic source convention

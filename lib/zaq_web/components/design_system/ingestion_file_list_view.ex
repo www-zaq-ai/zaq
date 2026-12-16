@@ -155,7 +155,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
               <.entry_status_cell entry={entry} ingestion_map={@ingestion_map} />
             </.table_cell>
             <.table_cell width="w-20" nowrap>
-              <% status = file_ingestion_status(@ingestion_map, entry.name) %>
+              <% status = file_ingestion_status(@ingestion_map, record_status_key(entry)) %>
               <.watch_status_dot
                 path={record_path(entry)}
                 status={status.watch_status}
@@ -261,7 +261,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
   defp entry_status_cell(assigns) do
     ~H"""
     <%= if record_file?(@entry) do %>
-      <% status = file_ingestion_status(@ingestion_map, @entry.name) %>
+      <% status = file_ingestion_status(@ingestion_map, record_status_key(@entry)) %>
       <%= cond do %>
         <% status.job_status == "processing" -> %>
           <.table_badge status="processing" pulse />
@@ -333,13 +333,13 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
           <span class="font-mono text-[0.65rem] text-black/20">—</span>
       <% end %>
     <% else %>
-      <% folder_stats = Map.get(@ingestion_map, @entry.name) %>
+      <% folder_stats = folder_ingestion_status(@ingestion_map, @entry) %>
       <%= cond do %>
-        <% folder_stats && folder_stats.file_count > 0 && folder_stats.ingested_count == folder_stats.file_count -> %>
+        <% folder_stats.file_count > 0 && folder_stats.ingested_count == folder_stats.file_count -> %>
           <span class="zaq-text-body-sm" style="color: var(--zaq-text-color-body-success)">
             {folder_stats.file_count}/{folder_stats.file_count}
           </span>
-        <% folder_stats && folder_stats.ingested_count > 0 -> %>
+        <% folder_stats.ingested_count > 0 -> %>
           <span class="zaq-text-body-sm" style="color: var(--zaq-text-color-body-warning)">
             {folder_stats.ingested_count}/{folder_stats.file_count}
           </span>
@@ -358,7 +358,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
   defp entry_access_cell(assigns) do
     ~H"""
     <%= if record_file?(@entry) do %>
-      <% status = file_ingestion_status(@ingestion_map, @entry.name) %>
+      <% status = file_ingestion_status(@ingestion_map, record_status_key(@entry)) %>
       <div class="flex items-center gap-1 flex-wrap">
         <.shared_badge
           share_editable={status.can_share?}
@@ -387,9 +387,9 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
         </span>
       </div>
     <% else %>
-      <% folder_stats = Map.get(@ingestion_map, @entry.name) %>
+      <% folder_stats = folder_ingestion_status(@ingestion_map, @entry) %>
       <span
-        :if={folder_stats && Map.get(folder_stats, :is_public, false)}
+        :if={Map.get(folder_stats, :is_public, false)}
         class="zaq-pill zaq-pill--public zaq-text-caption cursor-default"
         title="Public — all files in this folder are accessible to all authenticated users"
       >
@@ -415,7 +415,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionFileListView do
     if record_file?(entry) do
       SizeFormat.format_size(entry.size)
     else
-      case Map.get(ingestion_map, entry.name) do
+      case folder_ingestion_status(ingestion_map, entry) do
         %{total_size: size} when size > 0 -> SizeFormat.format_size(size)
         _ -> "—"
       end

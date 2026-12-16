@@ -6,7 +6,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   import ZaqWeb.Live.BO.AI.IngestionComponents
 
   import ZaqWeb.Components.DesignSystem.IngestionFileStatus,
-    only: [file_ingestion_status: 2, record_folder?: 1, record_path: 1]
+    only: [file_ingestion_status: 2, record_folder?: 1, record_path: 1, record_status_key: 1]
 
   alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.DataSource.CreateDocument
@@ -14,7 +14,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.Events, as: ChannelEvents
   alias Zaq.Channels.WebhookUrl
-  alias Zaq.Contracts.{PreparationProgress, Record}
+  alias Zaq.Contracts.{PreparationProgress, Record, RecordPage}
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Event
   alias Zaq.Ingestion
@@ -693,7 +693,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   def handle_event("open_ingestion_details", %{"path" => path}, socket) do
     with {:ok, record} <- preview_record(socket, path),
          status when is_map(status) <-
-           file_ingestion_status(socket.assigns.ingestion_map, record.name),
+           file_ingestion_status(socket.assigns.ingestion_map, record_status_key(record)),
          summary when is_map(summary) <- Map.get(status, :ingestion_summary),
          %Event{response: {:ok, %{content: content, summary: stored_summary}}} <-
            Event.new(%{source: ExternalSource.source(record)}, :ingestion,
@@ -1047,24 +1047,22 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     if Map.get(socket.assigns.action_capabilities, :list, false) do
       load_provider_entries(socket)
     else
-      socket
-      |> assign(entries: [], records_by_path: %{}, ingestion_map: %{})
-      |> assign(provider_error: "This data source does not support browsing.")
+      provider_list_error(socket, "This data source does not support browsing.")
     end
   end
 
   defp load_provider_entries(%{assigns: %{provider_config_id: nil}} = socket) do
-    assign(socket,
-      entries: [],
-      records_by_path: %{},
-      ingestion_map: %{},
-      provider_error: "No enabled data-source configuration found for #{socket.assigns.provider}."
+    provider_list_error(
+      socket,
+      "No enabled data-source configuration found for #{socket.assigns.provider}."
     )
   end
 
   defp load_provider_entries(socket) do
-    case dispatch_list_files(socket.assigns.provider, provider_list_params(socket), socket) do
-      {:ok, %Zaq.Contracts.RecordPage{} = page} ->
+    folder = List.last(socket.assigns.provider_folder_stack)
+
+    case dispatch_document_listing(socket, folder, :browse) do
+      {:ok, %RecordPage{} = page} ->
         records = Enum.map(page.records || [], &with_provider_attrs(&1, socket))
         {records, ingestion_map} = enrich_provider_records(records, socket)
 
@@ -1076,16 +1074,23 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         |> assign(provider_page_token: get_in(page.pagination, [:cursor]))
         |> assign(provider_error: nil)
 
-      {:error, reason} ->
-        socket
-        |> assign(entries: [], records_by_path: %{}, ingestion_map: %{})
-        |> assign(provider_error: "Failed to load provider records: #{inspect(reason)}")
+      {:error, reason} when reason != :invalid_listing_response ->
+        provider_list_error(socket, "Failed to load provider records: #{inspect(reason)}")
 
       _ ->
-        socket
-        |> assign(entries: [], records_by_path: %{}, ingestion_map: %{})
-        |> assign(provider_error: "Failed to load provider records.")
+        provider_list_error(socket, "Failed to load provider records.")
     end
+  end
+
+  defp provider_list_error(socket, message) do
+    assign(socket,
+      entries: [],
+      records_by_path: %{},
+      ingestion_map: %{},
+      provider_page: nil,
+      provider_page_token: nil,
+      provider_error: message
+    )
   end
 
   defp load_jobs(socket) do
@@ -1345,13 +1350,24 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     call_module.invoke(:ingestion, Ingestion, fun, args)
   end
 
-  defp dispatch_list_files(provider, params, socket) do
-    DataSourceEvents.build_and_dispatch(
-      :data_source_list_files,
-      %{provider: provider, params: params},
-      socket.assigns.current_user,
+  defp dispatch_document_listing(socket, folder, mode) do
+    source = %{
+      provider: socket.assigns.provider,
+      config_id: socket.assigns.provider_config_id,
+      scope_id: get_in(socket.assigns, [:active_source, :scope_id]),
+      filters: active_source_filters(socket)
+    }
+
+    path = provider_listing_path(source.provider, folder)
+
+    source
+    |> DataSourceBrowser.document_list_params(path, mode)
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
+    |> Map.new()
+    |> DataSourceEvents.build_list_documents(socket.assigns.current_user,
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
     )
+    |> NodeRouter.dispatch()
     |> Map.get(:response)
   end
 
@@ -1791,12 +1807,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp watchable_status?(entry, ingestion_map) do
-    status = file_ingestion_status(ingestion_map, entry.name)
+    status = file_ingestion_status(ingestion_map, record_status_key(entry))
     Map.get(status, :watchable?, false)
   end
 
   defp watched_status?(entry, ingestion_map) do
-    status = file_ingestion_status(ingestion_map, entry.name)
+    status = file_ingestion_status(ingestion_map, record_status_key(entry))
     status.watch_status in ["pending", "watched"]
   end
 
@@ -1817,7 +1833,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp watch_target_for_path(socket, path) do
     with %{} = entry <- Map.get(socket.assigns.records_by_path, path) || {:error, :missing},
-         status = file_ingestion_status(socket.assigns.ingestion_map, entry.name),
+         status = file_ingestion_status(socket.assigns.ingestion_map, record_status_key(entry)),
          true <-
            socket.assigns.watch_supported or
              status.watch_status in ["pending", "watched", "error"] or
@@ -2089,7 +2105,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         |> Map.put(:ingestion_summary, Map.get(summaries, source))
         |> overlay_latest_job_status(source, latest_jobs_by_source)
 
-      {record, Map.put(acc, record.name, status)}
+      {record, Map.put(acc, record_status_key(record), status)}
     end)
   end
 
@@ -2383,28 +2399,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     end
   end
 
-  defp provider_list_params(socket) do
-    folder = List.last(socket.assigns.provider_folder_stack)
-    source_filters = active_source_filters(socket)
-
-    filters =
-      case folder do
-        %{record_id: id} when is_binary(id) ->
-          Map.merge(source_filters, %{
-            "parent" => id,
-            "include_shared" => false
-          })
-
-        _ ->
-          source_filters
-      end
-
-    %{
-      "config_id" => socket.assigns.provider_config_id,
-      "filters" => filters,
-      "include_permissions" => true
-    }
+  defp provider_listing_path(provider, %Record{} = folder) do
+    provider_listing_path(provider, %{record_id: folder.id, source: disk_listing_path(folder)})
   end
+
+  defp provider_listing_path("disk", %{source: source}) when is_binary(source), do: source
+  defp provider_listing_path(_provider, %{record_id: id}) when is_binary(id), do: id
+  defp provider_listing_path(_provider, _folder), do: "/"
 
   defp active_source_filters(%{assigns: %{active_source: %{filters: filters}}})
        when is_map(filters),
@@ -2443,6 +2444,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
                 name: record.name,
                 path: record.path
               }
+              |> put_present(:source, disk_listing_path(record))
             ]
 
         socket
@@ -2543,16 +2545,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp load_move_folders(socket, dir) do
+    destination =
+      if dir in [nil, "", "."], do: nil, else: %{record_id: data_source_parent(socket, dir)}
+
     moving_path = socket.assigns.modal_path
 
-    params = %{
-      "config_id" => socket.assigns.provider_config_id,
-      "filters" => %{"parent" => data_source_parent(socket, dir)},
-      "include_permissions" => false
-    }
-
-    case dispatch_list_files(data_source_provider(socket), params, socket) do
-      {:ok, %Zaq.Contracts.RecordPage{records: records}} ->
+    case dispatch_document_listing(socket, destination, :move_picker) do
+      {:ok, %RecordPage{records: records}} ->
         folders =
           records
           |> Enum.filter(fn record ->
@@ -2581,6 +2580,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
     assign(socket, move_breadcrumbs: crumbs)
   end
+
+  defp disk_listing_path(%Record{
+         path: path,
+         attributes: %{"provider" => "disk", "volume" => volume}
+       })
+       when is_binary(path) and is_binary(volume),
+       do: Path.join(volume, path)
+
+  defp disk_listing_path(_record), do: nil
 
   # Kept public for backward-compat with tests that call these directly.
   defdelegate format_size(bytes), to: ZaqWeb.Live.BO.AI.IngestionComponents

@@ -33,13 +33,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
         send(pid, {:list_files, provider, params, context})
       end
 
-      response = Application.get_env(:zaq, :provider_browser_list_response, :default)
+      response =
+        case Application.get_env(:zaq, :provider_browser_list_response, :default) do
+          responses when is_map(responses) ->
+            Map.get(responses, params["path"], :default)
+
+          response ->
+            response
+        end
 
       if response != :default do
         response
       else
         records =
-          case get_in(params, ["filters", "parent"]) do
+          case params["path"] || get_in(params, ["filters", "parent"]) do
             "folder-1" ->
               [
                 %Record{
@@ -536,6 +543,95 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       {:ok, provider_config: config}
     end
 
+    for mode <- ~w(list grid), folder_first? <- [true, false] do
+      @tag duplicate_mode: mode, folder_first?: folder_first?
+      test "renders same-name Drive folders and files in #{mode}, folder first #{folder_first?}",
+           %{
+             conn: conn,
+             provider_config: config,
+             duplicate_mode: mode,
+             folder_first?: folder_first?
+           } do
+        folder = %Record{id: "same-folder", name: "Duplicate", kind: :folder}
+        other_folder = %{folder | id: "other-folder"}
+        file = %Record{id: "same-file", name: "Duplicate", kind: :file, size: 50}
+        other_file = %{file | id: "other-file"}
+
+        records =
+          if folder_first?,
+            do: [folder, other_folder, file, other_file],
+            else: [file, other_file, folder, other_folder]
+
+        doc =
+          create_document_with_chunk("data_source/google_drive/#{config.id}/same-file", %{
+            watch_status: "watched"
+          })
+
+        assert {:ok, _grant} = Permissions.grant_public(doc)
+
+        original_response = Application.fetch_env(:zaq, :provider_browser_list_response)
+
+        Application.put_env(:zaq, :provider_browser_list_response, %{
+          "folder-1" => {:ok, %RecordPage{resource_type: :item, records: records}},
+          "same-folder" =>
+            {:ok, %RecordPage{resource_type: :item, records: [%{file | name: "First child"}]}},
+          "other-folder" =>
+            {:ok, %RecordPage{resource_type: :item, records: [%{file | name: "Other child"}]}}
+        })
+
+        on_exit(fn ->
+          case original_response do
+            {:ok, value} -> Application.put_env(:zaq, :provider_browser_list_response, value)
+            :error -> Application.delete_env(:zaq, :provider_browser_list_response)
+          end
+        end)
+
+        {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+        render_hook(view, "toggle_view_mode", %{"mode" => mode})
+        render_hook(view, "navigate", %{"path" => "folder-1"})
+
+        assert %{
+                 "same-file" => %{
+                   ingested_at: %DateTime{},
+                   watch_status: "watched",
+                   is_public: true
+                 },
+                 "other-file" => %{ingested_at: nil, watch_status: "unwatched", is_public: false},
+                 "same-folder" => %{file_count: 0},
+                 "other-folder" => %{file_count: 0}
+               } = :sys.get_state(view.pid).socket.assigns.ingestion_map
+
+        for id <- ~w(same-file other-file) do
+          render_hook(view, "toggle_select", %{"path" => id})
+        end
+
+        assert has_element?(view, "#bulk-unwatch-button", "Unwatch (1)")
+        refute has_element?(view, "#bulk-watch-button")
+
+        for {id, child} <- [{"same-folder", "First child"}, {"other-folder", "Other child"}] do
+          assert has_element?(
+                   view,
+                   ~s(button[phx-click="navigate"][phx-value-path="#{id}"]),
+                   "Duplicate"
+                 )
+
+          render_hook(view, "navigate", %{"path" => id})
+          assert has_element?(view, "span", child)
+          render_hook(view, "go_back", %{})
+        end
+
+        render_hook(view, "toggle_view_mode", %{
+          "mode" => if(mode == "list", do: "grid", else: "list")
+        })
+
+        assert has_element?(
+                 view,
+                 ~s(button[phx-click="navigate"][phx-value-path="same-folder"]),
+                 "Duplicate"
+               )
+      end
+    end
+
     test "lists provider records from the route provider and navigates folders", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
 
@@ -568,6 +664,30 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       assert has_element?(view, "button", "Nested Folder")
       assert has_element?(view, "span", "No Preview.txt")
+    end
+
+    test "browses provider root and child paths through the validated listing", %{
+      conn: conn,
+      provider_config: config
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
+      config_id = config.id
+
+      assert_received {:list_files, "google_drive",
+                       %{"path" => "/", "config_id" => ^config_id, "include_permissions" => true}}
+
+      for _ <- 1..2 do
+        render_hook(view, "navigate", %{"path" => "folder-1"})
+        assert_received {:list_files, "google_drive", %{"path" => "folder-1"}}
+        assert has_element?(view, "span", "No Preview.txt")
+
+        render_hook(view, "go_back", %{})
+        assert_received {:list_files, "google_drive", %{"path" => "/"}}
+        assert has_element?(view, "span", "Budget.pdf")
+      end
+
+      assert %{provider_page: %RecordPage{stats: %{returned: 2}}, provider_page_token: nil} =
+               :sys.get_state(view.pid).socket.assigns
     end
 
     test "scoped provider roots preserve opaque child ids through navigation and creation", %{

@@ -1,6 +1,6 @@
 defmodule ZaqWeb.Live.BO.DataSourceEvents do
   @moduledoc """
-  Builds trusted BO data-source events for Channels dispatch.
+  Builds trusted BO data-source events for Channels and Agent dispatch.
 
   BO actor identity is trusted by the LiveView boundary. Super-admin permission bypass is
   projected into allowlisted event options so downstream services do not need to inspect the
@@ -14,6 +14,16 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
 
   @spec build(atom(), map(), map() | nil, keyword()) :: Event.t()
   def build(action, request, current_user, opts \\ []) when is_atom(action) and is_map(request) do
+    build_event(:channels, action, request, current_user, opts)
+  end
+
+  @doc "Builds the Agent event that runs the validated ListDocuments Action."
+  @spec build_list_documents(map(), map() | nil, keyword()) :: Event.t()
+  def build_list_documents(request, current_user, opts \\ []) when is_map(request) do
+    build_event(:agent, :list_data_source_documents, request, current_user, opts)
+  end
+
+  defp build_event(role, action, request, current_user, opts) do
     actor = BOActor.build(current_user)
 
     event_opts =
@@ -22,7 +32,7 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
       |> Keyword.put(:action, action)
       |> maybe_put_skip_permissions(actor)
 
-    Event.new(request, :channels,
+    Event.new(request, role,
       opts: event_opts,
       actor: actor
     )

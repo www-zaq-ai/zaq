@@ -108,14 +108,18 @@ defmodule Zaq.Channels.DiskBridge do
     end
   end
 
-  @doc "Lists the documents on the mounted volumes as **unmaterialized** records — no content."
+  @doc """
+  Lists unmaterialized records. A selected scope restricts paths and parent
+  filters to its volume. An unscoped slash lists across mounted volumes.
+  """
   @impl true
   def list_files(config, params, context \\ %{})
       when is_map(config) and is_map(params) and is_map(context) do
-    with {:ok, page} <-
+    with {:ok, request} <- scoped_list_request(config, params),
+         {:ok, page} <-
            dispatch(
              :list_documents,
-             %{params: params |> scoped_params() |> list_request()},
+             %{params: request},
              config,
              context
            ) do
@@ -403,6 +407,54 @@ defmodule Zaq.Channels.DiskBridge do
   defp entry_permissions(_entry, _page), do: nil
 
   # -- requests --
+
+  defp scoped_list_request(config, params) do
+    case Utils.Map.read_any(params, ["scope_id", :scope_id]) do
+      nil -> {:ok, list_request(params)}
+      scope -> volume_list_request(config, params, scope)
+    end
+  end
+
+  defp volume_list_request(config, params, scope) do
+    volumes =
+      config
+      |> fetch("settings")
+      |> VolumeConfig.normalize_settings()
+      |> Map.fetch!("volumes")
+      |> Enum.map(&Map.fetch!(&1, "name"))
+
+    filters = fetch(params, "filters") || %{}
+    path = fetch(params, "path")
+    parent = fetch(filters, "parent")
+
+    with true <- scope in volumes || {:error, :invalid_source_scope},
+         {:ok, scoped_path} <- scoped_list_reference(path, scope, volumes),
+         {:ok, scoped_parent} <- scoped_list_reference(parent, scope, volumes) do
+      filters =
+        filters |> Map.delete(:parent) |> Map.put("parent", scoped_parent || scoped_path || scope)
+
+      request =
+        params |> Map.drop(["scope_id", :scope_id, :filters]) |> Map.put("filters", filters)
+
+      {:ok, if(path == "/" and is_nil(parent), do: request, else: without_path(request))}
+    end
+  end
+
+  defp scoped_list_reference(nil, _scope, _volumes), do: {:ok, nil}
+
+  defp scoped_list_reference(path, scope, volumes) when is_binary(path) do
+    segments = path |> String.trim("/") |> Path.split() |> Enum.reject(&(&1 == "."))
+    first = List.first(segments)
+
+    cond do
+      ".." in segments -> {:error, :invalid_list_path}
+      first == scope -> {:ok, Path.join(segments)}
+      first in volumes -> {:error, :conflicting_source_scope}
+      true -> {:ok, Path.join([scope | segments])}
+    end
+  end
+
+  defp scoped_list_reference(_path, _scope, _volumes), do: {:error, :invalid_list_path}
 
   defp list_request(params) do
     filters = fetch(params, "filters") || %{}

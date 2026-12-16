@@ -10,6 +10,10 @@ defmodule Zaq.Channels.JidoConnectBridge do
   delegated to `Zaq.Engine.DataSources`; changed-record filtering and deletion
   are delegated to `Zaq.Ingestion` through Engine.
 
+  Drive listings resolve `/` to the selected connection's catalog root unless
+  the caller supplies a parent filter. Child paths are opaque folder IDs and
+  exclude shared items outside that folder.
+
   JWT bearer grant refresh is intentionally synchronous during runtime context
   resolution so tools execute with a fresh token on the same request path.
   If minting or cache persistence fails, the bridge degrades to the existing
@@ -116,14 +120,13 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def list_files(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    params =
-      params
-      |> maybe_embed_permissions_projection(config)
-      |> maybe_apply_standard_list_filters()
-
-    with {:ok, payload} <- invoke_intent(config, :list_items, params) do
-      files = read_list(payload, [:files, "files"], []) |> Enum.filter(&is_map/1)
-      {:ok, build_item_record_page(files, config, params, payload)}
+    with {:ok, scoped_params} <- resolve_list_path(config, params),
+         list_params =
+           scoped_params
+           |> maybe_embed_permissions_projection(config)
+           |> maybe_apply_standard_list_filters(),
+         {:ok, payload} <- invoke_intent(config, :list_items, list_params) do
+      map_file_page(payload, config, list_params)
     end
   end
 
@@ -1790,6 +1793,56 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
+  defp validate_drive_scope(%{provider: "google_drive"} = config, params) do
+    if param_get(params, :scope_id) in [nil, to_string(config.id)],
+      do: :ok,
+      else: {:error, :invalid_source_scope}
+  end
+
+  defp validate_drive_scope(_, _), do: :ok
+
+  defp resolve_list_path(%{provider: "google_drive"} = config, params) do
+    with :ok <- validate_drive_scope(config, params) do
+      apply_drive_path(read_any(params, [:path, "path"]), params)
+    end
+  end
+
+  defp resolve_list_path(_config, params), do: {:ok, params}
+
+  defp apply_drive_path(nil, params), do: {:ok, params}
+
+  defp apply_drive_path(path, params) do
+    if is_binary(path) and String.trim(path) != "" do
+      filters = map_get_map(params, [:filters, "filters"])
+
+      with {:ok, filters} <- drive_path_filters(path, filters) do
+        {:ok, params |> Map.delete(:filters) |> Map.put("filters", filters)}
+      end
+    else
+      {:error, :invalid_list_path}
+    end
+  end
+
+  defp drive_path_filters("/", filters) do
+    parent = map_get_string(filters, [:parent, "parent"])
+
+    if is_binary(parent) and String.trim(parent) != "" do
+      {:ok, filters}
+    else
+      {:ok, Map.put(filters, :parent, ProviderCatalog.root_folder_default("google_drive"))}
+    end
+  end
+
+  defp drive_path_filters(path, filters) do
+    case map_get_string(filters, [:parent, "parent"]) do
+      parent when parent in [nil, "", path] ->
+        {:ok, Map.merge(filters, %{parent: path, include_shared: false})}
+
+      _ ->
+        {:error, :conflicting_list_parent}
+    end
+  end
+
   # Temporary helper until jido_connect provides a generic filter compiler.
   # Accepts ZAQ-level `filters` and compiles provider-side list query params.
   defp maybe_apply_standard_list_filters(params) when is_map(params) do
@@ -2328,7 +2381,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp to_boolean(nil, default), do: default
   defp to_boolean(_value, default), do: default
 
-  defp escape_query_value(value) when is_binary(value), do: String.replace(value, "'", "\\'")
+  defp escape_query_value(value) when is_binary(value) do
+    value |> String.replace("\\", "\\\\") |> String.replace("'", "\\'")
+  end
 
   defp sanitize_error(%{message: message} = reason) when is_binary(message) do
     provider = map_get_string(reason, [:provider, "provider"])

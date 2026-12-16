@@ -671,6 +671,20 @@ identity. BO browsers preserve these filters at the root and use canonical Recor
 IDs, not joined display paths, when entering folders. Child listings disable
 shared-item inclusion; returning to the root restores the source filters.
 
+For Disk, `scope_id` names a volume in the selected connection. A scoped `/`
+lists that volume's immediate entries. Both a relative path and a path already
+qualified with the selected volume resolve within it. A path or parent filter
+qualified for a different configured volume is rejected. An unscoped `/`
+lists immediate entries across available volumes, subject to Storage read grants.
+
+Google Drive resolves a listing path of `/` to the catalog root. An explicit parent
+filter takes precedence at `/` for callers that select a folder through filters.
+An opaque child path selects that folder and disables shared-item inclusion. A
+different explicit parent returns `:conflicting_list_parent`. Drive currently
+advertises one scope per connection, so a path request with an unknown `scope_id`
+returns `:invalid_source_scope`. Calls that supply only filters continue to use
+those filters directly.
+
 Data-source file callbacks receive `%Zaq.Events.TrustedContext{}` separately from provider
 parameters. `Zaq.Channels.Api` derives it only from the incoming event envelope; bridges must
 never derive actors or `skip_permissions` from request parameters. New code puts permission

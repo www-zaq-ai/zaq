@@ -4,8 +4,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
   alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
   alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.RecordPage
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Materialization.Handle
@@ -40,6 +42,15 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            input: [%{name: :fields}, %{name: :page_size}]
          }
        ]}
+    end
+
+    def invoke(_integration, "stub.files.list", %{"page_size" => 1} = params, opts) do
+      send(self(), {:invoke_files, params, opts})
+
+      case params["page_token"] do
+        nil -> {:ok, %{files: [%{"id" => "first"}], next_page_token: "drive-next"}}
+        "drive-next" -> {:ok, %{files: [%{"id" => "second"}]}}
+      end
     end
 
     def invoke(_integration, "stub.files.list", params, opts) do
@@ -1540,6 +1551,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     fields = Map.get(params, :fields) || Map.get(params, "fields")
     assert is_binary(fields)
     assert String.contains?(fields, "permissions(")
+
+    params = %{provider: "google_drive", config_id: to_string(config.id), path: "/"}
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+
+    for include_permissions <- [false, true] do
+      assert {:ok, _} =
+               ListDocuments.run(
+                 Map.put(params, :include_permissions, include_permissions),
+                 context
+               )
+
+      assert_received {:invoke_files, request, _opts}
+      fields = request[:fields] || request["fields"] || ""
+      assert String.contains?(fields, "permissions(") == include_permissions
+    end
   end
 
   test "Google Drive browser listing passes the connector schema" do
@@ -1550,6 +1576,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert {:ok, _} =
              JidoConnectBridge.list_files(config, %{
                "config_id" => config.id,
+               "scope_id" => to_string(config.id),
+               "path" => "/",
                "filters" => %{"parent" => "root"},
                "include_permissions" => true
              })
@@ -1577,6 +1605,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
             max_runs: 20
           ) do
       params = %{
+        :path => "folder-1",
+        :config_id => config.id,
+        :scope_id => to_string(config.id),
+        :page_token => "cursor",
         "filters" => %{"parent" => "folder-1", "all_drives" => all_drives?},
         "include_permissions" => true,
         fields_key => "nextPageToken,files(id,name)",
@@ -1593,6 +1625,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                Zoi.parse(schema, request)
 
       assert request[fields_key] =~ "files(id,name,permissions("
+      assert request[:page_token] == "cursor"
+      refute request[query_key] =~ "sharedWithMe"
       assert request[query_key] =~ "'folder-1' in parents"
       assert request[supports_key] == all_drives?
       assert request[include_key] == all_drives?
@@ -2091,20 +2125,44 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     source = DataSourceBrowser.source(config, scope)
 
-    for {parent, expected} <- [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}] do
-      params = DataSourceBrowser.list_params(source, parent)
-      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
-      assert_received {:invoke_files, request, _opts}
-      assert request[:query] =~ "'#{expected}' in parents"
-      refute request[:query] =~ "'#{config.id}' in parents"
-      refute request[:query] =~ "'.' in parents"
+    navigation = [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}]
 
-      if parent do
-        refute request[:query] =~ "sharedWithMe"
-      else
-        assert request[:query] =~ "sharedWithMe"
+    browser_queries =
+      for {parent, expected} <- navigation do
+        params = DataSourceBrowser.list_params(source, parent)
+        assert {:ok, _} = JidoConnectBridge.list_files(config, params)
+        assert_received {:invoke_files, request, _opts}
+        assert request[:query] =~ "'#{expected}' in parents"
+        refute request[:query] =~ "'#{config.id}' in parents"
+        refute request[:query] =~ "'.' in parents"
+
+        if parent do
+          refute request[:query] =~ "sharedWithMe"
+        else
+          assert request[:query] =~ "sharedWithMe"
+        end
+
+        request[:query]
       end
-    end
+
+    action_queries =
+      for {parent, _expected} <- navigation do
+        assert {:ok, _} =
+                 ListDocuments.run(
+                   %{
+                     provider: "google_drive",
+                     config_id: to_string(config.id),
+                     scope_id: source.scope_id,
+                     path: parent || "/"
+                   },
+                   %{node_router: Zaq.NodeRouter, skip_permissions: true}
+                 )
+
+        assert_received {:invoke_files, request, _opts}
+        request[:query] || request["query"]
+      end
+
+    assert action_queries == browser_queries
   end
 
   test "list_files excludes shared-with-me clause when nested filters disable shared items" do
@@ -2127,6 +2185,95 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert query =~ "'folder-1' in parents"
     assert query =~ "trashed = false"
     refute query =~ "sharedWithMe = true"
+
+    assert {:ok, _} =
+             ListDocuments.run(
+               %{
+                 provider: "google_drive",
+                 config_id: to_string(config.id),
+                 path: "/",
+                 filters: %{"parent" => "folder-1", "include_shared" => false, "trashed" => false}
+               },
+               %{node_router: Zaq.NodeRouter, skip_permissions: true}
+             )
+
+    assert_received {:invoke_files, request, _opts}
+    assert (request[:query] || request["query"]) == query
+  end
+
+  test "Drive paths preserve folder filters, escape parent IDs, and reject conflicting parents" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    child = "folder\\'id"
+
+    assert {:ok, _} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => child,
+               "filters" => %{"kind" => "folder", "all_drives" => false}
+             })
+
+    assert_received {:invoke_files, request, _opts}
+    assert request[:query] =~ "'folder\\\\\\'id' in parents"
+    assert request[:query] =~ "mimeType = 'application/vnd.google-apps.folder'"
+    assert request[:query] =~ "trashed = false"
+    assert request[:supports_all_drives] == false
+    refute request[:query] =~ "sharedWithMe"
+
+    assert {:error, :conflicting_list_parent} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => child,
+               "filters" => %{"parent" => "other-parent"}
+             })
+
+    assert {:error, :invalid_source_scope} =
+             JidoConnectBridge.list_files(config, %{"path" => "/", "scope_id" => "unknown"})
+
+    assert {:error, :invalid_list_path} = JidoConnectBridge.list_files(config, %{"path" => " "})
+
+    refute_received {:invoke_files, _, _}
+
+    assert {:ok, _} =
+             JidoConnectBridge.list_files(config, %{
+               "path" => "/",
+               "filters" => %{"parent" => " "}
+             })
+
+    assert_received {:invoke_files, %{query: query}, _opts}
+    assert query =~ "'root' in parents"
+  end
+
+  test "Drive root listing passes its continuation back to the connector" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+    params = %{provider: "google_drive", config_id: to_string(config.id), path: "/", page_size: 1}
+    context = %{node_router: Zaq.NodeRouter, skip_permissions: true}
+
+    assert {:ok,
+            %RecordPage{records: [%Record{id: "first"}], pagination: %{cursor: "drive-next"}}} =
+             ListDocuments.run(params, context)
+
+    assert_received {:invoke_files, %{"page_size" => 1}, _opts}
+
+    assert {:ok,
+            %RecordPage{
+              records: [%Record{id: "second"}],
+              pagination: %{cursor: nil, has_more?: false}
+            }} =
+             ListDocuments.run(Map.put(params, :cursor, "drive-next"), context)
+
+    assert_received {:invoke_files, %{"page_size" => 1, "page_token" => "drive-next"}, _opts}
+
+    assert {:ok, %RecordPage{records: [%Record{id: "first"}], pagination: %{cursor: cursor}}} =
+             Jido.Exec.run(ListDocuments, params, context, timeout: 0)
+
+    assert_received {:invoke_files, %{"page_size" => 1}, _opts}
+
+    assert {:ok, %RecordPage{records: [%Record{id: "second"}], pagination: %{cursor: nil}}} =
+             Jido.Exec.run(ListDocuments, Map.put(params, :cursor, cursor), context, timeout: 0)
+
+    assert_received {:invoke_files, %{"page_token" => "drive-next"}, _opts}
   end
 
   test "list_files includes shared-with-me clause when root filters enable shared items" do

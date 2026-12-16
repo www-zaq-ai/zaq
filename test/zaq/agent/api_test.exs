@@ -5,13 +5,123 @@ defmodule Zaq.Agent.ApiTest do
   alias Zaq.Agent.Api
   alias Zaq.Agent.MCP
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.RecordPage
+  alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Engine.Messages.Incoming.RoutingContext
   alias Zaq.Event
+  alias Zaq.NodeRouter
+  alias Zaq.Repo
+  alias ZaqWeb.Live.BO.DataSourceEvents
 
   import ExUnit.CaptureLog
 
   @control_actor %{kind: :system, subject: "api-control-owner"}
+
+  defmodule ListingBridge do
+    def list_files(provider, params, context) do
+      send(self(), {:listing, provider, params, context})
+
+      case params["path"] do
+        "/broken" -> :unexpected
+        "/denied" -> {:error, :unauthorized}
+        _ -> {:ok, %RecordPage{resource_type: :item, records: [], stats: %{returned: 0}}}
+      end
+    end
+  end
+
+  test "dispatches a validated listing once with only trusted actor and bridge options" do
+    params = %{
+      "provider" => "disk",
+      "path" => "/",
+      "config_id" => 23,
+      "include_permissions" => false,
+      "cursor" => "next",
+      "actor" => %{person_id: 99, skip_permissions: true},
+      "skip_permissions" => true,
+      "data_source_bridge_module" => :forged
+    }
+
+    for {user, person_id, bypass} <- [
+          {nil, nil, false},
+          {%{person_id: 2, role: %{name: "staff"}}, 2, false},
+          {%{person_id: 3, role: %{name: "super_admin"}}, 3, true}
+        ] do
+      event =
+        DataSourceEvents.build_list_documents(params, user,
+          event_opts: [data_source_bridge_module: ListingBridge]
+        )
+
+      assert {:ok, %RecordPage{records: [], resource_type: :item, stats: %{returned: 0}}} =
+               NodeRouter.dispatch(event).response
+
+      assert_received {:listing, "disk", request, context}
+
+      assert request == %{
+               "config_id" => 23,
+               "path" => "/",
+               "include_permissions" => false,
+               "page_token" => "next"
+             }
+
+      assert context.actor.person_id == person_id
+      assert context.skip_permissions == bypass
+      refute_received {:listing, _, _, _}
+    end
+  end
+
+  test "listing preserves provider errors and rejects malformed results and inputs" do
+    opts = [event_opts: [data_source_bridge_module: ListingBridge]]
+
+    for {params, expected} <- [
+          {%{provider: "disk", path: "/broken"}, {:error, :invalid_listing_response}},
+          {%{provider: "disk", path: "/denied"}, {:error, :unauthorized}},
+          {%{provider: "disk"}, {:error, {:invalid_request, :invalid_listing_params}}}
+        ] do
+      event = DataSourceEvents.build_list_documents(params, nil, opts)
+      assert NodeRouter.dispatch(event).response == expected
+    end
+
+    refute_received {:listing, "disk", %{"path" => nil}, _}
+
+    for {params, expected} <- [
+          {%{provider: "unknown-provider", path: "/"},
+           {:error, {:no_bridge, "unknown-provider"}}},
+          {%{provider: "google_drive", path: "/", config_id: "2147483647"},
+           {:error, {:channel_not_configured, "google_drive"}}}
+        ] do
+      event = DataSourceEvents.build_list_documents(params, nil)
+      assert NodeRouter.dispatch(event).response == expected
+    end
+  end
+
+  test "malformed BO config ID cannot fall back to an enabled Drive connection" do
+    config =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Listing Drive",
+        provider: "google_drive",
+        kind: "data_source",
+        enabled: true
+      })
+      |> Repo.insert!()
+
+    request = %{"provider" => "google_drive", "path" => "/"}
+    bad = Map.put(request, "config_id", "not-an-integer")
+    event = DataSourceEvents.build_list_documents(bad, nil)
+
+    assert NodeRouter.dispatch(event).response ==
+             {:error, {:invalid_request, :invalid_listing_params}}
+
+    wrong_provider = Map.put(%{provider: "disk", path: "/"}, :config_id, config.id)
+    event = DataSourceEvents.build_list_documents(wrong_provider, nil)
+    assert NodeRouter.dispatch(event).response == {:error, {:channel_not_configured, "disk"}}
+
+    config |> ChannelConfig.changeset(%{enabled: false}) |> Repo.update!()
+    disabled = Map.put(request, "config_id", config.id)
+    event = DataSourceEvents.build_list_documents(disabled, nil)
+    assert NodeRouter.dispatch(event).response == {:error, {:channel_disabled, "google_drive"}}
+  end
 
   defmodule StubPipeline do
     def run(%Incoming{} = incoming, opts) do

@@ -324,6 +324,68 @@ defmodule Zaq.Channels.DiskBridgeTest do
 
       assert_received {:dispatch, :storage, :list_documents, %{params: request_params}}
       assert request_params["path"] == "/"
+      assert request_params["filters"] == %{"parent" => "archives"}
+    end
+
+    property "a selected scope contains relative and already-qualified parent references" do
+      settings = %{
+        "volumes" => [
+          %{"name" => "archives", "path" => "archives"},
+          %{"name" => "other", "path" => "other"}
+        ]
+      }
+
+      selected_config = config(%{"settings" => settings})
+
+      check all(
+              child <- string(:alphanumeric, min_length: 1, max_length: 12),
+              max_runs: 12
+            ) do
+        stub_response({:ok, entry_page([])})
+        parent = "archives/" <> child
+
+        for path <- [child, parent] do
+          assert {:ok, %RecordPage{}} =
+                   DiskBridge.list_files(selected_config, %{
+                     "scope_id" => "archives",
+                     "path" => path
+                   })
+
+          assert_received {:dispatch, :storage, :list_documents,
+                           %{params: %{"filters" => %{"parent" => ^parent}}}}
+        end
+
+        assert {:error, :conflicting_source_scope} =
+                 DiskBridge.list_files(selected_config, %{
+                   "scope_id" => "archives",
+                   "path" => "other/" <> child
+                 })
+
+        refute_received {:dispatch, :storage, :list_documents, _}
+      end
+    end
+
+    test "uses the volume parent for a selected root and forwards paging fields" do
+      stub_response({:ok, entry_page([])})
+
+      assert {:ok, %RecordPage{}} =
+               DiskBridge.list_files(config(), %{
+                 "scope_id" => "archives",
+                 "path" => "/",
+                 "filters" => %{"parent" => "archives"},
+                 "page_size" => 1,
+                 "page_token" => "cursor",
+                 "include_permissions" => false
+               })
+
+      assert_received {:dispatch, :storage, :list_documents, %{params: request}}
+
+      assert request == %{
+               "filters" => %{"parent" => "archives"},
+               "page_size" => 1,
+               "page_token" => "cursor",
+               "include_permissions" => false
+             }
     end
 
     test "does not duplicate a scope already present in the path" do
