@@ -32,6 +32,8 @@ defmodule Storybook.Ingestion.IngestionFileBrowserHeader do
           selected={@selected}
           ingest_mode={@ingest_mode}
           embedding_ready={@embedding_ready}
+          selected_file_count={1}
+          action_capabilities={%{share: true}}
         />
       </div>
     </div>

@@ -226,6 +226,37 @@ or missing until recovery. The same recovery applies to jobs with invalid
 source provenance.
 
 **Access control**
+
+The BO ingestion selection toolbar opens the existing share modal for bulk file
+permission changes when the provider supports permission management. Folders
+are excluded, including in mixed selections.
+The bulk modal lists the frozen selection with the browser file icons in a fixed
+five-row viewport; longer selections scroll within the list.
+Public access reflects the selected files: checked when all are public, unchecked
+when none are, and an explicit mixed state when they differ. Mixed selections
+default to keeping existing access, with separate actions to make files public
+or remove file-level public grants. A preview shows the affected count before
+saving. Inherited public access remains unchanged and is managed on the folder;
+unavailable permissions are shown as unknown and can be refreshed.
+Person and team sharing shows per-principal and per-right file counts, including
+mixed rights and separate file-level and inherited counts. Editing an existing
+principal starts each right at Keep; Add and Remove are explicit per-right choices
+with an affected-file preview. Each recipient has one row combining observed
+access and pending edits. Edit opens the shared permission chips inline; their
+menus offer Keep/Add/Remove explicitly. Done collapses the editor without saving;
+Undo clears that recipient's pending changes. Remove is disabled for verified
+rights with no file-level grant. Compact summaries omit unused rights; access
+details retain the full counts and inherited grants. One search finds existing
+recipients and directory matches that use the existing Add handler. Pending edits
+stay visible during filtering, and the footer counts pending right/public changes.
+Remove clears only that principal's requested
+file-level rights. Add avoids creating a direct grant for rights already inherited.
+Each file's unrelated grants and rights remain unchanged.
+Failed files retain the requested change for retry, including projection-sync
+failures. The UI re-reads each file before
+replacement, but the existing replacement API does not protect against concurrent
+permission edits between that read and write.
+
 - `sync_data_source_permission_projection/4` — refreshes indexed-document permission projections for source ids supplied by Channels after a provider bridge has completed a permission mutation. It never mutates source permissions. Disk ACL writes remain owned by Storage; the Ingestion UI and agent Action both enter through Channels. Projection failures return `{:document_sync_failed, file_id, reason}` rather than reporting full success.
 - `can_access_file?/2` — returns true if a user may access a file; super admins bypass all checks; Everyone grants provide public access; documents with no permission rows are private (admin-only)
 - `list_document_permissions/1` — list all permissions for a document with their persisted `source_key` (preloads `:person`, `:team`); manual and provider-sourced rows can coexist for a principal

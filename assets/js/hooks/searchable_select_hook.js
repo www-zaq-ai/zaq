@@ -39,7 +39,10 @@ export const SearchableSelectHook = {
       const listEl = list()
       if (listEl) {
         listEl.querySelectorAll("[data-select-option]").forEach((opt) => {
+          const whitespace = opt.style.whiteSpace
+          opt.style.whiteSpace = "nowrap"
           maxOption = Math.max(maxOption, opt.scrollWidth)
+          opt.style.whiteSpace = whitespace
         })
       }
       const optionPad = 32
@@ -55,14 +58,14 @@ export const SearchableSelectHook = {
       const spaceBelow = viewportH - rect.bottom - margin
       const spaceAbove = rect.top - margin
       const placeAbove = spaceBelow < 200 && spaceAbove > spaceBelow
-      const width = panelContentWidth()
+      const width = Math.min(panelContentWidth(), window.innerWidth - margin * 2)
 
       p.style.position = "fixed"
       p.style.zIndex = "9999"
       p.style.width = `${width}px`
       p.style.minWidth = `${width}px`
       p.style.maxWidth = `${width}px`
-      p.style.left = `${rect.left}px`
+      p.style.left = `${Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin))}px`
 
       if (listEl) {
         const room = (placeAbove ? spaceAbove : spaceBelow) - 60
@@ -111,6 +114,7 @@ export const SearchableSelectHook = {
       hidden().value = value
       labelEl().textContent = label
       closePanel()
+      trigger().focus()
       const opts = { bubbles: true }
       hidden().dispatchEvent(new Event("input", opts))
       hidden().dispatchEvent(new Event("change", opts))
@@ -175,6 +179,33 @@ export const SearchableSelectHook = {
       if (opt) selectOption(opt.dataset.selectValue, opt.dataset.selectOption)
     })
 
+    this._keydown = (e) => {
+      const current = e.target.closest("[data-select-option]")
+      if (e.key === "Escape" && this._open) {
+        e.preventDefault()
+        e.stopPropagation()
+        closePanel()
+        trigger().focus()
+      } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) &&
+        (current || e.target === trigger())) {
+        e.preventDefault()
+        if (!this._open) openPanel()
+        const options = [...list().querySelectorAll("[data-select-option]")].filter(
+          option => option.style.display !== "none" && option.dataset.selectDisabled !== "true"
+        )
+        const index = options.indexOf(current)
+        let next = index < 0 ? (e.key === "ArrowUp" ? options.length - 1 : 0) :
+          (e.key === "ArrowUp" ? index - 1 : index + 1)
+        if (e.key === "Home") next = 0
+        if (e.key === "End") next = options.length - 1
+        options[(next + options.length) % options.length]?.focus()
+      } else if (current && current.dataset.selectDisabled !== "true" && ["Enter", " "].includes(e.key)) {
+        e.preventDefault()
+        selectOption(current.dataset.selectValue, current.dataset.selectOption)
+      }
+    }
+    root.addEventListener("keydown", this._keydown)
+
     const btn = createBtn()
     if (btn) {
       btn.addEventListener("click", (e) => {
@@ -215,6 +246,7 @@ export const SearchableSelectHook = {
     }
   },
   destroyed() {
+    if (this._keydown) this.el.removeEventListener("keydown", this._keydown)
     if (this._outsideClick) document.removeEventListener("click", this._outsideClick, true)
     if (this._reposition) {
       window.removeEventListener("scroll", this._reposition, true)

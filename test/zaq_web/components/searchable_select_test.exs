@@ -2,8 +2,52 @@ defmodule ZaqWeb.SearchableSelectTest do
   use ZaqWeb.ConnCase, async: true
 
   import Phoenix.LiveViewTest
+  import Phoenix.Component
 
   alias ZaqWeb.Components.SearchableSelect
+
+  test "custom chip trigger retains the picker value disabled choices and accessible listbox" do
+    html =
+      render_component(
+        fn assigns ->
+          ~H"""
+          <SearchableSelect.searchable_select
+            id="right-menu"
+            name="value"
+            value="keep"
+            searchable={false}
+            data-mode="keep"
+            trigger_class="permission-chip"
+            options={[
+              {"Keep existing access", "keep", nil, false},
+              {"Add to all files", "add", nil, false},
+              {"Remove direct access", "remove", nil, true}
+            ]}
+          >
+            <:trigger><span>Read 1/4</span></:trigger>
+          </SearchableSelect.searchable_select>
+          """
+        end,
+        %{}
+      )
+      |> LazyHTML.from_document()
+
+    assert html |> LazyHTML.query("#right-menu") |> LazyHTML.attribute("data-mode") == ["keep"]
+
+    assert html |> LazyHTML.query("#right-menu-trigger") |> LazyHTML.attribute("class") == [
+             "permission-chip"
+           ]
+
+    assert html |> LazyHTML.query("#right-menu-trigger") |> LazyHTML.text() =~ "Read 1/4"
+    assert html |> LazyHTML.query("input[name=value]") |> LazyHTML.attribute("value") == ["keep"]
+    assert Enum.count(LazyHTML.query(html, "[role=listbox] [role=option]")) == 3
+
+    assert html
+           |> LazyHTML.query("[data-select-value=remove]")
+           |> LazyHTML.attribute("data-select-disabled") == ["true"]
+
+    assert Enum.empty?(LazyHTML.query(html, "[data-select-search]"))
+  end
 
   test "renders inline label and wraps control by default" do
     html =

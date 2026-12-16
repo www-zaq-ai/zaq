@@ -149,6 +149,193 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
   end
 
   describe "modal_share/1" do
+    test "single sharing retains four permission chips and bulk extends the same row with action labels" do
+      entry = %{name: "Alice", type: :person, id: 1, access_rights: ["read"]}
+
+      common = [
+        modal_name: "Selected files",
+        share_modal_permissions: [],
+        share_modal_targets_options: [],
+        share_modal_pending: [entry]
+      ]
+
+      single =
+        render_component(&IngestionComponents.modal_share/1, common) |> LazyHTML.from_document()
+
+      assert Enum.count(LazyHTML.query(single, "input[phx-click=toggle_permission_right]")) == 4
+
+      assert Enum.count(
+               LazyHTML.query(single, "input[phx-click=toggle_permission_right][checked]")
+             ) == 1
+
+      access = %{
+        state: :restricted,
+        total: 2,
+        public_count: 0,
+        direct_count: 0,
+        inherited_count: 0,
+        unknown_count: 0,
+        sharing: []
+      }
+
+      bulk =
+        render_component(
+          &IngestionComponents.modal_share/1,
+          Keyword.merge(common,
+            share_modal_bulk: true,
+            share_modal_bulk_access: access,
+            share_modal_expanded_target: "person:1"
+          )
+        )
+        |> LazyHTML.from_document()
+
+      assert Enum.count(LazyHTML.query(bulk, "form[phx-change=set_bulk_permission_right]")) == 4
+      assert Enum.empty?(LazyHTML.query(bulk, "#bulk-permission-editor-0 select"))
+
+      assert bulk |> LazyHTML.query("#bulk-right-0-read") |> LazyHTML.attribute("data-mode") == [
+               "add"
+             ]
+
+      assert bulk
+             |> LazyHTML.query("#bulk-right-0-write input[name=value]")
+             |> LazyHTML.attribute("value") == [
+               "keep"
+             ]
+
+      assert bulk |> LazyHTML.query("#bulk-right-0-read") |> LazyHTML.text() =~ "+ Add"
+
+      assert bulk
+             |> LazyHTML.query("#bulk-right-0-write [data-select-value=keep]")
+             |> LazyHTML.text() =~ "Keep existing"
+    end
+
+    test "read-only sharing can search imported grants without exposing editing controls" do
+      html =
+        render_component(&IngestionComponents.modal_share/1,
+          modal_name: "Imported file",
+          share_modal_read_only: true,
+          share_modal_search: "ALICE",
+          share_modal_permissions: [
+            %{
+              id: 1,
+              person: %{full_name: "Alice", email: "alice@example.com"},
+              team: nil,
+              access_rights: ["read"]
+            },
+            %{
+              id: 2,
+              person: %{full_name: "Bob", email: "bob@example.com"},
+              team: nil,
+              access_rights: ["write"]
+            }
+          ],
+          share_modal_targets_options: [],
+          share_modal_pending: []
+        )
+        |> LazyHTML.from_document()
+
+      assert Enum.count(LazyHTML.query(html, "#share-permission-search")) == 1
+      assert html |> LazyHTML.query("#current-share-permissions") |> LazyHTML.text() =~ "Alice"
+      refute html |> LazyHTML.query("#current-share-permissions") |> LazyHTML.text() =~ "Bob"
+
+      assert Enum.empty?(
+               LazyHTML.query(
+                 html,
+                 "[phx-click=confirm_share], [phx-click=remove_permission], #share-target-select"
+               )
+             )
+    end
+
+    for count <- [1, 5, 6] do
+      test "shows all #{count} bulk file names with their file-type icons" do
+        count = unquote(count)
+
+        files =
+          for index <- 1..count,
+              do: %{name: "file-#{index}.pdf", path: "docs/file-#{index}.pdf", icon: nil}
+
+        html =
+          render_component(&IngestionComponents.modal_share/1,
+            modal_name: "Selected files",
+            share_modal_bulk: true,
+            share_modal_files: files,
+            share_modal_permissions: [],
+            share_modal_targets_options: [],
+            share_modal_pending: []
+          )
+          |> LazyHTML.from_document()
+
+        assert Enum.count(LazyHTML.query(html, "#bulk-permission-files li")) == count
+
+        assert html
+               |> LazyHTML.query("#bulk-permission-files li span[title]")
+               |> Enum.map(&LazyHTML.text/1) == Enum.map(files, & &1.name)
+
+        assert html
+               |> LazyHTML.query("#bulk-permission-files svg text")
+               |> Enum.map(&(LazyHTML.text(&1) |> String.trim())) == List.duplicate("PDF", count)
+
+        assert html |> LazyHTML.query("#bulk-permission-files") |> LazyHTML.attribute("tabindex") ==
+                 if(count > 5, do: ["0"], else: [])
+      end
+    end
+
+    test "uses the provider file icon when available" do
+      html =
+        render_component(&IngestionComponents.modal_share/1,
+          modal_name: "Selected files",
+          share_modal_bulk: true,
+          share_modal_files: [
+            %{name: "budget.pdf", path: "budget.pdf", icon: "/provider/pdf.svg"}
+          ],
+          share_modal_permissions: [],
+          share_modal_targets_options: [],
+          share_modal_pending: []
+        )
+        |> LazyHTML.from_document()
+
+      assert html |> LazyHTML.query("#bulk-permission-files img") |> LazyHTML.attribute("src") ==
+               ["/provider/pdf.svg"]
+
+      assert Enum.empty?(LazyHTML.query(html, "#bulk-permission-files svg"))
+    end
+
+    test "single-item sharing does not render the bulk file list" do
+      html =
+        render_component(&IngestionComponents.modal_share/1,
+          modal_name: "single.pdf",
+          share_modal_files: [%{name: "single.pdf", path: "single.pdf", icon: nil}],
+          share_modal_permissions: [],
+          share_modal_targets_options: [],
+          share_modal_pending: []
+        )
+
+      refute html =~ "bulk-permission-files"
+    end
+
+    test "bulk mode labels additions and never offers removal of existing grants" do
+      html =
+        render_component(&IngestionComponents.modal_share/1,
+          modal_name: "2 selected files",
+          share_modal_bulk: true,
+          share_modal_permissions: [
+            %{
+              id: 1,
+              person: %{full_name: "Alice", email: "alice@example.com"},
+              team: nil,
+              access_rights: ["write"]
+            }
+          ],
+          share_modal_targets_options: [],
+          share_modal_pending: [%{name: "Team", access_rights: ["read"]}]
+        )
+
+      assert html =~ "Add Permissions"
+      assert html =~ "Add public access to every selected file"
+      refute html =~ ~s(phx-click="remove_permission")
+      refute html =~ ~s(disabled="disabled")
+    end
+
     test "enables Save when an existing direct permission was removed" do
       html =
         render_component(&IngestionComponents.modal_share/1,
@@ -176,6 +363,19 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponentsTest do
       assert html =~ "inherited"
       assert html =~ " disabled"
     end
+  end
+
+  test "bulk Permissions action uses the table share icon" do
+    html =
+      render_component(&IngestionComponents.file_browser_header/1,
+        selected: MapSet.new(["report.pdf"]),
+        selected_file_count: 1,
+        action_capabilities: %{share: true},
+        ingest_mode: "async"
+      )
+      |> LazyHTML.from_document()
+
+    assert Enum.count(LazyHTML.query(html, "#bulk-permissions-button .hero-share")) == 1
   end
 
   describe "ingestion file status helpers" do

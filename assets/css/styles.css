@@ -7,6 +7,29 @@
 @import "./drawer.css";
 @import "./form.css";
 
+.zaq-share-files {
+  --zaq-share-file-row-height: 40px;
+  height: calc(5 * var(--zaq-share-file-row-height));
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-radius: 8px;
+  background: var(--zaq-surface-color-base);
+  box-shadow: inset 0 0 0 1px var(--zaq-border-color-default);
+}
+
+.zaq-share-file {
+  display: flex;
+  align-items: center;
+  gap: var(--zaq-layout-inline-gap);
+  height: var(--zaq-share-file-row-height);
+  min-width: 0;
+  padding-inline: var(--zaq-layout-stack-gap);
+  color: var(--zaq-text-color-body-default);
+}
+
 /* A document's language-specific, language-neutral and unindexed chunks share one track. */
 .zaq-ingestion-progress {
   display: grid;
