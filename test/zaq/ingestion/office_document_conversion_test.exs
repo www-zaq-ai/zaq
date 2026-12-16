@@ -82,6 +82,30 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     end
   end
 
+  test "automatic Office conversion skips vision when the provider has no API key", %{root: root} do
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {200, OpenAIStub.chat_completion(@description)} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{endpoint: endpoint})
+
+    for extension <- ~w(docx pptx xlsx) do
+      path = Path.join(root, "no-auth.#{extension}")
+      File.cp!(fixture(extension), path)
+
+      assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+      assert String.trim(markdown) != ""
+      refute markdown =~ @description
+
+      assert {:error, :image_description_unavailable} =
+               DocumentConversion.read_file(path, describe_images: true)
+    end
+
+    refute_received {:openai_request, _, _, _, _}
+  end
+
   test "serialized Action input describes all Office formats through the ingestion boundary" do
     {_server, endpoint} =
       OpenAIStub.start!(
@@ -154,7 +178,9 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     end
   end
 
-  test "image-free Office description needs no vision credentials", %{root: root} do
+  test "explicit image description requires credentials even for image-free Office files", %{
+    root: root
+  } do
     for {extension, name} <- [
           {"pptx", "pptx_text_slide.pptx"},
           {"xlsx", "xlsx_data_table.xlsx"}
@@ -163,8 +189,10 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
       output = Path.join(root, "text.#{extension}")
       File.cp!(source, output)
 
-      assert {:ok, markdown} = DocumentConversion.read_file(output, describe_images: true)
-      assert String.trim(markdown) != ""
+      assert {:error, :image_description_unavailable} =
+               DocumentConversion.read_file(output, describe_images: true)
+
+      refute File.exists?(Path.rootname(output) <> ".md")
       refute_received {:openai_request, _, _, _, _}
     end
   end

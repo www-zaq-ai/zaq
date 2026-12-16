@@ -50,8 +50,9 @@ or write to the knowledge base.
 - **DOCX, PPTX, XLSX:** `image_handling: "ignore"` drops embedded image references
   without calling a vision model. Captions, text, and tables remain. This is the
   Office default. Use `image_handling: "describe"` to include descriptions of
-  embedded raster images. Image-free documents need no vision credentials;
-  failed or partial descriptions return an error rather than incomplete Markdown.
+  embedded raster images. Explicit description requires usable vision credentials
+  before conversion starts, even for image-free files. Failed or partial
+  descriptions return an error.
 - **CSV and Markdown:** omit `image_handling`. Unsupported formats and explicit
   modes return errors; standalone images and image export are not supported.
 
@@ -70,9 +71,9 @@ rejects whitespace.
 
 Office ingestion describes embedded images when Image-to-Text is configured in
 System settings. It uses the configured credential, endpoint and model, plus the
-active `image_to_text` prompt template. Without vision configuration, ingestion
-retains text-only conversion. Standalone `ignore` mode does not call vision even
-when configured.
+active `image_to_text` prompt template. Like PDF ingestion, automatic Office
+conversion skips image descriptions when no API key is available, including
+when the provider uses no authentication. Standalone `ignore` mode skips vision.
 
 The [DOCX](../../lib/zaq/ingestion/python/steps/docx_to_md.ex),
 [PPTX](../../lib/zaq/ingestion/python/steps/pptx_to_md.ex) and
@@ -426,7 +427,9 @@ or version-independent citation guarantee is implied.
 ### Python Pipeline (`Zaq.Ingestion.Python.Pipeline`)
 - Orchestrates PDF → clean Markdown conversion via individual Python step scripts
 - Steps: `PdfToMd → ImageDedup → CleanMd → [ImageToText] → [InjectDescriptions]`
-- Steps 4–5 (image-to-text + inject descriptions) are skipped when no Scaleway API key is configured
+- Without an API key, automatic PDF ingestion skips steps 4–5. When
+  `require_image_descriptions: true`, the pipeline returns
+  `{:error, :image_description_unavailable}` before conversion starts.
 - PDFs with spaces in their filename are processed via a temporary symlink/copy alias
 - On failure, debug images are moved to `<volume_base>/debugging/<pdf_name>/`
 - `run/2` returns `{:ok, md_path} | {:error, reason}`
@@ -444,7 +447,9 @@ or version-independent citation guarantee is implied.
 - `XlsxToMd` — converts XLSX to Markdown
 - `ImageDedup` — removes duplicate extracted images
 - `CleanMd` — post-processes raw Markdown output
-- `ImageToText` — generates image descriptions via Scaleway Vision API
+- `ImageToText` — generates image descriptions using the configured vision model.
+  PDF, DOCX, PPTX and XLSX converters use [`ImageToText.document_options/1`](../../lib/zaq/ingestion/python/steps/image_to_text.ex)
+  to resolve the API key, endpoint, model and active prompt.
 - `InjectDescriptions` — injects image descriptions into Markdown
 
 ### Schemas
@@ -562,7 +567,8 @@ Back Office System Config (`/bo/system-config`) now owns model-related settings:
 
 - Embedding provider/model/api/dimension and chunk sizing are loaded via
   `Zaq.System.get_embedding_config/0`
-- Image-to-text config (Scaleway API key) loaded via `Zaq.System.get_image_to_text_config/0`
+- `Zaq.System.get_image_to_text_config/0` loads the selected Image-to-Text model
+  and the endpoint and credentials from the configured provider.
 - Retrieval distance and fusion tuning are loaded via `Zaq.System.get_retrieval_config/0`.
   Token budgets are supplied by callers, not read from global LLM settings.
 
@@ -591,7 +597,9 @@ Disk volumes are now edited in Back Office at Data Sources > Disk and stored in 
 - **Upsert on source** — re-ingesting the same file replaces content, old chunks are deleted first
 - **Store-raw / embed-enriched chunks** — stored `chunk.content` is always a byte-exact substring of the source document; retrieval context (the joined section path) is added only to the transient `embedding_input` sent to the embedding model
 - **Dimension validation** — embedding dimension is checked against `EmbeddingClient.dimension()` before insert
-- **Python pre-processing pipeline** — non-Markdown files are converted to Markdown before chunking; image descriptions are injected via Scaleway Vision API when a key is configured
+- **Embedded image descriptions** — automatic PDF and Office ingestion uses the
+  configured vision model when an API key is available. Otherwise, ingestion
+  continues without image descriptions.
 - **Multi-format conversion path** — non-Markdown files (`PDF`, `DOCX`, `PPTX`, `XLSX`, `CSV`, images) are normalized to Markdown before chunking
 - **Temporary converter Markdown** — binary files (`.pdf`, `.docx`, etc.) may produce temporary `.md` files beside job-scoped materialized inputs because Python converters expect an output path. These files are cleanup-scoped scratch artifacts, not linked `Document` rows.
 - **Provider watch ownership split** — Ingestion owns user-facing `Document.watch_status`, direct/inherited watch decisions, changed-record filtering, and document deletion. Engine owns provider watch-channel runtime state. Channels owns provider calls and webhook normalization.

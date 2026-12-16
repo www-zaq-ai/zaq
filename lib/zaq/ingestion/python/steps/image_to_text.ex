@@ -2,11 +2,48 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   @moduledoc """
   Runs Python image descriptions and shares vision arguments with document converters.
 
-  Conversion callers supply resolved credentials and prompts. `ping/0` tests the
-  Image-to-Text configuration stored in System settings.
+  PDF and Office conversions share the Image-to-Text settings and prompt.
+  `ping/0` tests the stored configuration.
   """
 
+  alias Zaq.Agent.PromptTemplate
   alias Zaq.Ingestion.Python.Runner
+
+  @doc """
+  Resolves vision options for PDF and Office conversion. Without a key, optional
+  descriptions are skipped and required descriptions fail before conversion.
+  """
+  @spec document_options(keyword()) :: {:ok, keyword()} | {:error, :image_description_unavailable}
+  def document_options(opts) do
+    config = Zaq.System.get_image_to_text_config()
+    api_key = opts[:api_key] || config.api_key
+
+    cond do
+      api_key not in [nil, ""] ->
+        options = [
+          api_key: api_key,
+          endpoint: opts[:endpoint] || config.endpoint,
+          model: opts[:model] || config.model,
+          prompt: image_prompt(),
+          on_progress: opts[:on_progress]
+        ]
+
+        {:ok, Enum.reject(options, fn {_key, value} -> value in [nil, ""] end)}
+
+      opts[:require_image_descriptions] == true ->
+        {:error, :image_description_unavailable}
+
+      true ->
+        {:ok, []}
+    end
+  end
+
+  defp image_prompt do
+    case PromptTemplate.get_active("image_to_text") do
+      {:ok, prompt} -> prompt
+      {:error, :not_found} -> nil
+    end
+  end
 
   @doc """
   Tests the image-to-text pipeline by invoking the Python script with `--ping`.

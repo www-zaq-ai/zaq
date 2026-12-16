@@ -7,11 +7,10 @@ defmodule Zaq.Ingestion.DocumentConversion do
   opens user-supplied paths. Ingestion can also convert its trusted local files.
   """
 
-  alias Zaq.Agent.PromptTemplate
   alias Zaq.Contracts.Record
   alias Zaq.Ingestion.{FTSBackend, ImageMarkdown, OfficeMarkdown, RecordSource}
   alias Zaq.Ingestion.Python.Pipeline
-  alias Zaq.Ingestion.Python.Steps.{DocxToMd, PptxToMd, XlsxToMd}
+  alias Zaq.Ingestion.Python.Steps.{DocxToMd, ImageToText, PptxToMd, XlsxToMd}
   alias Zaq.Ingestion.TemporaryMaterializationStore
 
   NimbleCSV.define(Zaq.Ingestion.CSVParser, separator: ",", escape: "\"")
@@ -111,8 +110,9 @@ defmodule Zaq.Ingestion.DocumentConversion do
   @doc """
   Converts a trusted local file without indexing it. The caller owns its scratch
   files. Ingestion reports conversion progress. Office images are described when
-  vision is configured; `:describe_images` explicitly enables or disables this.
-  Vision options can override the stored API key, endpoint, model and prompt.
+  vision is configured. `describe_images: true` requires usable vision
+  credentials before conversion, and `describe_images: false` skips vision.
+  Office vision options can override the stored API key, endpoint, model and prompt.
   """
   @spec read_file(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def read_file(path, opts) do
@@ -151,58 +151,43 @@ defmodule Zaq.Ingestion.DocumentConversion do
   end
 
   defp convert_office(path, output, opts, config_key, default) do
-    converter = Zaq.Config.get(:zaq, config_key, default, opts)
-    options = office_options(opts)
+    with {:ok, options} <- office_options(opts) do
+      converter = Zaq.Config.get(:zaq, config_key, default, opts)
 
-    result =
-      if options == [],
-        do: converter.run(path, output),
-        else: converter.run(path, output, options)
+      result =
+        if options == [],
+          do: converter.run(path, output),
+          else: converter.run(path, output, options)
 
-    read_converted(result, output)
+      read_converted(result, output)
+    end
   end
 
   defp office_options(opts) do
     if opts[:describe_images] == false do
-      []
+      {:ok, []}
     else
-      config = Zaq.System.get_image_to_text_config()
-      api_key = Keyword.get(opts, :api_key, config.api_key)
-
-      if opts[:describe_images] == true or api_key not in [nil, ""] do
-        defaults = [
-          describe_images: true,
-          api_key: api_key,
-          endpoint: config.endpoint,
-          model: config.model,
-          prompt: office_prompt()
-        ]
-
-        overrides =
-          Keyword.take(opts, [
-            :endpoint,
-            :model,
-            :prompt,
-            :system_prompt,
-            :system_prompt_file,
-            :prompt_mode,
-            :request_timeout,
-            :clean,
-            :report,
-            :on_progress
-          ])
-
-        Keyword.merge(defaults, overrides)
-      else
-        []
-      end
+      office_description_options(opts)
     end
   end
 
-  defp office_prompt do
-    case PromptTemplate.get_active("image_to_text") do
-      {:ok, prompt} -> prompt
-      {:error, :not_found} -> nil
+  defp office_description_options(opts) do
+    required = opts[:describe_images] == true or opts[:require_image_descriptions] == true
+
+    with {:ok, [_ | _] = vision_opts} <-
+           ImageToText.document_options(Keyword.put(opts, :require_image_descriptions, required)) do
+      overrides =
+        Keyword.take(opts, [
+          :prompt,
+          :system_prompt,
+          :system_prompt_file,
+          :prompt_mode,
+          :request_timeout,
+          :clean,
+          :report
+        ])
+
+      {:ok, [describe_images: true] ++ Keyword.merge(vision_opts, overrides)}
     end
   end
 

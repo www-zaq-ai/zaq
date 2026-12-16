@@ -15,8 +15,6 @@ defmodule Zaq.Ingestion.Python.Pipeline do
 
   require Logger
 
-  alias Zaq.Agent.PromptTemplate
-
   alias Zaq.Ingestion.Python.Steps.{
     CleanMd,
     ImageDedup,
@@ -34,21 +32,12 @@ defmodule Zaq.Ingestion.Python.Pipeline do
   """
   @spec run(String.t(), keyword()) :: {:ok, String.t()} | {:error, term()}
   def run(pdf_path, opts \\ []) do
-    api_key = resolve_api_key(opts)
-
-    if is_nil(api_key) and opts[:require_image_descriptions] == true do
-      {:error, :image_description_unavailable}
-    else
-      convert(pdf_path, opts, api_key)
+    with {:ok, vision_opts} <- ImageToText.document_options(opts) do
+      convert(pdf_path, opts, vision_opts)
     end
   end
 
-  defp convert(original_pdf_path, opts, api_key) do
-    image_to_text_opts =
-      opts
-      |> resolve_image_to_text_opts()
-      |> maybe_put_on_progress(opts[:on_progress])
-
+  defp convert(original_pdf_path, opts, vision_opts) do
     md_path = opts[:output] || Path.rootname(original_pdf_path) <> ".md"
     base = opts[:base] || resolve_volume_base(original_pdf_path)
 
@@ -68,14 +57,8 @@ defmodule Zaq.Ingestion.Python.Pipeline do
              {:ok, _} <- ImageDedup.run(images_folder),
              {:ok, _} <- CleanMd.run(md_path, images_folder),
              {:ok, _} <-
-               maybe_image_to_text(
-                 api_key,
-                 images_folder,
-                 descriptions_json,
-                 resolve_image_to_text_prompt(),
-                 image_to_text_opts
-               ),
-             {:ok, _} <- maybe_inject_descriptions(api_key, md_path, descriptions_json) do
+               maybe_image_to_text(vision_opts, images_folder, descriptions_json),
+             {:ok, _} <- maybe_inject_descriptions(vision_opts, md_path, descriptions_json) do
           {:ok, md_path}
         end
       after
@@ -101,56 +84,20 @@ defmodule Zaq.Ingestion.Python.Pipeline do
     Path.dirname(pdf_path)
   end
 
-  defp resolve_api_key(opts) do
-    key =
-      opts[:api_key] ||
-        Zaq.System.get_image_to_text_config().api_key
-
-    if key && key != "", do: key, else: nil
-  end
-
-  defp maybe_image_to_text(nil, _folder, _output, _prompt, _extra_opts) do
+  defp maybe_image_to_text([], _folder, _output) do
     Logger.warning("[Pipeline] No API key — skipping image descriptions")
     {:ok, :skipped}
   end
 
-  defp maybe_image_to_text(api_key, images_folder, descriptions_json, prompt, extra_opts) do
-    opts =
-      extra_opts
-      |> Keyword.put(:api_key, api_key)
-      |> then(fn o -> if prompt, do: Keyword.put(o, :prompt, prompt), else: o end)
-
+  defp maybe_image_to_text(opts, images_folder, descriptions_json) do
     ImageToText.run(images_folder, descriptions_json, opts)
   end
 
-  defp maybe_put_on_progress(io_opts, fun) when is_function(fun, 1) do
-    Keyword.put(io_opts, :on_progress, fun)
-  end
-
-  defp maybe_put_on_progress(io_opts, _fun), do: io_opts
-
-  defp resolve_image_to_text_opts(opts) do
-    cfg = Zaq.System.get_image_to_text_config()
-
-    [
-      endpoint: opts[:endpoint] || cfg.endpoint,
-      model: opts[:model] || cfg.model
-    ]
-    |> Enum.reject(fn {_k, v} -> is_nil(v) or v == "" end)
-  end
-
-  defp resolve_image_to_text_prompt do
-    case PromptTemplate.get_active("image_to_text") do
-      {:ok, body} -> body
-      {:error, :not_found} -> nil
-    end
-  end
-
-  defp maybe_inject_descriptions(nil, _md_path, _descriptions_json) do
+  defp maybe_inject_descriptions([], _md_path, _descriptions_json) do
     {:ok, :skipped}
   end
 
-  defp maybe_inject_descriptions(_api_key, md_path, descriptions_json) do
+  defp maybe_inject_descriptions(_opts, md_path, descriptions_json) do
     if File.exists?(descriptions_json) do
       InjectDescriptions.run(md_path, descriptions_json)
     else
