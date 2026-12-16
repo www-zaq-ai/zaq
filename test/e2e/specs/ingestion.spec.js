@@ -446,7 +446,7 @@ test.describe("Ingestion", () => {
   // Uploading a file whose name already exists must NOT overwrite the original.
   // The second upload must appear as `stem(1).ext` in the file browser.
 
-  test("uploading duplicate filename creates stem(1).ext instead of overwriting", async ({
+  test("uploading duplicate filename creates stem(1).ext instead of overwriting", { tag: "@ui-parity" }, async ({
     page,
   }) => {
     const baseName = `e2e-dedup-${Date.now()}`

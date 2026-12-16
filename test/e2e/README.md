@@ -22,13 +22,13 @@ This prevents false failures where selectors never appear because LiveView JS wa
 
 ```bash
 npm --prefix test/e2e install
-npx --prefix test/e2e playwright install chromium
-npm --prefix test/e2e run test
+npx --prefix test/e2e playwright install chromium firefox webkit
+mix e2e
 ```
 
 ## What Bootstrap Does
 
-`npm --prefix test/e2e run test` runs a bootstrap step that:
+`mix e2e` runs a bootstrap step that:
 
 - migrates the isolated E2E test database (`zaq_test_e2e`)
 - creates an E2E admin user (`e2e_admin` / `StrongPass1!` by default)
@@ -36,6 +36,8 @@ npm --prefix test/e2e run test
 - seeds prompt templates required by journeys
 - pre-indexes source files through the E2E fake document processor
 
-## CI
+## Browser profiles and CI
 
-The workflow `.github/workflows/e2e.yml` runs this suite on non-release branches (it skips `main`, `release`, and `release/**`).
+See the [E2E guide](../../docs/e2e-testing.md#playwright-browser-profiles) for
+parity commands, the CI browser matrix, and the approval process for enabling
+impact-based validation.

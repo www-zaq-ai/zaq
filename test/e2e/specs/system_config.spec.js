@@ -99,7 +99,7 @@ test.describe("System Config", () => {
 
   // ── Tab navigation ─────────────────────────────────────────────────────
 
-  test.describe("tab navigation", () => {
+  test.describe("tab navigation", { tag: "@ui-parity" }, () => {
     test("default tab is AI Credentials", async ({ page }) => {
       await expect(page.getByRole("heading", { name: "AI Credentials" })).toBeVisible()
       await expect(page.locator('#llm-config-form')).toHaveCount(0)
@@ -314,7 +314,7 @@ test.describe("System Config", () => {
     })
 
     for (const theme of ["light", "dark"]) {
-      test(`${theme} theme keeps RAG controls readable at desktop and mobile widths`, async ({ page }, testInfo) => {
+      test(`${theme} theme keeps RAG controls readable at desktop and mobile widths`, { tag: "@ui-parity" }, async ({ page }, testInfo) => {
         await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=rag`)
         await page.getByRole("button", { name: `Use ${theme} theme`, exact: true }).click()
         await expect(page.locator("html")).toHaveAttribute("data-theme", theme)
@@ -511,7 +511,7 @@ test.describe("System Config", () => {
       await expectFlashDuringAction(page, "Retrieval settings saved.", () => page.getByRole("button", { name: "Save Retrieval Settings" }).click())
     })
 
-    test("flash auto-dismisses without user interaction", async ({ page }) => {
+    test("flash auto-dismisses without user interaction", { tag: "@ui-parity" }, async ({ page }) => {
       await page.clock.install()
       await page.clock.pauseAt(new Date(Date.now() + 1_000))
       await page.getByRole("button", { name: "Save Retrieval Settings" }).click()
@@ -592,7 +592,7 @@ test.describe("System Config", () => {
       await expect(page.getByText("permanently delete all existing embeddings")).toBeVisible()
     })
 
-    test("cancel unlock: modal closes and model stays locked", async ({ page }) => {
+    test("cancel unlock: modal closes and model stays locked", { tag: "@ui-parity" }, async ({ page }) => {
       await page.locator(SEL.unlockTrigger).click()
       await expect(page.getByRole("heading", { name: "Unlock Model Selection" })).toBeVisible()
 

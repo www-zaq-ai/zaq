@@ -7,6 +7,7 @@ Bring people, AI agents, knowledge, and workflows together—on your terms, with
 [![Coverage Status](https://img.shields.io/coveralls/github/www-zaq-ai/zaq?branch=main)](https://coveralls.io/github/www-zaq-ai/zaq?branch=main)
 [![Discord](https://img.shields.io/badge/discord-join-7289da?logo=discord&logoColor=white)](https://discord.gg/rDUeWP5GbD)
 [![Docs](https://img.shields.io/badge/docs-github%20pages-blue)](https://www-zaq-ai.github.io/zaq/)
+[![CI performance](https://img.shields.io/badge/CI-performance-087583)](https://www-zaq-ai.github.io/zaq/ci/)
 
 <!-- These repository links are absolute because ExDoc also publishes this README without the repository guides. -->
 [Get started](#get-started) · [Documentation](https://github.com/www-zaq-ai/zaq/blob/main/docs/README.md) · [Contribute](https://github.com/www-zaq-ai/zaq/blob/main/CONTRIBUTING.md) · [Join the community](https://discord.gg/rDUeWP5GbD)

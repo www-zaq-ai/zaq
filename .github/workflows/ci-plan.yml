@@ -1,0 +1,39 @@
+name: CI selection
+
+on:
+  workflow_call:
+    outputs:
+      plan:
+        value: ${{ jobs.plan.outputs.plan }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      plan: ${{ steps.select.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+          persist-credentials: false
+      - name: Test CI selection and required results
+        run: node --test .github/scripts/ci-impact/plan.test.cjs
+      - name: Select CI workers
+        id: select
+        env:
+          CI_VALIDATION_MODE: ${{ vars.ZAQ_CI_VALIDATION_MODE }}
+          CI_PR_BROWSER_PROFILE: ${{ vars.ZAQ_PR_BROWSER_PROFILE }}
+          CI_EVIDENCE_FILE: ${{ runner.temp }}/ci-evidence.json
+        run: node .github/scripts/ci-impact/plan.cjs
+      - name: Save shadow selection evidence
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-impact-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-evidence.json
+          retention-days: 90
+          if-no-files-found: error

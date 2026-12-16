@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ZAQ's GitHub Actions performance and impact-based CI shadow results.">
+  <title>CI Performance · ZAQ</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="../">ZAQ <span>Documentation</span></a>
+    <a href="https://github.com/www-zaq-ai/zaq/actions/workflows/ci-metrics.yml">Collection runs ↗</a>
+  </header>
+  <main>
+    <header class="hero">
+      <p class="eyebrow">GitHub Actions · Pull requests</p>
+      <h1>CI Performance</h1>
+      <p>Compare the checks that ran with the checks impact-based selection would have run.</p>
+      <p id="status" role="status">Loading the latest published metrics…</p>
+    </header>
+    <div id="report" hidden>
+      <nav aria-label="Dashboard sections">
+        <a href="#trend">Runner time</a>
+        <a href="#browsers">Browsers</a>
+        <a href="#checks">Checks and cost</a>
+        <a href="#review">Rollout review</a>
+        <a href="#runs">Recent runs</a>
+      </nav>
+      <dl class="stats">
+        <div><dt>Workflow runs analysed</dt><dd id="total-runs"></dd></div>
+        <div><dt>Projected runner time saved</dt><dd id="estimated-savings"></dd></div>
+        <div><dt>Failures the candidate would omit</dt><dd id="missed-failures"></dd></div>
+        <div><dt>Full-suite fallbacks</dt><dd id="fallbacks"></dd></div>
+      </dl>
+
+      <section id="trend">
+        <h2>Weekly runner time</h2>
+        <p>Observed and projected worker minutes. Parallel jobs contribute their own runtime; these totals do not represent PR wait time.</p>
+        <p class="legend"><span>Observed</span><span>Projected</span></p>
+        <div id="weekly-chart"></div>
+      </section>
+
+      <section id="browsers">
+        <h2>Browser performance</h2>
+        <p>Average job minutes by week for PRs. Firefox and WebKit use the parity suite by default. Nightly, manual and merge-queue runs are outside this report.</p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Week of</th><th scope="col">Chromium</th><th scope="col">Firefox</th><th scope="col">WebKit</th></tr></thead>
+            <tbody id="browser-weeks"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="checks">
+        <h2>Checks and cost</h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Check</th><th scope="col">Runner</th><th scope="col">Ran</th><th scope="col">Would skip</th><th scope="col">Observed min</th><th scope="col">Min saved</th><th scope="col">Failures omitted</th></tr></thead>
+            <tbody id="worker-rows"></tbody>
+          </table>
+        </div>
+        <p id="cost"></p>
+        <p>Costs, when configured, are estimates using runner minutes and the published report's per-OS rates.</p>
+      </section>
+
+      <section id="review">
+        <h2>Rollout review</h2>
+        <p id="readiness"></p>
+        <p>Review coverage by impact category and investigate failures before enabling selective execution. A failed job is a review signal; it is not automatically a confirmed regression.</p>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">Check</th><th scope="col">Outcome</th><th scope="col">GitHub run</th></tr></thead>
+            <tbody id="missed-rows"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="runs">
+        <div class="section-header">
+          <h2>Recent workflow runs</h2>
+          <label>Workflow
+            <select id="workflow-filter">
+              <option value="all">All</option>
+              <option value="elixir-ci.yml">Elixir CI</option>
+              <option value="e2e.yml">E2E</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th scope="col">GitHub run</th><th scope="col">Workflow</th><th scope="col">Created (UTC)</th><th scope="col">Mode</th><th scope="col">Impact</th><th scope="col">Elapsed</th></tr></thead>
+            <tbody id="run-rows"></tbody>
+          </table>
+        </div>
+        <p id="data-coverage"></p>
+        <p><a href="https://github.com/www-zaq-ai/zaq/tree/ci-metrics/records">Browse the monthly JSON archive ↗</a></p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
