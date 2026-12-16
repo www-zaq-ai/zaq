@@ -26,11 +26,82 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     end
   end
 
+  defmodule ReportConverter do
+    def get(:zaq, :docx_to_md_module, _default), do: __MODULE__
+
+    def run(path, output, opts) do
+      report = Keyword.fetch!(opts, :report)
+      File.write!(report, "converter report")
+      opts[:on_progress].(%{"report" => report})
+
+      case File.read!(path) do
+        "success" ->
+          File.write!(output, "converted Markdown")
+          {:ok, output}
+
+        "failure" ->
+          {:error, :converter_failed}
+      end
+    end
+  end
+
   setup do
     root = Path.join(System.tmp_dir!(), "office-conversion-#{System.unique_integer([:positive])}")
     File.mkdir_p!(root)
     on_exit(fn -> File.rm_rf!(root) end)
     {:ok, root: root}
+  end
+
+  test "explicit transcribe mode takes precedence over the active vision template", %{root: root} do
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {200, OpenAIStub.chat_completion(@description)} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{
+      api_key: "office-secret",
+      endpoint: endpoint
+    })
+
+    {:ok, _} =
+      PromptTemplate.update(PromptTemplate.get_by_slug("image_to_text"), %{
+        body: "Read the values in every embedded chart."
+      })
+
+    path = Path.join(root, "transcribe.docx")
+    File.cp!(fixture("docx"), path)
+    assert {:ok, _} = DocumentConversion.read_file(path, prompt_mode: "transcribe")
+
+    assert_receive {:openai_request, "POST", "/v1/chat/completions", "", body}
+    request = Jason.decode!(body)
+    assert hd(hd(request["messages"])["content"])["text"] =~ "Exact visible text"
+  end
+
+  test "an explicit vision prompt takes precedence over transcribe mode", %{root: root} do
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {200, OpenAIStub.chat_completion(@description)} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{
+      api_key: "office-secret",
+      endpoint: endpoint
+    })
+
+    path = Path.join(root, "custom-prompt.pptx")
+    File.cp!(fixture("pptx"), path)
+    prompt = "List the units shown on each axis."
+
+    assert {:ok, _markdown} =
+             DocumentConversion.read_file(path, prompt_mode: "transcribe", prompt: prompt)
+
+    for _asset <- 1..3 do
+      assert_receive {:openai_request, "POST", "/v1/chat/completions", "", body}
+      request = Jason.decode!(body)
+      assert hd(hd(request["messages"])["content"])["text"] == prompt
+    end
   end
 
   test "ingestion uses stored vision credentials, endpoint, model, prompt and progress", %{
@@ -80,6 +151,87 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
 
       assert_receive {:progress, %{"stage" => "image_to_text", "status" => "completed"}}
     end
+  end
+
+  for outcome <- [:success, :failure] do
+    @tag :office_report_preservation
+    test "automatic Office conversion preserves a sibling report on #{outcome}", %{root: root} do
+      response =
+        case unquote(outcome) do
+          :success -> {200, OpenAIStub.chat_completion(@description)}
+          :failure -> {401, %{"error" => %{"message" => "Unauthorized"}}}
+        end
+
+      {_server, endpoint} = OpenAIStub.start!(fn _conn, _body -> response end, self())
+
+      SystemConfigFixtures.seed_image_to_text_config(%{
+        api_key: "office-secret",
+        endpoint: endpoint
+      })
+
+      path = Path.join(root, "sales.xlsx")
+      report = Path.join(root, "sales.md.result.json")
+      File.cp!(fixture("xlsx"), path)
+      original = Jason.encode!(%{"owner" => "caller"})
+      File.write!(report, original)
+
+      result = DocumentConversion.read_file(path, [])
+      assert_received {:openai_request, "POST", "/v1/chat/completions", "", _}
+
+      case unquote(outcome) do
+        :success ->
+          assert {:ok, markdown} = result
+          assert markdown =~ @description
+
+        :failure ->
+          assert {:error, _} = result
+      end
+
+      assert File.read!(report) == original
+    end
+  end
+
+  test "Office conversion cleans up its own reports on success and failure", %{root: root} do
+    SystemConfigFixtures.seed_image_to_text_config(%{api_key: "office-secret"})
+
+    opts = [
+      config: ReportConverter,
+      on_progress: &send(self(), &1)
+    ]
+
+    path = Path.join(root, "report.docx")
+    File.write!(path, "success")
+    assert {:ok, "converted Markdown"} = DocumentConversion.read_file(path, opts)
+    assert_received %{"report" => successful_report}
+    refute File.exists?(successful_report)
+
+    File.write!(path, "failure")
+    assert {:error, :converter_failed} = DocumentConversion.read_file(path, opts)
+    assert_received %{"report" => failed_report}
+    refute File.exists?(failed_report)
+
+    assert successful_report != failed_report
+  end
+
+  test "Office conversion retains an explicitly requested report", %{root: root} do
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {200, OpenAIStub.chat_completion(@description)} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{
+      api_key: "office-secret",
+      endpoint: endpoint
+    })
+
+    path = Path.join(root, "requested-report.xlsx")
+    report = Path.join(root, "requested-report.json")
+    File.cp!(fixture("xlsx"), path)
+
+    assert {:ok, markdown} = DocumentConversion.read_file(path, report: report)
+    assert markdown =~ @description
+    assert report |> File.read!() |> Jason.decode!() |> Map.fetch!("status") == "success"
   end
 
   test "automatic Office conversion skips vision when the provider has no API key", %{root: root} do

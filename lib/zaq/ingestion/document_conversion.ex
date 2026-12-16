@@ -153,13 +153,33 @@ defmodule Zaq.Ingestion.DocumentConversion do
   defp convert_office(path, output, opts, config_key, default) do
     with {:ok, options} <- office_options(opts) do
       converter = Zaq.Config.get(:zaq, config_key, default, opts)
+      converter |> run_office_converter(path, output, options) |> read_converted(output)
+    end
+  end
 
-      result =
-        if options == [],
-          do: converter.run(path, output),
-          else: converter.run(path, output, options)
+  defp run_office_converter(converter, path, output, []), do: converter.run(path, output)
 
-      read_converted(result, output)
+  defp run_office_converter(converter, path, output, opts) do
+    if opts[:report] in [nil, ""] do
+      with_office_report(fn report ->
+        converter.run(path, output, Keyword.put(opts, :report, report))
+      end)
+    else
+      converter.run(path, output, opts)
+    end
+  end
+
+  defp with_office_report(convert) do
+    suffix = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+    directory = Path.join(System.tmp_dir!(), "zaq-office-report-#{suffix}")
+
+    with :ok <- File.mkdir(directory) do
+      try do
+        with :ok <- File.chmod(directory, 0o700),
+             do: convert.(Path.join(directory, "report.json"))
+      after
+        File.rm_rf(directory)
+      end
     end
   end
 
@@ -175,7 +195,14 @@ defmodule Zaq.Ingestion.DocumentConversion do
     required = opts[:describe_images] == true or opts[:require_image_descriptions] == true
 
     with {:ok, [_ | _] = vision_opts} <-
-           ImageToText.document_options(Keyword.put(opts, :require_image_descriptions, required)) do
+           ImageToText.office_document_options(
+             Keyword.put(opts, :require_image_descriptions, required)
+           ) do
+      vision_opts =
+        if opts[:prompt_mode] in [nil, ""],
+          do: vision_opts,
+          else: Keyword.delete(vision_opts, :prompt)
+
       overrides =
         Keyword.take(opts, [
           :prompt,

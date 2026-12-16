@@ -10,14 +10,31 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   alias Zaq.Ingestion.Python.Runner
 
   @doc """
-  Resolves vision options for PDF and Office conversion. Without a key, optional
+  Resolves vision options for PDF conversion. Without a key, optional
   descriptions are skipped and required descriptions fail before conversion.
   """
   @spec document_options(keyword()) :: {:ok, keyword()} | {:error, :image_description_unavailable}
   def document_options(opts) do
     config = Zaq.System.get_image_to_text_config()
     api_key = opts[:api_key] || config.api_key
+    resolve_document_options(opts, config, api_key)
+  end
 
+  @doc "Resolves Office vision options, limiting the stored key to its configured endpoint."
+  @spec office_document_options(keyword()) ::
+          {:ok, keyword()} | {:error, :image_description_unavailable}
+  def office_document_options(opts) do
+    config = Zaq.System.get_image_to_text_config()
+    endpoint = if opts[:endpoint] in [nil, false, ""], do: config.endpoint, else: opts[:endpoint]
+    stored_api_key = if endpoint == config.endpoint, do: config.api_key
+
+    api_key = opts[:api_key] || stored_api_key
+    api_key = if usable_api_key?(api_key), do: api_key
+
+    resolve_document_options(Keyword.put(opts, :endpoint, endpoint), config, api_key)
+  end
+
+  defp resolve_document_options(opts, config, api_key) do
     cond do
       api_key not in [nil, ""] ->
         options = [
@@ -86,8 +103,15 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
 
   @doc "Runs an image-description converter with vision options and progress callbacks."
   def run_converter(script, args, opts) do
-    Runner.run(script, args ++ build_args(opts), Keyword.take(opts, [:on_progress]))
+    if opts[:describe_images] == true and opts[:endpoint] not in [nil, false, ""] and
+         not usable_api_key?(opts[:api_key]) do
+      {:error, :image_description_unavailable}
+    else
+      Runner.run(script, args ++ build_args(opts), Keyword.take(opts, [:on_progress]))
+    end
   end
+
+  defp usable_api_key?(key), do: is_binary(key) and String.trim(key) != ""
 
   defp build_args(opts) do
     args = []
