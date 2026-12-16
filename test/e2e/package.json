@@ -8,6 +8,7 @@
     "bootstrap": "npm run bootstrap:assets && npm run bootstrap:db",
     "test": "npm run bootstrap && playwright test",
     "test:journeys": "npm run bootstrap && playwright test --project=journeys-*",
+    "test:parity": "npm run bootstrap && playwright test --project=journeys-* --grep '@ui-parity\\b'",
     "test:headed": "npm run bootstrap && playwright test --headed",
     "test:storybook": "STORYBOOK_ONLY=1 playwright test --project=storybook",
     "test:ci": "npm run bootstrap:db && playwright test"

@@ -146,6 +146,11 @@ jobs:
       - name: Build docs
         run: mix docs --warnings-as-errors
 
+      - name: Bundle CI dashboard
+        run: |
+          mkdir -p doc/ci
+          cp -R docs/ci-dashboard/. doc/ci/
+
       - name: Upload docs artifact
         uses: actions/upload-pages-artifact@v3
         with:
