@@ -11,7 +11,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
   alias Zaq.Agent.ProviderSpec
-  alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Config
@@ -2422,9 +2421,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
             name
           )
 
-        context = skill_resource_create_context(socket)
-
-        case Jido.Exec.run(CreateDocument, params, context) do
+        case create_source_folder(socket, params) do
           {:ok, %{record: _record}} ->
             parent_id =
               DataSourceBrowser.current_folder(source, socket.assigns.web_browsing_folder_stack).id
@@ -2526,9 +2523,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
         name
       )
 
-    action_module = Config.get(:zaq, :ingestion_create_document_module, CreateDocument, [])
-
-    case action_module.run(params, skill_resource_create_context(socket)) do
+    case create_source_folder(socket, params) do
       {:ok, %{record: _record}} ->
         parent_id = current_skill_resource_folder(socket.assigns).id
 
@@ -2581,12 +2576,11 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     )
   end
 
-  defp skill_resource_create_context(socket) do
-    %{
-      actor: BOActor.build(socket.assigns.current_user),
+  defp create_source_folder(socket, params) do
+    DataSourceEvents.create_document(params, socket.assigns.current_user,
       node_router: node_router_module(),
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    }
+    )
   end
 
   defp data_source_bridge_module do

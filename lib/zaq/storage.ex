@@ -697,21 +697,19 @@ defmodule Zaq.Storage do
   defp parse_config_id(_id), do: {:error, :invalid_disk_channel_config_id}
 
   defp resolve_entry_ref(ref, opts) when is_binary(ref) do
-    with true <- dashed_uuid?(ref),
-         {:ok, _uuid} <- Ecto.UUID.cast(ref),
-         %EntryCatalog{volume: volume, relative_path: path} <- entry_catalog(opts).by_id(ref) do
-      {:ok, {volume, path}}
+    {:ok, catalog_entry_ref(ref, opts) || SourcePath.split_source(ref, nil, nil, opts)}
+  end
+
+  defp catalog_entry_ref(ref, opts) when is_binary(ref) and byte_size(ref) == 36 do
+    with {:ok, uuid} <- Ecto.UUID.cast(ref),
+         %EntryCatalog{volume: volume, relative_path: path} <- entry_catalog(opts).by_id(uuid) do
+      {volume, path}
     else
-      _ -> {:ok, SourcePath.split_source(ref, nil, nil, opts)}
+      _ -> nil
     end
   end
 
-  defp dashed_uuid?(ref),
-    do:
-      String.match?(
-        ref,
-        ~r/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
-      )
+  defp catalog_entry_ref(_ref, _opts), do: nil
 
   defp content_answer(%Entry{} = entry, binary, request, opts) do
     mime_type = mime(opts).from_path(entry.name)
@@ -752,6 +750,42 @@ defmodule Zaq.Storage do
   defp move_target(volume_name, path, request, opts) do
     name = MapUtils.present_value(request, "name") || Path.basename(path)
 
+    case MapUtils.present_value(request, "parent_id") do
+      nil -> move_target_for_path(volume_name, path, name, request, opts)
+      parent_id -> move_target_for_parent(volume_name, path, name, parent_id, opts)
+    end
+  end
+
+  defp move_target_for_parent(volume_name, path, name, parent_id, opts) do
+    with {:ok, dir} <- move_parent_directory(volume_name, parent_id, opts),
+         {:ok, %Entry{type: type}} when type in [:directory, "directory"] <-
+           file_info(volume_name, dir, opts) do
+      target = dir |> Path.join(name) |> SourcePath.normalize_relative()
+      if target == path, do: {:error, :already_in_destination}, else: {:ok, target}
+    else
+      {:ok, _} -> {:error, :not_a_directory}
+      error -> error
+    end
+  end
+
+  defp move_parent_directory(volume, volume, _opts), do: {:ok, "."}
+
+  defp move_parent_directory(volume, parent_id, opts) do
+    case catalog_entry_ref(parent_id, opts) do
+      {^volume, dir} ->
+        {:ok, dir}
+
+      {_volume, _dir} ->
+        {:error, :cross_volume_move_unsupported}
+
+      nil ->
+        if Map.has_key?(list_volumes(opts), parent_id),
+          do: {:error, :cross_volume_move_unsupported},
+          else: {:error, :not_found}
+    end
+  end
+
+  defp move_target_for_path(volume_name, path, name, request, opts) do
     case MapUtils.present_value(request, "path") do
       nil ->
         {:ok, path |> Path.dirname() |> Path.join(name) |> SourcePath.normalize_relative()}

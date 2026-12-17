@@ -1164,6 +1164,12 @@ defmodule Zaq.StorageTest do
                actor_opts
              )
 
+    assert {:error, :unauthorized} =
+             Storage.update_document(
+               %{"file_id" => source.id, "parent_id" => dest.id},
+               actor_opts
+             )
+
     assert File.exists?(Path.join(root, "renamed.md"))
     refute File.exists?(Path.join(root, "dest/renamed.md"))
 
@@ -1184,6 +1190,39 @@ defmodule Zaq.StorageTest do
 
     assert {:ok, %{entry: _}} =
              Storage.update_document(%{"file_id" => moved.id, "content" => "admin"}, admin_opts)
+  end
+
+  test "a move resolves a canonical directory ID and rejects display paths", %{
+    root: root,
+    storage_opts: opts
+  } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+    File.mkdir!(Path.join(root, "dest"))
+    File.write!(Path.join(root, "report.md"), "report")
+    assert {:ok, source} = Storage.file_info("archives", "report.md", opts)
+    assert {:ok, dest} = Storage.file_info("archives", "dest", opts)
+
+    for invalid_parent <- ["dest", Ecto.UUID.generate(), 17] do
+      assert {:error, :not_found} =
+               Storage.update_document(
+                 %{"file_id" => source.id, "parent_id" => invalid_parent},
+                 opts
+               )
+    end
+
+    assert {:error, :not_a_directory} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => source.id}, opts)
+
+    assert {:ok, %{entry: %{relative_path: "dest/report.md"}}} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => dest.id}, opts)
+
+    assert {:error, :already_in_destination} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => dest.id}, opts)
+
+    assert File.read!(Path.join(root, "dest/report.md")) == "report"
+
+    assert {:ok, %{entry: %{relative_path: "report.md"}}} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => "archives"}, opts)
   end
 
   test "delete_document requires delete permission and leaves denied entries intact", %{

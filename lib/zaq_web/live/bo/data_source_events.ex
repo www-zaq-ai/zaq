@@ -8,13 +8,17 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
   `event.opts[:skip_permissions]` as the transport location for bypass decisions.
   """
 
-  alias Zaq.Agent.Tools.DataSource.ListDocuments
+  alias Jido.Action.Error.ExecutionFailureError
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias ZaqWeb.Live.BO.AI.BOActor
 
   @spec build(atom(), map(), map() | nil, keyword()) :: Event.t()
   def build(action, request, current_user, opts \\ []) when is_atom(action) and is_map(request) do
+    build_for_role(:channels, action, request, current_user, opts)
+  end
+
+  defp build_for_role(role, action, request, current_user, opts) do
     actor = BOActor.build(current_user)
 
     event_opts =
@@ -23,7 +27,7 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
       |> Keyword.put(:action, action)
       |> maybe_put_skip_permissions(actor)
 
-    Event.new(request, :channels,
+    Event.new(request, role,
       opts: event_opts,
       actor: actor
     )
@@ -38,17 +42,35 @@ defmodule ZaqWeb.Live.BO.DataSourceEvents do
 
   @doc "Lists one document page with the authenticated BO user's identity."
   def list_documents(params, current_user, opts \\ []) do
-    actor = BOActor.build(current_user)
-
-    context = %{
-      actor: actor,
-      node_router: Keyword.get(opts, :node_router, NodeRouter),
-      event_opts: maybe_put_skip_permissions(Keyword.get(opts, :event_opts, []), actor)
-    }
-
-    # NodeRouter owns the timeout for synchronous BO data-source requests.
-    Jido.Exec.run(ListDocuments, params, context, timeout: 0, max_retries: 0)
+    :list_documents
+    |> dispatch_document_action(params, current_user, opts)
+    |> document_action_response()
   end
+
+  @doc "Creates a document or folder through the Agent role."
+  def create_document(params, current_user, opts \\ []) do
+    params = Map.reject(params, fn {_key, value} -> is_nil(value) end)
+
+    case dispatch_document_action(:create_document, params, current_user, opts) do
+      {:error, %ExecutionFailureError{message: message}} -> {:error, message}
+      response -> response
+    end
+  end
+
+  defp dispatch_document_action(action, params, current_user, opts) do
+    router = Keyword.get(opts, :node_router, NodeRouter)
+    event_opts = opts |> Keyword.get(:event_opts, []) |> Keyword.put(:confidential, true)
+
+    :agent
+    |> build_for_role(action, params, current_user, event_opts: event_opts)
+    |> router.dispatch()
+    |> Map.fetch!(:response)
+  end
+
+  defp document_action_response({:error, reason}) when not is_map(reason),
+    do: {:error, %{message: inspect(reason)}}
+
+  defp document_action_response(response), do: response
 
   defp maybe_put_skip_permissions(opts, %{skip_permissions: true}),
     do: Keyword.put(opts, :skip_permissions, true)

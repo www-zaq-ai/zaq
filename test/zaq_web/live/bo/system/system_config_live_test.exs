@@ -10,6 +10,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
   alias Zaq.Accounts
   alias Zaq.Agent
+  alias Zaq.Agent.Api, as: AgentApi
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
   alias Zaq.Agent.Tools.ActionContract
@@ -457,7 +458,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       source = channel_config_fixture(%{name: "Screenshot Drive", provider: "google_drive"})
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -689,7 +690,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       parent = self()
       expected_user_id = user.id
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -850,7 +851,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       source = channel_config_fixture(%{name: "Modal Web Drive", provider: "google_drive"})
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -923,7 +924,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       calls = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -1015,7 +1016,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
           kind: :folder
         })
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -1126,7 +1127,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       before = System.get_web_browsing_config()
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: before}
@@ -1255,7 +1256,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       config = channel_config_fixture(%{name: "Skills Disk", provider: "disk"})
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
@@ -1356,7 +1357,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       config = channel_config_fixture(%{name: "Skills Drive", provider: "google_drive"})
       test_pid = self()
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %{event | response: {:ok, [config]}}
@@ -1432,7 +1433,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       test_pid = self()
       created? = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
@@ -1496,13 +1497,16 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 skip_permissions: true
               })
 
+            [record] =
+              signed_listing_page([%{record | id: "new-folder", path: "Parent/References"}]).records
+
             %Zaq.Event{
               event
               | response:
                   {:ok,
                    %{
                      status: "created",
-                     record: %{record | id: "new-folder", path: "Parent/References"}
+                     record: record
                    }}
             }
 
@@ -1817,6 +1821,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       view |> element("button[phx-click='show_new_folder_modal']") |> render_click()
 
+      expect_agent_create()
+
       Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
         assert event.opts[:action] == :data_source_create_file
         assert event.next_hop.destination == :channels
@@ -1869,6 +1875,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       view |> element("button[phx-click='show_new_folder_modal']") |> render_click()
 
+      expect_agent_create()
+
       Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
         assert event.next_hop.destination == :channels
         assert event.opts[:action] == :data_source_create_file
@@ -1900,7 +1908,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       calls = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
@@ -1949,7 +1957,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       healthy = channel_config_fixture(%{name: "Healthy Skills", provider: "google_drive"})
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [broken, healthy]}}
@@ -2014,7 +2022,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [first, archive]}}
@@ -7320,7 +7328,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp stub_skill_router(config, scopes, records_fun) do
     conn_config = config
 
-    Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+    stub_document_router(fn %Zaq.Event{} = event ->
       case event.opts[:action] do
         :system_config_list_skill_resource_data_sources ->
           %Zaq.Event{event | response: {:ok, [conn_config]}}
@@ -7344,6 +7352,28 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         _ ->
           unexpected_skill_router_action(event)
       end
+    end)
+  end
+
+  defp stub_document_router(dispatch) do
+    Mox.stub(Zaq.NodeRouterMock, :dispatch, fn
+      %Zaq.Event{next_hop: %{destination: :agent}, opts: opts} = event ->
+        if opts[:action] in [:list_documents, :create_document] do
+          AgentApi.handle_event(event, opts[:action], %{node_router: Zaq.NodeRouterMock})
+        else
+          dispatch.(event)
+        end
+
+      event ->
+        dispatch.(event)
+    end)
+  end
+
+  defp expect_agent_create do
+    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      assert event.next_hop.destination == :agent
+      assert event.opts[:action] == :create_document
+      AgentApi.handle_event(event, :create_document, %{node_router: Zaq.NodeRouterMock})
     end)
   end
 

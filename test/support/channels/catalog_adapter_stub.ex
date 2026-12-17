@@ -42,7 +42,7 @@ defmodule Zaq.Test.Channels.CatalogAdapterStub do
          {:ok, actions} <- legacy_module().actions(integration),
          action when is_map(action) <-
            Enum.find(actions, &(canonical_action_id(&1, provider) == id)) do
-      {:ok, %{input: Map.get(action, :input, [])}}
+      {:ok, %{input: Map.get(action, :input, []), metadata: Map.get(action, :metadata, %{})}}
     else
       _ -> {:error, :unsupported}
     end

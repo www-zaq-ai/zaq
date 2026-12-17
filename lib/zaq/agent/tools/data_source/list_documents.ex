@@ -29,7 +29,6 @@ defmodule Zaq.Agent.Tools.DataSource.ListDocuments do
                     page_size: Zoi.integer() |> Zoi.min(1) |> Zoi.max(500) |> Zoi.optional(),
                     page_token:
                       Zoi.string(description: "Opaque cursor returned by the previous page")
-                      |> Zoi.min(1)
                       |> Zoi.optional(),
                     kind:
                       Zoi.enum(["folder"], description: "Return only folders") |> Zoi.optional(),

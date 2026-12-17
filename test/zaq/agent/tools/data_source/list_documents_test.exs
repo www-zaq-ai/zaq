@@ -76,6 +76,18 @@ defmodule Zaq.Agent.Tools.DataSource.ListDocumentsTest do
     refute_received {:browse, _, _, _}
   end
 
+  test "passes an opaque empty cursor through unchanged when a connector uses one" do
+    stub_listing(
+      {:ok,
+       %RecordPage{resource_type: :item, records: [], pagination: %{cursor: "", has_more?: true}}}
+    )
+
+    assert {:ok, %{pagination: %{cursor: "", has_more?: true}}} =
+             browse(%{provider: "google_drive", parent_id: "folder", page_token: ""})
+
+    assert_received {:browse, %{"page_token" => ""}, nil, nil}
+  end
+
   test "rejects malformed or unsigned pages" do
     for page <- [
           %{status: "ok"},

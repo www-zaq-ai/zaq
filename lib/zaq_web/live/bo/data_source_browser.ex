@@ -71,11 +71,11 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
     |> Map.take([:provider, :config_id, :scope_id])
     |> Map.put(:parent_id, parent_id)
     |> Map.merge(options)
-    |> Map.reject(fn {_key, value} -> value in [nil, ""] end)
+    |> Map.reject(fn {key, value} -> is_nil(value) or (key != :page_token and value == "") end)
   end
 
   def next_page_token(%{pagination: %{has_more?: true, cursor: token}}, used_tokens)
-      when is_binary(token) and token != "" do
+      when is_binary(token) do
     if not MapSet.member?(used_tokens, token), do: token
   end
 

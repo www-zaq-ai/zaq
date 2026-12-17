@@ -9,7 +9,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     only: [file_ingestion_status: 2, record_folder?: 1, record_path: 1]
 
   alias Zaq.Accounts.People
-  alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Agent.Tools.General.EncodeBase64
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.Events, as: ChannelEvents
@@ -673,8 +672,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       is_nil(record) ->
         {:noreply, assign(socket, modal_error: "The item is no longer available.")}
 
-      already_in_move_destination?(socket, record, parent) ->
+      parent in (record.parent_ids || []) ->
         {:noreply, assign(socket, modal_error: "Already in this folder.")}
+
+      is_nil(parent) ->
+        {:noreply, assign(socket, modal_error: "Select a destination folder.")}
 
       Enum.any?(socket.assigns.move_folder_stack, &(&1.id == record.id)) or parent == record.id ->
         {:noreply, assign(socket, modal_error: "Cannot move a folder into itself.")}
@@ -1050,12 +1052,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   defp do_move(socket, source, name, parent) do
     dir = socket.assigns.move_current_dir
 
-    attrs =
-      if socket.assigns.provider == "google_drive",
-        do: %{"parent_id" => parent},
-        else: %{"path" => parent}
-
-    case update_data_source_file(socket, source, attrs) do
+    case update_data_source_file(socket, source, %{"parent_id" => parent}) do
       {:ok, _result} ->
         {:noreply,
          socket
@@ -1065,6 +1062,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
            :info,
            "Moved \"#{name}\" to #{if dir == ".", do: "root", else: dir}."
          )}
+
+      {:error, :already_in_destination} ->
+        {:noreply, assign(socket, modal_error: "Already in this folder.")}
 
       {:error, reason} ->
         {:noreply, assign(socket, modal_error: "Move failed: #{inspect(reason)}")}
@@ -1429,10 +1429,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       |> Map.put(:provider, create_document_provider(socket))
       |> Map.merge(create_document_destination(socket))
 
-    action_module =
-      Zaq.Config.get(:zaq, :ingestion_create_document_module, CreateDocument, [])
-
-    action_module.run(params, create_document_context(socket))
+    DataSourceEvents.create_document(params, socket.assigns.current_user,
+      node_router: Zaq.Config.get(:zaq, :ingestion_node_router_module, NodeRouter, []),
+      event_opts: [data_source_bridge_module: data_source_bridge_module()]
+    )
   end
 
   defp create_document_provider(%{assigns: %{provider: provider}}),
@@ -1454,13 +1454,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     socket
     |> active_source_filters()
     |> Map.get("parent")
-  end
-
-  defp create_document_context(socket) do
-    %{
-      actor: BOActor.build(socket.assigns.current_user),
-      event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    }
   end
 
   defp update_data_source_file(socket, path, attrs) do
@@ -2360,7 +2353,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     %{
       create: capability_resolved?(resolved, :create_item),
       update: capability_resolved?(resolved, :update_item),
-      move: capability_resolved?(resolved, :update_item),
+      move: capability_resolved?(resolved, :move_item),
       delete: capability_resolved?(resolved, :delete_item),
       list: capability_resolved?(resolved, :list_items),
       download: capability_resolved?(resolved, :download_items),
@@ -2593,12 +2586,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       nil -> active_source_parent(socket)
     end
   end
-
-  defp already_in_move_destination?(%{assigns: %{provider: "disk"} = assigns}, record, _parent),
-    do: Path.dirname(record_path(record)) == assigns.move_current_dir
-
-  defp already_in_move_destination?(_socket, record, parent),
-    do: parent in (record.parent_ids || [])
 
   defp reset_move_listing(socket) do
     socket

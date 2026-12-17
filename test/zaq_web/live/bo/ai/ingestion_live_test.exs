@@ -8,10 +8,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
   alias Zaq.Accounts
   alias Zaq.Accounts.People
-  alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Event
   alias Zaq.Ingestion
   alias Zaq.Ingestion.Chunk
   alias Zaq.Ingestion.Document
@@ -19,6 +19,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Ingestion.ExternalSource
   alias Zaq.Ingestion.IngestJob
   alias Zaq.Ingestion.JobLifecycle
+  alias Zaq.NodeRouter
   alias Zaq.Permissions
   alias Zaq.Repo
   alias Zaq.Storage.EntryCatalog
@@ -291,22 +292,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
   end
 
-  defmodule CreateDocumentStub do
-    def run(params, context) do
-      response = Application.get_env(:zaq, :ingestion_create_document_response, {:ok, %{}})
-
-      cond do
-        is_function(response, 2) -> response.(params, context)
-        is_function(response, 1) -> response.(params)
-        true -> response
-      end
-    end
-  end
-
   defmodule IngestionRouterStub do
     def dispatch(event) do
-      response = Application.get_env(:zaq, :ingestion_router_response, {:ok, []})
-      %{event | response: response}
+      case Application.get_env(:zaq, :ingestion_router_response, {:ok, []}) do
+        route when is_function(route, 1) -> route.(event)
+        response -> %{event | response: response}
+      end
     end
   end
 
@@ -351,12 +342,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
     original_provider_browser_scopes_response =
       Application.get_env(:zaq, :provider_browser_scopes_response)
-
-    original_create_document_module =
-      Application.get_env(:zaq, :ingestion_create_document_module)
-
-    original_create_document_response =
-      Application.get_env(:zaq, :ingestion_create_document_response)
 
     original_router_module = Application.get_env(:zaq, :ingestion_node_router_module)
     original_router_response = Application.get_env(:zaq, :ingestion_router_response)
@@ -419,8 +404,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
       restore_env(:provider_browser_scopes_response, original_provider_browser_scopes_response)
 
-      restore_env(:ingestion_create_document_module, original_create_document_module)
-      restore_env(:ingestion_create_document_response, original_create_document_response)
       restore_env(:ingestion_node_router_module, original_router_module)
       restore_env(:ingestion_router_response, original_router_response)
 
@@ -740,7 +723,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       Application.put_env(
         :zaq,
         :provider_browser_capability_snapshot,
-        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+        {:ok, %{resolved: %{list_items: true, update_item: true, move_item: true}}}
       )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
@@ -776,7 +759,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
       Application.put_env(
         :zaq,
         :provider_browser_capability_snapshot,
-        {:ok, %{resolved: %{list_items: true, update_item: true}}}
+        {:ok, %{resolved: %{list_items: true, update_item: true, move_item: true}}}
       )
 
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion/google_drive")
@@ -2401,14 +2384,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     conn: conn,
     tmp_dir: tmp_dir
   } do
-    Application.put_env(:zaq, :ingestion_create_document_module, CreateDocumentStub)
+    Application.put_env(:zaq, :ingestion_node_router_module, IngestionRouterStub)
 
-    Application.put_env(:zaq, :ingestion_create_document_response, fn params, context ->
-      if params[:name] == "bad.md" do
-        {:error, :invalid_upload}
-      else
-        CreateDocument.run(params, context)
-      end
+    Application.put_env(:zaq, :ingestion_router_response, fn
+      %Event{next_hop: %{destination: :agent}, request: %{name: "bad.md"}} = event ->
+        assert event.opts[:action] == :create_document
+        %{event | response: {:error, :invalid_upload}}
+
+      event ->
+        NodeRouter.dispatch(event)
     end)
 
     {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
@@ -4743,8 +4727,17 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     end
 
     test "save_raw_content reports a nonbinary action error", %{conn: conn} do
-      Application.put_env(:zaq, :ingestion_create_document_module, CreateDocumentStub)
-      Application.put_env(:zaq, :ingestion_create_document_response, {:error, :provider_down})
+      Application.put_env(:zaq, :ingestion_node_router_module, IngestionRouterStub)
+
+      Application.put_env(:zaq, :ingestion_router_response, fn
+        %Event{next_hop: %{destination: :agent}} = event ->
+          assert event.opts[:action] == :create_document
+          %{event | response: {:error, :provider_down}}
+
+        event ->
+          NodeRouter.dispatch(event)
+      end)
+
       {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
       render_hook(view, "show_add_raw_modal", %{})
       render_hook(view, "save_raw_content", %{"filename" => "raw", "content" => "body"})
