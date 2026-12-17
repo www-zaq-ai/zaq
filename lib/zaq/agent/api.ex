@@ -32,6 +32,7 @@ defmodule Zaq.Agent.Api do
     Status
   }
 
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, ListDocuments}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
@@ -280,7 +281,9 @@ defmodule Zaq.Agent.Api do
       |> Map.put(:event_opts, event.opts)
       |> Map.merge(Map.take(context || %{}, [:node_router]))
 
-    response = Jido.Exec.run(action, event.request, trusted_context, timeout: 0, max_retries: 0)
+    response =
+      ActionContract.execute(action, event.request, trusted_context, timeout: 0, max_retries: 0)
+
     %{event | response: response}
   end
 
