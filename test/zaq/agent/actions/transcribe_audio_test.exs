@@ -22,6 +22,106 @@ defmodule Zaq.Agent.Actions.TranscribeAudioTest do
     def get(app, key, default), do: Application.get_env(app, key, default)
   end
 
+  defmodule RaisingAudioConfig do
+    def get(:zaq, :message_trace_artifact_max_bytes, _default),
+      do: raise("private artifact config detail")
+
+    def get(app, key, default), do: Application.get_env(app, key, default)
+  end
+
+  test "pre-validation passes through non-map input unchanged" do
+    params = [record: "not a file Record"]
+
+    assert {:ok, ^params} = TranscribeAudio.on_before_validate_params(params)
+  end
+
+  test "an unexpected config exception is sanitized before inference" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "unexpected request"}} end, self())
+    record = trusted_audio_record("note.m4a", "audio/mp4", <<20::32, "ftypM4A ", 255, 0>>)
+
+    assert {:error, error} =
+             TranscribeAudio.run(%{record: record}, %{config: RaisingAudioConfig})
+
+    assert Exception.message(error) == "transcription_request_failed"
+    refute inspect(error) =~ "private artifact config detail"
+    refute_received {:openai_request, _, _, _, _}
+  end
+
+  test "supported signatures and MIME aliases reach the provider intact" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "Format accepted"}} end, self())
+
+    formats = [
+      {"note.m4a", "audio/x-m4a", <<20::32, "ftypM4A ", 255, 0>>, "audio/mp4"},
+      {"note.m4a", "audio/m4a", <<20::32, "ftypM4A ", 255, 0>>, "audio/mp4"},
+      {"note.wav", "audio/x-wav", <<"RIFF", 8::32-little, "WAVEfmt ">>, "audio/wav"},
+      {"note.mp3", "audio/mp3", <<"ID3", 4, 0, 0, 0, 0, 0, 0>>, "audio/mpeg"},
+      {"note.mp3", "audio/mpeg", <<255, 224, 16, 0>>, "audio/mpeg"},
+      {"note.webm", "audio/webm", <<0x1A, 0x45, 0xDF, 0xA3, 0, 255>>, "audio/webm"}
+    ]
+
+    for {filename, declared_mime, bytes, provider_mime} <- formats do
+      record = trusted_audio_record(filename, declared_mime, bytes)
+
+      assert {:ok, %{text: "Format accepted"}} =
+               Jido.Exec.run(TranscribeAudio, %{record: record}, %{})
+
+      assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", body}
+      assert body =~ "content-type: " <> provider_mime <> "\r\n"
+      assert body =~ "\r\n\r\n" <> bytes <> "\r\n--"
+    end
+
+    invalid_boundary_record = trusted_audio_record("note.mp3", "audio/mp3", <<255, 223, 16, 0>>)
+
+    assert {:error, error} =
+             TranscribeAudio.run(%{record: invalid_boundary_record}, %{})
+
+    assert Exception.message(error) == "transcription_audio_invalid"
+    refute_received {:openai_request, _, _, _, _}
+  end
+
+  property "MPEG sync prefix accepts bounded suffix bytes and rejects non-sync headers" do
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: "MPEG accepted"}} end, self())
+
+    check all(
+            valid_sync <- integer(224..255),
+            invalid_sync <- integer(0..223),
+            suffix <- binary(max_length: 12),
+            max_runs: 8
+          ) do
+      valid_bytes = <<255, valid_sync, suffix::binary>>
+      valid_record = trusted_audio_record("note.mp3", "audio/mp3", valid_bytes)
+
+      assert {:ok, %{text: "MPEG accepted"}} =
+               TranscribeAudio.run(%{record: valid_record}, %{})
+
+      assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", body}
+      assert body =~ "content-type: audio/mpeg\r\n"
+      assert body =~ "\r\n\r\n" <> valid_bytes <> "\r\n--"
+
+      invalid_record =
+        trusted_audio_record("note.mp3", "audio/mp3", <<255, invalid_sync, suffix::binary>>)
+
+      assert {:error, error} = TranscribeAudio.run(%{record: invalid_record}, %{})
+      assert Exception.message(error) == "transcription_audio_invalid"
+      refute_received {:openai_request, _, _, _, _}
+    end
+  end
+
+  test "a successful provider response with non-string transcript is sanitized" do
+    # ReqLLM's telemetry formatter stringifies a JSON map transcript before it
+    # reaches the Action, so use an integer to exercise the Action's non-binary
+    # response guard through the real HTTP fixture.
+    TranscriptionFixture.configure!(fn _, _ -> {200, %{text: 42}} end, self())
+
+    record = trusted_audio_record("note.m4a", "audio/mp4", <<20::32, "ftypM4A ", 255, 0>>)
+
+    assert {:error, error} = TranscribeAudio.run(%{record: record}, %{})
+
+    assert_received {:openai_request, "POST", "/v1/audio/transcriptions", "", _body}
+    assert Exception.message(error) == "transcription_response_invalid"
+    refute inspect(error) =~ "42"
+  end
+
   test "validated Jido execution materializes Disk M4A and sends real multipart transcription" do
     TranscriptionFixture.configure!(
       fn _conn, _body -> {200, %{text: "Please help me"}} end,
@@ -606,5 +706,21 @@ defmodule Zaq.Agent.Actions.TranscribeAudioTest do
     check all(path <- string(:printable, max_length: 100)) do
       assert {:error, _} = TranscribeAudio.run(%{record: path}, %{})
     end
+  end
+
+  defp trusted_audio_record(filename, mime, bytes) do
+    %Record{
+      id: "email:3:10:42:2.1",
+      kind: :file,
+      name: filename,
+      mime_type: mime,
+      content: bytes,
+      attributes: %{
+        "source_type" => "communication_media",
+        "source" => "email",
+        "provider" => "email:imap",
+        "encoding" => "binary"
+      }
+    }
   end
 end

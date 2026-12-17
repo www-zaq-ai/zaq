@@ -34,8 +34,39 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
     def get(app, key, default), do: Application.get_env(app, key, default)
   end
 
+  defmodule RaisingImageConfig do
+    def get(:zaq, :message_trace_artifact_max_bytes, _default),
+      do: raise("PRIVATE_IMAGE_CONFIG_SENTINEL")
+
+    def get(app, key, default), do: Application.get_env(app, key, default)
+  end
+
   defmodule ExactImageLimitConfig do
     def get(:zaq, :message_trace_artifact_max_bytes, _default), do: 68
+  end
+
+  test "non-map input passes through pre-validation and is rejected by public execution" do
+    input = :not_image_params
+
+    assert {:ok, ^input} = TranscribeImage.on_before_validate_params(input)
+
+    assert {:error, %Jido.Action.Error.InvalidInputError{}} =
+             Jido.Exec.run(TranscribeImage, input, %{})
+  end
+
+  test "an unexpected trusted config exception is sanitized" do
+    assert {:error,
+            %Jido.Action.Error.ExecutionFailureError{
+              message: "image_transcription_request_failed",
+              details: %{retry: false}
+            } = error} =
+             Jido.Exec.run(
+               TranscribeImage,
+               %{record: image_record(), prompt: @prompt},
+               %{config: RaisingImageConfig}
+             )
+
+    refute inspect(error) =~ "PRIVATE_IMAGE_CONFIG_SENTINEL"
   end
 
   test "the registered tool redeems a lazy Record and sends the exact prompt and image" do
@@ -303,6 +334,29 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
              Jido.Exec.run(TranscribeImage, %{record: record, prompt: @prompt}, %{
                config: SmallImageConfig
              })
+
+    refute_received {:openai_request, _, _, _, _}
+  end
+
+  test "an oversized lazy Disk image is invalid without inference" do
+    configure_vision!("Must not infer")
+    {record, context} = TranscriptionFixture.disk_record!(@png, "oversize.png")
+
+    assert byte_size(@png) == 68
+
+    assert {:error,
+            %Jido.Action.Error.ExecutionFailureError{
+              message: "image_transcription_image_invalid",
+              details: %{retry: false}
+            }} =
+             Jido.Exec.run(
+               TranscribeImage,
+               %{
+                 record: %{materialization_handle: record.materialization_handle},
+                 prompt: @prompt
+               },
+               Map.put(context, :config, SmallImageConfig)
+             )
 
     refute_received {:openai_request, _, _, _, _}
   end

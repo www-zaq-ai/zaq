@@ -87,6 +87,18 @@ defmodule Zaq.Ingestion.DocumentTest do
   end
 
   describe "insert_new/1" do
+    test "returns the validation error for invalid document attributes" do
+      source = "tracked/invalid-#{System.unique_integer([:positive])}.md"
+      attrs = %{@valid_attrs | source: source, content_type: "pdf"}
+
+      assert {:error, %Ecto.Changeset{valid?: false, action: :insert} = changeset} =
+               Document.insert_new(attrs)
+
+      assert {_message, options} = changeset.errors[:content_type]
+      assert options[:validation] == :inclusion
+      assert Document.get_by_source(source) == nil
+    end
+
     test "returns existing document on source conflict without overwriting content" do
       source = "tracked/existing-#{System.unique_integer([:positive])}.md"
 
@@ -131,23 +143,6 @@ defmodule Zaq.Ingestion.DocumentTest do
       assert returned.id == existing.id
       assert returned.content == "original content"
       assert Document.get_by_source(source).content == "original content"
-    end
-  end
-
-  describe "upsert/1" do
-    test "inserts new document" do
-      assert {:ok, doc} = Document.upsert(@valid_attrs)
-      assert doc.source == "test_document.md"
-    end
-
-    test "updates existing document on conflict" do
-      {:ok, original} = Document.create(@valid_attrs)
-
-      updated_attrs = %{@valid_attrs | content: "Updated content"}
-      {:ok, updated} = Document.upsert(updated_attrs)
-
-      assert updated.id == original.id
-      assert updated.content == "Updated content"
     end
   end
 

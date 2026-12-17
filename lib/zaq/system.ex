@@ -5,6 +5,11 @@ defmodule Zaq.System do
   be managed at runtime from the back office.
   """
 
+  use Boundary,
+    top_level?: true,
+    check: [out: false],
+    exports: [AIProviderCredential, OperationModelConfig, WebBrowsingConfig]
+
   import Ecto.Query
 
   alias Zaq.Agent.ProviderModels

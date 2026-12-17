@@ -18,36 +18,54 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
   @office_extensions ~w(.docx .pptx .xlsx)
   @text_extensions ~w(.csv .md .markdown)
+  @ingestion_extensions ~w(.txt .png .jpg .jpeg)
   @input_extensions [".pdf" | @text_extensions ++ @office_extensions]
-  @max_input_bytes 20 * 1024 * 1024
+  @converter_extensions @input_extensions ++ @ingestion_extensions
+  @extensions_without_image_mode @text_extensions ++ @ingestion_extensions
+  @max_input_bytes RecordSource.max_input_bytes()
   @max_markdown_bytes 5 * 1024 * 1024
+  @max_ingestion_markdown_bytes 100 * 1024 * 1024
+
+  @doc "Returns the Markdown limit for a standalone request or trusted ingestion."
+  def markdown_limit(%{ingestion_input: true}), do: @max_ingestion_markdown_bytes
+  def markdown_limit(_context), do: @max_markdown_bytes
 
   @doc """
-  Returns Markdown content, a suggested filename and descriptive source metadata.
+  Converts a materialized Record with the limits and progress reporting of its caller.
 
   `image_handling` defaults to `describe` for PDF and `ignore` for Office. A
   caller-supplied mode must be supported by the downloaded format.
   """
-  @spec to_markdown(Record.t(), String.t() | nil) :: {:ok, map()} | {:error, atom()}
-  def to_markdown(record, image_handling \\ nil) do
-    with {:ok, input} <- prepare(record, image_handling, %{}), do: convert_prepared(input)
+  def convert(%{record: record} = request, context) do
+    with {:ok, input} <- prepare(record, request[:image_handling], context),
+         do: convert_prepared(input, context)
   end
 
+  def convert(_request, _context), do: {:error, :materialized_file_required}
+
   @doc """
-  Prepares private converter input before dispatching to the Ingestion role.
+  Prepares private converter input on the Ingestion role.
 
   Decoding inherits the parent Action's local audit context. Decoded bytes are
   private event input, never a workflow result.
   """
   @spec prepare(Record.t(), String.t() | nil, map()) :: {:ok, map()} | {:error, atom()}
+  def prepare(%Record{content: rows} = record, image_handling, context) when is_list(rows) do
+    if rows == [] do
+      {:error, :materialized_file_required}
+    else
+      prepare(normalize_rows(record), image_handling, context)
+    end
+  end
+
   def prepare(%Record{id: id, kind: :file, content: content} = record, image_handling, context)
       when is_binary(id) and is_binary(content) and content != "" do
     extension = RecordSource.download_extension(record, record)
 
-    with :ok <- supported_extension(extension),
+    with :ok <- supported_extension(extension, context),
          {:ok, mode} <- image_mode(extension, image_handling),
          {:ok, bytes} <-
-           RecordSource.download_bytes(record, {:conversion, @max_input_bytes}, context) do
+           RecordSource.download_bytes(record, @max_input_bytes, context) do
       {:ok,
        %{bytes: bytes, extension: extension, image_mode: mode, source: source_metadata(record)}}
     end
@@ -55,8 +73,22 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
   def prepare(_record, _image_handling, _context), do: {:error, :materialized_file_required}
 
-  defp supported_extension(extension) when extension in @input_extensions, do: :ok
-  defp supported_extension(_extension), do: {:error, :unsupported_document_format}
+  @doc "Normalizes a tabular export to Markdown before applying the ordinary byte limits."
+  def normalize_rows(%Record{kind: :file, content: rows} = record) when is_list(rows) do
+    content = RecordSource.rows_to_markdown(rows)
+    attributes = Map.put(record.attributes || %{}, "encoding", "utf-8")
+    %{record | content: content, mime_type: "text/markdown", attributes: attributes}
+  end
+
+  def normalize_rows(record), do: record
+
+  defp supported_extension(extension, _context) when extension in @input_extensions, do: :ok
+
+  defp supported_extension(extension, %{ingestion_input: true})
+       when extension in @ingestion_extensions,
+       do: :ok
+
+  defp supported_extension(_extension, _context), do: {:error, :unsupported_document_format}
 
   defp image_mode(".pdf", mode) when mode in [nil, "describe"], do: {:ok, :describe}
 
@@ -64,27 +96,43 @@ defmodule Zaq.Ingestion.DocumentConversion do
        when extension in @office_extensions and mode in [nil, "ignore"],
        do: {:ok, :ignore}
 
-  defp image_mode(extension, nil) when extension in @text_extensions, do: {:ok, :none}
+  defp image_mode(extension, nil) when extension in @extensions_without_image_mode,
+    do: {:ok, :none}
+
   defp image_mode(_extension, _mode), do: {:error, :unsupported_image_handling}
 
   @doc "Converts private input from `prepare/3` on the Ingestion node."
-  @spec convert_prepared(map()) :: {:ok, map()} | {:error, atom()}
-  def convert_prepared(%{
-        bytes: bytes,
-        extension: extension,
-        image_mode: mode,
-        source: %{record_id: id} = source
-      })
+  @spec convert_prepared(map(), map()) :: {:ok, map()} | {:error, atom()}
+  def convert_prepared(
+        %{
+          bytes: bytes,
+          extension: extension,
+          image_mode: mode,
+          source: %{record_id: id} = source
+        },
+        context
+      )
       when is_binary(id) and is_binary(bytes) and byte_size(bytes) <= @max_input_bytes and
-             extension in @input_extensions do
+             extension in @converter_extensions do
     record = %Record{id: id, kind: :file}
 
     result =
       TemporaryMaterializationStore.with_original(record, bytes, extension, fn stored ->
-        read_file(stored.absolute_path, conversion_options(stored.root_path, mode))
+        opts = conversion_options(stored.root_path, mode)
+
+        opts =
+          opts
+          |> Keyword.replace(
+            :require_image_descriptions,
+            Map.get(context, :require_image_descriptions, true)
+          )
+          |> Keyword.put(:on_progress, context[:on_progress])
+
+        read_file(stored.absolute_path, opts)
       end)
 
-    with {:ok, markdown} <- result, {:ok, markdown} <- finalize(markdown, mode) do
+    with {:ok, markdown} <- result,
+         {:ok, markdown} <- finalize(markdown, mode, markdown_limit(context)) do
       {:ok,
        %{
          content: markdown,
@@ -102,7 +150,7 @@ defmodule Zaq.Ingestion.DocumentConversion do
     end
   end
 
-  def convert_prepared(_input), do: {:error, :document_conversion_failed}
+  def convert_prepared(_input, _context), do: {:error, :document_conversion_failed}
 
   @doc """
   Converts a trusted local file without indexing it. The caller owns its scratch
@@ -174,11 +222,11 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
   defp conversion_options(_root, _mode), do: []
 
-  defp finalize(markdown, _mode) when byte_size(markdown) > @max_markdown_bytes,
+  defp finalize(markdown, _mode, limit) when byte_size(markdown) > limit,
     do: {:error, :markdown_too_large}
 
-  defp finalize(markdown, :ignore), do: {:ok, OfficeMarkdown.ignore_images(markdown)}
-  defp finalize(markdown, _mode), do: {:ok, markdown}
+  defp finalize(markdown, :ignore, _limit), do: {:ok, OfficeMarkdown.ignore_images(markdown)}
+  defp finalize(markdown, _mode, _limit), do: {:ok, markdown}
 
   defp markdown_name(name) when is_binary(name) do
     stem = name |> String.replace("\\", "/") |> Path.basename() |> Path.rootname()

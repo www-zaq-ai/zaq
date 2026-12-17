@@ -155,8 +155,8 @@ defmodule Zaq.Agent.Factory do
 
   @impl Jido.AI.ToolInterceptor
   def after_tool_call(tool_call, result, context) do
-    with {:ok, result} <- OpaqueAliases.alias_tool_result(tool_call, result, context),
-         {:ok, result} <- MediaResultTransformer.project_tool_result(tool_call, result, context) do
+    with {:ok, result} <- MediaResultTransformer.project_tool_result(tool_call, result, context),
+         {:ok, result} <- OpaqueAliases.alias_tool_result(tool_call, result, context) do
       RecordResultTransformer.project_tool_result(tool_call, result, context)
     end
   end

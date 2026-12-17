@@ -14,17 +14,28 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanel do
   alias ZaqWeb.Components.DesignSystem.Toggle
 
   attr :jobs, :list, required: true
+  attr :batch_expansions, :list, default: []
   attr :status_filter, :string, required: true
   attr :prep_progress, :map, default: %{}
 
   def jobs_panel(assigns) do
+    batches =
+      for batch <- assigns.batch_expansions,
+          status = expansion_status(batch.state),
+          assigns.status_filter in ["all", status] or
+            (assigns.status_filter == "others" and status in ["pending", "processing"]) do
+        Map.put(batch, :status, status)
+      end
+
+    assigns = assign(assigns, :batches, batches)
+
     ~H"""
     <div class="zaq-layout-stack">
       <div class="zaq-ingestion-chrome-block">
         <div class="zaq-ingestion-chrome-block-header">
           <p class="zaq-text-caption zaq-ingestion-meta-label">Jobs</p>
           <p class="zaq-text-caption" style="color: var(--zaq-text-color-body-tertiary)">
-            {length(@jobs)}
+            {length(@jobs) + length(@batches)}
           </p>
         </div>
 
@@ -43,13 +54,25 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanel do
 
       <div class="space-y-2">
         <div
-          :if={@jobs == []}
+          :if={@jobs == [] and @batches == []}
           class="zaq-card-default zaq-border-default text-center"
           style="background: var(--zaq-surface-color-raised)"
         >
           <p class="zaq-text-body-sm" style="color: var(--zaq-text-color-body-tertiary)">
             No jobs yet
           </p>
+        </div>
+
+        <div
+          :for={batch <- @batches}
+          id={"index-batch-#{batch.id}"}
+          class="zaq-card-default zaq-border-default zaq-layout-stack"
+        >
+          <div class="flex items-start justify-between gap-2">
+            <p class="zaq-text-body-sm">Ingestion batch #{batch.id}</p>
+            <span class={StatusPill.status_pill_classes(batch.status)}>{batch.status}</span>
+          </div>
+          <p class="zaq-text-caption">{expansion_message(batch)}</p>
         </div>
 
         <div
@@ -83,7 +106,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanel do
               {job.ingested_chunks}/{job.total_chunks}
             </progress>
             <p :if={job.failed_chunks > 0}>Failed chunks: {job.failed_chunks}</p>
-            <p :if={job.total_chunks == 0 and job.chunks_count > 0}>Chunks: {job.chunks_count}</p>
             <.prep_indicator
               active={job.status == "processing" and job.total_chunks == 0}
               progress={Map.get(@prep_progress, job.id)}
@@ -135,6 +157,22 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanel do
     </div>
     """
   end
+
+  defp expansion_status("completed"), do: "completed"
+  defp expansion_status("executing"), do: "processing"
+  defp expansion_status(state) when state in ["cancelled", "discarded"], do: "failed"
+  defp expansion_status(_state), do: "pending"
+
+  defp expansion_message(%{status: "completed", result: %{"file_count" => 0}}),
+    do: "No files found in this selection."
+
+  defp expansion_message(%{status: "completed", result: %{"file_count" => count}}),
+    do: "#{count} file(s) queued. Check the file jobs for indexing results."
+
+  defp expansion_message(%{status: "failed"}),
+    do: "Could not expand this selection. Check source access and enqueue it again."
+
+  defp expansion_message(_batch), do: "Preparing the selected files and folders."
 
   # Transient "Preparing…" indicator shown while a PDF is being converted and
   # images are described, before any chunks exist. `progress` is the decoded

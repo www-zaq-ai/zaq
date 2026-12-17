@@ -1,7 +1,9 @@
 defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   import Zaq.AccountsFixtures
+  import StreamData
 
   alias Zaq.Accounts
   alias Zaq.Engine.ChannelConfig
@@ -17,6 +19,51 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
   defmodule UnwatchErrorRouter do
     def dispatch(%{opts: [action: :data_source_unwatch_item]} = event),
       do: %{event | response: {:error, :unwatch_failed}}
+  end
+
+  defmodule CapabilitySnapshotRaises do
+    def capability_snapshot(_config) do
+      send(self(), :provider_live_capability_snapshot_raised)
+      raise "capability snapshot failed"
+    end
+  end
+
+  defmodule CapabilitySnapshotThrows do
+    def capability_snapshot(_config) do
+      send(self(), :provider_live_capability_snapshot_threw)
+      throw(:capability_snapshot_failed)
+    end
+  end
+
+  defmodule RuntimeSyncDeletesCredential do
+    alias Zaq.Engine.Connect
+    alias Zaq.Test.ProviderLiveDataSourceBridgeStubs.NoWebhookCapabilities
+
+    def capability_snapshot(config), do: NoWebhookCapabilities.capability_snapshot(config)
+
+    def sync_runtime(
+          nil,
+          %{
+            provider: "google_drive",
+            settings: %{"connect" => %{"credential_id" => credential_id}}
+          }
+        ) do
+      ^credential_id = Process.get(:provider_live_credential_to_delete)
+      {:ok, credential} = Connect.fetch_credential(credential_id)
+      {:ok, _deleted} = Connect.delete_credential(credential)
+      :ok
+    end
+  end
+
+  defmodule RuntimeSyncFailsToStop do
+    alias Zaq.Test.ProviderLiveDataSourceBridgeStubs.NoWebhookCapabilities
+
+    def capability_snapshot(config), do: NoWebhookCapabilities.capability_snapshot(config)
+
+    def stop_runtime(%{provider: "google_drive", enabled: false}) do
+      send(self(), :provider_live_runtime_stop_called)
+      {:error, :runtime_unavailable}
+    end
   end
 
   setup do
@@ -273,6 +320,45 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
              "archives"
   end
 
+  test "adding a disk volume preserves existing entries and the selected default" do
+    changeset =
+      ChannelConfig.changeset(%ChannelConfig{}, %{
+        "name" => "Disk volumes",
+        "provider" => "disk",
+        "kind" => "data_source",
+        "enabled" => false,
+        "settings" => %{
+          "default_volume" => "archives",
+          "volumes" => [
+            %{"name" => "documents", "path" => "documents"},
+            %{"name" => "archives", "path" => "archives"}
+          ]
+        }
+      })
+
+    socket =
+      socket_with(%{
+        modal: :edit,
+        provider: "disk",
+        changeset: changeset,
+        form: Phoenix.Component.to_form(changeset, as: :form)
+      })
+
+    assert {:noreply, updated} = ProviderLive.handle_event("add_disk_volume", %{}, socket)
+
+    assert ProviderLive.disk_volumes_from_changeset(updated.assigns.changeset) == [
+             {%{"name" => "documents", "path" => "documents"}, 0},
+             {%{"name" => "archives", "path" => "archives"}, 1},
+             {%{"name" => "", "path" => ""}, 2}
+           ]
+
+    assert ProviderLive.disk_default_volume_from_changeset(updated.assigns.changeset) ==
+             "archives"
+
+    assert updated.assigns.form.source == updated.assigns.changeset
+    assert updated.assigns.modal == :edit
+  end
+
   test "disk default volume display helper falls back to the first configured volume" do
     config = %ChannelConfig{
       settings: %{
@@ -284,6 +370,10 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     }
 
     assert ProviderLive.disk_default_volume(config) == "archives"
+  end
+
+  test "disk default volume display helper returns nil for non-map settings" do
+    assert ProviderLive.disk_default_volume(%ChannelConfig{settings: nil}) == nil
   end
 
   test "disk validation rejects volume paths escaping the storage base" do
@@ -311,6 +401,258 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
              )
 
     assert Enum.any?(validated.assigns.modal_errors, &String.contains?(&1, "storage base path"))
+  end
+
+  test "toggle enabled rejects Disk when the storage base path is whitespace" do
+    Application.put_env(:zaq, Zaq.Storage, base_path: "   ")
+
+    config =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        "name" => "disk-toggle-#{System.unique_integer([:positive])}",
+        "provider" => "disk",
+        "kind" => "data_source",
+        "enabled" => false,
+        "settings" => %{
+          "volumes" => [%{"name" => "documents", "path" => "documents"}]
+        }
+      })
+      |> Repo.insert!()
+
+    assert {:ok, mounted} =
+             ProviderLive.mount(
+               %{"provider" => "disk"},
+               %{},
+               socket_with(%{service_available: true})
+             )
+
+    assert mounted.assigns.storage_base_path == "   "
+
+    assert {:noreply, updated} =
+             ProviderLive.handle_event(
+               "toggle_enabled",
+               %{"id" => Integer.to_string(config.id)},
+               mounted
+             )
+
+    assert Phoenix.Flash.get(updated.assigns.flash, :error) ==
+             "Set Zaq.Storage base_path before enabling Disk."
+
+    assert Phoenix.Flash.get(updated.assigns.flash, :info) == nil
+    refute Repo.get!(ChannelConfig, config.id).enabled
+  end
+
+  test "saving enabled Disk without a configured base path keeps the modal open" do
+    Application.put_env(:zaq, Zaq.Storage, [])
+
+    assert {:ok, mounted} =
+             ProviderLive.mount(
+               %{"provider" => "disk"},
+               %{},
+               socket_with(%{service_available: true})
+             )
+
+    assert {:noreply, opened} =
+             ProviderLive.handle_event("open_modal", %{"action" => "new"}, mounted)
+
+    name = "disk-enabled-without-base-#{System.unique_integer([:positive])}"
+
+    assert {:noreply, invalid} =
+             ProviderLive.handle_event(
+               "save",
+               %{
+                 "form" => %{
+                   "name" => name,
+                   "provider" => "disk",
+                   "kind" => "data_source",
+                   "enabled" => "true",
+                   "settings" => %{
+                     "volumes" => %{
+                       "0" => %{"name" => "documents", "path" => "documents"}
+                     }
+                   }
+                 }
+               },
+               opened
+             )
+
+    assert invalid.assigns.modal == :new
+
+    assert Enum.any?(invalid.assigns.changeset.errors, fn
+             {:enabled, {"requires configured Zaq.Storage base_path", _}} -> true
+             _ -> false
+           end)
+
+    assert Enum.any?(
+             invalid.assigns.modal_errors,
+             &String.contains?(&1, "requires configured Zaq.Storage base_path")
+           )
+
+    assert Repo.get_by(ChannelConfig, name: name) == nil
+  end
+
+  test "saving disabled Disk without a configured base path normalizes its volumes" do
+    Application.put_env(:zaq, Zaq.Storage, [])
+
+    assert {:ok, mounted} =
+             ProviderLive.mount(
+               %{"provider" => "disk"},
+               %{},
+               socket_with(%{service_available: true})
+             )
+
+    assert {:noreply, opened} =
+             ProviderLive.handle_event("open_modal", %{"action" => "new"}, mounted)
+
+    name = "disk-disabled-without-base-#{System.unique_integer([:positive])}"
+
+    socket =
+      socket_with(
+        Map.merge(opened.assigns, %{
+          root_folders_by_config: %{},
+          root_folder_meta_by_config: %{},
+          stats_errors_by_config: %{}
+        })
+      )
+
+    assert {:noreply, saved} =
+             ProviderLive.handle_event(
+               "save",
+               %{
+                 "form" => %{
+                   "name" => name,
+                   "provider" => "disk",
+                   "kind" => "data_source",
+                   "enabled" => "false",
+                   "settings" => %{
+                     "volumes" => [%{"name" => " archives ", "path" => " archives "}]
+                   }
+                 }
+               },
+               socket
+             )
+
+    config = Repo.get_by!(ChannelConfig, name: name)
+
+    assert saved.assigns.modal == nil
+    assert Phoenix.Flash.get(saved.assigns.flash, :info) == "Data source config saved."
+    refute config.enabled
+    assert config.settings["volumes"] == [%{"name" => "archives", "path" => "archives"}]
+    assert config.settings["default_volume"] == "archives"
+  end
+
+  property "indexed disk volume maps and volume lists normalize in numeric order" do
+    check all(
+            ids <-
+              list_of(integer(1..100_000), min_length: 2, max_length: 6)
+              |> filter(&(length(Enum.uniq(&1)) == length(&1))),
+            max_runs: 20
+          ) do
+      entries =
+        Enum.map(ids, fn id ->
+          %{"name" => " volume-#{id} ", "path" => " path-#{id} "}
+        end)
+
+      expected =
+        Enum.map(entries, fn %{"name" => name, "path" => path} ->
+          %{"name" => String.trim(name), "path" => String.trim(path)}
+        end)
+
+      default_volume = List.last(expected)["name"]
+
+      indexed_volumes =
+        entries
+        |> Enum.with_index()
+        |> Map.new(fn {entry, index} -> {Integer.to_string(2 + index * 10), entry} end)
+
+      base_socket =
+        socket_with(%{
+          service_available: true,
+          provider: "disk",
+          changeset:
+            ChannelConfig.changeset(%ChannelConfig{}, %{
+              "provider" => "disk",
+              "kind" => "data_source",
+              "enabled" => false,
+              "settings" => %{}
+            })
+        })
+
+      validate_volumes = fn volumes ->
+        ProviderLive.handle_event(
+          "validate",
+          %{
+            "form" => %{
+              "name" => "Disk property",
+              "provider" => "disk",
+              "kind" => "data_source",
+              "enabled" => "false",
+              "settings" => %{
+                "default_volume" => " #{default_volume} ",
+                "volumes" => volumes
+              }
+            }
+          },
+          base_socket
+        )
+      end
+
+      assert {:noreply, list_validated} = validate_volumes.(entries)
+      assert {:noreply, indexed_validated} = validate_volumes.(indexed_volumes)
+
+      for validated <- [list_validated, indexed_validated] do
+        refute Enum.any?(validated.assigns.changeset.errors, fn {field, _error} ->
+                 field == :settings
+               end)
+
+        assert Enum.map(
+                 ProviderLive.disk_volumes_from_changeset(validated.assigns.changeset),
+                 &elem(&1, 0)
+               ) == expected
+
+        assert ProviderLive.disk_default_volume_from_changeset(validated.assigns.changeset) ==
+                 default_volume
+      end
+    end
+  end
+
+  test "disk validation rejects missing and malformed volume settings" do
+    for settings <- [%{}, %{"volumes" => "invalid"}] do
+      socket =
+        socket_with(%{
+          service_available: true,
+          provider: "disk",
+          changeset:
+            ChannelConfig.changeset(%ChannelConfig{}, %{
+              "provider" => "disk",
+              "kind" => "data_source",
+              "enabled" => false,
+              "settings" => %{}
+            })
+        })
+
+      assert {:noreply, invalid} =
+               ProviderLive.handle_event(
+                 "validate",
+                 %{
+                   "form" => %{
+                     "name" => "Disk invalid volumes",
+                     "provider" => "disk",
+                     "kind" => "data_source",
+                     "enabled" => "false",
+                     "settings" => settings
+                   }
+                 },
+                 socket
+               )
+
+      assert ProviderLive.disk_volumes_from_changeset(invalid.assigns.changeset) == []
+
+      assert Enum.any?(
+               invalid.assigns.modal_errors,
+               &String.contains?(&1, "at least one volume is required")
+             )
+    end
   end
 
   test "open_new_credential shows base URL requirement when unset" do
@@ -728,6 +1070,78 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     assert result.assigns.flash["error"] =~ "Config not found"
   end
 
+  test "archive rejects a missing authenticated user without changing the config" do
+    config =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        "name" => "archive-unauthorized-#{System.unique_integer([:positive])}",
+        "provider" => "google_drive",
+        "kind" => "data_source",
+        "enabled" => true,
+        "settings" => %{}
+      })
+      |> Repo.insert!()
+
+    socket =
+      socket_with(%{
+        provider: "google_drive",
+        current_user: nil,
+        confirm_delete: config.id,
+        root_folders_by_config: %{},
+        root_folder_meta_by_config: %{},
+        stats_errors_by_config: %{}
+      })
+
+    assert {:noreply, updated} = ProviderLive.handle_event("delete", %{}, socket)
+
+    assert updated.assigns.confirm_delete == nil
+
+    assert Phoenix.Flash.get(updated.assigns.flash, :error) ==
+             "Cannot archive connector: :unauthorized"
+
+    assert Phoenix.Flash.get(updated.assigns.flash, :info) == nil
+    assert %ChannelConfig{enabled: true, archived_at: nil} = Repo.get!(ChannelConfig, config.id)
+  end
+
+  test "archive reports when connector runtime synchronization is pending" do
+    use_data_source_bridge(:google_drive, RuntimeSyncFailsToStop)
+
+    config =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        "name" => "archive-runtime-pending-#{System.unique_integer([:positive])}",
+        "provider" => "google_drive",
+        "kind" => "data_source",
+        "enabled" => true,
+        "settings" => %{}
+      })
+      |> Repo.insert!()
+
+    socket =
+      socket_with(%{
+        provider: "google_drive",
+        confirm_delete: config.id,
+        root_folders_by_config: %{},
+        root_folder_meta_by_config: %{},
+        stats_errors_by_config: %{}
+      })
+
+    assert {:noreply, updated} = ProviderLive.handle_event("delete", %{}, socket)
+
+    assert_received :provider_live_runtime_stop_called
+    assert Phoenix.Flash.get(updated.assigns.flash, :info) == "Data source config archived."
+
+    assert Phoenix.Flash.get(updated.assigns.flash, :error) ==
+             "Connector archived, but runtime sync is pending."
+
+    assert updated.assigns.confirm_delete == nil
+
+    assert %ChannelConfig{enabled: false, archived_at: %DateTime{}} =
+             Repo.get!(ChannelConfig, config.id)
+
+    refute Enum.any?(updated.assigns.configs, &(&1.id == config.id))
+  end
+
   test "mount initializes provider label and seeded assigns" do
     assert {:ok, mounted} =
              ProviderLive.mount(
@@ -741,6 +1155,40 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     assert mounted.assigns.configs == []
     assert mounted.assigns.modal == nil
     assert mounted.assigns.confirm_delete == nil
+  end
+
+  test "mount degrades when capability snapshot raises" do
+    use_data_source_bridge(:disk, CapabilitySnapshotRaises)
+
+    assert {:ok, mounted} =
+             ProviderLive.mount(
+               %{"provider" => "disk"},
+               %{},
+               socket_with(%{service_available: false})
+             )
+
+    assert_received :provider_live_capability_snapshot_raised
+    assert mounted.assigns.provider == "disk"
+    assert mounted.assigns.provider_label == "Disk"
+    assert mounted.assigns.capabilities_error
+    assert mounted.assigns.capabilities_snapshot == %{}
+  end
+
+  test "mount degrades when capability snapshot throws" do
+    use_data_source_bridge(:disk, CapabilitySnapshotThrows)
+
+    assert {:ok, mounted} =
+             ProviderLive.mount(
+               %{"provider" => "disk"},
+               %{},
+               socket_with(%{service_available: false})
+             )
+
+    assert_received :provider_live_capability_snapshot_threw
+    assert mounted.assigns.provider == "disk"
+    assert mounted.assigns.provider_label == "Disk"
+    assert mounted.assigns.capabilities_error
+    assert mounted.assigns.capabilities_snapshot == %{}
   end
 
   test "toggle_enabled, confirm/cancel delete, and capabilities modal events" do
@@ -1028,6 +1476,63 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
 
       assert Phoenix.Flash.get(updated.assigns.flash, :error) =~
                "Data source config saved, but grant claim failed"
+    end
+
+    test "credential removed during runtime sync is not claimed after save" do
+      use_data_source_bridge(:google_drive, RuntimeSyncDeletesCredential)
+
+      credential_id = credential_id("google_drive")
+      credential_id = to_string(credential_id)
+      Process.put(:provider_live_credential_to_delete, credential_id)
+
+      name = "save-credential-disappears-#{System.unique_integer([:positive])}"
+
+      socket =
+        socket_with(%{
+          provider: "google_drive",
+          modal: :new,
+          changeset:
+            ChannelConfig.changeset(%ChannelConfig{}, %{
+              "name" => name,
+              "provider" => "google_drive",
+              "kind" => "data_source",
+              "enabled" => true,
+              "settings" => %{"connect" => %{"credential_id" => credential_id}}
+            }),
+          form: nil,
+          modal_errors: [],
+          root_folders_by_config: %{},
+          root_folder_meta_by_config: %{},
+          stats_errors_by_config: %{}
+        })
+
+      assert {:noreply, saved} =
+               ProviderLive.handle_event(
+                 "save",
+                 %{
+                   "form" => %{
+                     "name" => name,
+                     "provider" => "google_drive",
+                     "kind" => "data_source",
+                     "enabled" => true,
+                     "settings" => %{"connect" => %{"credential_id" => credential_id}}
+                   }
+                 },
+                 socket
+               )
+
+      config = Repo.get_by!(ChannelConfig, name: name)
+
+      assert saved.assigns.modal == nil
+      assert is_nil(Map.get(saved.assigns.grants_by_config, config.id))
+      assert Connect.fetch_credential(credential_id) == {:error, :not_found}
+
+      assert Phoenix.Flash.get(saved.assigns.flash, :info) == "Data source config saved."
+
+      assert Phoenix.Flash.get(saved.assigns.flash, :error) ==
+               "Data source config saved, but grant claim failed: :not_found"
+
+      Process.delete(:provider_live_credential_to_delete)
     end
 
     test "non-oauth credential without active grant gets an issued grant with explicit scopes" do

@@ -325,7 +325,7 @@ defmodule Zaq.Agent.Tools.KnowledgeRetrievalPermissionsTest do
 
   defp document_chunk(label) do
     {:ok, document} =
-      Document.upsert(%{source: "permission-#{Ecto.UUID.generate()}/#{label}.md"})
+      Document.create(%{source: "permission-#{Ecto.UUID.generate()}/#{label}.md"})
 
     {:ok, chunk} =
       Chunk.create(%{

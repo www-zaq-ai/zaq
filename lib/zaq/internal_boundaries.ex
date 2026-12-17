@@ -5,6 +5,8 @@ defmodule Zaq.InternalBoundaries do
   Also exposes shared helpers used by those boundary modules.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   alias Zaq.Event
 
   @doc """

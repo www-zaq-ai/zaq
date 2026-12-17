@@ -34,7 +34,6 @@
         />
         <.file_browser_header
           selected={@selected}
-          ingest_mode={@ingest_mode}
           embedding_ready={@embedding_ready}
           selected_watchable_count={
             selected_watchable_count(@selected, @records_by_path, @ingestion_map)
@@ -126,7 +125,12 @@
       </h3>
     </:header>
     <div class="p-4">
-      <.jobs_panel jobs={@jobs} status_filter={@status_filter} prep_progress={@prep_progress} />
+      <.jobs_panel
+        jobs={@jobs}
+        batch_expansions={@batch_expansions}
+        status_filter={@status_filter}
+        prep_progress={@prep_progress}
+      />
     </div>
   </Drawer.drawer>
 

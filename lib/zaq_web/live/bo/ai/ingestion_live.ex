@@ -11,13 +11,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.General.EncodeBase64
   alias Zaq.Channels.DataSourceBridge
-  alias Zaq.Channels.Events, as: ChannelEvents
-  alias Zaq.Channels.WebhookUrl
   alias Zaq.Contracts.{PreparationProgress, Record}
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Event
   alias Zaq.Ingestion
   alias Zaq.Ingestion.{Document, ExternalSource, IngestJob}
+  alias Zaq.Ingestion.Events, as: IngestionEvents
   alias Zaq.NodeRouter
   alias Zaq.Permissions
   alias Zaq.Repo
@@ -33,6 +32,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   @allowed_extensions ~w(.md .txt .pdf .docx .pptx .xlsx .csv .png .jpg .jpeg)
   @ingestion_topic "ingestion:jobs"
+  @batch_poll_ms 2_000
 
   # A "Preparing…" entry normally clears via a terminal job broadcast. If a job
   # is orphaned (hard VM/node kill emits no Oban telemetry), that broadcast may
@@ -75,6 +75,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        watch_disabled_reason: watch_disabled_reason(provider),
        create_item_supported: action_capabilities.create,
        jobs: [],
+       batch_expansions: [],
+       batch_poll_pending?: false,
        # Set of job ids currently in their preparation phase, derived from the
        # jobs list on every change so the high-frequency :job_progress handler
        # can gate on an O(1) lookup instead of scanning the full jobs list.
@@ -87,7 +89,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        status_filter: "all",
        jobs_drawer_open: false,
        ingest_toast: nil,
-       ingest_mode: "async",
        source_scopes: source_scopes,
        active_source: active_source,
        active_source_id: source_scope_id(active_source),
@@ -816,14 +817,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   # Ingestion
 
-  def handle_event("set_mode", %{"mode" => mode}, socket) do
-    {:noreply, assign(socket, ingest_mode: mode)}
-  end
-
   def handle_event("ingest_selected", _params, socket) do
     if Map.get(socket.assigns.action_capabilities, :download, false) do
       records = selected_records(socket)
-      result = dispatch_ingest_records(records, %{mode: socket.assigns.ingest_mode}, socket)
+      result = dispatch_index_document(records, socket)
 
       socket =
         socket
@@ -846,7 +843,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   def handle_event("open_jobs_drawer", _params, socket) do
-    {:noreply, assign(socket, :jobs_drawer_open, true)}
+    {:noreply, open_jobs_drawer(socket)}
   end
 
   def handle_event("close_jobs_drawer", _params, socket) do
@@ -855,8 +852,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   def handle_event("retry_job", %{"id" => id}, socket) do
     case ingestion_call(:retry_job, [id]) do
-      {:ok, _} -> {:noreply, socket |> load_jobs() |> put_flash(:info, "Job re-queued.")}
-      {:error, reason} -> {:noreply, put_flash(socket, :error, "Retry failed: #{reason}")}
+      {:ok, _} ->
+        {:noreply, socket |> load_jobs() |> put_flash(:info, "Job re-queued.")}
+
+      {:error, :enqueue_again} ->
+        {:noreply,
+         put_flash(socket, :error, "This job can't be retried. Enqueue the document again.")}
+
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, "Retry failed: #{reason}")}
     end
   end
 
@@ -988,6 +992,14 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   # ────────────────────────────────────────────────────────────────
   # handle_info/2
   # ────────────────────────────────────────────────────────────────
+
+  def handle_info(:poll_batch_expansions, socket) do
+    socket = assign(socket, :batch_poll_pending?, false)
+
+    if socket.assigns.jobs_drawer_open,
+      do: {:noreply, load_batch_expansions(socket)},
+      else: {:noreply, socket}
+  end
 
   def handle_info({:job_updated, job}, socket) do
     socket =
@@ -1155,6 +1167,39 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       end
 
     assign_jobs(socket, jobs)
+  end
+
+  defp open_jobs_drawer(socket) do
+    socket
+    |> assign(:jobs_drawer_open, true)
+    |> load_batch_expansions()
+  end
+
+  defp load_batch_expansions(socket) do
+    event =
+      Event.new(%{}, :ingestion,
+        actor: BOActor.build(socket.assigns.current_user),
+        opts: [action: :list_index_batch_expansions, confidential: true]
+      )
+
+    router = Zaq.Config.get(:zaq, :ingestion_node_router_module, NodeRouter, [])
+
+    socket =
+      case router.dispatch(event).response do
+        {:ok, batches} -> assign(socket, :batch_expansions, batches)
+        _ -> socket
+      end
+
+    if !socket.assigns.batch_poll_pending? and
+         Enum.any?(
+           socket.assigns.batch_expansions,
+           &(&1.state not in ~w(completed cancelled discarded))
+         ) do
+      Process.send_after(self(), :poll_batch_expansions, @batch_poll_ms)
+      assign(socket, :batch_poll_pending?, true)
+    else
+      socket
+    end
   end
 
   defp merge_job_update(socket, %{id: id} = job) do
@@ -1540,15 +1585,20 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     Application.get_env(:zaq, :ingestion_data_source_bridge_module, DataSourceBridge)
   end
 
-  defp dispatch_ingest_records([], _params, _socket), do: {:ok, []}
+  defp dispatch_index_document([], _socket), do: {:error, :empty_selection}
 
-  defp dispatch_ingest_records(records, params, socket) do
-    # Phase 1 sends canonical records to ingestion. Future external data-source
-    # records should follow this same path so BO never branches on source origin.
+  defp dispatch_index_document(records, socket) do
+    selection =
+      case records do
+        [record] -> %{record: record}
+        _ -> %{records: records}
+      end
+
     event =
-      Event.new(%{records: records, params: params}, :ingestion,
-        opts: [action: :ingest_records],
-        actor: BOActor.build(socket.assigns.current_user)
+      IngestionEvents.build_enqueue_index_document_event(
+        Map.put(selection, :attempt_id, Ecto.UUID.generate()),
+        actor: BOActor.build(socket.assigns.current_user),
+        back_office: true
       )
 
     router_module =
@@ -1865,17 +1915,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
              watch_support_error(socket),
          true <- Map.get(status, :watchable?, false) || {:error, :not_ingested},
          true <- not Map.get(status, :watch_inherited?, false) || {:error, :watch_inherited} do
-      {:ok, watch_target(socket, entry), status.watch_status || "unwatched"}
+      {:ok, entry, status.watch_status || "unwatched"}
     end
-  end
-
-  defp watch_target(socket, entry) do
-    kind = if record_folder?(entry), do: :folder, else: :file
-    source = ExternalSource.source(with_provider_attrs(entry, socket))
-
-    target = %{source: source, kind: kind, label: entry.name || record_path(entry)}
-
-    Map.put(target, :provider_file_id, to_string(entry.id))
   end
 
   defp watch_support_error(%{assigns: %{watch_disabled_reason: reason}})
@@ -1884,17 +1925,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp watch_support_error(_socket), do: {:error, :unsupported}
 
-  defp apply_watch_update(socket, targets, :request, message) do
-    result = apply_watch_request(socket, targets)
-
-    {:noreply,
-     socket
-     |> load_entries()
-     |> put_watch_result_flash(result, message)}
-  end
-
-  defp apply_watch_update(socket, targets, :clear, message) do
-    result = apply_watch_clear(socket, targets)
+  defp apply_watch_update(socket, targets, mode, message) do
+    result = dispatch_watch_update(socket, targets, mode)
 
     {:noreply,
      socket
@@ -1907,11 +1939,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp apply_bulk_watch_update(socket, targets, mode, message) do
-    result =
-      case mode do
-        :request -> apply_watch_request(socket, targets)
-        :clear -> apply_watch_clear(socket, targets)
-      end
+    result = dispatch_watch_update(socket, targets, mode)
 
     {:noreply,
      socket
@@ -1948,137 +1976,16 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp normalize_watch_error(_error), do: "Watch setup failed."
 
-  defp apply_watch_request(%{assigns: %{watch_supported: false}} = _socket, _targets),
-    do: %{updated: 0, skipped: 0}
+  defp dispatch_watch_update(socket, records, mode) do
+    event =
+      IngestionEvents.build_set_document_watch_event(
+        %{records: records, watching: mode == :request},
+        actor: BOActor.build(socket.assigns.current_user)
+      )
 
-  defp apply_watch_request(socket, targets), do: request_provider_watches(socket, targets)
+    router = Zaq.Config.get(:zaq, :ingestion_node_router_module, NodeRouter, [])
 
-  defp apply_watch_clear(socket, targets), do: clear_provider_watches(socket, targets)
-
-  defp request_provider_watches(socket, targets) do
-    watcher_needed? = watched_provider_document_count(socket) == 0
-
-    targets
-    |> Enum.reduce(%{updated: 0, skipped: 0, watcher_ready?: not watcher_needed?}, fn target,
-                                                                                      acc ->
-      _ = ingestion_call(:request_watch, [[target]])
-
-      socket
-      |> maybe_dispatch_provider_watch(target, acc)
-      |> update_provider_watch_result(target, acc)
-    end)
-    |> Map.drop([:watcher_ready?])
-  end
-
-  defp maybe_dispatch_provider_watch(socket, target, %{watcher_ready?: false}) do
-    target
-    |> provider_watch_params(socket)
-    |> dispatch_provider_watch(socket)
-  end
-
-  defp maybe_dispatch_provider_watch(_socket, _target, %{watcher_ready?: true}) do
-    {:ok, %{status: "watched"}}
-  end
-
-  defp update_provider_watch_result({:ok, result}, target, acc) do
-    case ingestion_call(:mark_watch_active, [target, result]) do
-      {:ok, _doc} -> %{acc | updated: acc.updated + 1, watcher_ready?: true}
-      _ -> %{acc | skipped: acc.skipped + 1}
-    end
-  end
-
-  defp update_provider_watch_result({:error, reason}, target, acc) do
-    _ = ingestion_call(:mark_watch_error, [target, reason])
-    %{acc | skipped: acc.skipped + 1}
-  end
-
-  defp clear_provider_watches(socket, targets) do
-    targets
-    |> Enum.reduce(%{updated: 0, skipped: 0}, fn target, acc ->
-      update_clear_watch_result(target, acc)
-    end)
-    |> maybe_stop_provider_watcher(socket)
-  end
-
-  defp maybe_stop_provider_watcher(%{updated: updated} = result, socket) when updated > 0 do
-    if socket.assigns.watch_supported and watched_provider_document_count(socket) == 0 do
-      case dispatch_provider_unwatch(socket) do
-        :ok -> result
-        {:ok, _result} -> result
-        {:error, _reason} -> %{result | skipped: result.skipped + 1}
-      end
-    else
-      result
-    end
-  end
-
-  defp maybe_stop_provider_watcher(result, _socket), do: result
-
-  defp update_clear_watch_result(target, acc) do
-    case ingestion_call(:clear_watch, [[target]]) do
-      %{updated: updated} when updated > 0 -> %{acc | updated: acc.updated + updated}
-      _ -> %{acc | skipped: acc.skipped + 1}
-    end
-  end
-
-  defp provider_watch_params(target, socket) do
-    %{
-      "config_id" => data_source_config_id(socket),
-      "file_id" => Map.fetch!(target, :provider_file_id),
-      "kind" => to_string(target.kind),
-      "target_source" => target.source,
-      "webhook_url" => channel_webhook_url(socket)
-    }
-  end
-
-  defp dispatch_provider_watch(params, socket) do
-    case ChannelEvents.build_and_dispatch_data_source_watch_item_event(
-           data_source_provider(socket),
-           params,
-           actor: BOActor.build(socket.assigns.current_user),
-           event_opts: [data_source_bridge_module: data_source_bridge_module()]
-         ).response do
-      {:ok, result} -> {:ok, result}
-      {:error, reason} -> {:error, reason}
-      other -> {:error, other}
-    end
-  end
-
-  defp dispatch_provider_unwatch(socket) do
-    params = %{
-      "config_id" => data_source_config_id(socket),
-      "target_source" => provider_config_watch_source(socket)
-    }
-
-    case ChannelEvents.build_and_dispatch_data_source_unwatch_item_event(
-           data_source_provider(socket),
-           params,
-           actor: BOActor.build(socket.assigns.current_user),
-           event_opts: [data_source_bridge_module: data_source_bridge_module()]
-         ).response do
-      :ok -> :ok
-      {:ok, _result} = ok -> ok
-      {:error, reason} -> {:error, reason}
-      other -> {:error, other}
-    end
-  end
-
-  defp watched_provider_document_count(socket) do
-    ingestion_call(:count_watched_provider_documents, [
-      data_source_provider(socket),
-      data_source_config_id(socket)
-    ])
-  end
-
-  defp provider_config_watch_source(socket) do
-    Enum.join(
-      ["data_source", data_source_provider(socket), to_string(data_source_config_id(socket))],
-      "/"
-    )
-  end
-
-  defp channel_webhook_url(socket) do
-    WebhookUrl.build(:data_source, data_source_provider(socket), data_source_config_id(socket))
+    with {:ok, result} <- router.dispatch(event).response, do: result
   end
 
   defp data_source_provider(%{assigns: %{provider: provider}}), do: provider
@@ -2099,10 +2006,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     put_flash(socket, :info, "No watch status was changed.")
   end
 
-  defp watch_target_label(%{label: label}) when is_binary(label) and label != "",
-    do: "\"#{label}\""
-
-  defp watch_target_label(_target), do: "this item"
+  defp watch_target_label(%Record{} = record) do
+    case record.name || record_path(record) do
+      label when is_binary(label) and label != "" -> "\"#{label}\""
+      _ -> "this item"
+    end
+  end
 
   defp watch_skip_message(:unsupported), do: "Watching is not supported for this data source."
 
@@ -2542,27 +2451,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   defp open_provider_preview(socket, _record),
     do: put_flash(socket, :error, "Preview unavailable for this provider record.")
 
-  defp put_ingest_result_flash(socket, {:ok, _jobs}) do
+  defp put_ingest_result_flash(socket, {:ok, %{root_job_id: _}}) do
     socket
-    |> assign(:jobs_drawer_open, true)
+    |> open_jobs_drawer()
     |> assign(:ingest_toast, %{kind: :info, message: "Ingestion started."})
-  end
-
-  defp put_ingest_result_flash(socket, {:error, {:partial_failure, jobs, errors}}) do
-    if jobs == [] do
-      put_flash(
-        socket,
-        :error,
-        "No selected records could be ingested (#{length(errors)} failed)."
-      )
-    else
-      socket
-      |> assign(:jobs_drawer_open, true)
-      |> assign(:ingest_toast, %{
-        kind: :info,
-        message: "Ingestion started for #{length(jobs)} item(s); #{length(errors)} failed."
-      })
-    end
   end
 
   defp put_ingest_result_flash(socket, _), do: put_flash(socket, :error, "Ingestion failed.")

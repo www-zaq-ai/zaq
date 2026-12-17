@@ -280,6 +280,54 @@ defmodule Zaq.Engine.Extension.HandoverTest do
     refute rotation_id == ""
   end
 
+  test "predecessor loss cancels a rejected replacement retry before a fresh rotation" do
+    ctx = new_runtime!(reconnect_interval_ms: 15_000)
+    hook_id = install_handover_hook(ctx.runtime)
+    target = start_peer!(Path.join(ctx.root, "c"))
+    rejector = start_peer!(Path.join(ctx.root, "b"), managed: false)
+
+    try do
+      Certificates.publish!(ctx.publication, rejector.settings,
+        credential_generation: target.generation
+      )
+
+      send_frame(ctx.old, :tls_rotation, %TlsRotation{credential_generation: target.generation})
+      rejected = await_hello(rejector)
+      rejector_gateway = rejector.gateway
+      rejected_handler = rejected.handler
+      rejected_hello_id = rejected.hello_id
+      assert rejected.offer.replacement.credential_generation == target.generation
+
+      assert_receive {:gateway_rejected_frame, ^rejector_gateway, ^rejected_handler,
+                      ^rejected_hello_id, :INCOMPATIBLE_PROTOCOL},
+                     3_000
+
+      await_down(rejected.monitor, rejected_handler)
+      assert_receive {:handover_retry_stage, ^hook_id}, 3_000
+
+      Certificates.publish!(ctx.publication, target.settings)
+      ExtensionGateway.stop(ctx.old.gateway)
+      await_down(ctx.old_hello.monitor, ctx.old_hello.handler)
+      assert_receive {:active_stream_disconnected, ^hook_id}, 3_000
+
+      send(ctx.runtime, :connect)
+      ordinary = await_hello(target, 8_000)
+      assert is_nil(ordinary.offer.replacement)
+      _probe = await_probe(target, ordinary.handler)
+      assert await_list(target, list(target))
+
+      fresh = start_peer!(Path.join(ctx.root, "d"))
+      Certificates.publish!(ctx.publication, fresh.settings)
+      send_frame(target, :tls_rotation, %TlsRotation{credential_generation: fresh.generation})
+
+      replacement = await_hello(fresh, 8_000)
+      assert replacement.offer.replacement.predecessor_stream_id == ordinary.managed.stream_id
+      assert replacement.offer.replacement.credential_generation == fresh.generation
+    after
+      if Process.alive?(ctx.runtime), do: :sys.remove(ctx.runtime, hook_id)
+    end
+  end
+
   test "expires a stalled candidate probe and retries" do
     ctx = new_runtime!(probe_timeout_ms: 2_500, reconnect_interval_ms: 1_000)
     candidate = start_candidate!(ctx, response: :manual)
@@ -432,6 +480,32 @@ defmodule Zaq.Engine.Extension.HandoverTest do
     Process.demonitor(successor_monitor, [:flush])
   end
 
+  test "drain expiration closes the predecessor while the successor continues serving" do
+    ctx = new_runtime!()
+
+    candidate =
+      start_candidate!(ctx,
+        response: %HealthResponse{
+          status: "ok",
+          software_version: "next"
+        }
+      )
+
+    pair = ready_candidate!(ctx, candidate, "next")
+    old_monitor = ctx.old_hello.monitor
+    send_frame(ctx.old, :handover_commit, pair)
+    expect_control(candidate.peer, candidate.hello.handler, :handover_cutover_ack, pair)
+
+    token = :sys.get_state(ctx.runtime).rotation.token
+    send(ctx.runtime, {:handover_deadline, token})
+    await_down(old_monitor, ctx.old_hello.handler)
+
+    assert await_list(candidate.peer, list(candidate.peer))
+
+    assert %{status: :healthy, reason: nil, software_version: "next"} =
+             Extension.snapshot(server: ctx.runtime)
+  end
+
   @tag :integration
   @tag timeout: 165_000
   test "keeps the successor serving after the drain clock expires with the old peer gone" do
@@ -515,6 +589,29 @@ defmodule Zaq.Engine.Extension.HandoverTest do
       runtime: runtime,
       opts: opts
     }
+  end
+
+  defp install_handover_hook(runtime) do
+    owner = self()
+    hook_id = make_ref()
+
+    hook = fn hook_state, event, _process_state ->
+      case event do
+        {:noreply, %{rotation: %{stage: :retry}}} ->
+          send(owner, {:handover_retry_stage, hook_id})
+          hook_state
+
+        {:noreply, %{phase: :disconnected, role: :active, rotation: nil}} ->
+          send(owner, {:active_stream_disconnected, hook_id})
+          hook_state
+
+        _ ->
+          hook_state
+      end
+    end
+
+    :ok = :sys.install(runtime, {hook_id, hook, runtime})
+    hook_id
   end
 
   defp start_candidate!(ctx, opts \\ []) do

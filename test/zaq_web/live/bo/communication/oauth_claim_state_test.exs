@@ -3,6 +3,7 @@ defmodule ZaqWeb.Live.BO.Communication.OAuthClaimStateTest do
 
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Connect.OAuthState
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
 
   defp persisted_config_changeset(settings) do
@@ -104,6 +105,48 @@ defmodule ZaqWeb.Live.BO.Communication.OAuthClaimStateTest do
              enabled?: false,
              url: nil,
              message: "Could not build OAuth claim URL for this credential."
+           }
+  end
+
+  test "for_changeset enables an OAuth claim for the saved data source" do
+    credential =
+      oauth_credential!(%{
+        metadata: %{"authorize_url" => "https://oauth.example.test/authorize"}
+      })
+
+    changeset =
+      persisted_config_changeset(%{
+        "connect" => %{"credential_id" => Integer.to_string(credential.id)}
+      })
+
+    resource_id = Integer.to_string(changeset.data.id)
+
+    assert %{enabled?: true, url: url, message: nil} =
+             OAuthClaimState.for_changeset(changeset)
+
+    assert is_binary(url)
+    uri = URI.parse(url)
+    assert uri.scheme == "https"
+    assert uri.host == "oauth.example.test"
+    assert uri.path == "/authorize"
+
+    query = URI.decode_query(uri.query || "")
+    assert query["client_id"] == "client-id"
+    assert query["response_type"] == "code"
+    assert query["scope"] == "scope.read"
+    refute Map.has_key?(query, "client_secret")
+
+    assert {:ok, payload} = query |> Map.fetch!("state") |> OAuthState.verify()
+
+    assert payload == %{
+             "credential_id" => credential.id,
+             "provider" => "google_drive",
+             "resource_type" => "data_source",
+             "resource_id" => resource_id,
+             "owner_type" => "org",
+             "owner_id" => nil,
+             "oauth" => %{},
+             "metadata" => %{source: "bo_data_sources"}
            }
   end
 

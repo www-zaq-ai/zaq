@@ -11,21 +11,24 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
 
   alias Ecto.Adapters.SQL.Sandbox
 
+  alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, GenerateEmbeddings}
+  alias Zaq.Embedding.Client
+  alias Zaq.Ingestion
+
   alias Zaq.Ingestion.{
     Chunk,
     Document,
     DocumentIngestionSummary,
-    DocumentProcessor,
     FTSBackend,
     IngestChunkJob,
     IngestChunkWorker,
-    IngestJob,
-    IngestWorker
+    IngestJob
   }
 
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   @dimension 1536
   @fixture_dir Path.expand("../../fixtures/multilingual_ingestion", __DIR__)
@@ -47,22 +50,13 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     :persistent_term.put({FTSBackend, :backend}, FTSBackend.Native)
     SystemConfigFixtures.seed_embedding_config(%{model: "test-model", dimension: "#{@dimension}"})
 
-    original_processor = Application.get_env(:zaq, :document_processor)
-    Application.put_env(:zaq, :document_processor, DocumentProcessor)
-
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
       |> Plug.Conn.send_resp(200, OpenAIStub.embedding_response(@dimension) |> Jason.encode!())
     end)
 
-    on_exit(fn ->
-      FTSBackend.reset_cache()
-
-      if is_nil(original_processor),
-        do: Application.delete_env(:zaq, :document_processor),
-        else: Application.put_env(:zaq, :document_processor, original_processor)
-    end)
+    on_exit(&FTSBackend.reset_cache/0)
 
     :ok
   end
@@ -73,20 +67,25 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
         {"arabic", ~w(arabic)},
         {"english_french_arabic", ~w(arabic english french)}
       ] do
-    test "#{name} Markdown fixture persists chunk languages and returns a direct-call report" do
+    test "#{name} Markdown fixture persists chunk languages and reports queued progress" do
       fixture = Path.join(@fixture_dir, unquote(name) <> ".md")
 
-      assert {:ok, document, report} = DocumentProcessor.process_single_file_with_report(fixture)
+      assert {:ok, document, job} = IndexingFixtures.index_markdown_fixture!(fixture)
       chunks = list_chunks_by_document(document.id)
       stored = Repo.get!(Document, document.id)
       assert chunks != []
-      assert report.failed_chunks == 0
-      assert report.ingested_chunks == length(chunks)
-      assert report.total_chunks == length(chunks)
+      summary = DocumentIngestionSummary.current(stored)
+      assert job.failed_chunks == 0
+      assert job.ingested_chunks == length(chunks)
+      assert job.total_chunks == length(chunks)
       assert Enum.sort(Enum.uniq(Enum.map(chunks, & &1.language))) == unquote(expected)
-      assert report.failed_chunk_indices == []
-      assert DocumentIngestionSummary.current(stored) == nil
-      refute Repo.exists?(IngestJob)
+      assert stored.chunk_refresh_id == job.id
+      assert summary["status"] == "completed"
+      assert summary["detected_languages"] == unquote(expected)
+      assert summary["total_chunks_detected"] == job.total_chunks
+      assert summary["total_chunks_indexed"] == length(chunks)
+      assert summary["total_chunks_simple_indexed"] == 0
+      assert summary["errors"] == []
       assert stored.source == document.source
       assert stored.content == File.read!(fixture)
 
@@ -104,100 +103,126 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     end
   end
 
-  test "the real chunk worker indexes multilingual payloads and finalizes the run summary" do
-    fixture = Path.join(@fixture_dir, "english_french_arabic.md")
+  test "processing Actions agree with queued indexing across a partial retry" do
+    fixture = Path.join(@fixture_dir, "english_french.md")
+    markdown = File.read!(fixture)
 
-    {:ok, job} =
-      %IngestJob{}
-      |> IngestJob.changeset(%{
-        file_path: fixture,
-        mode: "inline",
-        status: "processing"
-      })
-      |> Repo.insert()
+    assert {:ok, %{chunks: [first, second] = prepared}} =
+             Jido.Exec.run(ChunkContent, %{content: markdown}, %{})
+
+    inputs = Enum.map(prepared, & &1.embedding_input)
+    responses = %{first.embedding_input => 0.125, second.embedding_input => 0.25}
+    stub_recorded_embeddings(responses)
+
+    assert {:ok, %{results: [%{index: 1, status: "ok"}, %{index: 2, status: "ok"}] = vectors}} =
+             Jido.Exec.run(GenerateEmbeddings, %{texts: inputs}, %{})
+
+    assert_received {:embedded, input} when input == first.embedding_input
+    assert_received {:embedded, input} when input == second.embedding_input
+    refute_received {:embedded, _input}
+
+    source = "data_source/disk/fixtures/#{Path.basename(fixture)}"
+    {:ok, %{id: document_id}} = Document.create(%{source: source, content: "Older content"})
+
+    {:ok, reader} = People.create_person(%{full_name: "Ingestion parity reader"})
+
+    assert {:ok, %{id: grant_id}} =
+             Ingestion.set_document_permission(document_id, :person, reader.id, ["read"])
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert :ok =
-               IngestWorker.perform(%Oban.Job{
-                 args: %{"job_id" => job.id},
-                 attempt: 1,
-                 max_attempts: 3
-               })
+      job = IndexingFixtures.queue_download!(Path.basename(fixture), markdown)
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+
+      assert %{document_id: nil, total_chunks: 2} = Repo.get!(IngestJob, job.id)
+      assert [%{id: ^grant_id}] = Ingestion.list_document_permissions(document_id)
+      refute_received {:embedded, _input}
+
+      stub_recorded_embeddings(Map.put(responses, second.embedding_input, :reject))
+      child = Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: second.chunk_index)
+
+      [worker] =
+        Oban.Testing.all_enqueued(
+          repo: Repo,
+          worker: IngestChunkWorker,
+          args: IngestChunkWorker.args(child)
+        )
+
+      worker |> Ecto.Changeset.change(max_attempts: 1) |> Repo.update!()
+      assert %{success: 1, discard: 1} = IndexingFixtures.drain_chunks()
+      assert_received {:embedded, input} when input == first.embedding_input
+      assert_received {:embedded, input} when input == second.embedding_input
+      refute_received {:embedded, _input}
+
+      assert %{status: "completed_with_errors", ingested_chunks: 1, failed_chunks: 1} =
+               Repo.get!(IngestJob, job.id)
+
+      assert [successful_chunk] = list_chunks_by_document(document_id)
+      assert successful_chunk.language == "english"
+      refute Chunk.get_by_index(document_id, second.chunk_index)
+
+      assert %{"total_chunks_detected" => 2, "errors" => [%{"chunk_index" => failed_index}]} =
+               DocumentIngestionSummary.current(Repo.get!(Document, document_id))
+
+      assert failed_index == second.chunk_index
+      assert [%{id: ^grant_id}] = Ingestion.list_document_permissions(document_id)
+      assert {:ok, _grant} = Ingestion.delete_document_permission(grant_id)
+      assert {:ok, _job} = Ingestion.retry_job(job.id)
+
+      assert [%Oban.Job{id: retried_id}] =
+               Oban.Testing.all_enqueued(
+                 repo: Repo,
+                 worker: IngestChunkWorker,
+                 args: %{"job_id" => job.id}
+               )
+
+      assert retried_id == worker.id
+      stub_recorded_embeddings(Map.take(responses, [second.embedding_input]))
+      assert %{success: 1} = IndexingFixtures.drain_chunks()
+      assert_received {:embedded, input} when input == second.embedding_input
+      refute_received {:embedded, _input}
+
+      assert %{status: "completed", ingested_chunks: 2, failed_chunks: 0} =
+               Repo.get!(IngestJob, job.id)
+
+      assert [stored_first, %{language: "french"}] =
+               queued_chunks =
+               list_chunks_by_document(document_id)
+
+      assert stored_first.id == successful_chunk.id
+
+      assert %{"errors" => []} =
+               DocumentIngestionSummary.current(Repo.get!(Document, document_id))
+
+      for {stored, chunk, vector} <- Enum.zip([queued_chunks, prepared, vectors]) do
+        assert stored.chunk_index == chunk.chunk_index
+        assert stored.content == chunk.content
+        assert stored.section_path == chunk.section_path
+        assert is_binary(stored.metadata["section_id"])
+
+        assert Map.drop(stored.metadata, ["search_configuration", "section_id"]) ==
+                 json_metadata(Map.delete(chunk.metadata, :section_id))
+
+        assert stored.embedding == Pgvector.HalfVector.new(vector.vector)
+      end
+
+      assert Ingestion.list_document_permissions(document_id) == []
     end)
-
-    job = Repo.get!(IngestJob, job.id)
-    document = Repo.get!(Document, job.document_id)
-
-    for index <- 1..job.total_chunks do
-      chunk_job = Repo.get_by!(IngestChunkJob, ingest_job_id: job.id, chunk_index: index)
-
-      assert :ok =
-               IngestChunkWorker.perform(%Oban.Job{
-                 args: %{"job_id" => job.id, "chunk_job_id" => chunk_job.id},
-                 attempt: 1,
-                 max_attempts: 5
-               })
-    end
-
-    stored = Repo.get!(Document, document.id)
-    chunks = list_chunks_by_document(document.id)
-    summary = DocumentIngestionSummary.current(stored)
-
-    assert Repo.get!(IngestJob, job.id).status == "completed"
-    assert summary["status"] == "completed"
-    assert summary["detected_languages"] == ~w(arabic english french)
-    assert summary["total_chunks_detected"] == job.total_chunks
-    assert summary["total_chunks_indexed"] == length(chunks)
-    assert summary["total_chunks_simple_indexed"] == 0
-    assert Enum.sort(Enum.uniq(Enum.map(chunks, & &1.language))) == ~w(arabic english french)
-
-    for chunk <- chunks do
-      assert chunk.document_id == stored.id
-      assert chunk.section_path != []
-      assert chunk.metadata["search_configuration"] == chunk.language
-    end
   end
 
-  test "a direct embedding failure reports the failed chunk and direct retry repairs the index" do
-    fixture = Path.join(@fixture_dir, "english_french.md")
+  defp stub_recorded_embeddings(responses) do
+    test = self()
 
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      {:ok, raw, conn} = Plug.Conn.read_body(conn)
+    Req.Test.stub(Client, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      input = Jason.decode!(body)["input"]
+      send(test, {:embedded, input})
 
-      if String.contains?(Jason.decode!(raw)["input"], "Instructions de maintenance") do
-        Plug.Conn.send_resp(conn, 503, "embedding unavailable")
-      else
-        conn
-        |> Plug.Conn.put_resp_content_type("application/json")
-        |> Plug.Conn.send_resp(200, OpenAIStub.embedding_response(@dimension) |> Jason.encode!())
+      case Map.fetch!(responses, input) do
+        :reject -> Plug.Conn.send_resp(conn, 400, "embedding rejected")
+        value -> Req.Test.json(conn, OpenAIStub.embedding_response(@dimension, value))
       end
     end)
-
-    assert {:ok, document, report} = DocumentProcessor.process_single_file_with_report(fixture)
-    assert report.failed_chunks == 1
-    assert [failed_index] = report.failed_chunk_indices
-    assert report.total_chunks == 2
-    assert report.ingested_chunks == 1
-    assert [%{language: "english"}] = list_chunks_by_document(document.id)
-    refute Chunk.get_by_index(document.id, failed_index)
-
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      conn
-      |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, OpenAIStub.embedding_response(@dimension) |> Jason.encode!())
-    end)
-
-    assert {:ok, _document, retry_report} =
-             DocumentProcessor.process_single_file_with_report(fixture,
-               reset_chunks: false,
-               retry_chunk_indices: [failed_index]
-             )
-
-    assert retry_report.failed_chunks == 0
-    assert retry_report.ingested_chunks == 2
-    assert retry_report.failed_chunk_indices == []
-    assert %{language: "french"} = Chunk.get_by_index(document.id, failed_index)
-    assert DocumentIngestionSummary.current(Repo.get!(Document, document.id)) == nil
-    refute Repo.exists?(IngestJob)
   end
+
+  defp json_metadata(metadata), do: metadata |> Jason.encode!() |> Jason.decode!()
 end

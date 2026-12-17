@@ -6,9 +6,8 @@ defmodule Zaq.Contracts.Record.Provenance do
   ZAQ. It is not an authorization grant; callers must still use their trusted
   actor context for permission decisions.
 
-  A materialized Record can carry a signed `source_metadata` claim. Its display
-  metadata may describe an exported representation; use the claim for source
-  metadata rather than reading display fields.
+  The seal protects source ancestry as well as identity and permissions.
+  Display fields such as name, MIME type and URL are not authorization evidence.
   """
 
   alias Plug.Crypto.{KeyGenerator, MessageVerifier}
@@ -23,6 +22,7 @@ defmodule Zaq.Contracts.Record.Provenance do
     "provider_record_id",
     "kind",
     "parent_id",
+    "parent_ids",
     "permissions"
   ]
 
@@ -103,11 +103,20 @@ defmodule Zaq.Contracts.Record.Provenance do
     end
   end
 
-  defp validate_payload(%{"v" => @version, "claims" => claims} = payload) when is_map(claims) do
-    with :ok <- validate_payload_keys(payload) do
+  defp validate_payload(
+         %{"v" => @version, "claims" => %{"parent_ids" => parents} = claims} = payload
+       )
+       when is_list(parents) do
+    with :ok <- validate_payload_keys(payload),
+         true <- Enum.all?(parents, &(is_binary(&1) and &1 != "")) do
       {:ok, claims}
+    else
+      _ -> {:error, :invalid_record_provenance}
     end
   end
+
+  defp validate_payload(%{"v" => @version, "claims" => claims}) when is_map(claims),
+    do: {:error, :invalid_record_provenance}
 
   defp validate_payload(%{"v" => _version}), do: {:error, :unsupported_record_provenance}
   defp validate_payload(_payload), do: {:error, :invalid_record_provenance}
@@ -139,6 +148,7 @@ defmodule Zaq.Contracts.Record.Provenance do
       "provider_record_id" => provider_record_id(record),
       "kind" => json_safe_value(record.kind),
       "parent_id" => json_safe_value(record.parent_id),
+      "parent_ids" => record.parent_ids,
       "permissions" => permission_projection(record.permissions)
     }
     |> reject_nil_values()

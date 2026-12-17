@@ -88,6 +88,41 @@ defmodule Zaq.Engine.GrpcSettingsTest do
     end
   end
 
+  test "pool checkout exit logs a safe warning and uses the bounded startup default" do
+    repo =
+      start_supervised!({
+        Repo,
+        name: nil, pool: DBConnection.ConnectionPool, pool_size: 1, pool_count: 1
+      })
+
+    [{pool_id, pool_pid, _type, _modules}] = Supervisor.which_children(repo)
+    assert :ok = Supervisor.terminate_child(repo, pool_id)
+    assert Process.alive?(repo)
+    refute Process.alive?(pool_pid)
+
+    previous_repo = Repo.get_dynamic_repo()
+    Repo.put_dynamic_repo(repo)
+
+    try do
+      Application.put_env(:grpc, :max_message_length, 8 * @mib)
+      assert {:noproc, _} = catch_exit(SystemConfig.get_grpc_max_message_bytes())
+
+      log =
+        capture_log([level: :warning], fn ->
+          assert :ok = GrpcSettings.load()
+        end)
+
+      assert log =~
+               "Invalid or unavailable gRPC message limit; using the 64 MiB startup default"
+
+      refute log =~ "noproc"
+      refute log =~ inspect(pool_pid)
+      assert Application.get_env(:grpc, :max_message_length) == 64 * @mib
+    after
+      Repo.put_dynamic_repo(previous_repo)
+    end
+  end
+
   test "the encrypted stream advertises the loaded limit and rejects a larger frame prefix" do
     assert :ok = SystemConfig.set_grpc_max_message_mib("2")
     assert :ok = GrpcSettings.load()

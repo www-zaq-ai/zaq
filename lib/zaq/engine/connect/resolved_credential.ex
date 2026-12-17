@@ -20,6 +20,8 @@ defmodule Zaq.Engine.Connect.ResolvedCredential do
   means neither has one.
   """
 
+  use Boundary, top_level?: true
+
   @enforce_keys [
     :credential_id,
     :grant_id,
