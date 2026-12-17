@@ -739,6 +739,84 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
       assert condition == %{"op" => "not_empty", "field" => "fetch.records"}
     end
 
+    test "edits nested mappings independently in process and post-processing steps", %{conn: conn} do
+      child = %{
+        "name" => "join",
+        "type" => "action",
+        "module" => "Zaq.Agent.Tools.Workflow.Concat",
+        "params" => %{"separator" => "-"},
+        "mapping" => %{"parts" => "chunk"}
+      }
+
+      sibling = %{child | "name" => "sibling", "mapping" => %{"parts" => "join.list"}}
+      post_process = %{child | "name" => "format", "mapping" => %{"parts" => "sibling.list"}}
+
+      batch = %{
+        name: "batch",
+        type: "action",
+        module: "Zaq.Agent.Tools.Workflow.Batch",
+        index: 1,
+        params: %{
+          "batch_size" => 3,
+          "process" => [child, sibling],
+          "post_process" => [post_process]
+        }
+      }
+
+      workflow =
+        workflow_fixture(%{
+          nodes: [@valid_node, batch],
+          edges: [%{from: "fetch", to: "batch", mapping: %{"items" => "fetch.rows"}}]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "batch"})
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[process][0][0][value]"][value="chunk"])
+             )
+
+      mappings = %{
+        "process" => %{"0" => %{"0" => %{"key" => "parts", "value" => "chunk.items"}}},
+        "post_process" => %{"0" => %{"0" => %{"key" => "parts", "value" => "join.list"}}}
+      }
+
+      assert view
+             |> form("#workflow-step-form", %{"child_mappings" => mappings})
+             |> render_submit() =~ "Workflow step updated."
+
+      updated = Workflows.get_workflow!(workflow.id)
+      assert updated.edges == workflow.edges
+
+      assert [
+               _,
+               %{
+                 params: %{
+                   "process" => [updated_child, ^sibling],
+                   "post_process" => [updated_post]
+                 }
+               }
+             ] =
+               updated.nodes
+
+      assert updated_child == put_in(child, ["mapping", "parts"], "chunk.items")
+      assert updated_post == put_in(post_process, ["mapping", "parts"], "join.list")
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "batch"})
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[process][0][0][value]"][value="chunk.items"])
+             )
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[post_process][0][0][value]"][value="join.list"])
+             )
+    end
+
     test "preserves invalid input and shows an actionable error", %{conn: conn} do
       workflow = workflow_fixture()
       {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
@@ -757,6 +835,31 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
              )
 
       assert [%{params: %{}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "reports a saved step when its follow-up read fails", %{conn: conn} do
+      workflow = workflow_fixture()
+      path = ~p"/bo/workflows/#{workflow.id}"
+      {:ok, view, _html} = live(conn, path)
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        case event.request do
+          %{action: "update"} -> Api.handle_event(event, :workflow, %{})
+          %{function: :get_workflow!} -> %{event | response: {:error, :unavailable}}
+          _ -> event
+        end
+      end)
+
+      assert {:error, {:live_redirect, %{to: ^path}}} =
+               render_submit(view, "save_step_edit", %{
+                 "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("saved")}}
+               })
+
+      assert %{"info" => "Workflow saved. Reloading to show the saved changes."} =
+               assert_redirect(view, path)
+
+      assert [%{params: %{"label" => "saved"}}] = Workflows.get_workflow!(workflow.id).nodes
     end
 
     test "shows concurrent edits without discarding the submitted draft", %{conn: conn} do

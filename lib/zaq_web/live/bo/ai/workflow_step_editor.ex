@@ -49,9 +49,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
 
   def valid_submission?(params) do
     valid_rows?(params["inputs"]) and
-      valid_group?(params["children"], fn pipeline ->
-        valid_group?(pipeline, &valid_rows?/1)
-      end) and
+      valid_child_rows?(params["children"]) and
+      valid_child_rows?(params["child_mappings"]) and
       valid_group?(params["edges"], fn
         %{"mapping" => rows, "condition" => condition} when is_map(condition) ->
           valid_rows?(rows) and Enum.all?(condition, fn {_key, value} -> is_binary(value) end)
@@ -59,6 +58,12 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
         _ ->
           false
       end)
+  end
+
+  defp valid_child_rows?(pipelines) do
+    valid_group?(pipelines, fn pipeline ->
+      valid_group?(pipeline, &valid_rows?/1)
+    end)
   end
 
   defp valid_rows?(rows) when is_map(rows) do
@@ -80,7 +85,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
 
   def updates(editor, params) do
     with {:ok, config} <- parse_rows(params["inputs"], :json, "inputs"),
-         {:ok, updated_params} <- merge_pipeline_inputs(editor, config, params["children"]),
+         {:ok, updated_params} <- merge_pipeline_inputs(editor, config, params),
          {:ok, edges} <- update_edges(editor, params["edges"] || %{}) do
       nodes =
         List.update_at(editor.nodes, editor.node_index, &Map.put(&1, "params", updated_params))
@@ -89,11 +94,11 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     end
   end
 
-  defp merge_pipeline_inputs(%{batch?: false}, config, _children), do: {:ok, config}
+  defp merge_pipeline_inputs(%{batch?: false}, config, _fields), do: {:ok, config}
 
-  defp merge_pipeline_inputs(editor, config, children) do
+  defp merge_pipeline_inputs(editor, config, fields) do
     with false <- Enum.any?(@pipelines, &Map.has_key?(config, &1)),
-         {:ok, pipelines} <- update_pipelines(editor.node["params"], children || %{}) do
+         {:ok, pipelines} <- update_pipelines(editor.node["params"], fields) do
       {:ok, Map.merge(config, Map.new(pipelines))}
     else
       true -> {:error, "Edit batch steps in their own input sections."}
@@ -105,7 +110,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     params
     |> Map.take(@pipelines)
     |> collect(fn {key, nodes} ->
-      with {:ok, updated} <- update_children(nodes, fields[key] || %{}, key) do
+      with {:ok, updated} <- update_children(nodes, fields, key) do
         {:ok, {key, updated}}
       end
     end)
@@ -115,14 +120,32 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     nodes
     |> Enum.with_index()
     |> collect(fn {node, index} ->
-      case parse_rows(fields[to_string(index)], :json, "children[#{pipeline}][#{index}]") do
-        {:ok, params} -> {:ok, Map.put(node, "params", params)}
-        error -> error
+      child = [pipeline, to_string(index)]
+
+      with {:ok, params} <-
+             parse_rows(
+               get_in(fields, ["children" | child]),
+               :json,
+               "children[#{pipeline}][#{index}]"
+             ) do
+        node = Map.put(node, "params", params)
+        mapping_rows = get_in(fields, ["child_mappings" | child])
+        update_child_mapping(node, mapping_rows, "child_mappings[#{pipeline}][#{index}]")
       end
     end)
   end
 
   defp update_children(value, _fields, _pipeline), do: {:ok, value}
+
+  defp update_child_mapping(node, nil, _prefix), do: {:ok, node}
+
+  defp update_child_mapping(node, fields, prefix) do
+    with {:ok, mapping} <- parse_rows(fields, :text, prefix) do
+      if map_size(mapping) == 0,
+        do: {:ok, Map.delete(node, "mapping")},
+        else: {:ok, Map.put(node, "mapping", mapping)}
+    end
+  end
 
   defp update_edges(editor, fields) do
     adjacent = Map.new(editor.adjacent, fn {edge, index} -> {index, edge} end)
@@ -325,6 +348,15 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
                 mode={:json}
                 error={@editor.error}
                 submitted={get_in(@editor.submitted, ["children", pipeline, to_string(index)])}
+                editable={@editable}
+              />
+              <h4 class="text-xs font-semibold">Incoming mapping</h4>
+              <.rows
+                prefix={"child_mappings[#{pipeline}][#{index}]"}
+                values={node["mapping"] || %{}}
+                mode={:text}
+                error={@editor.error}
+                submitted={get_in(@editor.submitted, ["child_mappings", pipeline, to_string(index)])}
                 editable={@editable}
               />
             </details>

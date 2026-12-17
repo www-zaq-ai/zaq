@@ -275,8 +275,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
         {:ok, updated} ->
           {:noreply,
            socket
-           |> assign(workflow: updated, step_editor: nil)
-           |> put_flash(:info, "Workflow step updated.")}
+           |> assign(step_editor: nil)
+           |> finish_workflow_update(updated, "Workflow step updated.")}
 
         {:error, reason} ->
           {:noreply,
@@ -319,8 +319,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
           {:ok, updated_workflow} ->
             {:noreply,
              socket
-             |> assign(workflow: updated_workflow, edit_modal_open: false)
-             |> put_flash(:info, "Workflow updated.")}
+             |> assign(edit_modal_open: false)
+             |> finish_workflow_update(updated_workflow, "Workflow updated.")}
 
           {:error, reason} ->
             {:noreply, put_flash(socket, :error, update_error(reason))}
@@ -349,7 +349,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       {:ok, %{workflow: _definition}} ->
         case fetch_workflow(id, socket) do
           {:ok, updated} -> {:ok, updated}
-          :error -> {:error, :unknown}
+          :error -> {:ok, :reload}
         end
 
       {:error, reason} ->
@@ -358,6 +358,18 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       _ ->
         {:error, :unknown}
     end
+  end
+
+  defp finish_workflow_update(socket, :reload, _message) do
+    socket
+    |> put_flash(:info, "Workflow saved. Reloading to show the saved changes.")
+    |> push_navigate(to: socket.assigns.current_path)
+  end
+
+  defp finish_workflow_update(socket, %Workflow{} = workflow, message) do
+    socket
+    |> assign(workflow: workflow)
+    |> put_flash(:info, message)
   end
 
   defp update_error(%{details: %{code: :conflict}}),

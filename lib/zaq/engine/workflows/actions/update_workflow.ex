@@ -23,8 +23,10 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflow do
   @supported_fields ~w(name description nodes edges)
 
   @impl Jido.Action
-  def run(%{workflow_id: id, expected_revision: revision, updates: updates}, _context) do
-    with {:ok, id} <- cast_id(id),
+  def run(params, _context) do
+    with {:ok, %{workflow_id: id, expected_revision: revision, updates: updates}} <-
+           parse_input(params),
+         {:ok, id} <- cast_id(id),
          :ok <- validate_fields(updates),
          {:ok, workflow} <- Workflows.update_workflow(id, updates, expected_revision: revision) do
       {:ok, %{workflow: Workflows.workflow_definition(workflow)}}
@@ -42,6 +44,17 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflow do
 
       {:error, {:validation, fields}} ->
         validation_error(fields)
+    end
+  end
+
+  defp parse_input(params) do
+    case Zoi.parse(@schema, params) do
+      {:ok, input} ->
+        {:ok, input}
+
+      {:error, errors} ->
+        fields = Enum.group_by(errors, &List.first(&1.path, :params), & &1.message)
+        {:error, {:validation, fields}}
     end
   end
 

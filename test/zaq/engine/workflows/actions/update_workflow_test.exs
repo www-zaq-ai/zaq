@@ -1,9 +1,11 @@
 defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
   use Zaq.DataCase, async: true
 
+  alias Zaq.Accounts.People
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
   alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Permissions
 
   setup do
     Mox.stub(Zaq.NodeRouterMock, :dispatch, & &1)
@@ -106,6 +108,69 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
   end
 
   test "a workflow step can execute the same Action", %{workflow: target} do
+    caller = update_step_workflow(target)
+    admin = admin_fixture(%{must_change_password: false})
+
+    assert {:ok, %{status: "completed"}} =
+             Workflows.create_and_start_run(caller, bo_event(admin))
+
+    assert Workflows.get_workflow!(target.id).name == "From workflow"
+  end
+
+  test "a workflow requires edit access to change its target", %{workflow: target} do
+    caller = update_step_workflow(target)
+    {:ok, person} = People.create_person(%{full_name: "Workflow caller"})
+
+    {:ok, _permission} =
+      Permissions.grant(target, %{person_id: person.id, access_rights: ["run"]})
+
+    event = %{manual_event() | actor: %{person: %{id: person.id}}}
+    event = %{event | assigns: Map.put(event.assigns, :skip_permissions, false)}
+
+    assert {:ok, %{status: "failed"} = run} = Workflows.create_and_start_run(caller, event)
+    assert %{status: "failed"} = Workflows.get_step_run_by_name(run.id, "update")
+    assert Workflows.get_workflow!(target.id).name == "Original"
+
+    {:ok, _permission} =
+      Permissions.grant(target, %{person_id: person.id, access_rights: ["edit"]})
+
+    assert {:ok, %{status: "completed"}} = Workflows.create_and_start_run(caller, event)
+    assert Workflows.get_workflow!(target.id).name == "From workflow"
+  end
+
+  test "a BO staff run cannot update a workflow using the general run bypass", %{workflow: target} do
+    caller = update_step_workflow(target)
+    staff = staff_fixture(%{must_change_password: false})
+
+    assert {:ok, %{status: "failed"}} = Workflows.create_and_start_run(caller, bo_event(staff))
+    assert Workflows.get_workflow!(target.id).name == "Original"
+  end
+
+  test "a workflow step reports field errors for malformed update inputs", %{workflow: target} do
+    admin = admin_fixture(%{must_change_password: false})
+
+    for update_fields <- [%{"updates" => "rename"}, %{}] do
+      caller = update_step_workflow(target, update_fields)
+
+      assert {:ok, %{status: "failed"} = run} =
+               Workflows.create_and_start_run(caller, bo_event(admin))
+
+      assert %{
+               errors: %{"reason" => "Invalid workflow update."},
+               results: %{"code" => "validation", "fields" => %{"updates" => [_ | _]}}
+             } = Workflows.get_step_run_by_name(run.id, "update")
+
+      assert Workflows.get_workflow!(target.id).name == "Original"
+    end
+  end
+
+  defp update_step_workflow(target, update_fields \\ %{"updates" => %{"name" => "From workflow"}}) do
+    params =
+      Map.merge(
+        %{"workflow_id" => target.id, "expected_revision" => Workflow.revision(target)},
+        update_fields
+      )
+
     {:ok, caller} =
       Workflows.create_workflow(%{
         "name" => "Update definition",
@@ -116,17 +181,19 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
             "index" => 0,
             "type" => "action",
             "module" => "Zaq.Engine.Workflows.Actions.UpdateWorkflow",
-            "params" => %{
-              "workflow_id" => target.id,
-              "expected_revision" => Workflow.revision(target),
-              "updates" => %{"name" => "From workflow"}
-            }
+            "params" => params
           }
         ]
       })
 
-    assert {:ok, %{status: "completed"}} = Workflows.create_and_start_run(caller, manual_event())
-    assert Workflows.get_workflow!(target.id).name == "From workflow"
+    caller
+  end
+
+  defp bo_event(user) do
+    %{
+      manual_event()
+      | actor: %{kind: :bo_user, subject: to_string(user.id), provider: "bo", user_id: user.id}
+    }
   end
 
   defp manual_event do
