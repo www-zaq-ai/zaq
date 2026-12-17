@@ -12,8 +12,9 @@ defmodule Zaq.Agent.HistoryLoader do
 
   alias Jido.AI.Context, as: AIContext
   alias Zaq.Agent.InputPrompt
-  alias Zaq.Engine.Conversations
-  alias Zaq.Engine.Conversations.Message
+  alias Zaq.Contracts.MessageTimestamp
+  alias Zaq.Event
+  alias Zaq.NodeRouter
 
   @max_db_fetch 500
 
@@ -22,7 +23,7 @@ defmodule Zaq.Agent.HistoryLoader do
   def from_projection(messages, opts \\ []) do
     Enum.reduce(messages, AIContext.new(), fn message, context ->
       role = if message.role == "assistant", do: :assistant, else: :user
-      timestamp = message[:timestamp] || Message.presentation_timestamp(message)
+      timestamp = message[:timestamp] || MessageTimestamp.from_message(message)
 
       AIContext.append(context, %AIContext.Entry{
         role: role,
@@ -117,7 +118,7 @@ defmodule Zaq.Agent.HistoryLoader do
   def load_for_conversation("", _opts), do: AIContext.new()
 
   def load_for_conversation(conversation_id, opts) do
-    Conversations.list_agent_history(%{conversation_id: conversation_id})
+    load_history(%{conversation_id: conversation_id})
     |> Enum.reverse()
     |> build_context(opts)
   end
@@ -134,9 +135,18 @@ defmodule Zaq.Agent.HistoryLoader do
   def load(_person_id, nil, _opts), do: AIContext.new()
 
   def load(person_id, channel_type, opts) do
-    Conversations.list_agent_history(%{person_id: person_id, channel_type: channel_type})
+    load_history(%{person_id: person_id, channel_type: channel_type})
     |> Enum.reverse()
     |> build_context(opts)
+  end
+
+  defp load_history(binding) do
+    event = Event.new(binding, :engine, opts: [action: :load_agent_history, confidential: true])
+
+    case NodeRouter.dispatch(event).response do
+      messages when is_list(messages) -> messages
+      {:error, reason} -> raise "Engine history unavailable: #{inspect(reason)}"
+    end
   end
 
   defp build_context(messages, opts) do
@@ -164,7 +174,7 @@ defmodule Zaq.Agent.HistoryLoader do
     |> Map.put(:content, Map.get(message, :content) || "")
     |> Map.put(
       :timestamp,
-      Map.get(message, :timestamp) || Message.presentation_timestamp(message)
+      Map.get(message, :timestamp) || MessageTimestamp.from_message(message)
     )
     |> Map.put(:attachments, attachments)
     |> InputPrompt.render_message(opts)

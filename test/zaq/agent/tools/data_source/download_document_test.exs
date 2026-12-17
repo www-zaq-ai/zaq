@@ -59,6 +59,14 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocumentTest do
       assert :ok = DownloadDocument.validate_input_mode(%{materialization_handle: "handle"})
     end
 
+    test "rejects simultaneous record and materialization handle input modes" do
+      assert {:error, "provide either record or materialization_handle"} =
+               DownloadDocument.validate_input_mode(%{
+                 "record" => %{"id" => "f1"},
+                 "materialization_handle" => "handle"
+               })
+    end
+
     test "rejects missing and provider/document_id input modes" do
       message = "provide materialization_handle"
 
@@ -119,6 +127,64 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocumentTest do
     assert record.id == "f1"
     assert record.content == "abc"
     assert_received {:dispatch, :channels, :data_source_download_document, %{"file_id" => "f1"}}
+  end
+
+  test "materializes a serialized source record and retains its metadata" do
+    assert {:ok, handle} =
+             Materialization.issue("data_source_document", %{
+               "provider" => "google_drive",
+               "file_id" => "f1",
+               "config_id" => "config-1"
+             })
+
+    source_record = %Record{
+      id: "f1",
+      kind: :file,
+      name: "Quarterly report",
+      parent_id: "folder-1",
+      parent_ids: ["folder-1"],
+      content: nil,
+      materialization_handle: handle,
+      attributes: %{
+        "provider" => "google_drive",
+        "config_id" => "config-1",
+        "provider_record_id" => "f1"
+      }
+    }
+
+    assert {:ok, sealed_record} =
+             Provenance.seal(source_record, %{
+               "provider" => "google_drive",
+               "config_id" => "config-1"
+             })
+
+    provenance_ref = sealed_record.provenance_ref
+    payload = sealed_record |> Jason.encode!() |> Jason.decode!()
+
+    assert {:ok,
+            %{
+              record: %Record{
+                kind: :file,
+                id: "f1",
+                content: "abc",
+                name: "Quarterly report",
+                parent_id: "folder-1",
+                parent_ids: ["folder-1"],
+                materialization_handle: nil,
+                provenance_ref: ^provenance_ref
+              }
+            }} =
+             DownloadDocument.run(%{"record" => payload}, %{node_router: StubNodeRouter})
+
+    assert_received {:dispatch, :channels, :data_source_download_document,
+                     %{"config_id" => "config-1", "file_id" => "f1"}}
+  end
+
+  test "rejects an invalid serialized source record before dispatch" do
+    assert {:error, :invalid_download_record} =
+             DownloadDocument.run(%{record: %{"id" => "f1"}}, %{node_router: StubNodeRouter})
+
+    refute_received {:dispatch, _, _, _}
   end
 
   test "materializes a signed handle with MIME representation options" do

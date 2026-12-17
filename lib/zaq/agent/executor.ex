@@ -45,16 +45,16 @@ defmodule Zaq.Agent.Executor do
     ProviderSpec,
     RequestControl,
     ServerManager,
-    StreamEvents
+    StreamEvents,
+    Telemetry
   }
 
   alias Zaq.ConnectorConfig.LiveUpdates
-  alias Zaq.Engine.Conversations.MessageAuthor
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
-  alias Zaq.Engine.Telemetry
   alias Zaq.Event
   alias Zaq.Identity.ActorNormalizer
   alias Zaq.Identity.ExecutionActor
+  alias Zaq.NodeRouter
 
   @llm_usage_attribution "v1"
 
@@ -210,9 +210,9 @@ defmodule Zaq.Agent.Executor do
            {:ok, runtime_pid} <- resolve_runtime_pid(server_ref),
            {:ok, execution_opts} <-
              HistorySync.admit(execution_opts, server_id, runtime_pid, actor),
+           {:ok, presentation} <- input_presentation(incoming, execution_opts),
            question <-
-             (Keyword.get(execution_opts, :input_presentation) ||
-                MessageAuthor.from_input(incoming))
+             presentation
              |> Map.merge(%{content: question, attachments: incoming.attachments})
              |> InputPrompt.render_message(opaque_alias_scope: server_id),
            _ <-
@@ -337,6 +337,21 @@ defmodule Zaq.Agent.Executor do
       end
 
     result
+  end
+
+  defp input_presentation(incoming, opts) do
+    case Keyword.fetch(opts, :input_presentation) do
+      {:ok, presentation} when is_map(presentation) ->
+        {:ok, presentation}
+
+      _ ->
+        event =
+          Event.new(incoming, :engine,
+            opts: [action: :agent_input_presentation, confidential: true]
+          )
+
+        NodeRouter.dispatch(event).response
+    end
   end
 
   # A streaming error after meaningful tokens were delivered keeps the answer

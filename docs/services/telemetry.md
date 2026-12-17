@@ -71,9 +71,13 @@ DashboardData.load_dashboard/1
 - GenServer; attaches to native `:telemetry` events at startup.
 - Collected events: `[:phoenix, :router_dispatch, :stop/exception]`,
   `[:zaq, :repo, :query]`, `[:oban, :job, :stop/exception]`.
+
 - Only persists infra metrics when `capture_infra_metrics` is enabled.
 - Applies per-route and per-table noise filters.
 - `reload_policy/0` — reloads collection thresholds from `system_configs` without restart.
+
+Ingestion also subscribes to Oban terminal events to schedule summary
+reconciliation. That subscription runs independently of infra metric collection.
 
 ### Telemetry Workers
 

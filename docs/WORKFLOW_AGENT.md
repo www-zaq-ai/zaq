@@ -121,8 +121,8 @@ This bootstraps a fresh E2E database on port `4002` and runs the full Playwright
 
 #### Reproducing failures with ProcessorState
 
-If you need to test ingestion failure scenarios, use `Zaq.E2E.ProcessorState` to inject
-controlled failures into the fake processor:
+If you need to test PDF ingestion failures, use `Zaq.E2E.ProcessorState` to
+control the PDF converter stub:
 
 ```elixir
 # Make the processor fail N consecutive times

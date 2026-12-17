@@ -345,4 +345,117 @@ defmodule ZaqWeb.Live.BO.AI.PromptTemplatesLiveTest do
 
     refute has_element?(view, "button[phx-click='cancel_delete']", "Cancel")
   end
+
+  test "stale save keeps the draft after the template is deleted", %{conn: conn} do
+    {:ok, template} =
+      PromptTemplate.create(%{
+        slug: "stale_save",
+        name: "Saved name",
+        body: "Saved body",
+        active: true
+      })
+
+    {:ok, view, _html} = live(conn, ~p"/bo/prompt-templates")
+    view |> element("#prompt-tab-stale_save") |> render_click()
+
+    view
+    |> form("#prompt-template-edit-form-#{template.id}",
+      prompt_template: %{
+        name: "Draft name",
+        description: "Draft description",
+        body: "Draft body"
+      }
+    )
+    |> render_change()
+
+    assert {:ok, _deleted} = PromptTemplate.delete(template)
+
+    view
+    |> form("#prompt-template-edit-form-#{template.id}",
+      prompt_template: %{
+        id: to_string(template.id),
+        name: "Draft name",
+        description: "Draft description",
+        body: "Draft body"
+      }
+    )
+    |> render_submit()
+
+    assert render(view) =~ "Save failed. Template no longer exists or is unavailable."
+    assert has_element?(view, "input[name='prompt_template[name]'][value='Draft name']")
+    assert has_element?(view, "textarea[name='prompt_template[body]']", "Draft body")
+    assert PromptTemplate.get_by_slug("stale_save") == nil
+  end
+
+  test "invalid default restore preserves the draft and persisted template", %{conn: conn} do
+    {:ok, template} =
+      PromptTemplate.create(%{
+        slug: "invalid_restore",
+        name: "Saved name",
+        description: "Saved description",
+        body: "Baseline"
+      })
+
+    {:ok, _template} = PromptTemplate.update(template, %{body: "Customized body"})
+
+    {:ok, view, _html} = live(conn, ~p"/bo/prompt-templates")
+    view |> element("#prompt-tab-invalid_restore") |> render_click()
+
+    view
+    |> form("#prompt-template-edit-form-#{template.id}",
+      prompt_template: %{
+        name: "Draft name",
+        description: "Draft description",
+        body: "Draft body"
+      }
+    )
+    |> render_change()
+
+    assert {1, _} =
+             Zaq.Repo.update_all(
+               Ecto.Query.from(t in PromptTemplate, where: t.id == ^template.id),
+               set: [default_body: ""]
+             )
+
+    view |> element("#restore-template-#{template.id}") |> render_click()
+
+    assert render(view) =~ "Restore failed. Your draft has been preserved."
+    assert has_element?(view, "input[name='prompt_template[name]'][value='Draft name']")
+
+    assert has_element?(
+             view,
+             "input[name='prompt_template[description]'][value='Draft description']"
+           )
+
+    assert has_element?(view, "textarea[name='prompt_template[body]']", "Draft body")
+
+    persisted = PromptTemplate.get_by_slug("invalid_restore")
+    assert persisted.name == "Saved name"
+    assert persisted.description == "Saved description"
+    assert persisted.body == "Customized body"
+    assert persisted.default_body == ""
+    assert persisted.body_customized
+  end
+
+  test "stale active toggle reports failure and keeps the selected template", %{conn: conn} do
+    {:ok, template} =
+      PromptTemplate.create(%{
+        slug: "stale_toggle",
+        name: "Still visible",
+        body: "Saved body",
+        active: true
+      })
+
+    {:ok, view, _html} = live(conn, ~p"/bo/prompt-templates")
+    view |> element("#prompt-tab-stale_toggle") |> render_click()
+
+    assert {:ok, _deleted} = PromptTemplate.delete(template)
+
+    view |> element("#toggle-template-active-#{template.id}") |> render_click()
+
+    assert render(view) =~ "Failed to toggle active state."
+    assert has_element?(view, "#prompt-template-edit-form-#{template.id}")
+    assert has_element?(view, "#toggle-template-active-#{template.id} span.translate-x-6")
+    assert PromptTemplate.get_by_slug("stale_toggle") == nil
+  end
 end

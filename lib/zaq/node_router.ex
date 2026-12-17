@@ -26,6 +26,8 @@ defmodule Zaq.NodeRouter do
 
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   @behaviour Zaq.NodeRouter.Behaviour
 
   require Logger

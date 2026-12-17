@@ -197,6 +197,33 @@ defmodule Zaq.Agent.Tools.Workflow.DispatchEventTest do
       assert dispatched["company context content"] == "## Company Summary\n\nAcme builds rockets."
     end
 
+    test "resolves placeholders in nested lists while preserving struct leaves" do
+      ctx = Map.put(@ctx, :__cascade__, %{"seed" => %{"subject" => "Quarterly update"}})
+      reference = %URI{path: "/{{seed.subject}}"}
+
+      input = %{
+        "items" => [
+          "{{seed.subject}}",
+          %{"label" => "Topic: {{seed.subject}}", "reference" => reference},
+          ["{{seed.subject}}"]
+        ]
+      }
+
+      expected = %{
+        "subject" => "Quarterly update",
+        "items" => [
+          "Quarterly update",
+          %{"label" => "Topic: Quarterly update", "reference" => reference},
+          ["Quarterly update"]
+        ]
+      }
+
+      assert {:ok, %{dispatched: ^expected}} =
+               DispatchEvent.run(%{event_name: "craft_email", input: input}, ctx)
+
+      assert_received {:dispatched, %Event{name: "craft_email", request: ^expected}}
+    end
+
     test "an unresolved placeholder in a map input collapses to an empty string" do
       ctx = Map.put(@ctx, :__cascade__, %{"step_a" => %{"foo" => 1}})
 

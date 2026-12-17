@@ -4,7 +4,7 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
   (`docs/exec-plans/active/2026-07-16-chunk-verbatim-content-interim-fix.md`)
   against `test/fixtures/chunk_verbatim_ingestion.md`.
 
-  Runs the REAL ingestion path — `process_single_file_with_report/1`: file
+  Runs queued `IndexDocument` ingestion: file
   read, document upsert, layout parsing, chunking, embedding, chunk insert —
   and the REAL hybrid retrieval path (`bm25_search_group_by/2` +
   `query_extraction/2`). The only stub is the external embedding HTTP
@@ -37,16 +37,23 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
 
   alias Ecto.Adapters.SQL.Sandbox
 
+  alias Zaq.AccountsFixtures
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.Ingestion.IndexDocument
+  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
+
   alias Zaq.Ingestion.{
     Chunk,
     DocumentProcessor,
     FTSBackend,
     IngestChunkJob,
-    IngestChunkWorker,
     IngestJob
   }
 
   alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.IndexingFixtures
+  alias Zaq.TestSupport.OpenAIStub
 
   # @moduletag :integration
   @moduletag capture_log: true
@@ -111,7 +118,7 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
     end)
 
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      body = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, @embedding_dim)}]})
+      body = Jason.encode!(OpenAIStub.embedding_response(@embedding_dim))
 
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
@@ -123,7 +130,7 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
 
   defp ingest_fixture! do
     assert {:ok, document, report} =
-             DocumentProcessor.process_single_file_with_report(@fixture_path)
+             IndexingFixtures.index_markdown_fixture!(@fixture_path)
 
     assert report.failed_chunks == 0,
            "full ingestion must store every chunk; report: #{inspect(report)}"
@@ -161,9 +168,9 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
   # embedded (the identical-vector stub makes §1-§4 blind to that).
   defp stub_embedding_capture(parent) do
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      send(parent, {:embed_input, embed_input_from(conn)})
+      for input <- List.wrap(embed_input_from(conn)), do: send(parent, {:embed_input, input})
 
-      body = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, @embedding_dim)}]})
+      body = Jason.encode!(OpenAIStub.embedding_response(@embedding_dim))
 
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
@@ -414,7 +421,7 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
       stub_embedding_capture(self())
 
       assert {:ok, document, report} =
-               DocumentProcessor.process_single_file_with_report(@no_headings_fixture_path)
+               IndexingFixtures.index_markdown_fixture!(@no_headings_fixture_path)
 
       assert report.failed_chunks == 0
 
@@ -444,75 +451,51 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
     end
 
     test "the chunk worker derives embedding_input from the payload's section_path + content" do
-      # Real document + chunks table from the fixture ingestion (setup's
-      # non-capturing stub), then a handcrafted queued payload through the
-      # REAL worker + REAL processor — only the embedding HTTP is stubbed.
-      # config/test.exs points :document_processor at a Mox mock; this test
-      # needs the real hop.
-      original_processor = Application.get_env(:zaq, :document_processor)
-      Application.put_env(:zaq, :document_processor, DocumentProcessor)
-
-      on_exit(fn ->
-        if is_nil(original_processor),
-          do: Application.delete_env(:zaq, :document_processor),
-          else: Application.put_env(:zaq, :document_processor, original_processor)
-      end)
-
-      {document, _chunks} = ingest_fixture!()
-
       content =
         "Torque values for the busbar clamps live in the vendor sheet.\n" <>
           "Do not paraphrase this line when embedding it."
 
       section_path = ["Solar Array Maintenance Handbook", "Quarterly Inspection Procedure"]
+      [chapter, section] = section_path
+      markdown = "# #{chapter}\n\n## #{section}\n\n#{content}"
+      user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+      attempt = Ecto.UUID.generate()
 
-      ingest_job =
-        %IngestJob{}
-        |> IngestJob.changeset(%{
-          file_path: @fixture_path,
-          status: "processing",
-          mode: "async",
-          document_id: document.id
-        })
-        |> Repo.insert!()
-
-      chunk_job =
-        %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
-          ingest_job_id: ingest_job.id,
-          document_id: document.id,
-          chunk_index: 99,
-          chunk_payload: %{
-            "id" => "step1b-derivation-gate",
-            "content" => content,
-            "section_path" => section_path,
-            "tokens" => 24,
-            "metadata" => %{}
+      {:ok, record} =
+        Provenance.seal(
+          %Record{
+            id: "verbatim",
+            kind: :file,
+            name: "verbatim.md",
+            mime_type: "text/markdown",
+            content: markdown
           },
-          status: "pending"
-        })
-        |> Repo.insert!()
+          %{"provider" => "disk", "config_id" => "fixtures"}
+        )
 
-      stub_embedding_capture(self())
-
-      assert :ok =
-               IngestChunkWorker.perform(%Oban.Job{
-                 args: %{"chunk_job_id" => chunk_job.id, "job_id" => ingest_job.id},
-                 attempt: 1,
-                 max_attempts: 5
+      assert {:ok, _} =
+               ActionContract.execute(IndexDocument, %{attempt_id: attempt, record: record}, %{
+                 actor: %{user_id: user.id}
                })
 
-      expected = Enum.join(section_path, " > ") <> "\n\n" <> content
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
 
-      assert [^expected] = captured_embed_inputs()
+      chunk_job =
+        IngestChunkJob
+        |> where([chunk], chunk.ingest_job_id == ^attempt)
+        |> Repo.all()
+        |> Enum.find(&(&1.chunk_payload["section_path"] == section_path))
 
-      stored =
-        Chunk
-        |> where([c], c.document_id == ^document.id and c.chunk_index == 99)
-        |> Repo.one!()
+      assert %{"section_path" => ^section_path, "content" => verbatim} = chunk_job.chunk_payload
+      assert verbatim =~ content
 
-      assert stored.content == content,
-             "worker path stored non-verbatim content: #{inspect(stored.content)}"
+      stub_embedding_capture(self())
+      assert %{failure: 0} = Oban.drain_queue(queue: :ingestion_chunks)
+
+      expected = Enum.join(section_path, " > ") <> "\n\n" <> verbatim
+      assert expected in captured_embed_inputs()
+      document_id = Repo.get!(IngestJob, attempt).document_id
+      assert %{content: ^verbatim} = Chunk.get_by_index(document_id, chunk_job.chunk_index)
     end
   end
 end

@@ -493,7 +493,7 @@ defmodule Zaq.Contracts.RecordTest do
 
     property "JSON-safe nested claims survive issue and verify" do
       check all(claims <- claims_generator()) do
-        source = record(%{provenance_ref: nil})
+        source = record(%{parent_ids: ["folder", "root"], provenance_ref: nil})
         assert {:ok, ref} = Provenance.issue(source, claims, secret_key_base: @secret_key_base)
 
         assert {:ok, verified} =
@@ -508,6 +508,7 @@ defmodule Zaq.Contracts.RecordTest do
                  "provider_record_id" => "42",
                  "kind" => "file",
                  "parent_id" => "nil",
+                 "parent_ids" => ["folder", "root"],
                  "permissions" => %{"state" => "not_loaded", "entries" => nil}
                }) == verified
       end
@@ -566,7 +567,28 @@ defmodule Zaq.Contracts.RecordTest do
                Provenance.verify(%{sealed | id: "other"}, secret_key_base: @secret_key_base)
     end
 
-    test "parent_ids and modified_at are metadata, not provenance claims" do
+    test "requires a signed ancestry claim and keeps descriptive fields mutable" do
+      {:ok, sealed} =
+        record(%{parent_ids: ["folder"], provenance_ref: nil})
+        |> Provenance.seal(%{}, secret_key_base: @secret_key_base)
+
+      assert {:ok, %{"parent_ids" => ["folder"]} = claims} =
+               Provenance.verify(%{sealed | name: "Display alias", url: "https://example.test"},
+                 secret_key_base: @secret_key_base
+               )
+
+      assert {:error, :record_provenance_mismatch} =
+               Provenance.verify(%{sealed | parent_ids: ["other"]},
+                 secret_key_base: @secret_key_base
+               )
+
+      legacy = sign_provenance_payload(%{"v" => 1, "claims" => Map.delete(claims, "parent_ids")})
+
+      assert {:error, :invalid_record_provenance} =
+               Provenance.verify_ref(legacy, secret_key_base: @secret_key_base)
+    end
+
+    test "seals parent_ids while leaving modified_at mutable" do
       {:ok, sealed} =
         record(%{
           parent_ids: ["parent-a"],
@@ -577,8 +599,7 @@ defmodule Zaq.Contracts.RecordTest do
 
       changed = %{
         sealed
-        | parent_ids: [],
-          modified_at: %{
+        | modified_at: %{
             "__struct__" => "DateTime",
             "year" => 2026,
             "month" => 8,
@@ -586,7 +607,11 @@ defmodule Zaq.Contracts.RecordTest do
           }
       }
 
-      assert {:ok, _claims} = Provenance.verify(changed, secret_key_base: @secret_key_base)
+      assert {:ok, %{"parent_ids" => ["parent-a"]}} =
+               Provenance.verify(changed, secret_key_base: @secret_key_base)
+
+      assert {:error, :record_provenance_mismatch} =
+               Provenance.verify(%{changed | parent_ids: []}, secret_key_base: @secret_key_base)
     end
   end
 
@@ -665,5 +690,51 @@ defmodule Zaq.Contracts.RecordTest do
 
   defp permission(id, attributes) do
     %Record{id: id, kind: :permission, attributes: attributes}
+  end
+
+  test "trusted snapshots reject permissions in a non-list container" do
+    assert Record.from_trusted_snapshot(%{
+             "id" => "file-1",
+             "kind" => "file",
+             "permissions" => %{"id" => "grant-1", "kind" => "permission"}
+           }) == {:error, :invalid_record}
+  end
+
+  property "trusted snapshots preserve permission order and reject invalid entries" do
+    check all(
+            permission_numbers <-
+              uniq_list_of(integer(1..100), min_length: 2, max_length: 5),
+            max_runs: 30
+          ) do
+      permissions =
+        Enum.map(permission_numbers, fn number ->
+          %{"id" => "grant-#{number}", "kind" => "permission"}
+        end)
+
+      snapshot = %{"id" => "file-1", "kind" => "file", "permissions" => permissions}
+
+      assert {:ok, %Record{id: "file-1", kind: :file, permissions: rebuilt_permissions}} =
+               Record.from_trusted_snapshot(snapshot)
+
+      assert Enum.map(rebuilt_permissions, &{&1.id, &1.kind}) ==
+               Enum.map(permission_numbers, &{"grant-#{&1}", :permission})
+
+      for invalid_entry <- [
+            %{"id" => "not-a-grant", "kind" => "folder"},
+            "not-a-grant"
+          ] do
+        malformed_snapshot = %{
+          snapshot
+          | "permissions" => List.insert_at(permissions, 1, invalid_entry)
+        }
+
+        assert Record.from_trusted_snapshot(malformed_snapshot) == {:error, :invalid_record}
+      end
+    end
+  end
+
+  test "Zoi refinement preserves the missing provenance reason" do
+    assert Record.validate_zoi_type(record(%{provenance_ref: nil}), []) ==
+             {:error, "invalid Record provenance: :missing_record_provenance"}
   end
 end

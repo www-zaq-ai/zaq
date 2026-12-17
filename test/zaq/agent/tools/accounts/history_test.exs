@@ -580,6 +580,19 @@ defmodule Zaq.Agent.Tools.Accounts.HistoryTest do
       assert %DateTime{} = result.metadata.current_window.last_message_date
     end
 
+    test "Engine returns the full total without sending messages outside the window" do
+      person = create_person("history_boundary@example.com")
+      conversation = create_conversation(person.id)
+      add_message(conversation, "user", "inside")
+      add_message(conversation, "assistant", "outside")
+
+      assert {:ok, %{total: %{messages: 2, assistant_messages: 1}, windows: [entry]}} =
+               Conversations.agent_history_with_windows([person_id: person.id], 1)
+
+      assert %{window: [%{content: "inside"}]} = entry
+      refute Map.has_key?(entry, :messages)
+    end
+
     test "metadata total only includes conversations loaded by existing filters" do
       person = create_person("metadata_filter@example.com")
       hit = create_conversation(person.id, %{title: "Included topic"})

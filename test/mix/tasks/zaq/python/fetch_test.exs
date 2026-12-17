@@ -166,6 +166,65 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
     end
   end
 
+  test "raises when branch resolution returns no sha", %{tmp_dir: tmp_dir} do
+    repo = "acme/crawler-ingest"
+    branch = "main"
+    dest = Path.join(tmp_dir, "python")
+    branch_url = "https://api.github.com/repos/#{repo}/commits/#{branch}"
+
+    Zaq.FetchPythonHTTPClientStub.put_responder(fn url, opts ->
+      assert url == branch_url
+      assert Keyword.get(opts, :headers) == [{"User-Agent", "Mix Task"}]
+      send(self(), :branch_lookup)
+      {:ok, %{status: 200, body: %{"sha" => nil}}}
+    end)
+
+    assert_raise Mix.Error, "Could not resolve commit SHA for the given reference.", fn ->
+      Fetch.run(["--repo", repo, "--branch", branch, "--dest", dest])
+    end
+
+    assert_received :branch_lookup
+    refute File.exists?(dest)
+  end
+
+  test "fetches through the default Req client", %{tmp_dir: tmp_dir} do
+    repo = "acme/crawler-ingest"
+    sha = "abc123"
+    dest = Path.join(tmp_dir, "python")
+    stub_name = {__MODULE__, :default_req_fetch}
+    previous_req_options = Application.fetch_env(:req, :default_options)
+
+    on_exit(fn ->
+      case previous_req_options do
+        {:ok, options} -> Application.put_env(:req, :default_options, options)
+        :error -> Application.delete_env(:req, :default_options)
+      end
+    end)
+
+    Application.delete_env(:zaq, :http_client)
+    Req.default_options(plug: {Req.Test, stub_name}, retry: false)
+
+    Req.Test.stub(stub_name, fn conn ->
+      assert conn.host == "raw.githubusercontent.com"
+      prefix = "/#{repo}/#{sha}/"
+      assert String.starts_with?(conn.request_path, prefix)
+      filename = String.replace_prefix(conn.request_path, prefix, "")
+      assert filename in Fetch.required_files()
+      Plug.Conn.send_resp(conn, 200, "# file: #{filename}\n")
+    end)
+
+    Fetch.run(["--repo", repo, "--commit", sha, "--dest", dest])
+
+    manifest = dest |> Path.join("manifest.json") |> File.read!() |> Jason.decode!()
+    assert manifest["repo"] == repo
+    assert manifest["commit"] == sha
+    assert manifest["files"] == Fetch.required_files()
+
+    Enum.each(Fetch.required_files(), fn filename ->
+      assert File.read!(Path.join(dest, filename)) == "# file: #{filename}\n"
+    end)
+  end
+
   test "raises on unexpected branch resolution response", %{tmp_dir: tmp_dir} do
     repo = "acme/crawler-ingest"
     branch = "main"

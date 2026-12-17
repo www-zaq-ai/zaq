@@ -2,7 +2,7 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
   @moduledoc """
   Queries allowlisted Ecto resources for agents and workflows.
 
-  `Zaq.Agent.Tools.Resources.Registry` defines the resource types and field
+  `Zaq.Engine.Resources.Fields` defines the resource types and field
   allowlists used by the tool definition, `mode: "describe"`, and query validation.
   Omit `fields` to return all allowlisted output fields for resources the caller
   can read. Data source connectors are `channel_config` resources with `kind: "data_source"`.
@@ -10,14 +10,16 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
 
   alias Jido.Action.Tool
   alias Jido.AI.Error
-  alias Zaq.Agent.Tools.Resources.Query
-  alias Zaq.Agent.Tools.Resources.Registry
+  alias Zaq.Engine.Resources.Fields
+  alias Zaq.Events.Helper
+  alias Zaq.MapUtils
+  alias Zaq.NodeRouter
 
-  @resource_names Registry.keys()
-  @field_guidance Enum.map_join(Registry.describe_all(), "\n", fn resource ->
+  @resource_names Enum.map(Fields.all(), & &1.key)
+  @field_guidance Enum.map_join(Fields.all(), "\n", fn resource ->
                     Enum.join(
                       [
-                        "#{resource.resource_type}: fields=#{Enum.join(resource.fields, ", ")}",
+                        "#{resource.key}: fields=#{Enum.join(resource.fields, ", ")}",
                         "filters=#{Enum.join(resource.filter_fields, ", ")}",
                         "query searches=#{Enum.join(resource.search_fields, ", ")}",
                         "sort_by=#{Enum.join(resource.sort_fields, ", ")}"
@@ -118,22 +120,21 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
     output_schema: @output_schema
 
   @impl Jido.Action
-  def on_before_validate_params(params) when is_map(params) do
-    {:ok, Tool.convert_params_using_schema(params, schema())}
-  end
+  def on_before_validate_params(params) when is_map(params),
+    do: {:ok, Tool.convert_params_using_schema(params, @schema)}
 
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
   def on_after_validate_params(%{mode: "query", resource_type: resource_type} = params) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      case Query.validate_fields(descriptor, params) do
+    with {:ok, descriptor} <- Fields.get(resource_type) do
+      case Fields.validate(descriptor, params) do
         :ok ->
           {:ok, params}
 
         {:error, {reason, invalid}}
         when reason in [:unsupported_field, :unsupported_filter, :unsupported_sort] ->
-          {:error, field_validation_error(Registry.describe(descriptor), reason, invalid)}
+          {:error, field_validation_error(descriptor, reason, invalid)}
 
         {:error, _reason} = error ->
           error
@@ -144,25 +145,18 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
   def on_after_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{mode: "describe", resource_type: resource_type}, _context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      {:ok, describe_response(resource_type, [Registry.describe(descriptor)])}
-    end
+  def run(params, context) do
+    :engine
+    |> Helper.build_and_dispatch_invoke_event(params, :query_resources,
+      actor: MapUtils.fetch(context, :actor),
+      node_router: context[:node_router] || NodeRouter,
+      event_opts: [
+        confidential: true,
+        skip_permissions: MapUtils.fetch(context, :skip_permissions) == true
+      ]
+    )
+    |> Map.fetch!(:response)
   end
-
-  def run(%{mode: "describe"}, _context) do
-    {:ok, describe_response(nil, Registry.describe_all())}
-  end
-
-  def run(%{mode: "query", resource_type: resource_type} = params, context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      Query.run(descriptor, params, context)
-    end
-  end
-
-  def run(%{mode: "query"}, _context), do: {:error, :resource_type_required}
 
   defp field_validation_error(resource, reason, invalid) do
     {parameter, allowed, hint} =
@@ -178,26 +172,11 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
       end
 
     Error.error_envelope(:validation, "Unsupported field names in #{parameter}", %{
-      resource_type: resource.resource_type,
+      resource_type: resource.key,
       parameter: parameter,
       invalid: invalid,
-      allowed: allowed,
+      allowed: Enum.map(allowed, &to_string/1),
       hint: hint
     })
-  end
-
-  defp describe_response(resource_type, descriptions) do
-    %{
-      mode: "describe",
-      resource_type: resource_type,
-      descriptions: descriptions,
-      resources: [],
-      resource: nil,
-      found: descriptions != [],
-      count: length(descriptions),
-      total_count: length(descriptions),
-      limit: length(descriptions),
-      offset: 0
-    }
   end
 end

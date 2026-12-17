@@ -10,6 +10,19 @@ defmodule ZaqWeb.PreviewReferenceTest do
     assert PreviewReference.sign_record(record, %{id: "user-1"}) == nil
   end
 
+  test "sign_record/2 rejects a plain map that resembles a materializable record" do
+    record = %{
+      id: "record-1",
+      kind: :file,
+      path: "/archive/report.pdf",
+      materialization_handle: "handle-1"
+    }
+
+    viewer = %{id: "user-1"}
+
+    assert PreviewReference.sign_record(record, viewer) == nil
+  end
+
   test "binds the source to a string-keyed user without carrying a handle" do
     record = %Record{
       id: "record-1",
@@ -64,5 +77,17 @@ defmodule ZaqWeb.PreviewReferenceTest do
   test "verify/2 rejects non-binary token" do
     assert PreviewReference.verify(nil, %{id: "user-1"}) ==
              {:error, :invalid_preview_reference}
+  end
+
+  test "verify/2 rejects a signed payload with a nil viewer id" do
+    token =
+      Phoenix.Token.sign(ZaqWeb.Endpoint, "bo-preview-reference", %{
+        "v" => 2,
+        "type" => "record",
+        "user_id" => nil,
+        "source" => "/archive/report.pdf"
+      })
+
+    assert PreviewReference.verify(token, %{id: nil}) == {:error, :invalid_preview_reference}
   end
 end

@@ -27,6 +27,8 @@ defmodule Zaq.Engine.Workflows.Node do
   Both callbacks are optional; a node module implements only what it needs.
   """
 
+  use Boundary, top_level?: true
+
   @doc """
   Enriches a node map with type-specific fields before DAG assembly.
 

@@ -38,7 +38,7 @@ defmodule ZaqWeb.ConfiguredRoutingBrowserTest do
 
       user = user_fixture()
       {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
-      {:ok, document} = Document.upsert(%{source: "routing-#{engine}/guide.md"})
+      {:ok, document} = Document.create(%{source: "routing-#{engine}/guide.md"})
       {:ok, _} = Permissions.grant_public(document)
 
       {:ok, chunk} =
