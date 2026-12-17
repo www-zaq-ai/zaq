@@ -800,7 +800,7 @@ defmodule Zaq.Engine.DataSourcesTest do
         })
       )
 
-    assert {:ok, %{jobs: [], removed: 0}} =
+    assert {:ok, %{root_job_id: nil, removed: 0}} =
              DataSources.process_watch_changes(%{
                watch_channel_id: watch_channel.id,
                checkpoint: "checkpoint-1",

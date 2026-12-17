@@ -2542,6 +2542,43 @@ defmodule Zaq.Engine.Conversations do
 
   def list_agent_history(_binding), do: []
 
+  @doc "Returns bounded message windows and full-history totals for an authorized search."
+  def agent_history_with_windows(options, limit) do
+    conversations = list_conversations(options)
+    conversation_ids = Enum.map(conversations, & &1.id)
+    total = agent_history_totals(conversation_ids)
+
+    windows =
+      Enum.map(conversations, fn conversation ->
+        %{
+          conversation: Map.take(conversation, [:id, :title, :updated_at]),
+          window:
+            conversation
+            |> list_messages(limit: limit)
+            |> Enum.map(&Map.take(&1, [:role, :content, :inserted_at, :author, :timestamp]))
+        }
+      end)
+
+    {:ok, %{total: total, windows: windows}}
+  rescue
+    error in [Ecto.QueryError, Ecto.Query.CastError, DBConnection.ConnectionError] ->
+      {:error, Exception.message(error)}
+  end
+
+  defp agent_history_totals(conversation_ids) do
+    Repo.one!(
+      from message in Message,
+        where: message.conversation_id in ^conversation_ids,
+        select: %{
+          messages: count(message.id),
+          user_messages: filter(count(message.id), message.role == "user"),
+          assistant_messages: filter(count(message.id), message.role == "assistant"),
+          first_message_date: min(message.inserted_at),
+          last_message_date: max(message.inserted_at)
+        }
+    )
+  end
+
   @doc "Fetches a message only within its supplied conversation parent."
   @spec get_conversation_message(struct(), term(), keyword()) :: struct() | nil
   def get_conversation_message(%Conversation{id: parent}, id, opts \\ []) do

@@ -110,6 +110,19 @@ defmodule Zaq.Ingestion.ChunkTest do
       assert {:ok, chunk} = Chunk.create_with_embedding(chunk_attrs(doc), embedding)
       assert chunk.embedding != nil
     end
+
+    test "returns a validation error when content is missing", %{document: doc} do
+      dimension =
+        Application.get_env(:zaq, Zaq.Embedding.Client, []) |> Keyword.get(:dimension, 3584)
+
+      embedding = List.duplicate(0.1, dimension)
+
+      assert {:error, %Ecto.Changeset{valid?: false} = changeset} =
+               Chunk.create_with_embedding(chunk_attrs(doc, %{content: nil}), embedding)
+
+      assert {"can't be blank", _} = changeset.errors[:content]
+      assert Chunk.get_by_index(doc.id, 0) == nil
+    end
   end
 
   describe "list_chunks_by_document/1 fixture query" do
@@ -223,6 +236,23 @@ defmodule Zaq.Ingestion.ChunkTest do
 
       assert {2, nil} = Chunk.delete_by_document(doc.id)
       assert list_chunks_by_document(doc.id) == []
+    end
+  end
+
+  describe "delete_by_document_and_index/2" do
+    test "deletes only the matching document and chunk index", %{document: doc} do
+      {:ok, _target} = Chunk.create(chunk_attrs(doc, %{chunk_index: 0}))
+      {:ok, sibling} = Chunk.create(chunk_attrs(doc, %{chunk_index: 1}))
+      {:ok, other_doc} = Document.create(%{source: "other.md", content: "Other"})
+      {:ok, other_document_chunk} = Chunk.create(chunk_attrs(other_doc, %{chunk_index: 0}))
+
+      assert {1, nil} = Chunk.delete_by_document_and_index(doc.id, 0)
+      assert Chunk.get_by_index(doc.id, 0) == nil
+      assert %Chunk{id: sibling_id} = Chunk.get_by_index(doc.id, 1)
+      assert sibling_id == sibling.id
+      assert %Chunk{id: other_document_chunk_id} = Chunk.get_by_index(other_doc.id, 0)
+      assert other_document_chunk_id == other_document_chunk.id
+      assert {0, nil} = Chunk.delete_by_document_and_index(doc.id, 0)
     end
   end
 

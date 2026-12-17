@@ -20,6 +20,12 @@ defmodule ZaqWeb.Components.LiveUpdateSettingsTest do
     assert html =~ "Progress/status messages are unaffected"
     assert html =~ "aria-describedby=\"stream-settings-frequency-help\""
 
+    document = LazyHTML.from_fragment(html)
+
+    assert Enum.empty?(
+             LazyHTML.query(document, ~s|input:not([type="hidden"]):not([phx-no-unused-field])|)
+           )
+
     for trigger <- ~w(stream_delta reasoning tool_call) do
       assert html =~ "live_updates[triggers][#{trigger}]"
     end
@@ -28,23 +34,6 @@ defmodule ZaqWeb.Components.LiveUpdateSettingsTest do
     refute html =~ "<form"
     refute html =~ "Save streamed updates"
     refute html =~ "buffer"
-  end
-
-  test "known LiveView usage markers are stripped but unknown keys still fail strict validation" do
-    params = %{
-      "_unused_enabled" => "",
-      "enabled" => "true",
-      "_unused_min_interval_ms" => "",
-      "min_interval_ms" => "250",
-      "triggers" => %{"_unused_reasoning" => "", "reasoning" => "false"}
-    }
-
-    draft = LiveUpdateSettings.merge_params(LiveUpdates.defaults(), params)
-    assert {:ok, policy} = LiveUpdates.normalize_form(draft)
-    assert policy["min_interval_ms"] == 250
-    refute policy["triggers"]["reasoning"]
-    refute inspect(policy) =~ "_unused_"
-    refute LiveUpdateSettings.errors(Map.put(draft, "unrecognized", true)) == %{}
   end
 
   test "omitted disabled child controls retain draft preferences and invalid intervals remain errors" do

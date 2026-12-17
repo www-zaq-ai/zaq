@@ -191,7 +191,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseIntegrationTest do
 
   defp create_doc(opts \\ []) do
     {:ok, doc} =
-      Document.upsert(%{
+      Document.create(%{
         source: "search_kb_test_#{System.unique_integer([:positive])}.md",
         content: "Test document.",
         content_type: "markdown",

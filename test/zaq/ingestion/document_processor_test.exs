@@ -8,12 +8,20 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
   alias Zaq.Agent.TokenEstimator
   alias Zaq.Ingestion
   alias Zaq.Ingestion.Api
-  alias Zaq.Ingestion.{Chunk, Document, DocumentChunker, DocumentProcessor, FTSBackend}
-  alias Zaq.Ingestion.Python.Runner
+
+  alias Zaq.Ingestion.{
+    Chunk,
+    Document,
+    DocumentChunker,
+    DocumentConversion,
+    DocumentProcessor,
+    FTSBackend
+  }
+
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.IndexingFixtures
 
-  import Ecto.Query
   @moduletag capture_log: true
 
   setup :verify_on_exit!
@@ -126,7 +134,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       content_type: "markdown"
     }
 
-    {:ok, doc} = Document.upsert(Map.merge(default, attrs))
+    {:ok, doc} = Document.create(Map.merge(default, attrs))
     doc
   end
 
@@ -134,17 +142,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     dim = dimension || embedding_dimension()
 
     Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      body = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, dim)}]})
-
-      conn
-      |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, body)
-    end)
-  end
-
-  defp stub_embedding_wrong_dimension do
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      body = Jason.encode!(%{"data" => [%{"embedding" => [0.1, 0.2]}]})
+      body =
+        Jason.encode!(%{"data" => [%{"index" => 0, "embedding" => List.duplicate(0.1, dim)}]})
 
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
@@ -160,71 +159,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     end)
   end
 
-  defp stub_embedding_fail_on_call(failing_call, dimension \\ nil) do
-    dim = dimension || embedding_dimension()
-    counter = start_supervised!({Agent, fn -> 0 end})
-
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      call_number =
-        Agent.get_and_update(counter, fn current ->
-          next = current + 1
-          {next, next}
-        end)
-
-      if call_number == failing_call do
-        conn
-        |> Plug.Conn.put_resp_content_type("application/json")
-        |> Plug.Conn.send_resp(500, Jason.encode!(%{"error" => "forced failure"}))
-      else
-        body = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, dim)}]})
-
-        conn
-        |> Plug.Conn.put_resp_content_type("application/json")
-        |> Plug.Conn.send_resp(200, body)
-      end
-    end)
-  end
-
-  # Stubs the embedding endpoint and forwards the raw request body (which
-  # carries the embedded text) to the test process for assertions.
-  defp stub_embedding_capturing(test_pid) do
-    dim = embedding_dimension()
-
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      {:ok, body, conn} = Plug.Conn.read_body(conn)
-      send(test_pid, {:embed_request, body})
-
-      resp = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, dim)}]})
-
-      conn
-      |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, resp)
-    end)
-  end
-
-  defp stub_embedding_with_concurrency_tracker(counter, sleep_ms) do
-    dim = embedding_dimension()
-
-    Req.Test.stub(Zaq.Embedding.Client, fn conn ->
-      Agent.update(counter, fn %{inflight: inflight, max: max_seen} = state ->
-        next_inflight = inflight + 1
-        %{state | inflight: next_inflight, max: max(max_seen, next_inflight)}
-      end)
-
-      Process.sleep(sleep_ms)
-
-      Agent.update(counter, fn %{inflight: inflight} = state ->
-        %{state | inflight: max(inflight - 1, 0)}
-      end)
-
-      body = Jason.encode!(%{"data" => [%{"embedding" => List.duplicate(0.1, dim)}]})
-
-      conn
-      |> Plug.Conn.put_resp_content_type("application/json")
-      |> Plug.Conn.send_resp(200, body)
-    end)
-  end
-
   defp embedding_dimension do
     Application.get_env(:zaq, Zaq.Embedding.Client, [])
     |> Keyword.get(:dimension, 3584)
@@ -234,86 +168,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     path = Path.join(dir, filename)
     File.write!(path, content)
     path
-  end
-
-  defmodule PdfPipelineStub do
-    @moduledoc false
-
-    def run(pdf_path, _opts \\ []) do
-      pdf_path
-      |> Path.rootname()
-      |> then(&File.write!(&1 <> ".md", "# PDF\n\nConverted PDF content."))
-
-      {:ok, "ok"}
-    end
-  end
-
-  defmodule DocxToMdStub do
-    @moduledoc false
-
-    def run(_docx_path, md_path) do
-      File.write!(md_path, "# DOCX\n\nConverted DOCX content.")
-      {:ok, "ok"}
-    end
-  end
-
-  defmodule XlsxToMdStub do
-    @moduledoc false
-
-    def run(_xlsx_path, md_path) do
-      File.write!(md_path, "# XLSX\n\nConverted XLSX content.")
-      {:ok, "ok"}
-    end
-  end
-
-  defp with_converter_stub(app_key, stub_module, fun) when is_function(fun, 0) do
-    original = Application.get_env(:zaq, app_key)
-
-    try do
-      Application.put_env(:zaq, app_key, stub_module)
-      fun.()
-    after
-      if is_nil(original) do
-        Application.delete_env(:zaq, app_key)
-      else
-        Application.put_env(:zaq, app_key, original)
-      end
-    end
-  end
-
-  defp with_pptx_to_md_stub(fun, stub_module \\ Zaq.Ingestion.PptxToMdStub)
-       when is_function(fun, 0) do
-    with_converter_stub(:pptx_to_md_module, stub_module, fun)
-  end
-
-  defp with_fake_python_script(script_name, content, fun) when is_function(fun, 0) do
-    with_fake_python_scripts(%{script_name => content}, fun)
-  end
-
-  defp with_fake_python_scripts(scripts, fun) when is_map(scripts) and is_function(fun, 0) do
-    backups =
-      for {script_name, content} <- scripts, into: %{} do
-        path = Path.join(Runner.scripts_dir(), script_name)
-
-        backup =
-          case File.read(path) do
-            {:ok, existing} -> {:ok, existing}
-            {:error, :enoent} -> :missing
-          end
-
-        File.mkdir_p!(Path.dirname(path))
-        File.write!(path, content)
-        {path, backup}
-      end
-
-    try do
-      fun.()
-    after
-      Enum.each(backups, fn
-        {path, {:ok, backup}} -> File.write!(path, backup)
-        {path, :missing} -> File.rm(path)
-      end)
-    end
   end
 
   defp with_image_to_text_stub(api_key, fun) when is_function(fun, 0),
@@ -335,97 +189,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       end
     end
   end
-
-  # ---------------------------------------------------------------------------
-  # extract_source/2
-  # ---------------------------------------------------------------------------
-
-  describe "extract_source/2" do
-    setup do
-      original = Application.get_env(:zaq, Zaq.Ingestion)
-
-      on_exit(fn ->
-        if is_nil(original) do
-          Application.delete_env(:zaq, Zaq.Ingestion)
-        else
-          Application.put_env(:zaq, Zaq.Ingestion, original)
-        end
-      end)
-
-      :ok
-    end
-
-    test "returns basename of file path" do
-      assert {:ok, "report.md"} =
-               DocumentProcessor.extract_source("ignored", "/some/path/report.md")
-    end
-
-    test "source_override supplies canonical source for indexed data-source files" do
-      base_dir = Path.join(System.tmp_dir!(), "zaq_base_#{System.unique_integer([:positive])}")
-      Application.put_env(:zaq, Zaq.Ingestion, base_path: base_dir)
-
-      file_path = Path.join([base_dir, "guides", "api", "reference.md"])
-
-      assert {:ok, "guides/api/reference.md"} =
-               DocumentProcessor.extract_source("ignored", file_path,
-                 source_override: "guides/api/reference.md"
-               )
-    end
-
-    test "falls back to basename when path is outside configured base_path" do
-      base_dir = Path.join(System.tmp_dir!(), "zaq_base_#{System.unique_integer([:positive])}")
-      Application.put_env(:zaq, Zaq.Ingestion, base_path: base_dir)
-
-      outside_path = Path.join(System.tmp_dir!(), "not-in-base.md")
-
-      assert {:ok, "not-in-base.md"} =
-               DocumentProcessor.extract_source("ignored", outside_path)
-    end
-
-    test "falls back to basename when source_override is missing for a volume file" do
-      vol_dir = Path.join(System.tmp_dir!(), "zaq_vol_#{System.unique_integer([:positive])}")
-      Application.put_env(:zaq, Zaq.Ingestion, volumes: %{"docs" => vol_dir})
-
-      file_path = Path.join([vol_dir, "sub", "guide.md"])
-
-      assert {:ok, "guide.md"} =
-               DocumentProcessor.extract_source("ignored", file_path)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # store_document/2
-  # ---------------------------------------------------------------------------
-
-  describe "store_document/2" do
-    test "inserts a new document" do
-      {:ok, doc} = DocumentProcessor.store_document("# Hello", "new-file.md")
-      assert doc.source == "new-file.md"
-      assert doc.content == "# Hello"
-    end
-
-    test "upserts on conflict (same source)" do
-      {:ok, _doc1} = DocumentProcessor.store_document("# V1", "same-source.md")
-      {:ok, _doc2} = DocumentProcessor.store_document("# V2", "same-source.md")
-
-      count =
-        Repo.aggregate(
-          from(d in Document, where: d.source == "same-source.md"),
-          :count
-        )
-
-      assert count == 1
-    end
-
-    test "returns changeset error when required fields are invalid" do
-      assert {:error, changeset} = DocumentProcessor.store_document(nil, nil)
-      assert %{source: [_ | _]} = errors_on(changeset)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # build_metadata/1
-  # ---------------------------------------------------------------------------
 
   describe "build_metadata/1" do
     test "builds base metadata for heading chunk" do
@@ -606,317 +369,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # process_and_store_chunks/2
-  # ---------------------------------------------------------------------------
-
-  describe "process_and_store_chunks/2" do
-    test "chunks content and inserts into database" do
-      stub_embedding_success()
-      doc = create_document()
-
-      content = """
-      # Introduction
-
-      This is the introduction paragraph with enough words to form a chunk.
-
-      ## Details
-
-      Here are some more details about the topic at hand.
-      """
-
-      {:ok, results} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-      assert is_list(results)
-      assert results != []
-
-      db_chunks = Repo.all(from(c in Chunk, where: c.document_id == ^doc.id))
-      assert db_chunks != []
-    end
-
-    test "persisted rows carry source locators and no column mirrors" do
-      stub_embedding_success()
-      doc = create_document()
-
-      content = """
-      <!-- page: 1 -->
-      # Introduction
-
-      This is the introduction paragraph with enough words to form a chunk.
-
-      <!-- page: 2 -->
-      ## Details
-
-      Here are some more details about the topic at hand.
-      """
-
-      {:ok, _results} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-
-      db_chunks = Repo.all(from(c in Chunk, where: c.document_id == ^doc.id))
-      assert db_chunks != []
-
-      for chunk <- db_chunks do
-        assert chunk.metadata["start"] =~ ~r/^P\d+\|L\d+$/
-        assert chunk.metadata["end"] =~ ~r/^P\d+\|L\d+$/
-
-        refute Map.has_key?(chunk.metadata, "document_id")
-        refute Map.has_key?(chunk.metadata, "chunk_index")
-        refute Map.has_key?(chunk.metadata, "section_path")
-      end
-
-      pages =
-        Enum.map(db_chunks, fn chunk ->
-          [_, page] = Regex.run(~r/^P(\d+)\|/, chunk.metadata["start"])
-          String.to_integer(page)
-        end)
-
-      assert 2 in pages
-
-      last = Enum.max_by(db_chunks, & &1.chunk_index)
-      assert Chunk.list_by_page(doc.id, 2) != []
-      assert last.id in Enum.map(Chunk.list_by_page(doc.id, 2), & &1.id)
-    end
-
-    test "returns error when embedding fails" do
-      stub_embedding_failure()
-      doc = create_document()
-
-      content = "# Heading\n\nSome content that will fail to embed."
-
-      assert {:error, _} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-    end
-
-    test "returns aggregated error when only some chunks fail to store" do
-      stub_embedding_fail_on_call(2)
-      doc = create_document()
-
-      content = """
-      # Chunk One
-
-      First chunk content should insert successfully.
-
-      # Chunk Two
-
-      Second chunk content is expected to fail embedding.
-      """
-
-      assert {:error, "1 chunks failed to store"} =
-               DocumentProcessor.process_and_store_chunks(content, doc.id)
-
-      assert Repo.aggregate(from(c in Chunk, where: c.document_id == ^doc.id), :count) == 1
-    end
-
-    test "returns ok with empty results when chunker produces no chunks" do
-      stub_embedding_success()
-      doc = create_document()
-
-      assert {:ok, []} = DocumentProcessor.process_and_store_chunks("   \n\n", doc.id)
-      assert Repo.aggregate(from(c in Chunk, where: c.document_id == ^doc.id), :count) == 0
-    end
-
-    test "respects chunk_processing_concurrency override when set to 1" do
-      original_ingestion_config = Application.get_env(:zaq, Zaq.Ingestion, [])
-
-      on_exit(fn ->
-        Application.put_env(:zaq, Zaq.Ingestion, original_ingestion_config)
-      end)
-
-      Application.put_env(
-        :zaq,
-        Zaq.Ingestion,
-        Keyword.put(original_ingestion_config, :chunk_processing_concurrency, 1)
-      )
-
-      counter = start_supervised!({Agent, fn -> %{inflight: 0, max: 0} end})
-      stub_embedding_with_concurrency_tracker(counter, 80)
-      doc = create_document()
-
-      content =
-        Enum.map_join(1..4, "\n\n", fn i ->
-          "# Section #{i}\n\n" <> String.duplicate("content ", 120)
-        end)
-
-      assert {:ok, _results} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-      assert Agent.get(counter, & &1.max) == 1
-    end
-
-    test "falls back to default chunk concurrency when configured value is invalid" do
-      original_ingestion_config = Application.get_env(:zaq, Zaq.Ingestion, [])
-
-      on_exit(fn ->
-        Application.put_env(:zaq, Zaq.Ingestion, original_ingestion_config)
-      end)
-
-      Application.put_env(
-        :zaq,
-        Zaq.Ingestion,
-        Keyword.put(original_ingestion_config, :chunk_processing_concurrency, 0)
-      )
-
-      stub_embedding_success()
-      doc = create_document()
-
-      content = "# Heading\n\n" <> String.duplicate("valid content ", 120)
-
-      assert {:ok, _results} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-    end
-
-    test "returns chunk progress report with failed chunk indices" do
-      stub_embedding_fail_on_call(2)
-      doc = create_document()
-
-      content =
-        [
-          "# Chunk One\n\n" <> String.duplicate("first ", 120),
-          "# Chunk Two\n\n" <> String.duplicate("second ", 120)
-        ]
-        |> Enum.join("\n\n")
-
-      assert {:ok, report} =
-               DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                 reset_chunks: true
-               )
-
-      assert report.total_chunks == 2
-      assert report.failed_chunks == 1
-      assert report.failed_chunk_indices in [[1], [2]]
-      assert report.ingested_chunks == 1
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # store_chunk_with_metadata/3
-  # ---------------------------------------------------------------------------
-
-  describe "store_chunk_with_metadata/3" do
-    test "inserts chunk when embedding succeeds" do
-      stub_embedding_success()
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec1",
-        content: "## Intro\n\nSome chunk content.",
-        section_path: ["Intro"],
-        tokens: 5,
-        metadata: %{section_type: :heading, section_level: 2, position: 0}
-      }
-
-      assert {:ok, %Chunk{}} =
-               DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 1)
-
-      assert Repo.aggregate(
-               from(c in Chunk, where: c.document_id == ^doc.id),
-               :count
-             ) == 1
-    end
-
-    test "keeps original content for a chunk that has no heading" do
-      stub_embedding_success()
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec2",
-        content: "Plain chunk content without heading.",
-        section_path: ["Original Path"],
-        tokens: 4,
-        metadata: %{section_type: :paragraph, section_level: nil, position: 0}
-      }
-
-      {:ok, record} = DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 2)
-
-      assert record.content == "Plain chunk content without heading."
-      assert record.section_path == ["Original Path"]
-    end
-
-    test "preserves an existing emphasized markdown heading verbatim" do
-      stub_embedding_success()
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec-replace",
-        content: "### **Legacy Heading**\n\nSome chunk content.",
-        section_path: ["Legacy Heading"],
-        tokens: 6,
-        metadata: %{section_type: :heading, section_level: 3, position: 0}
-      }
-
-      {:ok, record} = DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 3)
-
-      assert String.starts_with?(record.content, "### **Legacy Heading**")
-    end
-
-    test "embeds the raw chunk content" do
-      test_pid = self()
-      stub_embedding_capturing(test_pid)
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec-embed-2",
-        content: "#### Workloads\n\n- zaq-os",
-        section_path: ["Cluster Kubernetes", "Workloads"],
-        tokens: 5,
-        metadata: %{section_type: :heading, section_level: 4, position: 0}
-      }
-
-      {:ok, _record} = DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 1)
-
-      assert_receive {:embed_request, body}
-      assert String.contains?(body, "Workloads")
-    end
-
-    test "returns error on dimension mismatch" do
-      stub_embedding_wrong_dimension()
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec1",
-        content: "Content",
-        section_path: [],
-        tokens: 2,
-        metadata: %{section_type: :paragraph, section_level: nil, position: 0}
-      }
-
-      assert {:error, :dimension_mismatch} =
-               DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 1)
-    end
-
-    test "returns error when embedding call fails" do
-      stub_embedding_failure()
-      doc = create_document()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec1",
-        content: "Content",
-        section_path: [],
-        tokens: 2,
-        metadata: %{section_type: :paragraph, section_level: nil, position: 0}
-      }
-
-      assert {:error, _} =
-               DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, 1)
-    end
-
-    test "returns changeset error when chunk insert fails foreign key" do
-      stub_embedding_success()
-
-      chunk = %DocumentChunker.Chunk{
-        section_id: "sec-fk",
-        content: "Foreign key should fail for missing document.",
-        section_path: ["Missing Doc"],
-        tokens: 7,
-        metadata: %{section_type: :heading, section_level: 2, position: 0}
-      }
-
-      assert {:error, changeset} =
-               DocumentProcessor.store_chunk_with_metadata(chunk, -999_999, 1)
-
-      assert %{document_id: [_ | _]} = errors_on(changeset)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # search paths error/default config branches
-  # ---------------------------------------------------------------------------
-
   describe "search error/default config branches" do
     setup do
       original = Application.get_env(:zaq, Zaq.Ingestion)
@@ -969,10 +421,10 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
   end
 
   # ---------------------------------------------------------------------------
-  # process_single_file/1
+  # File conversion
   # ---------------------------------------------------------------------------
 
-  describe "process_single_file/1" do
+  describe "scratch conversion" do
     setup do
       stub_embedding_success()
 
@@ -985,19 +437,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       {:ok, tmp_dir: tmp_dir}
     end
 
-    test "processes a markdown file end-to-end", %{tmp_dir: tmp_dir} do
-      content = "# Test Doc\n\nSome paragraph content here."
-      path = create_test_md_file(tmp_dir, "test.md", content)
-
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-      assert doc.source == "test.md"
-
-      chunks = Repo.all(from(c in Chunk, where: c.document_id == ^doc.id))
-      assert chunks != []
-    end
-
     test "returns error for missing file" do
-      assert {:error, _} = DocumentProcessor.process_single_file("/nonexistent/file.md")
+      assert {:error, _} = DocumentConversion.read_file("/nonexistent/file.md", [])
     end
 
     test "processes a png file through image-to-text", %{tmp_dir: tmp_dir} do
@@ -1007,10 +448,9 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         path = create_test_md_file(tmp_dir, "diagram.png", "not-a-real-png")
         temporary_markdown_path = Path.join(tmp_dir, "diagram.md")
 
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-        assert doc.source == "diagram.png"
-        assert doc.content =~ "[Image: diagram.png]"
-        assert doc.content =~ "Detected text from diagram.png"
+        assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+        assert markdown =~ "[Image: diagram.png]"
+        assert markdown =~ "Detected text from diagram.png"
         assert File.exists?(temporary_markdown_path)
         assert {:ok, temporary_markdown} = File.read(temporary_markdown_path)
         assert temporary_markdown =~ "[Image: diagram.png]"
@@ -1028,7 +468,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         path = create_test_md_file(tmp_dir, "missing-key.jpg", "not-a-real-jpg")
         temporary_markdown_path = Path.join(tmp_dir, "missing-key.md")
 
-        assert {:error, reason} = DocumentProcessor.process_single_file(path)
+        assert {:error, reason} = DocumentConversion.read_file(path, [])
         assert is_binary(reason)
         assert String.contains?(reason, "not configured")
 
@@ -1044,9 +484,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       with_image_to_text_stub("test-api-key", fn ->
         path = create_test_md_file(tmp_dir, "photo.jpeg", "not-a-real-jpeg")
 
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-        assert doc.source == "photo.jpeg"
-        assert doc.content =~ "[Image: photo.jpeg]"
+        assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+        assert markdown =~ "[Image: photo.jpeg]"
       end)
     end
 
@@ -1056,9 +495,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       with_image_to_text_stub("test-api-key", fn ->
         path = create_test_md_file(tmp_dir, "résumé.png", "not-a-real-png")
 
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-        assert doc.source == "résumé.png"
-        assert doc.content =~ "[Image: résumé.png]"
+        assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+        assert markdown =~ "[Image: résumé.png]"
         # Alias temp files must be cleaned up after processing
         assert [] == Path.wildcard(Path.join(tmp_dir, "*__zaq_tmp_*"))
       end)
@@ -1070,8 +508,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       with_image_to_text_stub("test-api-key", Zaq.Ingestion.NullByteImageToTextStepStub, fn ->
         path = create_test_md_file(tmp_dir, "diagram.png", "bytes")
 
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-        refute String.contains?(doc.content, <<0>>)
+        assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+        refute String.contains?(markdown, <<0>>)
       end)
     end
 
@@ -1080,8 +518,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       content = "# Title\n\nSome content with non-utf8: " <> <<0xFF>> <> " more text."
       path = create_test_md_file(tmp_dir, "non_utf8.md", content)
 
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-      refute String.contains?(doc.content, <<0xFF>>)
+      assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+      refute String.contains?(markdown, <<0xFF>>)
     end
 
     test "returns error when image-to-text output is not a map", %{tmp_dir: tmp_dir} do
@@ -1092,7 +530,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         Zaq.Ingestion.NonMapPayloadImageToTextStepStub,
         fn ->
           path = create_test_md_file(tmp_dir, "test.png", "bytes")
-          assert {:error, reason} = DocumentProcessor.process_single_file(path)
+          assert {:error, reason} = DocumentConversion.read_file(path, [])
           assert String.contains?(reason, "missing description")
         end
       )
@@ -1107,7 +545,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         fn ->
           path = create_test_md_file(tmp_dir, "missing-entry.png", "bytes")
 
-          assert {:error, reason} = DocumentProcessor.process_single_file(path)
+          assert {:error, reason} = DocumentConversion.read_file(path, [])
           assert String.contains?(reason, "missing description")
         end
       )
@@ -1120,7 +558,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         fn ->
           path = create_test_md_file(tmp_dir, "empty-description.png", "bytes")
 
-          assert {:error, reason} = DocumentProcessor.process_single_file(path)
+          assert {:error, reason} = DocumentConversion.read_file(path, [])
           assert String.contains?(reason, "missing description")
         end
       )
@@ -1133,75 +571,12 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         fn ->
           path = create_test_md_file(tmp_dir, "blank-description.png", "bytes")
 
-          assert {:error, reason} = DocumentProcessor.process_single_file(path)
+          assert {:error, reason} = DocumentConversion.read_file(path, [])
           assert String.contains?(reason, "missing description")
         end
       )
     end
   end
-
-  # ---------------------------------------------------------------------------
-  # process_folder/1
-  # ---------------------------------------------------------------------------
-
-  describe "process_folder/1" do
-    setup do
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "zaq_folder_#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_dir)
-      on_exit(fn -> File.rm_rf!(tmp_dir) end)
-
-      {:ok, tmp_dir: tmp_dir}
-    end
-
-    test "processes all markdown files in folder", %{tmp_dir: tmp_dir} do
-      stub_embedding_success()
-      create_test_md_file(tmp_dir, "a.md", "# Doc A\n\nContent A.")
-      create_test_md_file(tmp_dir, "b.md", "# Doc B\n\nContent B.")
-      create_test_md_file(tmp_dir, "readme.txt", "Not a markdown file.")
-
-      assert {:ok, %{processed: 2, failed: 0}} =
-               DocumentProcessor.process_folder(tmp_dir)
-    end
-
-    test "counts failures", %{tmp_dir: tmp_dir} do
-      stub_embedding_failure()
-      create_test_md_file(tmp_dir, "fail.md", "# Will Fail\n\nContent.")
-
-      assert {:ok, %{processed: 0, failed: 1}} =
-               DocumentProcessor.process_folder(tmp_dir)
-    end
-
-    test "returns zero counts for empty folder", %{tmp_dir: tmp_dir} do
-      assert {:ok, %{processed: 0, failed: 0}} =
-               DocumentProcessor.process_folder(tmp_dir)
-    end
-
-    test "includes png and jpg files in folder processing", %{tmp_dir: tmp_dir} do
-      stub_embedding_success()
-
-      with_image_to_text_stub("test-api-key", fn ->
-        create_test_md_file(tmp_dir, "photo.png", "png-bytes")
-        create_test_md_file(tmp_dir, "banner.jpg", "jpg-bytes")
-
-        assert {:ok, %{processed: 2, failed: 0}} = DocumentProcessor.process_folder(tmp_dir)
-
-        assert File.exists?(Path.join(tmp_dir, "photo.md"))
-        assert File.exists?(Path.join(tmp_dir, "banner.md"))
-
-        assert %Document{} = Document.get_by_source("photo.png")
-        assert Document.get_by_source("photo.md") == nil
-
-        assert %Document{} = Document.get_by_source("banner.jpg")
-        assert Document.get_by_source("banner.md") == nil
-      end)
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # query_extraction/1 (integration)
-  # ---------------------------------------------------------------------------
 
   describe "query_extraction/1" do
     test "passes embedding errors through from similarity_search_group_by" do
@@ -1633,432 +1008,11 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
   end
 
   # ---------------------------------------------------------------------------
-  # ---------------------------------------------------------------------------
-  # prepare_file_chunks/3
-  # ---------------------------------------------------------------------------
 
-  describe "prepare_file_chunks/3" do
-    setup do
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "zaq_prepare_#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_dir)
-      on_exit(fn -> File.rm_rf!(tmp_dir) end)
-
-      {:ok, tmp_dir: tmp_dir}
-    end
-
-    test "returns document and indexed payloads without inserting chunks", %{tmp_dir: tmp_dir} do
-      path =
-        create_test_md_file(
-          tmp_dir,
-          "prepare.md",
-          "# Prep\n\n" <> String.duplicate("prepared content ", 120)
-        )
-
-      assert {:ok, %Document{} = doc, indexed_payloads} =
-               DocumentProcessor.prepare_file_chunks(path)
-
-      assert doc.source == "prepare.md"
-      assert indexed_payloads != []
-
-      assert Enum.all?(indexed_payloads, fn {payload, index} ->
-               is_map(payload) and is_integer(index) and Map.has_key?(payload, "content")
-             end)
-
-      assert Repo.aggregate(from(c in Chunk, where: c.document_id == ^doc.id), :count) == 0
-    end
-
-    test "payloads carry the chunk's source locators", %{tmp_dir: tmp_dir} do
-      path =
-        create_test_md_file(
-          tmp_dir,
-          "prepare-locators.md",
-          "# Prep\n\n" <> String.duplicate("prepared content ", 120)
-        )
-
-      assert {:ok, %Document{}, indexed_payloads} = DocumentProcessor.prepare_file_chunks(path)
-
-      assert Enum.all?(indexed_payloads, fn {payload, _index} ->
-               is_integer(payload["start_page"]) and is_integer(payload["end_page"]) and
-                 is_integer(payload["start_line"]) and is_integer(payload["end_line"])
-             end)
-    end
-
-    test "returns file read errors" do
-      assert {:error, _reason} = DocumentProcessor.prepare_file_chunks("/missing/path/prepare.md")
-    end
-
-    test "returns image-to-text configuration errors for png files", %{tmp_dir: tmp_dir} do
-      with_image_to_text_stub("", fn ->
-        path = create_test_md_file(tmp_dir, "prepare-missing-key.png", "not-a-real-png")
-
-        assert {:error, reason} = DocumentProcessor.prepare_file_chunks(path)
-        assert is_binary(reason)
-        assert String.contains?(reason, "not configured")
-      end)
-    end
+  test "query_extraction/2 returns empty list when no matching sections exist" do
+    stub_embedding_success()
+    assert {:ok, []} = DocumentProcessor.query_extraction("no indexed content here")
   end
-
-  # ---------------------------------------------------------------------------
-  # Additional format and report branches
-  # ---------------------------------------------------------------------------
-
-  describe "additional format and report branches" do
-    setup do
-      stub_embedding_success()
-
-      tmp_dir =
-        Path.join(System.tmp_dir!(), "zaq_more_paths_#{System.unique_integer([:positive])}")
-
-      File.mkdir_p!(tmp_dir)
-      on_exit(fn -> File.rm_rf!(tmp_dir) end)
-
-      {:ok, tmp_dir: tmp_dir}
-    end
-
-    test "ignores existing temporary markdown output for pdf/docx/pptx/xlsx", %{
-      tmp_dir: tmp_dir
-    } do
-      cases = [
-        {:pdf_pipeline_module, PdfPipelineStub, "temporary-output.pdf", "Converted PDF content."},
-        {:docx_to_md_module, DocxToMdStub, "temporary-output.docx", "Converted DOCX content."},
-        {:pptx_to_md_module, Zaq.Ingestion.PptxToMdStub, "temporary-output.pptx",
-         "Converted PPTX content."},
-        {:xlsx_to_md_module, XlsxToMdStub, "temporary-output.xlsx", "Converted XLSX content."}
-      ]
-
-      for {app_key, stub_module, source_name, expected_content} <- cases do
-        with_converter_stub(app_key, stub_module, fn ->
-          source_path = create_test_md_file(tmp_dir, source_name, "raw-bytes")
-          temporary_markdown_path = Path.rootname(source_path) <> ".md"
-          File.write!(temporary_markdown_path, "# Existing\n\nLoaded from existing output.")
-
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(source_path)
-          assert doc.source == source_name
-          assert doc.content =~ expected_content
-          refute doc.content =~ "Loaded from existing output."
-          assert Document.get_by_source(Path.basename(temporary_markdown_path)) == nil
-        end)
-      end
-    end
-
-    test "converts office and pdf files when no temporary markdown exists", %{tmp_dir: tmp_dir} do
-      cases = [
-        {:pdf_pipeline_module, PdfPipelineStub, "report.pdf", "Converted PDF content."},
-        {:docx_to_md_module, DocxToMdStub, "brief.docx", "Converted DOCX content."},
-        {:pptx_to_md_module, Zaq.Ingestion.PptxToMdStub, "deck.pptx", "Converted PPTX content."},
-        {:xlsx_to_md_module, XlsxToMdStub, "sheet.xlsx", "Converted XLSX content."}
-      ]
-
-      for {app_key, stub_module, filename, expected_content} <- cases do
-        with_converter_stub(app_key, stub_module, fn ->
-          source_path = create_test_md_file(tmp_dir, filename, "#{filename}-bytes")
-          temporary_markdown_path = Path.rootname(source_path) <> ".md"
-
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(source_path)
-          assert doc.source == filename
-          assert doc.content =~ expected_content
-          assert File.read!(temporary_markdown_path) =~ expected_content
-        end)
-      end
-    end
-
-    test "converts csv content to markdown table", %{tmp_dir: tmp_dir} do
-      csv_path =
-        create_test_md_file(
-          tmp_dir,
-          "table.csv",
-          "name,score\nalice,10\nbob,20\n"
-        )
-
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(csv_path)
-
-      assert doc.source == "table.csv"
-      assert doc.content =~ "| name | score |"
-      assert doc.content =~ "| alice | 10 |"
-      assert doc.content =~ "| bob | 20 |"
-    end
-
-    test "process_single_file/3 returns failed chunk count when only one chunk fails", %{
-      tmp_dir: tmp_dir
-    } do
-      stub_embedding_fail_on_call(2)
-
-      path =
-        create_test_md_file(
-          tmp_dir,
-          "partial-failure.md",
-          [
-            "# Chunk One\n\n" <> String.duplicate("one ", 120),
-            "# Chunk Two\n\n" <> String.duplicate("two ", 120)
-          ]
-          |> Enum.join("\n\n")
-        )
-
-      assert {:error, "1 chunks failed to store"} = DocumentProcessor.process_single_file(path)
-    end
-
-    test "process_and_store_chunks_report/5 retries only selected chunk indices when reset is disabled" do
-      stub_embedding_fail_on_call(1)
-
-      doc = create_document(%{source: "retry-selected.md"})
-      dim = embedding_dimension()
-      embedding = Pgvector.HalfVector.new(List.duplicate(0.1, dim))
-
-      %Chunk{}
-      |> Chunk.changeset(%{
-        document_id: doc.id,
-        content: "existing index 1",
-        chunk_index: 1,
-        section_path: ["Existing", "1"],
-        metadata: %{},
-        embedding: embedding
-      })
-      |> Repo.insert!()
-
-      %Chunk{}
-      |> Chunk.changeset(%{
-        document_id: doc.id,
-        content: "existing index 2",
-        chunk_index: 2,
-        section_path: ["Existing", "2"],
-        metadata: %{},
-        embedding: embedding
-      })
-      |> Repo.insert!()
-
-      content =
-        [
-          "# First\n\n" <> String.duplicate("first ", 120),
-          "# Second\n\n" <> String.duplicate("second ", 120)
-        ]
-        |> Enum.join("\n\n")
-
-      assert {:ok, report} =
-               DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                 reset_chunks: false,
-                 retry_chunk_indices: [2]
-               )
-
-      assert report.total_chunks == 2
-      assert report.failed_chunks == 1
-      assert report.failed_chunk_indices == [2]
-
-      remaining_indices =
-        from(c in Chunk, where: c.document_id == ^doc.id, select: c.chunk_index)
-        |> Repo.all()
-        |> Enum.sort()
-
-      assert remaining_indices == [1]
-    end
-
-    test "process_and_store_chunks_report/5 returns empty report when retry indices select no chunks" do
-      stub_embedding_success()
-      doc = create_document(%{source: "retry-none.md"})
-
-      content = "# First\n\n" <> String.duplicate("first ", 120)
-
-      assert {:ok, report} =
-               DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                 reset_chunks: false,
-                 retry_chunk_indices: [999]
-               )
-
-      assert report.results == []
-      assert report.total_chunks == 1
-      assert report.ingested_chunks == 0
-      assert report.failed_chunks == 0
-      assert report.failed_chunk_indices == []
-    end
-
-    test "process_and_store_chunks_report/5 returns structural errors for dimension mismatch" do
-      stub_embedding_wrong_dimension()
-      doc = create_document(%{source: "dimension-mismatch.md"})
-
-      content = "# Heading\n\n" <> String.duplicate("mismatch ", 120)
-
-      assert {:error, reason} =
-               DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                 reset_chunks: true
-               )
-
-      assert reason =~ "Structural chunk processing error"
-      assert reason =~ "dimension_mismatch"
-    end
-
-    test "process_and_store_chunks/2 returns report-level structural errors" do
-      stub_embedding_wrong_dimension()
-      doc = create_document(%{source: "dimension-mismatch-wrapper.md"})
-
-      content = "# Heading\n\n" <> String.duplicate("mismatch ", 120)
-
-      assert {:error, reason} = DocumentProcessor.process_and_store_chunks(content, doc.id)
-      assert reason =~ "Structural chunk processing error"
-      assert reason =~ "dimension_mismatch"
-    end
-
-    test "process_and_store_chunks_report/3 exits when chunk processing times out" do
-      original_ingestion_config = Application.get_env(:zaq, Zaq.Ingestion, [])
-
-      on_exit(fn ->
-        Application.put_env(:zaq, Zaq.Ingestion, original_ingestion_config)
-      end)
-
-      Application.put_env(
-        :zaq,
-        Zaq.Ingestion,
-        original_ingestion_config
-        |> Keyword.put(:chunk_processing_concurrency, 1)
-        |> Keyword.put(:chunk_processing_timeout, 1)
-      )
-
-      counter = start_supervised!({Agent, fn -> %{inflight: 0, max: 0} end})
-      stub_embedding_with_concurrency_tracker(counter, 50)
-      doc = create_document(%{source: "timeout-report.md"})
-
-      content = "# Slow\n\n" <> String.duplicate("slow chunk ", 120)
-
-      assert {:timeout, {Task.Supervised, :stream, [1]}} =
-               catch_exit(
-                 DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                   reset_chunks: true
-                 )
-               )
-    end
-
-    test "query_extraction/2 returns empty list when no matching sections exist" do
-      stub_embedding_success()
-      assert {:ok, []} = DocumentProcessor.query_extraction("no indexed content here")
-    end
-
-    test "converts pptx to markdown when no temporary markdown exists", %{tmp_dir: tmp_dir} do
-      with_pptx_to_md_stub(fn ->
-        pptx_path = Path.join(tmp_dir, "deck.pptx")
-        File.write!(pptx_path, "fake-pptx-bytes")
-
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(pptx_path)
-        assert doc.source == "deck.pptx"
-        assert doc.content =~ "Converted PPTX content"
-      end)
-    end
-
-    test "converts pdf to markdown when no temporary markdown exists", %{tmp_dir: tmp_dir} do
-      scripts = %{
-        "pdf_to_md.py" => """
-        import os
-        import sys
-
-        pdf_path = sys.argv[1]
-        md_path = sys.argv[2]
-        images_dir = sys.argv[sys.argv.index("--images-dir") + 1]
-        pdf_name = os.path.splitext(os.path.basename(pdf_path))[0]
-        os.makedirs(os.path.join(images_dir, pdf_name), exist_ok=True)
-
-        with open(md_path, "w", encoding="utf-8") as f:
-            f.write("# PDF\\n\\nConverted PDF content.")
-
-        print("pdf converted")
-        """,
-        "image_dedup.py" => """
-        import sys
-        print("dedup " + sys.argv[1])
-        """,
-        "clean_md.py" => """
-        import sys
-        print("clean " + sys.argv[1])
-        """
-      }
-
-      with_fake_python_scripts(scripts, fn ->
-        stub_embedding_success()
-
-        pdf_path = Path.join(tmp_dir, "report.pdf")
-        File.write!(pdf_path, "%PDF-1.4")
-
-        assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(pdf_path)
-        assert doc.source == "report.pdf"
-        assert doc.content =~ "Converted PDF content"
-      end)
-    end
-
-    test "converts docx to markdown when no temporary markdown exists", %{tmp_dir: tmp_dir} do
-      with_fake_python_script(
-        "docx_to_md.py",
-        fake_converter_script("# Docx\n\nConverted DOCX."),
-        fn ->
-          docx_path = Path.join(tmp_dir, "brief.docx")
-          File.write!(docx_path, "fake-docx-bytes")
-
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(docx_path)
-          assert doc.source == "brief.docx"
-          assert doc.content =~ "Converted DOCX"
-        end
-      )
-    end
-
-    test "converts xlsx to markdown when no temporary markdown exists", %{tmp_dir: tmp_dir} do
-      with_fake_python_script(
-        "xlsx_to_md.py",
-        fake_converter_script("# Sheet\n\nConverted XLSX."),
-        fn ->
-          xlsx_path = Path.join(tmp_dir, "budget.xlsx")
-          File.write!(xlsx_path, "fake-xlsx-bytes")
-
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(xlsx_path)
-          assert doc.source == "budget.xlsx"
-          assert doc.content =~ "Converted XLSX"
-        end
-      )
-    end
-
-    test "returns error when pptx conversion fails and no temporary markdown exists", %{
-      tmp_dir: tmp_dir
-    } do
-      failing_stub = Module.concat(__MODULE__, FailingPptxStub)
-
-      unless Code.ensure_loaded?(failing_stub) do
-        Module.create(
-          failing_stub,
-          quote do
-            def run(_pptx_path, _md_path), do: {:error, %{exit_code: 1, output: "script failed"}}
-          end,
-          Macro.Env.location(__ENV__)
-        )
-      end
-
-      with_pptx_to_md_stub(
-        fn ->
-          pptx_path = Path.join(tmp_dir, "broken.pptx")
-          File.write!(pptx_path, "fake-pptx-bytes")
-
-          assert {:error, _reason} = DocumentProcessor.process_single_file(pptx_path)
-        end,
-        failing_stub
-      )
-    end
-  end
-
-  defp fake_converter_script(markdown) do
-    # Base64-encode the payload so arbitrary bytes (backslashes, quotes,
-    # newlines) survive into the generated Python verbatim — no escaping.
-    encoded = Base.encode64(markdown)
-
-    """
-    import sys
-    import base64
-
-    output = sys.argv[sys.argv.index("--output") + 1]
-    with open(output, "w", encoding="utf-8") as f:
-        f.write(base64.b64decode("#{encoded}").decode("utf-8"))
-
-    print("converted")
-    """
-  end
-
-  # ---------------------------------------------------------------------------
-  # query_extraction/2 permission filter branches
-  # ---------------------------------------------------------------------------
 
   describe "query_extraction/2 permission filter" do
     setup do
@@ -2977,33 +1931,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     end
   end
 
-  # ---------------------------------------------------------------------------
-  # process_and_store_chunks_report/3 — empty retry_chunk_indices
-  # ---------------------------------------------------------------------------
-
-  describe "process_and_store_chunks_report/3 empty retry_chunk_indices" do
-    test "processes no chunks when retry_chunk_indices is empty list" do
-      stub_embedding_success()
-      doc = create_document()
-
-      content = "# Heading\n\n" <> String.duplicate("content ", 120)
-
-      assert {:ok, report} =
-               DocumentProcessor.process_and_store_chunks_report(content, doc.id,
-                 reset_chunks: false,
-                 retry_chunk_indices: []
-               )
-
-      assert report.total_chunks >= 1
-      assert report.results == []
-      assert report.failed_chunks == 0
-    end
-  end
-
-  # ---------------------------------------------------------------------------
-  # access_denied_message/0
-  # ---------------------------------------------------------------------------
-
   describe "access_denied_message/0" do
     test "returns a non-empty binary string" do
       msg = DocumentProcessor.access_denied_message()
@@ -3018,7 +1945,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
   end
 
   # ---------------------------------------------------------------------------
-  # CSV rows_to_markdown_table edge cases (via process_single_file)
+  # CSV conversion edge cases
   # ---------------------------------------------------------------------------
 
   describe "CSV markdown table generation edge cases" do
@@ -3039,34 +1966,31 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     } do
       csv_path = create_test_md_file(tmp_dir, "header_only.csv", "col_a,col_b\n")
 
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(csv_path)
-      assert doc.content =~ "| col_a | col_b |"
-      assert doc.content =~ "| --- |"
+      assert {:ok, markdown} = DocumentConversion.read_file(csv_path, [])
+      assert markdown =~ "| col_a | col_b |"
+      assert markdown =~ "| --- |"
       # No data rows
-      refute doc.content =~ "| --- | --- |\n|"
+      refute markdown =~ "| --- | --- |\n|"
     end
 
     test "empty CSV (no rows) produces empty document content", %{tmp_dir: tmp_dir} do
       csv_path = create_test_md_file(tmp_dir, "empty.csv", "")
 
-      # Empty CSV means no rows → rows_to_markdown_table([]) returns ""
-      # Document.upsert stores content as-is; empty string may come back as nil from DB
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(csv_path)
-      assert doc.content in [nil, ""]
+      assert {:ok, ""} = DocumentConversion.read_file(csv_path, [])
     end
 
     test "CSV cells with pipe characters are rendered as-is in markdown", %{tmp_dir: tmp_dir} do
       csv_path =
         create_test_md_file(tmp_dir, "pipes.csv", "name,value\n\"a|b\",\"c|d\"\n")
 
-      assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(csv_path)
-      assert doc.content =~ "a|b"
-      assert doc.content =~ "c|d"
+      assert {:ok, markdown} = DocumentConversion.read_file(csv_path, [])
+      assert markdown =~ "a|b"
+      assert markdown =~ "c|d"
     end
   end
 
   # ---------------------------------------------------------------------------
-  # build_image_markdown multi-line description (via process_single_file)
+  # Image Markdown line handling
   # ---------------------------------------------------------------------------
 
   describe "build_image_markdown multi-line description" do
@@ -3089,11 +2013,11 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         fn ->
           path = create_test_md_file(tmp_dir, "multi.png", "bytes")
 
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
+          assert {:ok, markdown} = DocumentConversion.read_file(path, [])
 
-          assert doc.content =~ "> **[Image: multi.png]**"
+          assert markdown =~ "> **[Image: multi.png]**"
           # Each line should be prefixed with "> "
-          lines = String.split(doc.content, "\n", trim: true)
+          lines = String.split(markdown, "\n", trim: true)
           content_lines = Enum.reject(lines, &(&1 == "> **[Image: multi.png]**"))
 
           assert Enum.all?(content_lines, fn line ->
@@ -3112,8 +2036,8 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
         fn ->
           path = create_test_md_file(tmp_dir, "blank-line.png", "bytes")
 
-          assert {:ok, %Document{} = doc} = DocumentProcessor.process_single_file(path)
-          assert doc.content =~ "> Line one\n>\n> Line three"
+          assert {:ok, markdown} = DocumentConversion.read_file(path, [])
+          assert markdown =~ "> Line one\n>\n> Line three"
         end
       )
     end
@@ -3254,31 +2178,6 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       assert missing(combined, @source_body) == [],
              "pure chunker dropped body: #{inspect(missing(combined, @source_body))}"
     end
-
-    test "REAL PATH: stored chunks preserve every heading and body line" do
-      stub_embedding_success()
-      doc = create_document()
-
-      stored =
-        source_text()
-        |> DocumentChunker.parse_layout()
-        |> DocumentChunker.chunk_sections()
-        |> Enum.with_index(1)
-        |> Enum.map(fn {chunk, idx} ->
-          {:ok, record} = DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, idx)
-          record
-        end)
-
-      combined = combined_chunk_content(stored)
-
-      # Body content should always survive.
-      assert missing(combined, @source_body) == [],
-             "stored chunks dropped body: #{inspect(missing(combined, @source_body))}"
-
-      # Headings must survive too.
-      assert missing(combined, @source_headings) == [],
-             "stored chunks dropped real headings: #{inspect(missing(combined, @source_headings))}"
-    end
   end
 
   # ---------------------------------------------------------------------------
@@ -3291,16 +2190,10 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
   # ---------------------------------------------------------------------------
 
   describe "upstream retrieval of headings (regression)" do
-    # Ingests the repro document through the real path
-    # (store_chunk_with_metadata/3).
-    defp ingest_repro_doc(doc) do
-      source_text()
-      |> DocumentChunker.parse_layout()
-      |> DocumentChunker.chunk_sections()
-      |> Enum.with_index(1)
-      |> Enum.each(fn {chunk, idx} ->
-        {:ok, _record} = DocumentProcessor.store_chunk_with_metadata(chunk, doc.id, idx)
-      end)
+    defp ingest_repro_doc do
+      job = IndexingFixtures.queue_download!("headings.md", source_text())
+      {:ok, document, %{status: "completed"}} = IndexingFixtures.complete!(job)
+      document
     end
 
     defp paths_for_doc(grouped, doc_id) do
@@ -3313,8 +2206,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     test "native BM25 retrieves a chunk by a heading-only term (PVCs)" do
       stub_embedding_success()
 
-      doc = create_document()
-      ingest_repro_doc(doc)
+      doc = ingest_repro_doc()
 
       {:ok, grouped} = DocumentProcessor.bm25_search_group_by("PVCs", 20, [])
 
@@ -3328,8 +2220,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
     test "query_extraction surfaces the original heading (not the title) in content" do
       stub_embedding_success()
 
-      doc = create_document()
-      ingest_repro_doc(doc)
+      ingest_repro_doc()
 
       {:ok, results} =
         DocumentProcessor.query_extraction("Ingress traefik", skip_permissions: true)
@@ -3349,8 +2240,7 @@ defmodule Zaq.Ingestion.DocumentProcessorTest do
       :persistent_term.put({FTSBackend, :backend}, FTSBackend.ParadeDB)
       on_exit(fn -> :persistent_term.put({FTSBackend, :backend}, FTSBackend.Native) end)
 
-      doc = create_document()
-      ingest_repro_doc(doc)
+      doc = ingest_repro_doc()
 
       {:ok, grouped} = DocumentProcessor.bm25_search_group_by("PVCs", 20, [])
 

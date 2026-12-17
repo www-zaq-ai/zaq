@@ -4,6 +4,8 @@ defmodule Zaq.Repo do
   initialization so configuration files remain readable before application loading.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   use Ecto.Repo,
     otp_app: :zaq,
     adapter: Ecto.Adapters.Postgres

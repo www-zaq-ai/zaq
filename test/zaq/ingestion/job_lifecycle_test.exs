@@ -12,6 +12,35 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
     :ok
   end
 
+  test "uses the persisted queue protocol version" do
+    assert JobLifecycle.queue_version() == 2
+  end
+
+  test "obsolete queued jobs do not overwrite terminal outcomes" do
+    for status <- ~w(completed completed_with_errors failed cancelled) do
+      job =
+        create_job(%{
+          status: status,
+          error: "original outcome",
+          completed_at: ~U[2026-01-01 00:00:00.000000Z]
+        })
+
+      before = Repo.get!(IngestJob, job.id)
+      job_id = job.id
+      assert {:cancel, :unsupported_job_version} = JobLifecycle.reject_obsolete_job(job_id)
+      assert Repo.get!(IngestJob, job_id) == before
+      refute_received {:job_updated, ^job_id, _}
+    end
+  end
+
+  test "obsolete queued jobs for missing records are ignored" do
+    job_id = Ecto.UUID.generate()
+    assert is_nil(Repo.get(IngestJob, job_id))
+    assert {:cancel, :unsupported_job_version} = JobLifecycle.reject_obsolete_job(job_id)
+    assert is_nil(Repo.get(IngestJob, job_id))
+    refute_received {:job_updated, ^job_id, _}
+  end
+
   describe "transition/2 and transition!/2" do
     test "updates job and broadcasts on transition/2" do
       job = create_job(%{status: "pending"})
@@ -52,18 +81,6 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
       assert_receive {:job_updated, %{id: ^job_id, status: "processing"}}
     end
 
-    test "mark_completed!/2 sets status, completed_at and merged attrs" do
-      job = create_job(%{status: "processing", completed_at: nil})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_completed!(job, %{chunks_count: 3})
-
-      assert updated.status == "completed"
-      assert updated.chunks_count == 3
-      assert %DateTime{} = updated.completed_at
-      assert_receive {:job_updated, %{id: ^job_id, status: "completed", chunks_count: 3}}
-    end
-
     test "mark_failed/3 without completed flag keeps completed_at nil" do
       job = create_job(%{status: "processing", completed_at: nil})
       job_id = job.id
@@ -86,29 +103,6 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
       assert updated.error == "boom"
       assert %DateTime{} = updated.completed_at
       assert_receive {:job_updated, %{id: ^job_id, status: "failed", error: "boom"}}
-    end
-
-    test "mark_failed!/3 sets completed_at when requested" do
-      job = create_job(%{status: "processing", completed_at: nil})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_failed!(job, "fatal", completed: true)
-
-      assert updated.status == "failed"
-      assert updated.error == "fatal"
-      assert %DateTime{} = updated.completed_at
-      assert_receive {:job_updated, %{id: ^job_id, status: "failed", error: "fatal"}}
-    end
-
-    test "mark_pending_retry!/2 returns pending with error message" do
-      job = create_job(%{status: "failed"})
-      job_id = job.id
-
-      updated = JobLifecycle.mark_pending_retry!(job, "Attempt 2 failed")
-
-      assert updated.status == "pending"
-      assert updated.error == "Attempt 2 failed"
-      assert_receive {:job_updated, %{id: ^job_id, status: "pending", error: "Attempt 2 failed"}}
     end
   end
 
@@ -137,6 +131,39 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
   end
 
   describe "durable preparation progress" do
+    test "rolls back a snapshot when the persisted job fails validation" do
+      original_snapshot = %{
+        "payload" => %{"current" => 1},
+        "reported_at" => "2026-01-01T00:00:00Z"
+      }
+
+      job =
+        create_job(%{
+          status: "processing",
+          total_chunks: 0,
+          completed_at: nil,
+          preparation_progress: original_snapshot
+        })
+
+      assert {1, _} =
+               Repo.update_all(
+                 from(job in IngestJob, where: job.id == ^job.id),
+                 set: [file_path: ""]
+               )
+
+      before = Repo.get!(IngestJob, job.id)
+      assert before.file_path == ""
+      assert before.preparation_progress == original_snapshot
+
+      assert {:error, %Ecto.Changeset{} = changeset} =
+               JobLifecycle.report_preparation_progress(job.id, %{"current" => 2, "total" => 5})
+
+      assert errors_on(changeset) == %{file_path: ["can't be blank"]}
+      assert Repo.get!(IngestJob, job.id) == before
+      job_id = job.id
+      refute_received {:job_progress, ^job_id, _}
+    end
+
     test "rejects malformed fields without replacing a valid snapshot or broadcasting" do
       job = create_job(%{status: "processing"})
       job_id = job.id
@@ -194,7 +221,8 @@ defmodule Zaq.Ingestion.JobLifecycleTest do
 
     property "late progress is ignored outside active preparation" do
       check all(
-              status <- member_of(IngestJob.statuses()),
+              status <-
+                member_of(~w(pending processing completed completed_with_errors failed cancelled)),
               chunks <- integer(0..2),
               finished? <- boolean(),
               max_runs: 20

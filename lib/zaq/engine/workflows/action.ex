@@ -80,6 +80,8 @@ defmodule Zaq.Engine.Workflows.Action do
   modules that only `alias` this module (e.g. `StepRunner`).
   """
 
+  use Boundary, top_level?: true
+
   alias Zoi.Types.Meta
 
   @doc """

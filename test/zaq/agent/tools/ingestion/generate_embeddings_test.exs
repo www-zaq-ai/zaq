@@ -157,6 +157,11 @@ defmodule Zaq.Agent.Tools.Ingestion.GenerateEmbeddingsTest do
     end
   end
 
+  test "passes non-map arguments through the pre-validation hook unchanged" do
+    raw_params = :raw_params
+    assert {:ok, ^raw_params} = GenerateEmbeddings.on_before_validate_params(raw_params)
+  end
+
   defp execute(params), do: Jido.Exec.run(GenerateEmbeddings, params, %{})
 
   defp vector(value), do: List.duplicate(value, 16)

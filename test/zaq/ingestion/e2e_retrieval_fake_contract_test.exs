@@ -9,7 +9,7 @@ defmodule Zaq.Ingestion.E2ERetrievalFakeContractTest do
     Chunk.create_table(1536)
 
     {:ok, document} =
-      Document.upsert(%{source: "e2e-contract.md", content: "uniquecontractneedle evidence"})
+      Document.create(%{source: "e2e-contract.md", content: "uniquecontractneedle evidence"})
 
     {:ok, stored} =
       Chunk.create(%{

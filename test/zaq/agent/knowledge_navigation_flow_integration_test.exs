@@ -23,8 +23,8 @@ defmodule Zaq.Agent.KnowledgeNavigationFlowIntegrationTest do
   test "agent searches direct matches and explicitly fetches surrounding chunks without bypassing ACLs" do
     scope = "knowledge-navigation-#{Ecto.UUID.generate()}"
     {:ok, person} = People.create_person(%{full_name: "Reader #{scope}"})
-    {:ok, document} = Document.upsert(%{source: "#{scope}/public.md"})
-    {:ok, private_doc} = Document.upsert(%{source: "#{scope}/private.md"})
+    {:ok, document} = Document.create(%{source: "#{scope}/public.md"})
+    {:ok, private_doc} = Document.create(%{source: "#{scope}/private.md"})
     {:ok, _} = Permissions.grant_public(document)
     previous = insert_chunk(document, 1, "Earlier context")
     target = insert_chunk(document, 4, "navigationneedle evidence")
@@ -81,7 +81,7 @@ defmodule Zaq.Agent.KnowledgeNavigationFlowIntegrationTest do
   test "agent can complete a thirteen-chunk proposal by fetching only unseen returned neighbors" do
     scope = "proposal-navigation-#{Ecto.UUID.generate()}"
     {:ok, person} = People.create_person(%{full_name: "Proposal reader #{scope}"})
-    {:ok, document} = Document.upsert(%{source: "#{scope}/proposal.md"})
+    {:ok, document} = Document.create(%{source: "#{scope}/proposal.md"})
     {:ok, _} = Permissions.grant_public(document)
 
     chunks =

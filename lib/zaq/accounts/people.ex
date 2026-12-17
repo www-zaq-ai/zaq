@@ -8,6 +8,8 @@ defmodule Zaq.Accounts.People do
   People, in the same identity transaction. Connect owns all secret and event queries.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   import Ecto.Query
 
   alias Zaq.Accounts.Person

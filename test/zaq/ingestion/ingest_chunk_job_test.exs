@@ -1,53 +1,36 @@
 defmodule Zaq.Ingestion.IngestChunkJobTest do
   use Zaq.DataCase, async: true
 
-  alias Zaq.Ingestion.{Document, IngestChunkJob, IngestJob}
-  alias Zaq.Repo
+  alias Zaq.Ingestion.{IngestChunkJob, IngestJob}
 
-  defp create_job(attrs \\ %{}) do
-    %IngestJob{}
-    |> IngestJob.changeset(
-      Map.merge(%{file_path: "docs/chunk-job.md", status: "processing", mode: "async"}, attrs)
-    )
-    |> Repo.insert!()
-  end
+  test "returns an invalid chunk changeset without persisting the worker link" do
+    run =
+      %IngestJob{}
+      |> IngestJob.changeset(%{
+        file_path: "chunk-link-#{Ecto.UUID.generate()}.md",
+        total_chunks: 1
+      })
+      |> Repo.insert!()
 
-  defp create_document(attrs \\ %{}) do
-    default = %{source: "chunk-job-#{System.unique_integer([:positive])}.md", content: "# Test"}
+    chunk =
+      %IngestChunkJob{}
+      |> Ecto.Changeset.change(%{
+        ingest_job_id: run.id,
+        chunk_index: 1,
+        chunk_payload: %{"content" => "prepared"}
+      })
+      |> Repo.insert!()
 
-    %Document{}
-    |> Document.changeset(Map.merge(default, attrs))
-    |> Repo.insert!()
-  end
+    invalid =
+      chunk
+      |> Ecto.Changeset.change()
+      |> Ecto.Changeset.add_error(:chunk_payload, "is invalid")
 
-  defp create_chunk_job(job, document, chunk_index, status) do
-    %IngestChunkJob{}
-    |> IngestChunkJob.changeset(%{
-      ingest_job_id: job.id,
-      document_id: document.id,
-      chunk_index: chunk_index,
-      chunk_payload: %{"content" => "chunk #{chunk_index}", "metadata" => %{}},
-      status: status,
-      attempts: 0
-    })
-    |> Repo.insert!()
-  end
+    assert {:error, %Ecto.Changeset{valid?: false} = rejected} =
+             IngestChunkJob.link_worker(invalid, %Oban.Job{id: 123})
 
-  test "finalization_snapshot/1 returns consistent aggregate counts and failed indices" do
-    job = create_job()
-    document = create_document()
-
-    create_chunk_job(job, document, 1, "completed")
-    create_chunk_job(job, document, 2, "failed_final")
-    create_chunk_job(job, document, 3, "processing")
-    create_chunk_job(job, document, 4, "failed_final")
-
-    snapshot = IngestChunkJob.finalization_snapshot(job.id)
-
-    assert snapshot.total == 4
-    assert snapshot.terminal == 3
-    assert snapshot.completed == 1
-    assert snapshot.failed_final == 2
-    assert snapshot.failed_chunk_indices == [2, 4]
+    assert errors_on(rejected) == %{chunk_payload: ["is invalid"]}
+    assert Ecto.Changeset.get_change(rejected, :oban_job_id) == 123
+    assert Repo.get!(IngestChunkJob, chunk.id).oban_job_id == nil
   end
 end

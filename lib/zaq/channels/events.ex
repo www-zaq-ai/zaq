@@ -3,6 +3,11 @@ defmodule Zaq.Channels.Events do
   Standardized Channels role event builders and dispatchers.
   """
 
+  use Boundary,
+    top_level?: true,
+    deps: [Zaq, Zaq.Engine.Messages, Zaq.NodeRouter],
+    check: [aliases: true]
+
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.{Event, NodeRouter}
   alias Zaq.Events.Helper
