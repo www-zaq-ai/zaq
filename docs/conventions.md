@@ -128,7 +128,7 @@ rationale; neither a service module nor a single consumer waives this evaluation
 ### Behaviours at external boundaries
 
 - Define a behaviour whenever there are (or will be) multiple implementations, or when the implementation must be swappable in tests.
-- Every external channel type gets its own behaviour: see `Zaq.Engine.IngestionChannel`, `RetrievalChannel`, `NotificationChannel`, `Zaq.DocumentProcessorBehaviour`.
+- Every external channel type gets its own behaviour: see `Zaq.Engine.IngestionChannel`, `RetrievalChannel`, and `NotificationChannel`.
 - Do NOT define a behaviour for a single implementation with no test-seam need.
 
 ### Canonical boundary structs

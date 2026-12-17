@@ -119,8 +119,9 @@ defmodule Zaq.Agent.Tools.People.UpdatePerson do
       })
 
   alias Jido.Action.Tool
-  alias Zaq.Engine.ChannelConfig
+  alias Zaq.Event
   alias Zaq.MapUtils
+  alias Zaq.NodeRouter
 
   @impl Jido.Action
   def on_before_validate_params(params) when is_map(params) do
@@ -255,9 +256,12 @@ defmodule Zaq.Agent.Tools.People.UpdatePerson do
   end
 
   defp incoming_platform?(platform, config_id) do
-    platform
-    |> ChannelConfig.list_person_channel_configs(config_id)
-    |> Enum.any?()
+    event =
+      Event.new(%{platform: platform, config_id: config_id}, :engine,
+        opts: [action: :person_channel_platform_valid]
+      )
+
+    NodeRouter.dispatch(event).response == true
   end
 
   defp present?(value) when is_binary(value), do: String.trim(value) != ""

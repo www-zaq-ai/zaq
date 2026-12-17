@@ -36,6 +36,14 @@ defmodule Zaq.Agent.Actions.RerankKnowledgeResultsTest do
     def rerank(_, _), do: raise("provider secret")
   end
 
+  defmodule UnexpectedResultClient do
+    def rerank(_, _), do: "PRIVATE_RERANK_RESULT"
+  end
+
+  defmodule NonListResultsClient do
+    def rerank(_, _), do: {:ok, %{results: "PRIVATE_RERANK_RESPONSE"}}
+  end
+
   defmodule ErrorClient do
     alias ReqLLM.Error.API.Request, as: RequestError
     alias ReqLLM.Error.API.Timeout, as: TimeoutError
@@ -187,6 +195,43 @@ defmodule Zaq.Agent.Actions.RerankKnowledgeResultsTest do
              Jido.Exec.run(RerankKnowledgeResults, %{query: "query", chunks: [chunk(1)]}, context)
 
     assert error.message == "knowledge_reranking_failed: deadline/timeout"
+  end
+
+  test "malformed runtime configuration is sanitized as an execution error" do
+    assert {:error, error} =
+             Jido.Exec.run(
+               RerankKnowledgeResults,
+               %{query: "question", chunks: [chunk(1)]},
+               %{
+                 reranking_config: %{model: "PRIVATE_RERANK_CONFIG"},
+                 reranker: RaisingClient
+               }
+             )
+
+    assert error.message == "knowledge_reranking_failed: runtime/unexpected_exception"
+    refute inspect(error) =~ "PRIVATE_RERANK_CONFIG"
+  end
+
+  test "unexpected client return shapes fail closed without exposing their values" do
+    assert {:error, error} =
+             Jido.Exec.run(
+               RerankKnowledgeResults,
+               %{query: "question", chunks: [chunk(1)]},
+               configured(UnexpectedResultClient)
+             )
+
+    assert error.message == "knowledge_reranking_failed: request/agent_execution_failed"
+    refute inspect(error) =~ "PRIVATE_RERANK_RESULT"
+
+    assert {:error, error} =
+             Jido.Exec.run(
+               RerankKnowledgeResults,
+               %{query: "question", chunks: [chunk(1)]},
+               configured(NonListResultsClient)
+             )
+
+    assert error.message == "knowledge_reranking_failed: response/invalid_response"
+    refute inspect(error) =~ "PRIVATE_RERANK_RESPONSE"
   end
 
   test "invalid model contracts and malformed output retain safe diagnostic stages" do

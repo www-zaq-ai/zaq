@@ -64,6 +64,18 @@ defmodule Zaq.Ingestion.OfficeMarkdownTest do
              "Before  after\n"
   end
 
+  test "preserves Markdown when an image span cannot be mapped to the original bytes" do
+    markdown = "Before\r![photo](photo.png)\rAfter\r"
+
+    assert OfficeMarkdown.ignore_images(markdown) == markdown
+  end
+
+  test "drops nested image references without corrupting neighboring text or skipping a later image" do
+    markdown = "Before ![outer ![inner](inner.png)](outer.png) after ![next](next.png).\n"
+
+    assert OfficeMarkdown.ignore_images(markdown) == "Before  after .\n"
+  end
+
   @tag :tmp_dir
   test "retains text from the installed Office converters", %{tmp_dir: tmp_dir} do
     for {converter, fixture} <- [

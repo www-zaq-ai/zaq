@@ -55,16 +55,9 @@ defmodule Zaq.Engine.Conversations.Message do
   @valid_roles ~w[user assistant]
 
   @doc "Returns persisted message time and its provenance, never processing time."
-  def presentation_timestamp(%{provider_sent_at: %DateTime{} = time}),
-    do: %{value: time, source: :provider}
-
-  def presentation_timestamp(%{inserted_at: %DateTime{} = time}),
-    do: %{value: time, source: :recorded}
-
-  def presentation_timestamp(%{inserted_at: %NaiveDateTime{} = time}),
-    do: %{value: time, source: :recorded}
-
-  def presentation_timestamp(_message), do: nil
+  defdelegate presentation_timestamp(message),
+    to: Zaq.Contracts.MessageTimestamp,
+    as: :from_message
 
   @doc "Updates private confirmation/recovery metadata without changing canonical content."
   def confirmation_changeset(message, metadata),

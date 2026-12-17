@@ -7,7 +7,7 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
-  alias Zaq.Ingestion.{Api, Document, DocumentConversion, DocumentProcessor, IngestJob}
+  alias Zaq.Ingestion.{Api, Document, DocumentConversion, IngestJob}
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.OpenAIStub
 
@@ -21,7 +21,7 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     def dispatch(%Event{actor: actor, opts: opts, request: input} = event) do
       assert actor == %{person_id: "office-reader"}
       assert opts[:confidential]
-      assert input.image_mode == :describe
+      assert input.image_handling == "describe"
       Api.handle_event(event, opts[:action], %{})
     end
   end
@@ -259,7 +259,7 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
 
     {result, log} =
       ExUnit.CaptureLog.with_log(fn ->
-        DocumentProcessor.prepare_file_chunks(path, report: report)
+        DocumentConversion.read_file(path, report: report)
       end)
 
     assert {:error, %{output: output}} = result
@@ -364,7 +364,9 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
     })
 
     for extension <- ~w(docx pptx xlsx), mode <- [nil, "ignore"] do
-      assert {:ok, %{content: markdown}} = DocumentConversion.to_markdown(record(extension), mode)
+      assert {:ok, %{content: markdown}} =
+               DocumentConversion.convert(%{record: record(extension), image_handling: mode}, %{})
+
       refute markdown =~ "!["
       refute markdown =~ @description
     end
@@ -385,7 +387,10 @@ defmodule Zaq.Ingestion.OfficeDocumentConversionTest do
 
     for extension <- ~w(docx pptx xlsx) do
       assert {:error, :document_conversion_failed} =
-               DocumentConversion.to_markdown(record(extension), "describe")
+               DocumentConversion.convert(
+                 %{record: record(extension), image_handling: "describe"},
+                 %{}
+               )
     end
   end
 

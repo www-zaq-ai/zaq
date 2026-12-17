@@ -63,6 +63,10 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContentTest do
     assert {:error, _} = execute(%{content: String.duplicate("é", 2_621_441)})
   end
 
+  test "passes non-map input through the pre-validation callback" do
+    assert ChunkContent.on_before_validate_params(nil) == {:ok, nil}
+  end
+
   property "ordered indices, source text and derived embedding input are stable" do
     check all(
             sentences <-

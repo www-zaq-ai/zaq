@@ -1,5 +1,6 @@
 defmodule ZaqWeb.Components.BOModalTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Phoenix.Component
   import Phoenix.LiveViewTest
@@ -71,6 +72,99 @@ defmodule ZaqWeb.Components.BOModalTest do
     assert html =~ "Picker body"
     assert html =~ "zaq-modal--form"
     assert html =~ "hero-x-mark"
+  end
+
+  test "modal_shell supports an explicit title id and header actions slot" do
+    html =
+      render_component(fn assigns ->
+        ~H"""
+        <BOModal.modal_shell
+          id="picker-modal"
+          cancel_event="close_picker"
+          title="Choose source"
+          title_id="picker-heading"
+        >
+          <p id="picker-content">Choose a source.</p>
+          <:header_actions>
+            <button id="refresh-picker" type="button" phx-click="refresh_picker">Refresh</button>
+          </:header_actions>
+        </BOModal.modal_shell>
+        """
+      end)
+
+    dom = LazyHTML.from_fragment(html)
+
+    [title] =
+      Enum.to_list(LazyHTML.query(dom, "#picker-modal .zaq-modal-header h3#picker-heading"))
+
+    assert String.trim(LazyHTML.text(title)) == "Choose source"
+    assert Enum.empty?(LazyHTML.query(dom, "#picker-modal-title"))
+
+    actions = LazyHTML.query(dom, "#picker-modal .zaq-modal-header-actions")
+    [refresh] = Enum.to_list(LazyHTML.query(actions, "#refresh-picker"))
+    assert LazyHTML.text(refresh) == "Refresh"
+    assert LazyHTML.attribute(refresh, "phx-click") == ["refresh_picker"]
+    [close] = Enum.to_list(LazyHTML.query(actions, ~s(button[aria-label="Close dialog"])))
+    assert LazyHTML.attribute(close, "phx-click") == ["close_picker"]
+
+    body = LazyHTML.query(dom, "#picker-modal .zaq-modal-body")
+    assert Enum.count(LazyHTML.query(body, "#picker-content")) == 1
+    assert Enum.empty?(LazyHTML.query(body, "#refresh-picker"))
+  end
+
+  test "modal_shell retains a custom flush panel base class when titled" do
+    dom =
+      render_titled_modal("flush-picker", "zaq-modal zaq-modal--flush")
+      |> LazyHTML.from_fragment()
+
+    panel = LazyHTML.query(dom, "#flush-picker > .zaq-modal")
+    classes = panel |> LazyHTML.attribute("class") |> hd() |> String.split()
+
+    assert "zaq-modal" in classes
+    assert "zaq-modal--flush" in classes
+    assert "zaq-modal--form" in classes
+    assert "zaq-modal--width-sm" in classes
+    assert Enum.count(classes, &(&1 == "zaq-modal--form")) == 1
+  end
+
+  property "titled modal_shell preserves custom classes with exactly one form token" do
+    check all(suffix <- string(?a..?z, min_length: 1, max_length: 12), max_runs: 20) do
+      custom_class = "modal-custom-" <> suffix
+
+      for panel_base_class <- [
+            "zaq-modal #{custom_class}",
+            "zaq-modal zaq-modal--form #{custom_class}"
+          ] do
+        dom =
+          render_titled_modal("property-picker", panel_base_class)
+          |> LazyHTML.from_fragment()
+
+        panel = LazyHTML.query(dom, "#property-picker > .zaq-modal")
+        classes = panel |> LazyHTML.attribute("class") |> hd() |> String.split()
+
+        assert custom_class in classes
+        assert Enum.count(classes, &(&1 == "zaq-modal--form")) == 1
+      end
+    end
+  end
+
+  defp render_titled_modal(id, panel_base_class) do
+    render_component(fn assigns ->
+      assigns =
+        assign(assigns, :modal_id, id)
+        |> assign(:panel_base_class, panel_base_class)
+
+      ~H"""
+      <BOModal.modal_shell
+        id={@modal_id}
+        cancel_event="close_picker"
+        title="Choose source"
+        panel_base_class={@panel_base_class}
+      >
+        <p>Picker body</p>
+      </BOModal.modal_shell>
+      """
+    end)
   end
 
   test "renders form_dialog with actions slot and close button" do

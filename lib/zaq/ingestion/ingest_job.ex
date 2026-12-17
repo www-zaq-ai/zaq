@@ -19,7 +19,7 @@ defmodule Zaq.Ingestion.IngestJob do
   @foreign_key_type :binary_id
 
   @statuses ~w(pending processing completed completed_with_errors failed cancelled)
-  @modes ~w(inline async)
+  @modes ~w(async)
 
   schema "ingest_jobs" do
     field :file_path, :string
@@ -28,7 +28,6 @@ defmodule Zaq.Ingestion.IngestJob do
     field :mode, :string, default: "async"
     field :started_at, :utc_datetime_usec
     field :completed_at, :utc_datetime_usec
-    field :chunks_count, :integer, default: 0
     field :total_chunks, :integer, default: 0
     field :ingested_chunks, :integer, default: 0
     field :failed_chunks, :integer, default: 0
@@ -36,15 +35,14 @@ defmodule Zaq.Ingestion.IngestJob do
     field :document_id, :integer
     field :volume_name, :string
     field :source_record, :map
+    field :root_job_id, :integer
+    field :index_input, :map, redact: true
     field :preparation_progress, :map
 
     timestamps(type: :utc_datetime_usec)
   end
 
   @type t :: %__MODULE__{}
-
-  def statuses, do: @statuses
-  def modes, do: @modes
 
   def changeset(job, attrs) do
     job
@@ -55,7 +53,6 @@ defmodule Zaq.Ingestion.IngestJob do
       :mode,
       :started_at,
       :completed_at,
-      :chunks_count,
       :total_chunks,
       :ingested_chunks,
       :failed_chunks,
@@ -63,6 +60,7 @@ defmodule Zaq.Ingestion.IngestJob do
       :document_id,
       :volume_name,
       :source_record,
+      :index_input,
       :preparation_progress
     ])
     |> validate_required([:file_path, :status, :mode])

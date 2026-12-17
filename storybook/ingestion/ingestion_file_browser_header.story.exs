@@ -11,7 +11,6 @@ defmodule Storybook.Ingestion.IngestionFileBrowserHeader do
     assigns =
       assigns
       |> assign(:selected, MapSet.new(["/vol/docs/a.md"]))
-      |> assign(:ingest_mode, "async")
       |> assign(:embedding_ready, true)
       |> assign(:view_mode, "list")
 
@@ -30,7 +29,6 @@ defmodule Storybook.Ingestion.IngestionFileBrowserHeader do
         />
         <.file_browser_header
           selected={@selected}
-          ingest_mode={@ingest_mode}
           embedding_ready={@embedding_ready}
         />
       </div>

@@ -26,6 +26,8 @@ defmodule Zaq.System.SecretConfig do
   before reaching crypto.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   @algo :aes_256_gcm
   @aad "zaq.system.secret_config"
   @default_key_id "v1"

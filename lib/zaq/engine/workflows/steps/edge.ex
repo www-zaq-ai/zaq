@@ -21,6 +21,8 @@ defmodule Zaq.Engine.Workflows.Step.Edge do
   database migration is required.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq.Engine.Workflows.EdgeCondition]
+
   use Ecto.Schema
   import Ecto.Changeset
 

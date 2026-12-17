@@ -1,5 +1,6 @@
 defmodule Zaq.Ingestion.ChunkRefreshTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
@@ -7,30 +8,12 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
   alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
-  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, ExternalPermissions}
+  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, DocumentConversion, ExternalPermissions}
   alias Zaq.Permissions
+  alias Zaq.Repo
 
   setup do
     :ok = Chunk.create_table(1536)
-  end
-
-  test "rejecting a stale pipeline write leaves the caller's transaction usable" do
-    source = source_record()
-    context = context(super_admin())
-    requested_at = DateTime.utc_now()
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), source, "Original", context)
-
-    assert {:ok, _document} =
-             Zaq.Repo.transaction(fn ->
-               assert {:error, :stale_refresh} =
-                        ChunkRefresh.pipeline_write(
-                          doc.id,
-                          fn -> flunk("stale write ran") end,
-                          requested_at
-                        )
-
-               Zaq.Repo.get!(Document, doc.id)
-             end)
   end
 
   test "early reservations fence older work without changing the searchable document" do
@@ -40,7 +23,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     older = Ecto.UUID.generate()
     newer = Ecto.UUID.generate()
 
-    assert {:ok, doc} = ChunkRefresh.start(indexed, source, "Original", context)
+    assert {:ok, doc} = ChunkRefresh.start(indexed, source, "Original", context, nil)
     assert {:ok, _} = Permissions.grant_public(doc)
     assert {:ok, :stored} = ChunkRefresh.insert(indexed, 1, context, &insert(&1, 1, "old"))
 
@@ -48,11 +31,21 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, ^newer} = ChunkRefresh.reserve(newer, source, context)
     assert {:error, :stale_refresh} = ChunkRefresh.reserve(older, source, context)
     assert {:error, :stale_refresh} = ChunkRefresh.start(older, source, "Late", context, older)
-    assert {:error, :stale_refresh} = ChunkRefresh.insert(indexed, 2, context, &never_insert/1)
+
+    assert {:ok, ^doc} =
+             Repo.transaction(fn ->
+               assert {:error, :stale_refresh} =
+                        ChunkRefresh.insert(indexed, 2, context, &never_insert/1)
+
+               Repo.get!(Document, doc.id)
+             end)
+
     assert [%{content: "old"}] = list_chunks_by_document(doc.id)
     assert Permissions.public?(doc)
 
-    assert {:error, :reservation_required} = ChunkRefresh.start(newer, source, "New", context)
+    assert {:error, :reservation_required} =
+             ChunkRefresh.start(newer, source, "New", context, nil)
+
     assert {:ok, ^newer} = ChunkRefresh.reserve(newer, source, context)
     assert {:ok, %{id: id}} = ChunkRefresh.start(newer, source, "New", context, newer)
     assert doc.id == id
@@ -89,7 +82,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, _doc} = ChunkRefresh.start(id, source, "Valid", context, id)
   end
 
-  test "reserves from signed identity before the source snapshot is available" do
+  test "reserves and starts from verified provenance without signed source metadata" do
     source = source_record()
     context = context(super_admin())
     id = Ecto.UUID.generate()
@@ -100,9 +93,16 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
                "config_id" => 7
              })
 
+    assert {:ok, %{"parent_ids" => []} = claims} = Provenance.verify(locator)
+    refute Map.has_key?(claims, "source_metadata")
+
     assert {:ok, ^id} = ChunkRefresh.reserve(id, locator, context)
-    assert {:error, :invalid_source_record} = ChunkRefresh.start(id, locator, "Text", context, id)
-    assert {:ok, _doc} = ChunkRefresh.start(id, source, "Text", context, id)
+
+    assert {:ok,
+            %{id: document_id, source: "data_source/google_drive/7/file", title: "original.pdf"}} =
+             ChunkRefresh.start(id, locator, "Text", context, id)
+
+    assert {:ok, %{id: ^document_id}} = ChunkRefresh.start(id, source, "Text", context, id)
   end
 
   test "a pending reservation cannot recreate a deleted indexed document" do
@@ -110,7 +110,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     context = context(super_admin())
     id = Ecto.UUID.generate()
 
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), source, "Original", context)
+    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), source, "Original", context, nil)
     assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
     Zaq.Repo.delete!(doc)
 
@@ -124,7 +124,9 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     id = Ecto.UUID.generate()
 
     assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), source, "Standalone", context)
+
+    assert {:ok, doc} =
+             ChunkRefresh.start(Ecto.UUID.generate(), source, "Standalone", context, nil)
 
     assert {:error, :stale_refresh} = ChunkRefresh.start(id, source, "Delayed", context, id)
     assert %{content: "Standalone"} = Document.get_by_source(doc.source)
@@ -153,7 +155,8 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
                Ecto.UUID.generate(),
                source_record(permissions, "disk"),
                "Text",
-               context(super_admin())
+               context(super_admin()),
+               nil
              )
 
     assert {:ok, _} = ExternalPermissions.replace_from_source(doc, "disk", "file", permissions)
@@ -168,20 +171,21 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     first = Ecto.UUID.generate()
     second = Ecto.UUID.generate()
 
-    assert {:ok, doc} = ChunkRefresh.start(first, source, "First", context)
+    assert {:ok, doc} = ChunkRefresh.start(first, source, "First", context, nil)
     assert {:ok, :stored} = ChunkRefresh.insert(first, 1, context, &insert(&1, 1, "first"))
     assert {:ok, :stored} = ChunkRefresh.insert(first, 2, context, &insert(&1, 2, "second"))
     assert {:ok, :already_stored} = ChunkRefresh.insert(first, 1, context, &never_insert/1)
 
-    assert {:ok, %{id: id, content: "First"}} =
-             ChunkRefresh.start(first, source, "Retry", context)
+    assert {:ok, %{id: id, chunk_refresh_id: ^first}} =
+             ChunkRefresh.start(first, source, "Retry", context, nil)
 
     assert id == doc.id
+    assert Document.get(id).content == "First"
     assert Enum.map(list_chunks_by_document(id), & &1.content) == ["first", "second"]
 
-    assert {:ok, %{id: ^id}} = ChunkRefresh.start(second, source, "Replacement", context)
+    assert {:ok, %{id: ^id}} = ChunkRefresh.start(second, source, "Replacement", context, nil)
     assert {:ok, :stored} = ChunkRefresh.insert(second, 1, context, &insert(&1, 1, "new"))
-    assert {:error, :stale_refresh} = ChunkRefresh.start(first, source, "Old", context)
+    assert {:error, :stale_refresh} = ChunkRefresh.start(first, source, "Old", context, nil)
     assert {:error, :stale_refresh} = ChunkRefresh.insert(first, 2, context, &never_insert/1)
     assert [%{content: "new"}] = list_chunks_by_document(id)
   end
@@ -192,7 +196,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     context = context(user)
     id = Ecto.UUID.generate()
 
-    assert {:ok, doc} = ChunkRefresh.start(id, source, "Markdown", context)
+    assert {:ok, doc} = ChunkRefresh.start(id, source, "Markdown", context, nil)
     assert {:ok, :stored} = ChunkRefresh.insert(id, 1, context, &insert(&1, 1, "kept"))
 
     assert {:error, :invalid_vector} =
@@ -208,18 +212,20 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     admin = super_admin()
     plain_user = AccountsFixtures.user_fixture()
 
-    assert {:error, :unauthorized} = ChunkRefresh.start(id, source, "text", %{})
-    assert {:error, :unauthorized} = ChunkRefresh.start(id, source, "text", context(plain_user))
+    assert {:error, :unauthorized} = ChunkRefresh.start(id, source, "text", %{}, nil)
+
+    assert {:error, :unauthorized} =
+             ChunkRefresh.start(id, source, "text", context(plain_user), nil)
 
     forged = %{source | provenance_ref: source.provenance_ref <> "tampered"}
 
     assert {:error, :invalid_source_record} =
-             ChunkRefresh.start(id, forged, "text", context(admin))
+             ChunkRefresh.start(id, forged, "text", context(admin), nil)
 
     handle_only = %{source | provenance_ref: nil, materialization_handle: "read-only"}
 
     assert {:error, :invalid_source_record} =
-             ChunkRefresh.start(id, handle_only, "text", context(admin))
+             ChunkRefresh.start(id, handle_only, "text", context(admin), nil)
 
     refute Repo.exists?(Document)
   end
@@ -232,7 +238,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, _chunk} = insert(doc, 1, "Old")
 
     assert {:ok, refreshed} =
-             ChunkRefresh.start(Ecto.UUID.generate(), source, "Replacement", context(user))
+             ChunkRefresh.start(Ecto.UUID.generate(), source, "Replacement", context(user), nil)
 
     assert refreshed.id == doc.id
     assert Document.get(doc.id).content == "Replacement"
@@ -247,7 +253,13 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, _} = Permissions.grant_public(document)
 
     assert {:ok, refreshed} =
-             ChunkRefresh.start(Ecto.UUID.generate(), fresh_projection, "text", context(user))
+             ChunkRefresh.start(
+               Ecto.UUID.generate(),
+               fresh_projection,
+               "text",
+               context(user),
+               nil
+             )
 
     assert refreshed.id == document.id
     assert Permissions.public?(refreshed)
@@ -283,7 +295,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     }
 
     assert {:ok, document} =
-             ChunkRefresh.start(Ecto.UUID.generate(), modified, "text", context(user))
+             ChunkRefresh.start(Ecto.UUID.generate(), modified, "text", context(user), nil)
 
     assert Permissions.list(document) == []
 
@@ -318,7 +330,10 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
 
     source = source_record([permission])
     {:ok, restored} = source |> Jason.encode!() |> Jason.decode!() |> Record.from_map()
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), restored, "text", context(user))
+
+    assert {:ok, doc} =
+             ChunkRefresh.start(Ecto.UUID.generate(), restored, "text", context(user), nil)
+
     assert Permissions.list(doc) == []
 
     assert {:ok, _} =
@@ -339,101 +354,20 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     forged = %{source | permissions: [public_grant()]}
 
     assert {:error, :record_provenance_mismatch} = Provenance.verify(forged)
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), forged, "text", context(user))
+
+    assert {:ok, doc} =
+             ChunkRefresh.start(Ecto.UUID.generate(), forged, "text", context(user), nil)
+
     refute Permissions.public?(doc)
-  end
-
-  test "a new storage refresh fences old chunk writes and a new full legacy refresh supersedes it" do
-    user = super_admin()
-    source = source_record()
-    id = Ecto.UUID.generate()
-    old_request = DateTime.utc_now()
-    assert {:ok, doc} = ChunkRefresh.start(id, source, "text", context(user))
-
-    assert {:error, :stale_refresh} =
-             ChunkRefresh.pipeline_write(
-               doc.id,
-               fn -> flunk("old writes must be fenced") end,
-               old_request
-             )
-
-    assert {:error, :stale_refresh} =
-             Document.upsert(%{source: doc.source, content: "outdated"}, old_request)
-
-    assert {:ok, newer} = Document.upsert(%{source: doc.source, content: "legacy"})
-    assert newer.id == doc.id
-    assert {:error, :stale_refresh} = ChunkRefresh.resume(id, context(user))
-  end
-
-  test "a pipeline request made after reservation can replace a later Action initialization" do
-    context = context(super_admin())
-    source = source_record()
-    id = Ecto.UUID.generate()
-
-    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
-    reserved_at = Repo.get!(ChunkRefresh, id).reserved_at
-    pipeline_requested_at = DateTime.utc_now()
-    assert DateTime.after?(pipeline_requested_at, reserved_at)
-
-    assert {:ok, document} = ChunkRefresh.start(id, source, "Action", context, id)
-    assert document.chunk_refresh_started_at == reserved_at
-
-    assert {:ok, _} =
-             Document.upsert(%{source: document.source, content: "BO"}, pipeline_requested_at)
-
-    assert {:error, :stale_refresh} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
-  end
-
-  test "a pending reservation prevents an older pipeline from replacing an indexed document" do
-    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
-    source = source_record()
-    canonical_source = "data_source/google_drive/7/file"
-    context = context(super_admin())
-
-    assert {:ok, document} =
-             Document.upsert(
-               %{source: canonical_source, content: "Original"},
-               DateTime.add(requested_at, -1, :second)
-             )
-
-    assert {:ok, _} = insert(document, 1, "original chunk")
-    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context)
-
-    assert {:error, :stale_refresh} =
-             Document.upsert(%{source: canonical_source, content: "Out of order"}, requested_at,
-               reset_chunks?: true
-             )
-
-    assert Repo.get!(Document, document.id) == document
-    assert [%{content: "original chunk"}] = list_chunks_by_document(document.id)
-  end
-
-  test "a pending reservation fences writes from an initialized pipeline generation" do
-    source = source_record()
-    canonical_source = "data_source/google_drive/7/file"
-    requested_at = DateTime.add(DateTime.utc_now(), -1, :second)
-    assert {:ok, document} = Document.upsert(%{source: canonical_source}, requested_at)
-    assert {:ok, _} = insert(document, 1, "committed before reservation")
-    assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), source, context(super_admin()))
-
-    assert {:error, :stale_refresh} = ChunkRefresh.check_pipeline_write(document.id, requested_at)
-
-    assert {:error, :stale_refresh} =
-             ChunkRefresh.pipeline_write(
-               document.id,
-               fn -> Chunk.delete_by_document(document.id) end,
-               requested_at
-             )
-
-    assert [%{content: "committed before reservation"}] = list_chunks_by_document(document.id)
   end
 
   test "chunk replay reads identity under lock without selecting document content or the vector" do
     context = context(super_admin())
     id = Ecto.UUID.generate()
+    source = source_record()
 
     assert {:ok, _} =
-             ChunkRefresh.start(id, source_record(), String.duplicate("a", 5_000_000), context)
+             ChunkRefresh.start(id, source, String.duplicate("a", 5_000_000), context, nil)
 
     assert {:ok, :stored} = ChunkRefresh.insert(id, 1, context, &insert(&1, 1, "text"))
 
@@ -453,6 +387,20 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, %{chunk_refresh_id: ^id}} = ChunkRefresh.start(id, source, "Retry", context, nil)
+    assert_received {:query, "documents", start_query}
+    assert start_query =~ "FOR UPDATE"
+    refute start_query =~ ~s("content")
+    refute start_query =~ ~s("metadata")
+    refute_received {:query, "documents", _}
+
+    assert {:ok, %{chunk_refresh_id: ^id}} = ChunkRefresh.resume(id, context, nil)
+    assert_received {:query, "documents", resume_query}
+    assert resume_query =~ "FOR UPDATE"
+    refute resume_query =~ ~s("content")
+    refute resume_query =~ ~s("metadata")
+
     assert {:ok, :already_stored} = ChunkRefresh.insert(id, 1, context, &never_insert/1)
     assert_received {:query, "documents", lock_query}
     assert lock_query =~ "FOR UPDATE"
@@ -468,15 +416,18 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     id = Ecto.UUID.generate()
     ctx = Map.put(context(user), :embedding_configuration, %{model: "first", dimension: 16})
 
-    assert {:ok, _doc} = ChunkRefresh.start(id, source, "text", ctx)
+    assert {:ok, _doc} = ChunkRefresh.start(id, source, "text", ctx, nil)
     changed = %{ctx | embedding_configuration: %{model: "second", dimension: 16}}
-    assert {:error, :embedding_configuration_changed} = ChunkRefresh.resume(id, changed)
+    assert {:error, :embedding_configuration_changed} = ChunkRefresh.resume(id, changed, nil)
   end
 
   test "an older signed projection cannot restore a revoked indexed grant" do
     context = context(super_admin())
     snapshot = source_record([public_grant()])
-    assert {:ok, doc} = ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "original", context)
+
+    assert {:ok, doc} =
+             ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "original", context, nil)
+
     refute Permissions.public?(doc)
 
     assert {:ok, _} =
@@ -488,10 +439,111 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, []} = Permissions.replace(doc, [])
 
     assert {:ok, %{id: id}} =
-             ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "replacement", context)
+             ChunkRefresh.start(Ecto.UUID.generate(), snapshot, "replacement", context, nil)
 
     assert id == doc.id
     refute Permissions.public?(doc)
+  end
+
+  test "resumes an initialized reservation after replaying its reservation" do
+    source = source_record()
+    ctx = Map.put(context(super_admin()), :defer_index_cache_invalidation, true)
+    id = Ecto.UUID.generate()
+
+    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, ctx)
+    assert {:ok, doc} = ChunkRefresh.start(id, source, "Original", ctx, id)
+    assert {:ok, :stored} = ChunkRefresh.insert(id, 1, ctx, &insert(&1, 1, "kept"))
+    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, ctx)
+    assert {:ok, %{id: document_id, chunk_refresh_id: ^id}} = ChunkRefresh.resume(id, ctx, id)
+
+    assert document_id == doc.id
+    assert Document.get(doc.id).content == "Original"
+    assert [%{chunk_index: 1, content: "kept"}] = list_chunks_by_document(doc.id)
+  end
+
+  test "rolls back a partial chunk write after a connection error and permits retry" do
+    source = source_record()
+    ctx = Map.put(context(super_admin()), :defer_index_cache_invalidation, true)
+    id = Ecto.UUID.generate()
+
+    assert {:ok, doc} = ChunkRefresh.start(id, source, "Original", ctx, nil)
+    assert {:ok, :stored} = ChunkRefresh.insert(id, 1, ctx, &insert(&1, 1, "kept"))
+
+    assert {:error, :chunk_insert_failed} =
+             ChunkRefresh.insert(id, 2, ctx, fn document ->
+               assert {:ok, _chunk} = insert(document, 2, "uncommitted")
+               raise DBConnection.ConnectionError, message: "forced chunk connection error"
+             end)
+
+    assert Chunk.index_exists?(doc.id, 1)
+    refute Chunk.index_exists?(doc.id, 2)
+
+    assert {:ok, :stored} = ChunkRefresh.insert(id, 2, ctx, &insert(&1, 2, "retried"))
+
+    assert Enum.map(list_chunks_by_document(doc.id), &{&1.chunk_index, &1.content}) ==
+             [{1, "kept"}, {2, "retried"}]
+  end
+
+  test "a pending reservation cannot be resumed or written before start" do
+    source = source_record()
+    ctx = Map.put(context(super_admin()), :defer_index_cache_invalidation, true)
+    id = Ecto.UUID.generate()
+
+    assert {:ok, ^id} = ChunkRefresh.reserve(id, source, ctx)
+    assert {:error, :refresh_not_found} = ChunkRefresh.resume(id, ctx, id)
+    assert {:error, :refresh_not_found} = ChunkRefresh.insert(id, 1, ctx, &never_insert/1)
+    refute Document.get_by_source("data_source/google_drive/7/file")
+  end
+
+  test "deleting a document makes its initialized refresh stale" do
+    source = source_record()
+    ctx = Map.put(context(super_admin()), :defer_index_cache_invalidation, true)
+    id = Ecto.UUID.generate()
+
+    assert {:ok, doc} = ChunkRefresh.start(id, source, "Original", ctx, nil)
+    assert {:ok, _deleted} = Document.delete(doc)
+    refute Document.get(doc.id)
+    assert %ChunkRefresh{initialized: true, document_id: nil} = Repo.get!(ChunkRefresh, id)
+    assert {:error, :stale_refresh} = ChunkRefresh.resume(id, ctx, nil)
+    refute Document.get_by_source(doc.source)
+  end
+
+  test "rejects refresh IDs that are not UUID text" do
+    ctx = context(super_admin())
+
+    for input <- ["not-a-uuid", <<0::128>>, nil] do
+      assert {:error, :invalid_refresh_id} = ChunkRefresh.resume(input, ctx, nil)
+    end
+  end
+
+  test "invalid Markdown cannot overwrite an accepted document" do
+    source = source_record()
+    ctx = Map.put(context(super_admin()), :defer_index_cache_invalidation, true)
+    id = Ecto.UUID.generate()
+
+    assert {:ok, doc} = ChunkRefresh.start(id, source, "Original", ctx, nil)
+    assert {:ok, :stored} = ChunkRefresh.insert(id, 1, ctx, &insert(&1, 1, "kept"))
+    oversized = String.duplicate("a", DocumentConversion.markdown_limit(ctx) + 1)
+
+    for bad_markdown <- [nil, oversized] do
+      new_id = Ecto.UUID.generate()
+
+      assert {:error, :invalid_markdown} =
+               ChunkRefresh.start(new_id, source, bad_markdown, ctx, nil)
+
+      refute Repo.get(ChunkRefresh, new_id)
+      assert Document.get(doc.id).content == "Original"
+      assert Document.get(doc.id).chunk_refresh_id == id
+      assert [%{chunk_index: 1, content: "kept"}] = list_chunks_by_document(doc.id)
+    end
+  end
+
+  property "rejects arbitrary raw 16-byte values as refresh ID text" do
+    ctx = context(super_admin())
+
+    check all(raw_id <- StreamData.binary(length: 16), max_runs: 20) do
+      assert ChunkRefresh.resume(raw_id, ctx, nil) == {:error, :invalid_refresh_id}
+    end
   end
 
   defp context(user), do: %{actor: %{user_id: user.id}}

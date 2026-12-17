@@ -114,7 +114,7 @@ defmodule ZaqWeb.NestedActionTracesBrowserTest do
           content: "FORBIDDEN_NESTED_HISTORY"
         })
 
-      {:ok, document} = Document.upsert(%{source: "nested-traces-#{unquote(engine)}/guide.md"})
+      {:ok, document} = Document.create(%{source: "nested-traces-#{unquote(engine)}/guide.md"})
       {:ok, _} = Permissions.grant_public(document)
 
       {:ok, chunk} =

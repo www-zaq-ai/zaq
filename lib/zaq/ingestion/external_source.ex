@@ -4,6 +4,7 @@ defmodule Zaq.Ingestion.ExternalSource do
   """
 
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Events.{Helper, TrustedContext}
 
   @prefix "data_source"
@@ -51,15 +52,15 @@ defmodule Zaq.Ingestion.ExternalSource do
   def coordinates(_source), do: :error
 
   @doc "Gets a fresh file Record through the source's read-authorization boundary."
-  @spec fetch_record(String.t(), map()) :: {:ok, Record.t()} | {:error, term()}
-  def fetch_record(source, context) do
+  @spec fetch_record(String.t(), map(), :file | :folder) :: {:ok, Record.t()} | {:error, term()}
+  def fetch_record(source, context, kind \\ :file) do
     case coordinates(source) do
-      {:ok, coordinates} -> fetch_file(coordinates, source, context)
+      {:ok, coordinates} -> fetch_entry(coordinates, context, kind)
       :error -> {:error, :not_found}
     end
   end
 
-  defp fetch_file({provider, config_id, id}, source, context) do
+  defp fetch_entry({provider, config_id, id} = coordinates, context, kind) do
     params =
       context
       |> Map.take([:required_record_fields])
@@ -76,14 +77,25 @@ defmodule Zaq.Ingestion.ExternalSource do
     )
     |> Map.fetch!(:response)
     |> case do
-      {:ok, %{record: %Record{kind: :file, id: ^id} = record}} ->
-        if source(record) == source, do: {:ok, record}, else: {:error, :not_found}
+      {:ok, %{record: %Record{kind: ^kind} = record}} ->
+        verify_source(record, coordinates)
 
       {:error, _reason} = error ->
         error
 
       _ ->
         {:error, :not_found}
+    end
+  end
+
+  defp verify_source(record, {provider, config_id, id}) do
+    with {:ok, %{"provider" => ^provider, "config_id" => config, "provider_record_id" => ^id}} <-
+           Provenance.verify(record),
+         true <- (is_binary(config) or is_integer(config)) and to_string(config) == config_id do
+      identity = %{"provider" => provider, "config_id" => config_id, "provider_record_id" => id}
+      {:ok, %{record | attributes: Map.merge(record.attributes || %{}, identity)}}
+    else
+      _ -> {:error, :not_found}
     end
   end
 

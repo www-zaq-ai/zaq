@@ -8,7 +8,6 @@ defmodule Zaq.Agent.Actions.KnowledgeSearch do
 
   alias Zaq.Agent.KnowledgeAccess
   alias Zaq.Event
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.NodeRouter
 
   @doc "Executes one retrieval leg through Ingestion, deferring final answer limits."
@@ -32,7 +31,7 @@ defmodule Zaq.Agent.Actions.KnowledgeSearch do
         actor: context[:actor],
         opts: [
           action: :search_knowledge_base,
-          document_processor: Map.get(context, :document_processor, DocumentProcessor)
+          document_processor: context[:document_processor]
         ]
       )
 

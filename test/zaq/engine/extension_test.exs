@@ -4,6 +4,78 @@ defmodule Zaq.Engine.ExtensionTest do
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Health
 
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    EnrollmentRequest,
+    EnrollmentStatus,
+    GatewayEnvelope,
+    HealthResponse
+  }
+
+  test "a missing runtime returns unavailable for a valid enrollment request" do
+    runtime = start_supervised!({Extension, name: nil, settings: []})
+    monitor = Process.monitor(runtime)
+    stop_supervised!(Extension)
+    assert_receive {:DOWN, ^monitor, :process, ^runtime, _reason}
+
+    assert Extension.enrollment(:status, %{}, server: runtime) == {:error, :unavailable}
+  end
+
+  test "a runtime that exits after accepting an enrollment call leaves the outcome unknown" do
+    owner = self()
+    pool = start_supervised!({Task.Supervisor, []})
+
+    peer =
+      Task.Supervisor.async_nolink(pool, fn ->
+        receive do
+          {:"$gen_call", _from,
+           {:enrollment, _deadline, %EnrollmentRequest{operation: {:status, %EnrollmentStatus{}}}}} ->
+            send(owner, {:enrollment_accepted, self()})
+            exit(:runtime_lost)
+        after
+          1_000 -> exit(:call_not_received)
+        end
+      end)
+
+    peer_pid = peer.pid
+    monitor = Process.monitor(peer_pid)
+
+    assert Extension.enrollment(:status, %{}, server: peer_pid) == {:error, :outcome_unknown}
+    assert_receive {:enrollment_accepted, ^peer_pid}
+    assert_receive {:DOWN, ^monitor, :process, ^peer_pid, :runtime_lost}
+  end
+
+  test "a disconnected runtime rejects a valid enrollment without changing its snapshot" do
+    runtime = start_supervised!({Extension, name: nil, settings: []})
+    initial = Extension.snapshot(server: runtime)
+    assert initial.status == :unconfigured
+
+    assert Extension.enrollment(:status, %{}, server: runtime) == {:error, :unavailable}
+    assert Extension.snapshot(server: runtime) == initial
+  end
+
+  test "a reader frame without a generation is rejected without changing the snapshot" do
+    runtime = start_supervised!({Extension, name: nil, settings: []})
+    initial = Extension.snapshot(server: runtime)
+
+    frame = %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: Ecto.UUID.generate(),
+      payload: {:health_response, %HealthResponse{status: "ok"}}
+    }
+
+    assert GenServer.call(runtime, {
+             :extension_frame,
+             nil,
+             frame,
+             System.monotonic_time(:millisecond)
+           }) == {:reject, :invalid_envelope}
+
+    assert GenServer.call(runtime, {:oversized_extension_frame, nil}) ==
+             {:reject, :resource_exhausted}
+
+    assert Extension.snapshot(server: runtime) == initial
+  end
+
   test "unconfigured runtime is immediately readable and does not start probes" do
     runtime = start_supervised!({Extension, name: nil, settings: []})
     assert %{status: :unconfigured, checked_at: nil} = Extension.snapshot(server: runtime)

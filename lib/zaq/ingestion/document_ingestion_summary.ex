@@ -62,6 +62,13 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
   end
 
   defp current_summary(
+         %Document{chunk_refresh_id: id},
+         [%{job_id: id} | _] = rows
+       )
+       when not is_nil(id),
+       do: build(rows)
+
+  defp current_summary(
          %Document{chunk_refresh_started_at: nil, chunk_refresh_id: nil} = doc,
          rows
        ) do
@@ -91,10 +98,12 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
       from job in IngestJob,
         join: document in Document,
         on: document.id == job.document_id,
-        where: document.id in ^document_ids and is_nil(document.chunk_refresh_id),
+        where: document.id in ^document_ids,
         where:
-          is_nil(document.chunk_refresh_started_at) or
-            document.chunk_refresh_started_at == job.inserted_at,
+          document.chunk_refresh_id == job.id or
+            (is_nil(document.chunk_refresh_id) and
+               (is_nil(document.chunk_refresh_started_at) or
+                  document.chunk_refresh_started_at == job.inserted_at)),
         distinct: job.document_id,
         order_by: [
           desc:
@@ -113,7 +122,8 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
           status: job.status,
           total: job.total_chunks,
           indexed: job.ingested_chunks,
-          chunks_count: job.chunks_count,
+          failed_chunk_indices: job.failed_chunk_indices,
+          job_error: job.error,
           updated_at: job.updated_at
         }
 
@@ -126,13 +136,16 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
   defp child_progress_query(jobs) do
     from job in subquery(jobs),
       left_join: child in IngestChunkJob,
-      on: child.ingest_job_id == job.job_id and child.document_id == job.document_id,
+      on:
+        child.ingest_job_id == job.job_id and
+          (child.document_id == job.document_id or is_nil(child.document_id)),
       order_by: [asc: child.chunk_index],
       select:
         merge(job, %{
           chunk_index: child.chunk_index,
-          child_status: child.status,
-          error: child.error,
+          child_indexed: not is_nil(child.indexed_at),
+          failed: fragment("? = ANY(?)", child.chunk_index, job.failed_chunk_indices),
+          error: coalesce(child.error, job.job_error),
           language: fragment("?->>'language'", child.chunk_payload),
           legacy_text:
             fragment(
@@ -159,13 +172,13 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
       left_join: chunk in subquery(simple_chunks),
       on:
         chunk.document_id == job.document_id and chunk.chunk_index == child.chunk_index and
-          child.status == "completed",
+          not is_nil(child.indexed_at),
       select_merge: %{simple_indexed: not is_nil(chunk.chunk_index)}
   end
 
   defp build([job | _] = rows) do
     children = rows |> Enum.reject(&is_nil(&1.chunk_index)) |> Enum.map(&with_detected_language/1)
-    failures = Enum.filter(children, &(&1.child_status == "failed_final"))
+    failures = Enum.filter(children, & &1.failed)
 
     %{
       "version" => 1,
@@ -173,7 +186,7 @@ defmodule Zaq.Ingestion.DocumentIngestionSummary do
       "status" => job.status,
       "updated_at" => DateTime.to_iso8601(job.updated_at),
       "total_chunks_detected" => job.total,
-      "total_chunks_indexed" => max(job.indexed, job.chunks_count),
+      "total_chunks_indexed" => max(job.indexed, Enum.count(children, & &1.child_indexed)),
       "total_chunks_simple_indexed" => Enum.count(children, &(&1[:simple_indexed] == true)),
       "index_backend" => index_backend(),
       "detected_languages" => children |> Enum.map(& &1.language) |> Enum.uniq() |> Enum.sort(),

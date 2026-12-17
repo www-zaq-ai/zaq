@@ -3,7 +3,7 @@
 ## Overview
 
 The Ingestion service processes documents into searchable, embeddable chunks stored
-in PostgreSQL with PGVector. It supports async (Oban) and inline processing modes,
+in PostgreSQL with PGVector. It uses tracked Oban jobs for ingestion and supports
 hybrid search (full-text + vector with RRF fusion), real-time job status via PubSub,
 and a Python-based pre-processing pipeline for PDF, DOCX, PPTX, XLSX, CSV, and image files.
 
@@ -12,27 +12,28 @@ and a Python-based pre-processing pipeline for PDF, DOCX, PPTX, XLSX, CSV, and i
 ## Pipeline Flow
 
 ```
-Canonical records (from any data-source bridge)
-  → Zaq.Ingestion.ingest_records/2          ← creates one IngestJob per record, queues Oban worker
-  → IngestWorker.perform/1                  ← document-level orchestrator
-      → [Python.Pipeline.run/2]             ← optional: PDF → clean Markdown
-      → [DocxToMd/PptxToMd/XlsxToMd]        ← optional: office docs → temporary Markdown
-      → [CSV parsing / image-to-text]       ← optional: CSV/images → Markdown
-      → DocumentProcessor.prepare_file_chunks/1
-          → File.read/1                     ← read file content
-          → Document.upsert/1               ← upsert document record
-          → DocumentChunker.parse_layout/2  ← detect sections (headings, tables, figures)
-          → DocumentChunker.chunk_sections/1 ← split into token-bounded chunks
-          → persist ingest_chunk_jobs rows  ← one persisted child job per chunk
-      → enqueue IngestChunkWorker jobs      ← queue: :ingestion_chunks
-  → IngestChunkWorker.perform/1             ← chunk-level processor
-      → store_chunk_with_metadata/3         ← for each chunk:
-          → EmbeddingClient.embed/1         ← embed embedding_input (section-path context + verbatim content)
-          → Chunk.changeset + Repo.insert   ← store to DB with PGVector halfvec
-      → updates parent IngestJob counters   ← ingested_chunks/total_chunks/failed_chunks
+Canonical records or signed downloads
+  → IndexDocument                          ← authorize and enqueue a tracked Oban root
+  → IngestBatchWorker                      ← expand folders or batches through Channels
+  → IngestWorker                           ← ConvertDocumentToMarkdown → ChunkContent
+      → persist prepared chunks and enqueue children atomically
+  → IngestChunkWorker                      ← GenerateEmbeddings → StoreEmbeddedChunks
+      → persist indexing results; Oban acknowledges worker completion
+  → ReconcileJobsWorker                    ← publish durable IngestJob progress
 ```
 
 ---
+
+Back Office, Agent, workflow, and watch requests use `IndexDocument`. Lazy
+files are downloaded through Channels; signed materialized files reuse their
+supplied content. Disk sources also use Channels. `GetJobStatus` reports
+progress for the root and its descendants. Older queue payloads with an
+unsupported job version are cancelled and must be enqueued again.
+
+When upgrading an existing deployment, stop the application nodes before
+applying the migrations that remove the mirrored chunk state. Start all nodes
+with the new code before resuming the queues. The migrations retain existing
+ingestion summaries and link current-version jobs that are still in Oban.
 
 ## Convert a downloaded document without indexing
 
@@ -58,16 +59,17 @@ or write to the knowledge base.
 
 The Action limits decoded input to 20 MiB and Markdown output to 5 MiB. To save
 the result, pass `content`, `name`, and `mime_type` to `CreateDocument` with an
-explicit destination provider and folder. The `source` field is descriptive
-metadata, not authorization to write. Do not expose conversion workflow history
-to users who are not authorized to read its source content.
+explicit destination provider and folder. In Agent tool calls, pass any
+[scoped content reference](agent.md#composed-action-execution-zaqagenttoolsactioncontract)
+unchanged. The `source` field is descriptive metadata, not authorization to
+write. Do not expose conversion workflow history to users who are not authorized
+to read its source content.
 
 Ingestion and standalone conversion share downloaded-format selection, scratch
 staging, and file converters. Downloads marked `utf-8` already contain text.
 Base64 is decoded internally with the standard alphabet, so raw binary bytes
-never become a workflow output. Standalone conversion accepts wrapped or
-unpadded Base64; existing ingestion still requires padding where applicable and
-rejects whitespace.
+never become a workflow output. The shared decoder accepts wrapped or unpadded
+standard Base64 and rejects malformed data.
 
 Office ingestion describes embedded images when Image-to-Text is configured in
 System settings. It uses the configured credential, endpoint and model, plus the
@@ -96,8 +98,9 @@ use this same fetched bundle.
 ## Chunk supplied content without indexing
 
 `ChunkContent` accepts UTF-8 `content` up to 5 MiB and a `format` of `markdown`
-(default) or `text`. It uses the configured ingestion chunk sizes. Pass the
-conversion Action's `content` directly as Markdown.
+(default) or `text`. It uses the same indexed chunk preparation and metadata
+builder as queued ingestion. Pass the conversion Action's
+`content` directly as Markdown.
 
 The `chunks` list is in source order with one-based `chunk_index` values.
 Each chunk includes its searchable `content`, token count, section path and
@@ -130,6 +133,10 @@ failing result and all `not_attempted` results carry `retry_after_seconds`.
 Filter those positions and retry them after the delay. Workflow history may
 retain input text and vectors; limit run access to authorized readers.
 
+Single-chunk ingestion uses the same provider response handling and retry delay.
+The worker snoozes the affected job on a rate limit; the Action reports the
+delay per input and leaves retry scheduling to its caller.
+
 ## Store embedded chunks
 
 `StoreEmbeddedChunks` writes to the shared index. The workflow must carry a
@@ -137,20 +144,19 @@ trusted actor for a current Back Office super admin. A signed source Record
 identifies the document; a read handle or an actorless workflow does not grant
 indexing access.
 
-For indexing, set `include_indexing_metadata: true` in the trusted
-`DownloadDocument` Action context and pass its Record to conversion and storage.
-The source name, URL, MIME type, and parent IDs travel with the content when
-available. Permission synchronization reads grants separately.
+Pass the whole `GetDocument.record` as `DownloadDocument.record`, then pass the
+materialized Record to conversion and storage. The download checks that the
+provenance and handle name the same source. The upstream metadata travels with
+the bytes, without a second metadata lookup.
 Start storage with a new UUID as `attempt_id`, that `record`, converted
 `markdown`, and up to 16 `items`. Each item pairs a `chunk` from `ChunkContent`
 with its successful `embedding` result. Set `embedding.chunk_index` to the
 original chunk index after mapping the embedding result's batch `index` back
 to the submitted chunk. Keep the model, dimension, and vector in the embedding.
 
-Setup verifies `provenance_ref` and uses the signed source identity and metadata
-without contacting the source again. Changing the Record's display fields does
-not change what is indexed as source metadata. The snapshot does not sign or
-validate the generated Markdown, chunks, or vectors.
+Setup verifies `provenance_ref` and uses source identity and ancestry from the
+signed claims. Filename, URL, and MIME type are descriptive and may be edited.
+The seal does not cover the generated Markdown, chunks, or vectors.
 
 Indexing existing documents leaves their grants alone. Creating a source-backed
 document schedules a separate permission sync. Until that succeeds, the new
@@ -165,6 +171,42 @@ one item do not undo other writes, and a newer refresh fences the previous
 attempt. The configured model and dimension must still match the attempt;
 start a new refresh after changing either. The Action does not call the
 embedding provider.
+
+### Index Channels records with `IndexDocument`
+
+Pass a UUID in `attempt_id` and either one signed `record` or a nonempty
+`records` list. A Record can be a folder, a lazy file from Channels, or a
+downloaded file. Workers reload lazy files and download through Channels.
+Folder and bulk requests expand into tracked file jobs, deduplicated by
+signed source identity. Disk files use the Disk Channels provider.
+
+Back Office, agents, workflows and automated watches use this Action.
+Agent and workflow access requires a current Back Office super admin. Back
+Office passes its authenticated actor and rechecks provider access, and watch
+delivery uses source-bound authority that is rechecked before downloading.
+
+Each file receives one refresh UUID. Workers and standalone Actions share the
+same conversion, chunking, embedding and storage operations. Inputs live
+in private storage tied to their job; Oban arguments and status contain
+references and progress. Queued PDF conversion can fall back to text when
+image descriptions are unavailable unless `image_handling: "describe"` was
+explicitly supplied. Source files are limited to 20 MiB after decoding for
+both standalone and queued conversion. A batch can include up to 28 MiB of
+materialized record content in total, measured as supplied before decoding.
+Converted Markdown is limited to 100 MiB for queued preparation and storage,
+and 5 MiB for standalone processing.
+Rate limits snooze the affected chunks. An empty
+document fails before replacing the index. Incompatible queued jobs must be
+enqueued again.
+
+The Action returns `root_job_id`. Repeating the same attempt and input
+returns the same ID while the job is retained. Use
+[`GetJobStatus`](engine.md#background-job-status) for aggregate status or
+per-file results. `document_id` is available after storage begins, and
+`successful` indicates that the entire tree has completed successfully.
+In Back Office, the jobs drawer shows the requester's recent batch expansions,
+including failures before any file job is created. Once a batch has expanded,
+the file jobs show the individual indexing results.
 
 #### When to reserve a refresh
 
@@ -184,10 +226,9 @@ attempt stays superseded.
 For independent downloads, conversions, or embeddings whose results might
 never be indexed, skip reservation. Storage then orders refreshes when they
 first store, even if their source snapshots were downloaded in another order.
-The ordinary ingestion queue uses the original enqueue time so the same
-request ordering applies across both entry points. A newer reservation fences
-queued setup and chunk writes even before storage starts. Ingestion replaces
-the document content and clears its old chunks in the same guarded transaction.
+A newer reservation fences older queued writes before storage starts.
+Ingestion replaces the document content and clears its old chunks in the
+same guarded transaction.
 
 ## Modules
 
@@ -199,8 +240,7 @@ details modal. It checks the event actor's document read permission before
 returning content; an absent actor never grants access.
 
 **Ingestion triggers**
-- `ingest_records/2` — the entry point; takes `%Zaq.Contracts.Record{}` values from any data-source bridge and a `%{mode: :async | :inline}` map, and answers `{:ok, jobs}` or `{:error, {:partial_failure, jobs, errors}}`
-- `ingest_record/2` — one record; a file record becomes a job, a folder record is expanded through `RecordSource.list_children/1` and fanned back into `ingest_records/2`
+- `IndexDocument` — the asynchronous entry point for signed Channels records.
 
 Persisted source-record `materialization_context` carries the actor or trusted
 watch-delivery intent. Router selection is a runtime dependency.
@@ -208,8 +248,10 @@ watch-delivery intent. Router selection is a runtime dependency.
 **Job queries**
 - `list_jobs/1` — paginated job list with optional status filter
 - `get_job/1` — fetch a single job by ID
-- `retry_job/1` — re-queue a failed job, or failed chunks of a partially completed job. The pending transition and worker insertion are transactional; a uniqueness conflict returns `{:error, :already_queued}` without leaving the job pending. Explicit retries deduplicate incomplete document workers by worker and ingestion-job ID for their full lifetime, regardless of retry flags. Completed document workers do not block explicit retries.
-- `cancel_job/1` — stop a pending or processing job, including queued and executing document/chunk Oban workers. The existing `failed` status is retained so the same job can be retried.
+- `retry_job/1` — re-queue the existing failed file worker or its cancelled/discarded chunk workers. A still-active worker returns `{:error, :already_queued}` without changing the summary. Successful chunks are preserved. If the tracked jobs have expired or use the retired payload, enqueue the document again.
+- `cancel_job/1` — asks Oban to cancel active workers for the file. A finished
+  run cannot be cancelled, even if its durable summary has not caught up.
+  A cancelled run keeps the `failed` summary so it can be retried.
 - `subscribe/0` — subscribe to `"ingestion:jobs"` PubSub topic for real-time updates
 
 **Data-source record consumption**
@@ -226,6 +268,13 @@ watch-delivery intent. Router selection is a runtime dependency.
 - `list_document_sources/1` — builds @-mention source choices from configured connectors + indexed document sources; supports name search and folder browse semantics
 
 **Watch state and provider deltas**
+- `SetDocumentWatch` sets the direct watch state for one signed file or folder
+  Record or a nonempty batch. Back Office passes an authenticated actor through
+  the Ingestion event boundary. Files must be indexed before watching; folders
+  may be watched before indexing. An inherited watch is removed at its parent.
+- A connector shares one provider webhook across its watched documents. Clearing
+  its final watch stops that webhook. A teardown failure is reported separately
+  from the document status, which stays unwatched.
 - `request_watch/1`, `clear_watch/1` — update user-facing document watch status for local or provider targets.
 - `mark_watch_active/2`, `mark_watch_error/2` — called after provider watch setup succeeds or fails.
 - `process_data_source_changes/1` — consumes metadata-only provider deltas from Engine, schedules watched changed records for async ingestion, and deletes removed watched records.
@@ -267,32 +316,40 @@ source provenance.
 
 ### NodeRouter Boundary (`Zaq.Ingestion.Api`)
 - Ingestion role boundary used by `Zaq.NodeRouter.dispatch/1`
+- Agent and workflow ingestion Actions dispatch to this boundary. The adapter
+  delegates directly to Ingestion operations; Oban workers reuse those
+  operations with queued Markdown limits and progress reporting.
 - Uses shared internal boundary handling (`Zaq.InternalBoundaries.default_handle_event/3`)
 
 ### Oban Worker (`Zaq.Ingestion.IngestWorker`)
 - Queue: `:ingestion`, max 3 attempts, 5s × attempt backoff
-- Unique jobs per args within 120s window (prevents duplicate ingestion)
+- One tracked file job per attempt while that job remains retained.
 - Job lifecycle: `pending → processing → completed | completed_with_errors | failed`
 - Preparation that produces no searchable chunks fails immediately with image-to-text credential guidance instead of waiting for child jobs that were never scheduled. This includes scanned documents whose converted Markdown contains only page markers.
 - Broadcasts `{:job_updated, job}` on every state transition via PubSub
-- `DocumentProcessor` implements the preparation and generation-aware chunk storage
-  callbacks in `Zaq.DocumentProcessorBehaviour`. Both inline and asynchronous
-  ingestion finish through child jobs.
+- Acquires a lazy file through Channels, then prepares it with
+  `ConvertDocumentToMarkdown` and `ChunkContent`. Publishes chunk jobs
+  together with the prepared input.
 
 ### Oban Worker (`Zaq.Ingestion.IngestChunkWorker`)
-- Queue: `:ingestion_chunks`, max 5 attempts, unique per `{job_id, chunk_job_id}` args window
-- Processes one persisted chunk payload per job (`ingest_chunk_jobs`)
-- On success: marks chunk `completed` and recomputes parent `IngestJob` counters
-- On failure: marks chunk `pending` for retry; on final attempt marks `failed_final`
+- Queue: `:ingestion_chunks`, max 5 attempts, unique per file/chunk pair while retained.
+- Each worker handles one prepared chunk linked to its Oban job. A successful write records `indexed_at`; failed writes can leave a sanitized indexing diagnostic.
+- Oban owns worker status, attempts and retry scheduling.
 - On rate limit (`429`): snoozes retry delay using headers (`retry-after`, `ratelimit-reset`, `x-ratelimit-reset`), defaults to 60s
-- Parent job is terminal only when all chunk jobs are terminal:
-  - `completed` when all chunks succeeded
-  - `completed_with_errors` when at least one chunk is `failed_final`
+
+### Ingestion summaries
+
+After Oban commits a terminal transition, `ObanTelemetry` schedules a coalesced
+reconciliation for the file. `ReconcileJobsWorker` also revisits unreconciled
+runs periodically, including after a worker crash. Reconciliation reads
+committed execution state and durable chunk outcomes under the file run lock,
+then publishes changed summaries after commit. Pruning keeps job trees until
+their summaries have been reconciled.
 
 ### Job Lifecycle (`Zaq.Ingestion.JobLifecycle`)
 - Internal helper for all `IngestJob` state transitions + PubSub broadcast
 - `transition/2`, `transition!/2` — generic changeset-based update + broadcast
-- `mark_processing!/1`, `mark_completed!/2`, `mark_failed/3`, `mark_failed!/3`, `mark_pending_retry!/2`
+- `mark_processing!/1` starts preparation. Reconciliation saves terminal summaries before notifying subscribers.
 - Broadcasts `{:job_updated, job}` to `"ingestion:jobs"` on every transition
 - `report_preparation_progress/2` saves a timestamped snapshot on the active `IngestJob` before broadcasting `{:job_progress, job_id, payload}`. Progress arriving after the job leaves preparation is ignored. Malformed supported fields return `{:error, :invalid_preparation_progress}` without writing or broadcasting.
 - BO restores unexpired snapshots after refresh through the existing job query. Restored snapshots retain their original age for the preparation timeout. New attempts and transitions out of preparation clear the snapshot, including updates made from stale worker structs.
@@ -321,11 +378,8 @@ source provenance.
   per-document navigation rather than an index-optimized global page search
 
 ### Document Processor (`Zaq.Ingestion.DocumentProcessor`)
-- `process_single_file/1` — full pipeline: read → upsert doc → chunk → embed → store
-- `prepare_file_chunks/1` — parses document and returns persisted chunk payloads for child jobs
-- Non-Markdown converters write temporary `.md` files next to job-scoped materialized inputs because the Python pipeline expects output paths; those files are scratch artifacts, not indexed documents.
-- `process_folder/1` — processes supported files in a directory (`.md .pdf .docx .pptx .xlsx .csv .png .jpg .jpeg`)
-- `store_chunk_with_metadata/3` — embeds `embedding_input || content`, validates dimension, inserts verbatim `content`
+- `insert_precomputed_chunk/6` validates vectors and stores verbatim searchable
+  content as part of a fenced refresh.
 - `rrf_merge/2` — fuses full-text and vector candidates with RRF (Reciprocal Rank Fusion, k=60) keyed by `(document_id, chunk_index)`; only a chunk found in both legs receives both contributions. `query_extraction/2` accepts optional `:source_filter` path prefixes — files matched by exact source, folders matched by `LIKE prefix/%`.
 - `similarity_search/2` — vector-only search with configurable distance threshold
 - `similarity_search_count/1` — count of unique chunks matching via hybrid union
@@ -348,24 +402,20 @@ source provenance.
   persisted chunks. Chunk writes invalidate it across nodes via PubSub; the
   30-second expiry repairs missed invalidations and direct database deletions.
 
-- The Back Office reads progress from the `IngestJob` whose request time matches
-  the document's current generation, including jobs started in inline mode.
+- The Back Office reads progress from the `IngestJob` whose ID matches
+  the document's current refresh UUID, regardless of who requested indexing.
   Its child jobs supply detected languages and errors even for failed chunks;
   matching indexed chunks supply the language-neutral count. Progress callbacks
   update jobs, not documents. Older documents can still display their historical
-  metadata summary. Direct `DocumentProcessor` calls return an in-memory report
-  and do not create progress records.
+  metadata summary.
 - Uses `LanguageDetector` to persist each chunk's detected language. Native
   `content_tsv` uses the installed PostgreSQL configuration of that name or
   `simple` when unavailable; the generated column and one shared GIN index are
   provisioned during table creation and rebuilt by the multilingual migration.
   See [language indexing operations](../operations/language-indexing.md) for
   optional extension installation and rebuild precautions.
-- Current limitation: `prepare_file_chunks/1` materializes all chunk payloads in memory before persistence/scheduling
-- Queued source ingestion persists source identity and requests a fresh Record
-  at execution time.
-  `RecordSource.materialize/1` redeems handles through `Zaq.Materialization`; records without
-  handles are reissued from trusted provider/config/file attributes before download.
+- Queued ingestion persists its input privately. For lazy files, workers request
+  a fresh signed Record through Channels before downloading it.
 - Binary staging in `RecordSource` follows the downloaded representation: a safe,
   lowercase downloaded filename suffix wins when compatible with the downloaded MIME
   or when that MIME is nil, blank, `application/octet-stream` or unmapped. Otherwise
@@ -471,14 +521,13 @@ or version-independent citation guarantee is implied.
 - `put_embedding/2` — separate changeset step for async embedding writes
 
 **`Zaq.Ingestion.IngestJob`**
-- Fields: `file_path`, `status`, `mode`, `error`, `started_at`, `completed_at`, `chunks_count`, `total_chunks`, `ingested_chunks`, `failed_chunks`, `failed_chunk_indices`, `document_id`, `volume_name`
+- Fields: `file_path`, `status`, `mode`, `error`, `started_at`, `completed_at`, `total_chunks`, `ingested_chunks`, `failed_chunks`, `failed_chunk_indices`, `document_id`, `volume_name`
 - Statuses: `pending | processing | completed | completed_with_errors | failed`
-- Modes: `async | inline`
+- Execution mode: `async`
 - Primary key: UUID (`:binary_id`)
 
 **`Zaq.Ingestion.IngestChunkJob`**
-- Fields: `ingest_job_id`, `document_id`, `chunk_index`, `chunk_payload`, `status`, `attempts`, `error`
-- Statuses: `pending | processing | completed | failed_final`
+- Fields: `ingest_job_id`, `document_id`, `oban_job_id`, `chunk_index`, `chunk_payload`, `indexed_at`, `error`
 - Purpose: persisted chunk-level retries and resumable ingestion after restarts
 
 **`Zaq.Ingestion.Permission`**
@@ -518,7 +567,7 @@ lib/zaq/ingestion/
 ├── document.ex                   # Ecto schema for ingested documents
 ├── document_access.ex            # Permission-filtered document query helpers
 ├── document_chunker.ex           # Layout-aware Markdown → sections → chunks
-├── document_processor.ex         # Full pipeline: read, chunk, embed, store, search
+├── document_processor.ex         # Chunk metadata, vector insertion, and retrieval
 ├── folder_setting.ex             # Folder-level tag policy persistence
 ├── ingest_chunk_job.ex           # Ecto schema for persisted child chunk jobs
 ├── ingest_chunk_worker.ex        # Oban worker for chunk-level processing/retries
@@ -526,16 +575,16 @@ lib/zaq/ingestion/
 ├── ingest_worker.ex              # Oban worker for async job processing
 ├── ingestion.ex                  # Public API: trigger, query, retry, cancel, delete, rename, permissions
 ├── job_lifecycle.ex              # IngestJob state transitions + PubSub broadcast
+├── job_reconciliation.ex         # Durable summaries derived from Oban and indexing outcomes
 ├── language_detector.ex          # Lingua-based chunk language detection
-├── oban_telemetry.ex             # Oban telemetry setup
+├── oban_telemetry.ex             # Post-acknowledgment reconciliation notifications
+├── reconcile_jobs_worker.ex      # Coalesced reconciliation and recovery scans
 ├── temporary_materialization_store.ex # Job-scoped temporary provider download files
-└── supervisor.ex                 # Starts Oban under the :ingestion role
+└── supervisor.ex                 # Starts the Ingestion role services
 
 lib/zaq/embedding/
 └── client.ex                     # Generic OpenAI-compatible embedding HTTP client
 
-lib/zaq/ingestion/
-└── document_processor_behaviour.ex  # Behaviour contract (Zaq.DocumentProcessorBehaviour) for document processor implementations
 ```
 
 ---
@@ -616,7 +665,7 @@ Follow `docs/testing-approach.md` for ingestion changes. Add property tests when
 Ingestion invariants that should be property-tested when affected:
 
 - **Source identity** (`ExternalSource`): canonical data-source IDs remain stable under valid input transformations.
-- **Temporary materialization cleanup** (`RecordSource`, `TemporaryMaterializationStore`, `IngestWorker`): every job-scoped temporary root returned in `cleanup_paths` is removed after processing.
+- **Converter scratch cleanup** (`DocumentConversion`, `TemporaryMaterializationStore`): temporary source bytes and converter outputs are removed when the conversion callback exits.
 - **Chunking bounds** (`DocumentChunker`): emitted chunks respect configured token bounds and preserve deterministic ordering/indexing.
 - **Job counter/state consistency** (`IngestChunkWorker`, `JobLifecycle`): parent totals and terminal statuses remain coherent for any mix of completed/failed chunk states.
 - **Permission safety defaults** (`Permission` and access checks): missing permission rows make files private by default — only Everyone, person, or team permission rows grant access.
@@ -628,10 +677,9 @@ If a change touches one of these areas and no property test is added, document t
 ## What's Left
 
 ### Should Do
-- [ ] Support non-markdown file types (PDF, DOCX) natively via `DocumentProcessor.Behaviour` (Python pipeline is a bridge)
 - [ ] Add chunk deduplication (same content, different source)
 - [ ] Expose ingestion progress as percentage in `IngestJob`
-- [ ] Batch/stream `prepare_file_chunks/1` payload persistence for very large documents
+- [ ] Stream prepared chunk payloads for very large documents
 
 ### Nice to Have
 - [ ] Implement HTML parsing in `DocumentChunker`

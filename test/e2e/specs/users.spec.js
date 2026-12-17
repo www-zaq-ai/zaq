@@ -14,7 +14,7 @@ test.describe("BO user form", () => {
     await loginToBackOffice(page)
   })
 
-  test("new user password field shows policy requirements checklist when typing", async ({ page }) => {
+  test("new user password field shows policy requirements checklist when typing", { tag: "@ui-parity" }, async ({ page }) => {
     await gotoBackOfficeLive(page, NEW_USER_PATH)
 
     await expect(page.getByRole("heading", { name: "Create a new user" })).toBeVisible()

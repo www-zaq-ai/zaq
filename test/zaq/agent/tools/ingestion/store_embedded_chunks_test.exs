@@ -4,11 +4,12 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
   import Zaq.Ingestion.ChunkFixtures, only: [list_chunks_by_document: 1]
 
   alias Zaq.AccountsFixtures
-  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, StoreEmbeddedChunks}
+  alias Zaq.Agent.OpaqueAliases
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown, StoreEmbeddedChunks}
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
-  alias Zaq.Ingestion.{Api, Chunk, ChunkRefresh, EmbeddedChunkStorage}
+  alias Zaq.Ingestion.{Api, Chunk, ChunkRefresh, Document, EmbeddedChunkStorage}
   alias Zaq.NodeRouterMock
   alias Zaq.SystemConfigFixtures
 
@@ -72,6 +73,42 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
     assert %{content: "Indexed content"} = Chunk.get_by_index(doc_id, max_index)
   end
 
+  test "stores the exact Markdown carried by an Agent content reference", %{
+    context: context,
+    record: record
+  } do
+    :ok = Chunk.create_table(@dimension)
+    scope = make_ref()
+    context = Map.put(context, :opaque_alias_scope, scope)
+    on_exit(fn -> OpaqueAliases.clear_scope(scope) end)
+    markdown = String.duplicate("# Original\n\nVerbatim Markdown.\n\n", 550)
+    assert byte_size(markdown) > 16_384
+
+    assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: ConvertDocumentToMarkdown},
+               {:ok, %{content: markdown}, []},
+               context
+             )
+
+    {:ok, %{chunks: [chunk]}} = Jido.Exec.run(ChunkContent, %{content: "Verbatim Markdown."}, %{})
+
+    call = %{
+      action_module: StoreEmbeddedChunks,
+      arguments: %{
+        attempt_id: Ecto.UUID.generate(),
+        record: record,
+        markdown: reference,
+        items: [item(chunk, List.duplicate(0.1, @dimension))]
+      }
+    }
+
+    expect_role()
+    assert {:ok, %{arguments: input}} = OpaqueAliases.expand_tool_call(call, context)
+    assert {:ok, %{document_id: id}} = execute(input, context)
+    assert %Document{content: ^markdown} = Repo.get!(Document, id)
+  end
+
   test "stores verbatim chunks, rejects individual invalid vectors, and retries only failures", %{
     context: context,
     record: record
@@ -108,8 +145,11 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
     refute stored.content == first.embedding_input
     assert stored.section_path == first.section_path
     assert stored.metadata["start"] == first.metadata.start
+    assert stored.metadata["end"] == first.metadata.end
     assert is_binary(stored.language)
     refute Map.has_key?(stored.metadata, "embedding_input")
+    refute Map.has_key?(stored, :start)
+    refute Map.has_key?(stored, :end)
 
     expect_role()
 
@@ -190,6 +230,38 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
            ]
 
     assert list_chunks_by_document(id) == []
+  end
+
+  test "preserves non-map values for parameter validation" do
+    assert {:ok, "not a parameter map"} =
+             StoreEmbeddedChunks.on_before_validate_params("not a parameter map")
+  end
+
+  test "normalizes structured router errors to a chunk storage failure", %{context: context} do
+    request = %{
+      attempt_id: Ecto.UUID.generate(),
+      items: [
+        item(
+          %{chunk_index: 1, content: "text", section_path: [], metadata: %{}},
+          List.duplicate(0.1, @dimension)
+        )
+      ]
+    }
+
+    actor = context.actor
+
+    expect(NodeRouterMock, :dispatch, fn %Event{
+                                           request: ^request,
+                                           actor: ^actor,
+                                           next_hop: %{destination: :ingestion},
+                                           opts: opts
+                                         } = event ->
+      assert opts[:action] == :store_embedded_chunks
+      assert opts[:confidential] == true
+      %{event | response: {:error, {:storage_unavailable, "adapter details"}}}
+    end)
+
+    assert {:error, :chunk_storage_failed} = StoreEmbeddedChunks.run(request, context)
   end
 
   defp item(chunk, vector) do

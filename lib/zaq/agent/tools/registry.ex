@@ -301,6 +301,48 @@ defmodule Zaq.Agent.Tools.Registry do
     #   module: Jido.Tools.Files.ListDirectory
     # },
     %{
+      key: "ingestion.convert_document_to_markdown",
+      label: "Convert document to Markdown",
+      description: "Convert a materialized download to Markdown without indexing",
+      module: Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown
+    },
+    %{
+      key: "ingestion.chunk_content",
+      label: "Chunk content",
+      description: "Split Markdown or plain text into ordered searchable chunks",
+      module: Zaq.Agent.Tools.Ingestion.ChunkContent
+    },
+    %{
+      key: "ingestion.generate_embeddings",
+      label: "Generate embeddings",
+      description: "Generate vectors for a bounded, ordered list of texts without indexing",
+      module: Zaq.Agent.Tools.Ingestion.GenerateEmbeddings
+    },
+    %{
+      key: "ingestion.store_embedded_chunks",
+      label: "Store embedded chunks",
+      description: "Index supplied chunks and vectors for a verified source as a super admin",
+      module: Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks
+    },
+    %{
+      key: "ingestion.index_document",
+      label: "Index document",
+      description: "Queue a signed download as a super admin and return its root job ID",
+      module: Zaq.Agent.Tools.Ingestion.IndexDocument
+    },
+    %{
+      key: "ingestion.set_document_watch",
+      label: "Set document watch",
+      description: "Start or stop watching signed file or folder Records for changes",
+      module: Zaq.Agent.Tools.Ingestion.SetDocumentWatch
+    },
+    %{
+      key: "basic.get_job_status",
+      label: "Get background job status",
+      description: "Monitor an authorized background job tree by root job ID",
+      module: Zaq.Agent.Tools.General.GetJobStatus
+    },
+    %{
       key: "basic.sleep",
       label: "Sleep",
       description: "Pause execution for a duration",

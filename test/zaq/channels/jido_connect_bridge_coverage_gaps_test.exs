@@ -32,7 +32,6 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
   alias Zaq.Engine.Connect.OAuth
   alias Zaq.Ingestion.Document
   alias Zaq.Ingestion.IngestJob
-  alias Zaq.Ingestion.RecordSource
   alias Zaq.Repo
   alias Zaq.TestSupport.{ConnectOAuthAttemptConfig, ConnectOAuthAttemptHTTP}
 
@@ -841,9 +840,9 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       })
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert {:ok, %{jobs: [job]}} = Zaq.Ingestion.process_data_source_changes(request)
-      stored = Repo.get!(IngestJob, job.id).source_record
-      assert {:ok, restored} = RecordSource.from_storage_map(stored)
+      assert {:ok, %{root_job_id: id}} = Zaq.Ingestion.process_data_source_changes(request)
+      stored = Repo.get_by!(IngestJob, root_job_id: id).source_record
+      assert {:ok, restored} = Record.from_map(stored)
       assert restored.provenance_ref == record.provenance_ref
       assert [permission] = restored.permissions
       assert permission.id == "reader-1"
@@ -1104,11 +1103,11 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
              request.signals
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert {:ok, %{jobs: [job], removed: 0}} =
+      assert {:ok, %{root_job_id: id, removed: 0}} =
                Zaq.Ingestion.process_data_source_changes(request)
 
-      stored = Repo.get!(IngestJob, job.id).source_record
-      assert {:ok, record} = RecordSource.from_storage_map(stored)
+      stored = Repo.get_by!(IngestJob, root_job_id: id).source_record
+      assert {:ok, record} = Record.from_map(stored)
       assert record.id == "changed-file-1"
       assert record.parent_id == "folder-1"
       assert record.parent_ids == ["folder-1"]

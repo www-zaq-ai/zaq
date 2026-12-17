@@ -94,7 +94,7 @@ test.describe("Agents", () => {
     await req.dispose()
   })
 
-  test("agents page renders list and opens create drawer", async ({ page }) => {
+  test("agents page renders list and opens create drawer", { tag: "@ui-parity" }, async ({ page }) => {
     await loginToBackOffice(page)
     await gotoBackOfficeLive(page, AGENTS_PATH)
     await expect(page.locator("#agents-master-pane")).toBeVisible()
@@ -168,7 +168,7 @@ test.describe("Agents", () => {
     await expect(row.getByRole("button", { name: "Output: Text", exact: true })).toBeVisible()
   })
 
-  test("list modalities stay beside the model and tooltips do not select the row", async ({ page }) => {
+  test("list modalities stay beside the model and tooltips do not select the row", { tag: "@ui-parity" }, async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 })
     const req = await apiRequest.newContext()
     const credential = await getZaqRouterCredential(req)
@@ -220,7 +220,7 @@ test.describe("Agents", () => {
     await expect(image).toBeVisible()
   })
 
-  test.describe("modality touch tooltips and responsive layout", () => {
+  test.describe("modality touch tooltips and responsive layout", { tag: "@ui-parity" }, () => {
     test.use({ hasTouch: true, viewport: { width: 1440, height: 1100 } })
 
     test("equal-width desktop fields stack on mobile and icons respond to taps", async ({ page }) => {

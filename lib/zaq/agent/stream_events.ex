@@ -354,21 +354,25 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp handle_tool_started(event, state) do
     data = data(event)
+    tool_name = field(event, :tool_name) || data_get(data, :tool_name)
 
-    invocation_id = field(event, :tool_call_id) || data_get(data, :tool_call_id)
-    tool_call_id = invocation_id || field(event, :id)
-    existing = Map.get(state.tool_calls, tool_call_id, %{})
+    if is_binary(tool_name) and String.trim(tool_name) != "" do
+      invocation_id = field(event, :tool_call_id) || data_get(data, :tool_call_id)
+      tool_call_id = invocation_id || field(event, :id)
+      existing = Map.get(state.tool_calls, tool_call_id, %{})
 
-    if compatible_hierarchy?(existing, data) do
-      start_tool_call(event, state, tool_call_id, invocation_id, existing)
+      if compatible_hierarchy?(existing, data) do
+        start_tool_call(event, state, tool_call_id, invocation_id, existing, tool_name)
+      else
+        state
+      end
     else
       state
     end
   end
 
-  defp start_tool_call(event, state, tool_call_id, invocation_id, existing) do
+  defp start_tool_call(event, state, tool_call_id, invocation_id, existing, tool_name) do
     data = data(event)
-    tool_name = field(event, :tool_name) || data_get(data, :tool_name) || existing["name"]
 
     tool_call = %{
       "id" => tool_call_id,
@@ -377,7 +381,7 @@ defmodule Zaq.Agent.StreamEvents do
       "outcome" => "running",
       "type" => "tool_call",
       "turn_id" => to_string(field(event, :iteration) || 0),
-      "content" => tool_name || "tool",
+      "content" => tool_name,
       "name" => tool_name,
       "arguments" => data_get(data, :arguments),
       "started_at" => timestamp(event),
