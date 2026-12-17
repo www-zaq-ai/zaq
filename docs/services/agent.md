@@ -57,7 +57,11 @@ Channels before reaching Agent. `InputPrompt` formats both current Records and
 history metadata, omitting the internal source payload. History aliases use the
 same logical agent-server scope as tool callbacks, including incremental refresh
 and completion synchronization. Tool calls expand aliases only on schema-declared
-paths before validation. Legacy descriptors without trusted source facts remain
+paths before validation. An unknown alias skips the Action and returns a tool
+error so the model can copy the exact reference or repeat the lookup in the same
+turn. To count these rejections, filter Jido's `[:jido, :ai, :tool, :rejected]`
+telemetry event by `error_type: :unknown_opaque_alias`. The event does not include
+the reference. Legacy descriptors without trusted source facts remain
 display-only; Agent never constructs provider locators from prompt text.
 
 ---

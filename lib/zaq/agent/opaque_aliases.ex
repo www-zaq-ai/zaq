@@ -6,6 +6,7 @@ defmodule Zaq.Agent.OpaqueAliases do
   schema-declared paths as data moves through Jido AI tool interception.
   """
 
+  alias Jido.AI.Error, as: AIError
   alias Jido.RuntimeStore
   alias ReqLLM.ToolResult
   alias Zaq.Contracts.{Record, RecordPage}
@@ -25,17 +26,33 @@ defmodule Zaq.Agent.OpaqueAliases do
   @type tool_call :: %{required(:arguments) => map(), required(:action_module) => module()}
   @type result :: {:ok, term(), [term()]} | {:error, term(), [term()]}
 
-  @doc "Expands short opaque aliases in a tool call to full values."
-  @spec expand_tool_call(tool_call(), map()) :: {:ok, tool_call()} | {:error, term()}
+  @doc """
+  Expands short opaque aliases in a tool call to full values.
+
+  Unknown aliases reject the tool call so the model can correct it in the same turn.
+  """
+  @spec expand_tool_call(tool_call(), map()) ::
+          {:ok, tool_call()} | {:reject, AIError.error_envelope()} | {:error, term()}
   def expand_tool_call(%{arguments: arguments, action_module: action_module} = tool_call, context)
       when is_map(arguments) and is_atom(action_module) do
-    original_module = action_module
+    wrap = fn arguments -> %{tool_call | arguments: arguments} end
 
     with {:ok, schema} <- action_schema(action_module, :schema),
-         paths <- alias_paths(schema) do
-      maybe_map_scoped(arguments, paths, context, &expand_value/3, fn arguments ->
-        %{tool_call | arguments: arguments, action_module: original_module}
-      end)
+         {:ok, expanded_call} <-
+           maybe_map_scoped(arguments, alias_paths(schema), context, &expand_value/3, wrap) do
+      {:ok, expanded_call}
+    else
+      {:error, {:unknown_opaque_alias, _}} ->
+        {:reject,
+         AIError.error_envelope(
+           :unknown_opaque_alias,
+           "Unknown reference. Copy the exact reference from the previous tool result or repeat the lookup.",
+           %{},
+           true
+         )}
+
+      {:error, _} = error ->
+        error
     end
   end
 
