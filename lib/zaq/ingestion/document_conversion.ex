@@ -22,7 +22,7 @@ defmodule Zaq.Ingestion.DocumentConversion do
   @input_extensions [".pdf" | @text_extensions ++ @office_extensions]
   @converter_extensions @input_extensions ++ @ingestion_extensions
   @extensions_without_image_mode @text_extensions ++ @ingestion_extensions
-  @max_input_bytes 20 * 1024 * 1024
+  @max_input_bytes RecordSource.max_input_bytes()
   @max_markdown_bytes 5 * 1024 * 1024
   @max_ingestion_markdown_bytes 100 * 1024 * 1024
 

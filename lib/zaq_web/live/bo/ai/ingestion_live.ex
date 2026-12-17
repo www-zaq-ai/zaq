@@ -33,6 +33,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   @allowed_extensions ~w(.md .txt .pdf .docx .pptx .xlsx .csv .png .jpg .jpeg)
   @ingestion_topic "ingestion:jobs"
+  @batch_poll_ms 2_000
 
   # A "Preparing…" entry normally clears via a terminal job broadcast. If a job
   # is orphaned (hard VM/node kill emits no Oban telemetry), that broadcast may
@@ -75,6 +76,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        watch_disabled_reason: watch_disabled_reason(provider),
        create_item_supported: action_capabilities.create,
        jobs: [],
+       batch_expansions: [],
+       batch_poll_pending?: false,
        # Set of job ids currently in their preparation phase, derived from the
        # jobs list on every change so the high-frequency :job_progress handler
        # can gate on an O(1) lookup instead of scanning the full jobs list.
@@ -811,7 +814,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   def handle_event("open_jobs_drawer", _params, socket) do
-    {:noreply, assign(socket, :jobs_drawer_open, true)}
+    {:noreply, open_jobs_drawer(socket)}
   end
 
   def handle_event("close_jobs_drawer", _params, socket) do
@@ -961,6 +964,14 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   # handle_info/2
   # ────────────────────────────────────────────────────────────────
 
+  def handle_info(:poll_batch_expansions, socket) do
+    socket = assign(socket, :batch_poll_pending?, false)
+
+    if socket.assigns.jobs_drawer_open,
+      do: {:noreply, load_batch_expansions(socket)},
+      else: {:noreply, socket}
+  end
+
   def handle_info({:job_updated, job}, socket) do
     socket =
       socket
@@ -1104,6 +1115,39 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       end
 
     assign_jobs(socket, jobs)
+  end
+
+  defp open_jobs_drawer(socket) do
+    socket
+    |> assign(:jobs_drawer_open, true)
+    |> load_batch_expansions()
+  end
+
+  defp load_batch_expansions(socket) do
+    event =
+      Event.new(%{}, :ingestion,
+        actor: BOActor.build(socket.assigns.current_user),
+        opts: [action: :list_index_batch_expansions, confidential: true]
+      )
+
+    router = Zaq.Config.get(:zaq, :ingestion_node_router_module, NodeRouter, [])
+
+    socket =
+      case router.dispatch(event).response do
+        {:ok, batches} -> assign(socket, :batch_expansions, batches)
+        _ -> socket
+      end
+
+    if !socket.assigns.batch_poll_pending? and
+         Enum.any?(
+           socket.assigns.batch_expansions,
+           &(&1.state not in ~w(completed cancelled discarded))
+         ) do
+      Process.send_after(self(), :poll_batch_expansions, @batch_poll_ms)
+      assign(socket, :batch_poll_pending?, true)
+    else
+      socket
+    end
   end
 
   defp merge_job_update(socket, %{id: id} = job) do
@@ -2380,7 +2424,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp put_ingest_result_flash(socket, {:ok, %{root_job_id: _}}) do
     socket
-    |> assign(:jobs_drawer_open, true)
+    |> open_jobs_drawer()
     |> assign(:ingest_toast, %{kind: :info, message: "Ingestion started."})
   end
 

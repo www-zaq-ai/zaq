@@ -246,12 +246,11 @@ defmodule Zaq.Agent.Tools.Accounts.History do
          do: history_result(history, person_id)
   end
 
-  defp history_result(history, person_id) do
-    {conversations, {total_message_groups, current_window_message_groups}} =
-      Enum.map_reduce(history, {[], []}, fn entry, {total_groups, current_groups} ->
-        window = Enum.map(entry.window, &message_output/1)
-        conversation = Map.put(entry.conversation, :messages, window)
-        {conversation, {[entry.messages | total_groups], [window | current_groups]}}
+  defp history_result(%{windows: windows, total: total}, person_id) do
+    {conversations, current_window_message_groups} =
+      Enum.map_reduce(windows, [], fn entry, current_groups ->
+        conversation = Map.put(entry.conversation, :messages, entry.window)
+        {conversation, [entry.window | current_groups]}
       end)
 
     Logger.debug(
@@ -259,7 +258,7 @@ defmodule Zaq.Agent.Tools.Accounts.History do
     )
 
     metadata = %{
-      total: summarize_messages(total_message_groups),
+      total: total,
       current_window: summarize_messages(current_window_message_groups)
     }
 
@@ -287,10 +286,6 @@ defmodule Zaq.Agent.Tools.Accounts.History do
       "content" -> :content
       _ -> :all
     end
-  end
-
-  defp message_output(message) do
-    Map.take(message, [:role, :content, :inserted_at, :author, :timestamp])
   end
 
   # Preserve domain attribution while dropping the ordering-only inserted_at field.

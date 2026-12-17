@@ -17,8 +17,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   alias Zaq.Ingestion.Chunk
   alias Zaq.Ingestion.Document
   alias Zaq.Ingestion.ExternalSource
+  alias Zaq.Ingestion.IngestBatchWorker
   alias Zaq.Ingestion.IngestJob
   alias Zaq.Ingestion.JobLifecycle
+  alias Zaq.Oban.JobTracking
   alias Zaq.Permissions
   alias Zaq.Repo
   alias Zaq.Storage.EntryCatalog
@@ -2129,6 +2131,47 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     |> render_click()
 
     refute has_element?(view, "#ingestion-jobs-drawer")
+  end
+
+  test "restores owned batch expansion failures without requiring file jobs", %{conn: conn} do
+    {:ok, view, _html} = live(conn, ~p"/bo/ingestion")
+    owner = :sys.get_state(view.pid).socket.assigns.current_user
+    other_owner = super_admin_fixture()
+
+    [owned, other] =
+      for {user, state} <- [{owner, "executing"}, {other_owner, "discarded"}] do
+        {:ok, root} =
+          JobTracking.insert_root(
+            IngestBatchWorker.new(%{"attempt_id" => Ecto.UUID.generate()}),
+            user.id,
+            false
+          )
+
+        root |> Ecto.Changeset.change(state: state) |> Repo.update!()
+      end
+
+    view = open_jobs_drawer(view)
+
+    assert has_element?(
+             view,
+             "#index-batch-#{owned.id}",
+             "Preparing the selected files and folders"
+           )
+
+    owned |> Ecto.Changeset.change(state: "discarded") |> Repo.update!()
+    send(view.pid, :poll_batch_expansions)
+    assert has_element?(view, "#index-batch-#{owned.id}", "Could not expand this selection")
+
+    {:ok, reconnected, _html} = live(conn, ~p"/bo/ingestion")
+    reconnected = open_jobs_drawer(reconnected)
+
+    assert has_element?(
+             reconnected,
+             "#index-batch-#{owned.id}",
+             "Could not expand this selection"
+           )
+
+    refute has_element?(reconnected, "#index-batch-#{other.id}")
   end
 
   test "filters jobs, handles retry/cancel branches, and refreshes on job updates", %{conn: conn} do

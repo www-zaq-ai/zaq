@@ -23,7 +23,7 @@ defmodule Zaq.Ingestion.IndexRequest do
   alias Zaq.Oban.JobTracking
   alias Zaq.Repo
 
-  @max_encoded_bytes 28 * 1024 * 1024
+  @max_batch_content_bytes 28 * 1024 * 1024
   @max_batch_files 1_000
 
   @doc "Validates cross-role admission and enqueues the selected signed Records."
@@ -87,10 +87,9 @@ defmodule Zaq.Ingestion.IndexRequest do
   @doc "Validates an indexing input and returns its verified Channels source."
   def validate_record(%Record{kind: kind, content: content} = record)
       when kind in [:file, :folder] and
-             (is_nil(content) or
-                (kind == :file and is_binary(content) and byte_size(content) > 0 and
-                   byte_size(content) <= @max_encoded_bytes)) do
-    ChunkRefreshSource.source_key(record, kind)
+             (is_nil(content) or (kind == :file and is_binary(content) and byte_size(content) > 0)) do
+    with :ok <- RecordSource.check_input_size(record),
+         do: ChunkRefreshSource.source_key(record, kind)
   end
 
   def validate_record(_record), do: {:error, :invalid_index_document_input}
@@ -311,7 +310,7 @@ defmodule Zaq.Ingestion.IndexRequest do
   end
 
   defp validate_batch(records) do
-    if length(records) <= @max_batch_files and batch_bytes(records) <= @max_encoded_bytes and
+    if length(records) <= @max_batch_files and batch_bytes(records) <= @max_batch_content_bytes and
          Enum.all?(records, &match?({:ok, _}, validate_record(&1))),
        do: :ok,
        else: {:error, :invalid_index_document_input}

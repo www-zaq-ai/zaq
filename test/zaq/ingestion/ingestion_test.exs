@@ -26,7 +26,8 @@ defmodule Zaq.IngestionTest do
     IngestChunkJob,
     IngestChunkWorker,
     IngestJob,
-    IngestWorker
+    IngestWorker,
+    JobReconciliation
   }
 
   alias Zaq.Oban.JobTracking
@@ -1401,6 +1402,16 @@ defmodule Zaq.IngestionTest do
       end
 
       assert Repo.get!(IngestJob, job.id).failed_chunk_indices == [1, 2]
+    end
+
+    test "does not cancel completed workers while the ingestion summary is stale" do
+      {job, root} = track_job(create_job(%{status: "processing"}), "executing")
+      assert :ok = JobTracking.expand(root.id, [])
+      root |> Ecto.Changeset.change(state: "completed") |> Repo.update!()
+
+      assert {:error, :not_cancellable} = Ingestion.cancel_job(job.id)
+      assert :ok = JobReconciliation.reconcile(job.id)
+      assert %{status: "completed", error: nil} = Repo.get!(IngestJob, job.id)
     end
 
     test "returns error for completed or failed jobs" do

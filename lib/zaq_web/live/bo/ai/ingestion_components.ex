@@ -143,6 +143,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   # ── Jobs Panel ────────────────────────────────────────────────────────────
 
   attr :jobs, :list, required: true
+  attr :batch_expansions, :list, default: []
   attr :status_filter, :string, required: true
   attr :prep_progress, :map, default: %{}
 

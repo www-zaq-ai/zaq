@@ -160,13 +160,16 @@ Agent and workflow access requires a current Back Office super admin. Back
 Office passes its authenticated actor and rechecks provider access, and watch
 delivery uses source-bound authority that is rechecked before downloading.
 
-Each file receives one refresh UUID. Workers invoke the same conversion,
-chunking, embedding and storage Actions available individually. Inputs live
+Each file receives one refresh UUID. Workers and standalone Actions share the
+same conversion, chunking, embedding and storage operations. Inputs live
 in private storage tied to their job; Oban arguments and status contain
 references and progress. Queued PDF conversion can fall back to text when
 image descriptions are unavailable unless `image_handling: "describe"` was
-explicitly supplied. Trusted workers accept up to 100 MiB of converted Markdown
-across preparation and storage; standalone processing keeps its 5 MiB limit.
+explicitly supplied. Source files are limited to 20 MiB after decoding for
+both standalone and queued conversion. A batch can include up to 28 MiB of
+materialized record content in total, measured as supplied before decoding.
+Converted Markdown is limited to 100 MiB for queued preparation and storage,
+and 5 MiB for standalone processing.
 Rate limits snooze the affected chunks. An empty
 document fails before replacing the index. Incompatible queued jobs must be
 enqueued again.
@@ -176,6 +179,9 @@ returns the same ID while the job is retained. Use
 [`GetJobStatus`](engine.md#background-job-status) for aggregate status or
 per-file results. `document_id` is available after storage begins, and
 `successful` indicates that the entire tree has completed successfully.
+In Back Office, the jobs drawer shows the requester's recent batch expansions,
+including failures before any file job is created. Once a batch has expanded,
+the file jobs show the individual indexing results.
 
 #### When to reserve a refresh
 
@@ -218,7 +224,9 @@ watch-delivery intent. Router selection is a runtime dependency.
 - `list_jobs/1` — paginated job list with optional status filter
 - `get_job/1` — fetch a single job by ID
 - `retry_job/1` — re-queue the existing failed file worker or its cancelled/discarded chunk workers. A still-active worker returns `{:error, :already_queued}` without changing the summary. Successful chunks are preserved. If the tracked jobs have expired or use the retired payload, enqueue the document again.
-- `cancel_job/1` — stop a pending or processing job, including queued and executing document/chunk Oban workers. The existing `failed` status is retained so the same job can be retried.
+- `cancel_job/1` — asks Oban to cancel active workers for the file. A finished
+  run cannot be cancelled, even if its durable summary has not caught up.
+  A cancelled run keeps the `failed` summary so it can be retried.
 - `subscribe/0` — subscribe to `"ingestion:jobs"` PubSub topic for real-time updates
 
 **Data-source record consumption**
@@ -285,7 +293,7 @@ source provenance.
 - Ingestion role boundary used by `Zaq.NodeRouter.dispatch/1`
 - Agent and workflow ingestion Actions dispatch to this boundary. The adapter
   delegates directly to Ingestion operations; Oban workers reuse those
-  operations with their internal limits and progress reporting.
+  operations with queued Markdown limits and progress reporting.
 - Uses shared internal boundary handling (`Zaq.InternalBoundaries.default_handle_event/3`)
 
 ### Oban Worker (`Zaq.Ingestion.IngestWorker`)

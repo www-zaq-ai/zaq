@@ -1244,8 +1244,8 @@ defmodule Zaq.Ingestion do
 
   defp cancel_run(id, error_message) do
     case JobReconciliation.lock_run(id) do
-      %IngestJob{status: status} = job when status in ["pending", "processing"] ->
-        with :ok <- cancel_oban_jobs(job.id) do
+      %IngestJob{} = job ->
+        with :ok <- cancel_oban_jobs(job) do
           JobLifecycle.save(job, %{
             status: "failed",
             error: error_message,
@@ -1253,15 +1253,40 @@ defmodule Zaq.Ingestion do
           })
         end
 
-      %IngestJob{} ->
-        {:error, :not_cancellable}
-
       nil ->
         {:error, :not_found}
     end
   end
 
-  defp cancel_oban_jobs(ingest_job_id) do
+  defp cancel_oban_jobs(%IngestJob{root_job_id: root_id}) when is_integer(root_id) do
+    children = from job in JobReconciliation.chunk_workers(root_id), select: job.id
+
+    active_ids =
+      Repo.all(
+        from job in Oban.Job,
+          where: job.id == ^root_id or job.id in subquery(children),
+          where: job.state not in ["completed", "cancelled", "discarded"],
+          order_by: job.id,
+          lock: "FOR UPDATE",
+          select: job.id
+      )
+
+    case active_ids do
+      [] ->
+        {:error, :not_cancellable}
+
+      ids ->
+        query = from job in Oban.Job, where: job.id in ^ids
+
+        case Oban.cancel_all_jobs(query) do
+          {:ok, count} when count > 0 -> :ok
+          {:ok, 0} -> {:error, :not_cancellable}
+        end
+    end
+  end
+
+  defp cancel_oban_jobs(%IngestJob{id: ingest_job_id, status: status})
+       when status in ["pending", "processing"] do
     {:ok, count} =
       from(j in Oban.Job,
         where: j.queue in ["ingestion", "ingestion_chunks"],
@@ -1272,6 +1297,8 @@ defmodule Zaq.Ingestion do
     Logger.info("[Ingestion] Cancelled #{count} Oban jobs for ingest_job=#{ingest_job_id}")
     :ok
   end
+
+  defp cancel_oban_jobs(%IngestJob{}), do: {:error, :not_cancellable}
 
   # --- Private ---
 

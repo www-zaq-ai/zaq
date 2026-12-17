@@ -125,6 +125,16 @@ defmodule Zaq.Ingestion.IndexRequestTest do
     refute Repo.exists?(from j in Oban.Job, where: j.id == ^root_id)
   end
 
+  test "rejects oversized materialized text before reserving or enqueuing it" do
+    {context, record} = signed_index_request("oversized", :binary.copy("a", 20 * 1024 * 1024 + 1))
+    before = private_index_state()
+
+    assert {:error, :document_too_large} =
+             IndexRequest.enqueue(%{attempt_id: Ecto.UUID.generate(), record: record}, context)
+
+    assert private_index_state() == before
+  end
+
   test "batch payload is private and missing private input cannot be replaced or replayed" do
     {context, record} = signed_index_request("batch", "batch bytes")
     attempt = Ecto.UUID.generate()

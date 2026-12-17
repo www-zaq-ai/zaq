@@ -22,10 +22,12 @@ defmodule Zaq.Ingestion.Api do
     EmbeddedChunkStorage,
     EmbeddingGeneration,
     IndexRequest,
+    IngestBatchWorker,
     KnowledgeChunks
   }
 
   alias Zaq.InternalBoundaries
+  alias Zaq.Oban.JobTracking
   alias Zaq.Permissions
 
   @impl true
@@ -78,6 +80,10 @@ defmodule Zaq.Ingestion.Api do
   def handle_event(%Event{request: request} = event, :process_data_source_changes, _context)
       when is_map(request) do
     %{event | response: Ingestion.process_data_source_changes(request)}
+  end
+
+  def handle_event(%Event{} = event, :list_index_batch_expansions, _context) do
+    %{event | response: JobTracking.list_owner_roots(IngestBatchWorker, event.actor)}
   end
 
   def handle_event(%Event{request: input, opts: opts} = event, :set_document_watch, _context) do

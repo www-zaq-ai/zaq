@@ -21,27 +21,46 @@ defmodule Zaq.Ingestion.RecordSource do
   alias Zaq.Event
   alias Zaq.Ingestion.{ArtifactType, ExternalSource}
 
+  @max_input_bytes 20 * 1024 * 1024
+
+  @doc "Returns the shared decoded-source limit in bytes."
+  def max_input_bytes, do: @max_input_bytes
+
+  @doc "Checks materialized input size before staging or decoding it."
+  def check_input_size(%Record{content: nil}), do: :ok
+
+  def check_input_size(%Record{content: content} = record) when is_binary(content) do
+    check_download_size(content, download_encoding(record), @max_input_bytes)
+  end
+
   @doc """
   Reads text or decodes standard Base64 within the configured byte limit.
   """
   @spec download_bytes(Record.t(), pos_integer(), map()) :: {:ok, binary()} | {:error, atom()}
   def download_bytes(%Record{content: content} = record, max_bytes, context)
       when is_binary(content) do
-    case download_encoding(record) do
-      "base64" ->
-        with :ok <- check_size(content, div(max_bytes + 2, 3) * 4),
-             {:ok, bytes} <- decode_base64(content, context),
-             :ok <- check_size(bytes, max_bytes) do
-          {:ok, bytes}
-        end
+    encoding = download_encoding(record)
 
-      encoding when encoding in [nil, "utf-8"] ->
-        with :ok <- check_size(content, max_bytes), do: {:ok, content}
-
-      _encoding ->
-        {:error, :invalid_document_encoding}
-    end
+    with :ok <- check_download_size(content, encoding, max_bytes),
+         do: decode_download(content, encoding, max_bytes, context)
   end
+
+  defp decode_download(content, "base64", max_bytes, context) do
+    with {:ok, bytes} <- decode_base64(content, context),
+         :ok <- check_size(bytes, max_bytes),
+         do: {:ok, bytes}
+  end
+
+  defp decode_download(content, encoding, _max_bytes, _context) when encoding in [nil, "utf-8"],
+    do: {:ok, content}
+
+  defp decode_download(_content, _encoding, _max_bytes, _context),
+    do: {:error, :invalid_document_encoding}
+
+  defp check_download_size(content, "base64", max_bytes),
+    do: check_size(content, div(max_bytes + 2, 3) * 4)
+
+  defp check_download_size(content, _encoding, max_bytes), do: check_size(content, max_bytes)
 
   defp download_encoding(record), do: attr(record, "encoding") || attr(record, :encoding)
 

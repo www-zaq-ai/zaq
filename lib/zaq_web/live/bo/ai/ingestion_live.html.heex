@@ -111,7 +111,12 @@
       </h3>
     </:header>
     <div class="p-4">
-      <.jobs_panel jobs={@jobs} status_filter={@status_filter} prep_progress={@prep_progress} />
+      <.jobs_panel
+        jobs={@jobs}
+        batch_expansions={@batch_expansions}
+        status_filter={@status_filter}
+        prep_progress={@prep_progress}
+      />
     </div>
   </Drawer.drawer>
 

@@ -652,8 +652,9 @@ Adapter inbound path:
 
 `GetJobStatus` monitors a tracked Oban tree by `root_job_id`. The original
 Back Office requester or a current super admin can read the entire tree.
-Counts always cover the root and all descendants. Details show executing jobs
-first, then ready, retrying or scheduled jobs, and terminal failures.
+Root metadata, counts and details come from one database snapshot. Counts cover
+the root and all descendants. Details show executing jobs first, then ready,
+retrying or scheduled jobs, and terminal failures.
 Completed successes are omitted unless `include_completed` is set.
 Use `next_offset` to see additional details as the live tree changes.
 

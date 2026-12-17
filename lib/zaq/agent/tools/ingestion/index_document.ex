@@ -12,8 +12,9 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocument do
     name: "index_document",
     description: """
     Queue one signed file or folder Record, or a list of Records, for indexing.
-    Lazy files are downloaded via their Channels provider. Supply a UUID for the
-    attempt and use GetJobStatus with the returned root job ID.
+    Lazy files are downloaded via their Channels provider. Source files are limited
+    to 20 MiB after decoding. Supply a UUID for the attempt and use GetJobStatus
+    with the returned root job ID.
     """,
     schema: DocumentSelection.index_schema(),
     output_schema: Zoi.object(%{root_job_id: Zoi.integer() |> Zoi.positive()})

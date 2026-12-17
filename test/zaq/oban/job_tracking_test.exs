@@ -5,6 +5,7 @@ defmodule Zaq.Oban.JobTrackingTest do
   alias Zaq.AccountsFixtures
   alias Zaq.Ingestion.{IngestChunkWorker, IngestWorker}
   alias Zaq.Oban.{JobTracking, PruneTrackedJobs}
+  alias Zaq.QueryRecorder
 
   test "active-first details do not truncate totals and root completion does not close the tree" do
     owner = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
@@ -36,6 +37,25 @@ defmodule Zaq.Oban.JobTrackingTest do
     set_state(ready, "completed")
     set_state(executing, "completed")
     assert {:ok, %{terminal: true, successful: false}} = JobTracking.status(root.id, actor, [])
+  end
+
+  test "a completed root retains its result and counts even when the detail page is empty" do
+    owner = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    root = insert_root(owner.id)
+    actor = %{user_id: owner.id}
+
+    assert :ok = JobTracking.expand(root.id, [], %{"document_id" => 42})
+    set_state(root, "completed")
+
+    {result, queries} =
+      QueryRecorder.capture(fn ->
+        JobTracking.status(root.id, actor, offset: 1, include_completed: true)
+      end)
+
+    assert {:ok, %{successful: true, total: 1, result: %{"document_id" => 42}, details: []}} =
+             result
+
+    assert [_snapshot_query] = Enum.filter(queries, &String.contains?(&1.query, "oban_jobs"))
   end
 
   test "only an authorized root caller can monitor and a wait can expire successfully" do
