@@ -29,7 +29,7 @@ defmodule Zaq.Ingestion.Python.Runner do
 
   ## Examples
 
-      Runner.run("pipeline.py", ["report.pdf"])
+      Runner.run("pdf_to_md.py", ["report.pdf", "report.md"])
       # => {:ok, output} | {:error, %{exit_code: code, output: output}}
 
       Runner.run("image_to_text.py", args, on_progress: &handle/1)

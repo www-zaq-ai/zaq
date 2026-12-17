@@ -83,7 +83,7 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
     assert manifest["files"] == Fetch.required_files()
     assert {:ok, _datetime, _offset} = DateTime.from_iso8601(manifest["fetched_at"])
 
-    py_mode = File.stat!(Path.join(dest, "web_crawler.py")).mode
+    py_mode = File.stat!(Path.join(dest, "pdf_to_md.py")).mode
     assert (py_mode &&& 0o111) == 0o111
 
     requirements_mode = File.stat!(Path.join(dest, "requirements.txt")).mode
@@ -267,7 +267,7 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
       if String.starts_with?(url, expected_prefix) do
         filename = String.replace_prefix(url, expected_prefix, "")
 
-        if filename == "pipeline.py" do
+        if filename == "pdf_to_md.py" do
           {:ok, %{status: 404, body: "not found"}}
         else
           {:ok, %{status: 200, body: "ok\n"}}
@@ -277,7 +277,7 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
       end
     end)
 
-    assert_raise Mix.Error, "File 'pipeline.py' not found at commit #{sha}", fn ->
+    assert_raise Mix.Error, "File 'pdf_to_md.py' not found at commit #{sha}", fn ->
       Fetch.run(["--repo", repo, "--commit", sha, "--dest", dest])
     end
   end
