@@ -2,22 +2,31 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks do
   @moduledoc """
   Indexes a verified source document using supplied chunks and vectors.
 
-  A current Back Office super admin starts with a new UUID, a fresh source
-  `record` with signed source metadata, and converted `markdown`. Resume with the
+  A current Back Office super admin starts with a new UUID, a source `record`
+  with verified provenance, and converted `markdown`. Resume with the
   same `attempt_id` and only the remaining items. Coordinated callers can pass
   an early `reservation_id` for that attempt. Each vector is explicitly labelled
   with its source `chunk_index`.
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Event
-  alias Zaq.Ingestion.EmbeddedChunkStorage
+  alias Zaq.Contracts.EmbeddedChunks
+  alias Zaq.Ingestion.Events
   alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
     name: "store_embedded_chunks",
     description: "Index chunks and their precomputed vectors for a verified source document.",
-    schema: EmbeddedChunkStorage.schema(),
+    schema:
+      EmbeddedChunks.schema(
+        Zoi.union(
+          [
+            Zoi.list() |> Zoi.max(4000),
+            Zoi.string(description: "Opaque vector returned by GenerateEmbeddings in this Agent")
+          ],
+          metadata: [zaq_semantic_type: :embedding_vector]
+        )
+      ),
     output_schema:
       Zoi.object(%{
         document_id: Zoi.integer(),
@@ -40,12 +49,7 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks do
 
   @impl Jido.Action
   def run(params, context) do
-    event =
-      Event.new(params, :ingestion,
-        actor: context[:actor],
-        opts: [action: :store_embedded_chunks, confidential: true]
-      )
-
+    event = Events.build_processing_event(:store_embedded_chunks, params, actor: context[:actor])
     router = context[:node_router] || NodeRouter
 
     case router.dispatch(event).response do

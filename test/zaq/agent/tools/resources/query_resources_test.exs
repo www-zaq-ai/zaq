@@ -10,13 +10,13 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
   alias Zaq.Agent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.Skill
-  alias Zaq.Agent.Tools.Resources.Query
   alias Zaq.Agent.Tools.Resources.QueryResources
-  alias Zaq.Agent.Tools.Resources.Registry
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.CommunicationFixtures
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
+  alias Zaq.Engine.Resources.Query
+  alias Zaq.Engine.Resources.Registry
   alias Zaq.Permissions
   alias Zaq.Repo
   alias Zaq.TestSupport.DiskConfigFixture
@@ -720,6 +720,27 @@ defmodule Zaq.Agent.Tools.Resources.QueryResourcesTest do
   end
 
   describe "validation" do
+    test "post-validation preserves an unstructured field-validation error" do
+      assert {:error, :invalid_filters} =
+               QueryResources.on_after_validate_params(%{
+                 mode: "query",
+                 resource_type: "agent",
+                 filters: "invalid"
+               })
+    end
+
+    test "describe mode bypasses query-only field validation" do
+      assert {:ok, %{mode: "describe", resource_type: "agent", fields: ["unknown_projection"]}} =
+               Runtime.validate_params(
+                 %{
+                   "mode" => "describe",
+                   "resource_type" => "agent",
+                   "fields" => ["unknown_projection"]
+                 },
+                 QueryResources
+               )
+    end
+
     test "pre-validation preserves non-map params" do
       assert {:ok, :raw_params} = QueryResources.on_before_validate_params(:raw_params)
       assert {:ok, nil} = QueryResources.on_before_validate_params(nil)

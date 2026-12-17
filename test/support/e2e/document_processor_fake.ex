@@ -1,85 +1,10 @@
 defmodule Zaq.E2E.DocumentProcessorFake do
   @moduledoc false
 
-  @behaviour Zaq.DocumentProcessorBehaviour
-
   import Ecto.Query
 
-  alias Zaq.E2E.ProcessorState
-  alias Zaq.Ingestion.{Chunk, ChunkRefresh, Document, DocumentAccess, DocumentChunker}
+  alias Zaq.Ingestion.{Chunk, Document, DocumentAccess}
   alias Zaq.Repo
-  alias Zaq.Storage.FileExplorer
-
-  @impl true
-  def prepare_file_chunks(file_path, opts) do
-    case ProcessorState.check_and_consume() do
-      :fail ->
-        {:error, "Structural error: simulated e2e failure"}
-
-      :ok ->
-        prepare_document(file_path, opts)
-    end
-  end
-
-  defp prepare_document(file_path, opts) do
-    with {:ok, content} <- File.read(file_path),
-         {:ok, source} <- extract_source(file_path, opts),
-         :ok <- maybe_write_temporary_markdown(file_path, source),
-         source_metadata = document_metadata(opts),
-         {:ok, document} <-
-           Document.upsert(
-             %{source: source, content: content, metadata: source_metadata},
-             Keyword.fetch!(opts, :refresh_requested_at),
-             reset_chunks?: Keyword.fetch!(opts, :reset_chunks)
-           ) do
-      {:ok, document, [{%{"content" => String.slice(String.trim(content), 0, 4000)}, 1}]}
-    end
-  end
-
-  @impl true
-  def store_chunk_with_metadata(chunk, document_id, chunk_index, requested_at) do
-    with {:ok, result} <-
-           ChunkRefresh.pipeline_write(
-             document_id,
-             fn ->
-               Chunk.create(%{
-                 document_id: document_id,
-                 content: chunk.content,
-                 chunk_index: chunk_index,
-                 section_path: [],
-                 metadata: %{"synthetic" => true}
-               })
-             end,
-             requested_at
-           ) do
-      result
-    end
-  end
-
-  def seed_file!(file_path) do
-    requested_at = DateTime.utc_now()
-
-    {:ok, document, [{%{"content" => content}, index}]} =
-      prepare_file_chunks(file_path, refresh_requested_at: requested_at, reset_chunks: true)
-
-    {:ok, _chunk} =
-      store_chunk_with_metadata(
-        %DocumentChunker.Chunk{content: content},
-        document.id,
-        index,
-        requested_at
-      )
-
-    :ok
-  end
-
-  defp maybe_write_temporary_markdown(file_path, source) do
-    if Path.extname(file_path) in [".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"] do
-      File.write(Path.rootname(file_path) <> ".md", "# Converted\n\nGenerated for `#{source}`.\n")
-    else
-      :ok
-    end
-  end
 
   def query_extraction(query, access_opts \\ []) do
     person_id = Keyword.get(access_opts, :person_id)
@@ -125,28 +50,6 @@ defmodule Zaq.E2E.DocumentProcessorFake do
 
   defdelegate limit_chunks(chunks, maximum \\ 100, token_budget \\ nil),
     to: Zaq.Ingestion.DocumentProcessor
-
-  defp extract_source(file_path) do
-    base = FileExplorer.base_path() |> Path.expand()
-    expanded = Path.expand(file_path)
-
-    source =
-      case String.split(expanded, base <> "/", parts: 2) do
-        [_, rel] when rel != "" -> rel
-        _ -> Path.basename(file_path)
-      end
-
-    {:ok, source}
-  end
-
-  defp extract_source(file_path, opts) do
-    case Keyword.get(opts, :source_override) do
-      source when is_binary(source) and source != "" -> {:ok, source}
-      _ -> extract_source(file_path)
-    end
-  end
-
-  defp document_metadata(opts), do: Keyword.get(opts, :document_metadata, %{})
 
   defp tokenize(query) do
     query

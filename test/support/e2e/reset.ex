@@ -26,7 +26,7 @@ defmodule Zaq.E2E.Reset do
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP.Endpoint, as: MCPEndpoint
   alias Zaq.Channels.RetrievalChannel
-  alias Zaq.E2E.DocumentProcessorFake
+  alias Zaq.E2E.IngestionFixtures
   alias Zaq.E2E.PortalState
   alias Zaq.E2E.ProcessorState
   alias Zaq.Engine.ChannelConfig
@@ -72,7 +72,7 @@ defmodule Zaq.E2E.Reset do
     reset_history_configs!()
     reset_users!()
     reset_system_config!()
-    reseed_seed_files!()
+    :ok = IngestionFixtures.seed_documents!(Path.expand(@documents_root))
     reseed_e2e_admin!()
     reseed_unsupported_source_conversation!()
 
@@ -321,15 +321,6 @@ defmodule Zaq.E2E.Reset do
       model: System.get_env("EMBEDDING_MODEL", "bge-multilingual-gemma2"),
       dimension: parse_dim(System.get_env("EMBEDDING_DIMENSION", "3584"))
     })
-  end
-
-  defp reseed_seed_files! do
-    root = Path.expand(@documents_root)
-
-    (Path.wildcard(Path.join(root, "**/*.md")) ++ Path.wildcard(Path.join(root, "**/*.txt")))
-    |> Enum.each(fn source_path ->
-      :ok = DocumentProcessorFake.seed_file!(source_path)
-    end)
   end
 
   defp reseed_unsupported_source_conversation! do

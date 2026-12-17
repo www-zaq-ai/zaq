@@ -78,9 +78,7 @@ config :zaq, :litellm_base_url, "http://litellm.test"
 config :bcrypt_elixir, :log_rounds, 4
 
 # --MOX--
-config :zaq,
-  document_processor: Zaq.DocumentProcessorMock,
-  node_router: Zaq.NodeRouterMock
+config :zaq, node_router: Zaq.NodeRouterMock
 
 if e2e? do
   # E2E exercises the real portal client (real Req HTTP), but pointed at loopback
@@ -147,8 +145,9 @@ if e2e? do
 
   config :zaq,
     node_router: Zaq.NodeRouter,
-    document_processor: Zaq.E2E.DocumentProcessorFake,
-    pipeline_document_processor_module: Zaq.E2E.DocumentProcessorFake
+    pdf_pipeline_module: Zaq.E2E.IngestionPDFStub
+
+  config :zaq, Zaq.Embedding.Client, req_options: [plug: Zaq.E2E.IngestionEmbeddingStub]
 
   config :zaq, Zaq.Storage, base_path: "tmp/e2e_documents"
   config :zaq, :storage_volume_import, volumes: %{"default" => "."}

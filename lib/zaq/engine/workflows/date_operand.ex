@@ -43,6 +43,8 @@ defmodule Zaq.Engine.Workflows.DateOperand do
   Every function is total: unparseable input returns `:error`, never raises.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   @unit_keys [{"days", :day}, {"hours", :hour}, {"minutes", :minute}, {"seconds", :second}]
 
   @type resolved :: Date.t() | DateTime.t()

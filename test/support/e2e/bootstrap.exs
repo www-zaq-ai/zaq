@@ -71,15 +71,8 @@ Repo.delete_all(Chunk)
 Repo.delete_all(Document)
 Repo.delete_all(IngestJob)
 
-seed_files =
-  Path.wildcard(Path.join(documents_root, "**/*.md")) ++
-    Path.wildcard(Path.join(documents_root, "**/*.txt"))
-
-IO.puts("[e2e-bootstrap] Pre-indexing #{length(seed_files)} source files")
-
-Enum.each(seed_files, fn source_path ->
-  :ok = Zaq.E2E.DocumentProcessorFake.seed_file!(source_path)
-end)
+IO.puts("[e2e-bootstrap] Seeding indexed document fixtures")
+:ok = Zaq.E2E.IngestionFixtures.seed_documents!(documents_root)
 
 ensure_role = fn role_name ->
   case Accounts.get_role_by_name(role_name) do

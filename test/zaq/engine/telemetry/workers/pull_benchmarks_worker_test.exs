@@ -202,4 +202,51 @@ defmodule Zaq.Engine.Telemetry.Workers.PullBenchmarksWorkerTest do
     assert :ok = PullBenchmarksWorker.perform(%{})
     assert DateTime.compare(Telemetry.get_cursor("telemetry.pull_cursor"), existing_cursor) == :eq
   end
+
+  test "perform/1 advances cursor from a persisted rollup's typed last_at" do
+    assert {:ok, _} = System.set_config("telemetry.enabled", "true")
+    assert {:ok, _} = System.set_config("telemetry.benchmark_opt_in", "true")
+
+    cursor = ~U[2026-01-01 11:55:00Z]
+    last_at = ~U[2026-01-01 12:05:00.000000Z]
+    assert {:ok, _} = Telemetry.put_cursor("telemetry.pull_cursor", cursor)
+
+    body = %{
+      "rollups" => [
+        %{
+          "metric_key" => "qa.answer.latency_ms",
+          "bucket_start" => "2026-01-01T12:00:00.000000Z",
+          "bucket_size" => "10m",
+          "dimensions" => %{"size" => "small"},
+          "value_sum" => 900.0,
+          "value_count" => 3,
+          "value_min" => 200.0,
+          "value_max" => 400.0,
+          "last_value" => 300.0,
+          "last_at" => last_at
+        }
+      ]
+    }
+
+    adapter = fn request ->
+      assert request.method == :post
+      assert request.url.path == "/api/v1/telemetry/benchmarks"
+
+      {request, Req.Response.new(status: 200, body: body)}
+    end
+
+    Application.put_env(
+      :zaq,
+      Telemetry,
+      Keyword.put(Application.get_env(:zaq, Telemetry, []), :req_options, adapter: adapter)
+    )
+
+    assert :ok = PullBenchmarksWorker.perform(%{})
+
+    rollup = Repo.get_by!(Rollup, metric_key: "qa.answer.latency_ms", source: "benchmark")
+    assert rollup.bucket_size == "10m"
+    assert rollup.dimensions == %{"size" => "small"}
+    assert DateTime.compare(rollup.last_at, last_at) == :eq
+    assert DateTime.compare(Telemetry.get_cursor("telemetry.pull_cursor"), last_at) == :eq
+  end
 end

@@ -1,6 +1,8 @@
 defmodule Zaq.Contracts.Record.AuthorizationTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
   import Zaq.CommunicationFixtures, only: [connector_fixture: 1]
+  alias Zaq.Accounts.Person
 
   alias Zaq.Accounts.People
   alias Zaq.Contracts.Record
@@ -35,6 +37,61 @@ defmodule Zaq.Contracts.Record.AuthorizationTest do
       person = create_person()
 
       refute Authorization.can?(actor(person), record(permissions: nil), :read)
+    end
+
+    test "does not authorize a plain map as a Record" do
+      person = %Person{email: "reader@example.com", channels: []}
+      readable_record = record(permissions: [permission_for(person.email, ["read"])])
+
+      assert Authorization.can?(person, readable_record, :read)
+      refute Authorization.can?(person, Map.from_struct(readable_record), :read)
+    end
+
+    test "filter returns an empty list for a single Record instead of a list" do
+      person = %Person{email: "reader@example.com", channels: []}
+      readable_record = record(permissions: [permission_for(person.email, ["read"])])
+
+      assert Authorization.filter(person, [readable_record], :read) == [readable_record]
+      assert Authorization.filter(person, readable_record, :read) == []
+    end
+
+    test "an unloaded channels association does not grant channel-derived access" do
+      person = %Person{email: "primary@example.com"}
+
+      channel_record =
+        record(permissions: [permission_for("alias@example.com", ["read"])])
+
+      refute Authorization.can?(person, channel_record, :read)
+
+      assert Authorization.can?(
+               person,
+               record(permissions: [permission_for(person.email, ["read"])]),
+               :read
+             )
+    end
+
+    property "unloaded channels never satisfy channel-only grants" do
+      check all(
+              channel_identifier <- string(:alphanumeric, min_length: 1, max_length: 24),
+              right <- member_of([:read, :edit, :move, :delete])
+            ) do
+        person = %Person{email: "primary@example.com"}
+
+        channel_record =
+          record(
+            permissions: [
+              permission(%{
+                "principal" => %{
+                  "channel" => "mattermost",
+                  "identifier" => channel_identifier
+                },
+                "access_rights" => [Atom.to_string(right)]
+              })
+            ]
+          )
+
+        refute Authorization.can?(person, channel_record, right)
+      end
     end
 
     test "ignores malformed entries in a permissions list" do

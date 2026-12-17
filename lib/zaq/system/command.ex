@@ -21,6 +21,8 @@ defmodule Zaq.System.Command do
   `output` is the trimmed, combined stdout+stderr.
   """
 
+  use Boundary, top_level?: true
+
   require Logger
 
   @default_timeout_ms 60_000

@@ -1,14 +1,10 @@
 defmodule Zaq.Ingestion.RecordSourceSyncTest do
   use Zaq.DataCase, async: false
 
-  import Mox
-
   alias Zaq.Contracts.Record
-  alias Zaq.Ingestion.RecordSource
+  alias Zaq.Ingestion.TemporaryMaterializationStore
 
-  setup :verify_on_exit!
-
-  test "materialize/1 returns temporary markdown write errors unchanged" do
+  test "failed converter staging never runs the converter callback" do
     error_tmp_dir =
       Path.join(
         System.tmp_dir!(),
@@ -29,27 +25,11 @@ defmodule Zaq.Ingestion.RecordSourceSyncTest do
       File.rm_rf!(error_tmp_dir)
     end)
 
-    downloaded = %Record{id: "markdown", kind: :file, content: "markdown"}
+    record = %Record{id: "markdown", kind: :file}
 
-    expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
-      %{event | response: {:ok, %{record: downloaded}}}
-    end)
-
-    record = %Record{
-      id: "file-1",
-      kind: :file,
-      name: "Report.pdf",
-      mime_type: "application/pdf",
-      url: "https://drive.example/report",
-      attributes: %{
-        "provider" => "google_drive",
-        "config_id" => "cfg-1",
-        "provider_record_id" => "provider-file-1"
-      }
-    }
-
-    context = %{node_router: Zaq.NodeRouterMock}
-
-    assert RecordSource.materialize(record, context) == {:error, :enotdir}
+    assert {:error, :enotdir} =
+             TemporaryMaterializationStore.with_original(record, "markdown", ".md", fn _ ->
+               flunk("converter must not run when staging fails")
+             end)
   end
 end

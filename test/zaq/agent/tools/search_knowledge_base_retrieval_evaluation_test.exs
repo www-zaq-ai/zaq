@@ -229,7 +229,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseRetrievalEvaluationTest do
   defp seed_documents!(entries) do
     Map.new(entries, fn %{data: data} ->
       {:ok, doc} =
-        Document.upsert(%{
+        Document.create(%{
           source: "retrieval_eval/#{data["id"]}.md",
           title: data["title"],
           content: data["markdown"],

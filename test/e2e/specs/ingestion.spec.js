@@ -41,7 +41,7 @@ const SEL = {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-// Minimal valid PDF bytes that DocumentProcessorFake (File.read) can ingest.
+// Minimal valid PDF fixture for the configured converter stub.
 function minimalPdfBuffer() {
   return Buffer.from(
     "%PDF-1.0\n" +
@@ -355,8 +355,7 @@ test.describe("Ingestion", () => {
 
     // ── Step 6: Ingest with simulated failure → "failed" tag must appear ──────
     //
-    // ProcessorState.set_fail(1) makes DocumentProcessorFake return
-    // {:error, "Structural error: simulated e2e failure"} for the next job.
+    // The test converter emits empty Markdown for the next PDF when failure is armed.
     // IngestWorker treats structural errors as non-retryable and marks the job
     // discarded, broadcasting {:job_updated, job} so the LiveView shows "failed".
 

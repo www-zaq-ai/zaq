@@ -19,14 +19,7 @@ defmodule Zaq.Ingestion.Document do
   import Ecto.Changeset
   import Ecto.Query
 
-  alias Zaq.Ingestion.{
-    Chunk,
-    ChunkLanguages,
-    ChunkRefresh,
-    ExternalSource,
-    SyncSourcePermissionsWorker
-  }
-
+  alias Zaq.Ingestion.{Chunk, SyncSourcePermissionsWorker}
   alias Zaq.Permissions.DocumentPermission, as: Permission
   alias Zaq.Repo
 
@@ -78,102 +71,6 @@ defmodule Zaq.Ingestion.Document do
     %__MODULE__{}
     |> changeset(attrs)
     |> Repo.insert()
-  end
-
-  @doc """
-  Stores content and metadata for the requested source generation.
-  With `reset_chunks?: true`, the initial chunk deletion commits with the document.
-  A superseded request returns `{:error, :stale_refresh}`.
-  """
-  def upsert(attrs, requested_at \\ DateTime.utc_now(), opts \\ []) do
-    changeset =
-      %__MODULE__{} |> changeset(attrs) |> put_change(:chunk_refresh_started_at, requested_at)
-
-    upsert_version(changeset, requested_at, opts[:reset_chunks?])
-  end
-
-  defp upsert_version(%{valid?: false} = changeset, _requested_at, _reset?),
-    do: {:error, %{changeset | action: :insert}}
-
-  defp upsert_version(changeset, requested_at, reset?) do
-    source = get_field(changeset, :source)
-
-    ChunkRefresh.pipeline_setup(source, requested_at, fn ->
-      with {:ok, document} <- upsert_source(changeset, source, requested_at) do
-        {:ok, {document, reset_chunks(document, reset?)}}
-      end
-    end)
-    |> case do
-      {:ok, {document, deleted_count}} ->
-        if deleted_count > 0, do: ChunkLanguages.invalidate()
-        {:ok, document}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
-  defp upsert_source(changeset, source, requested_at) do
-    if match?({:ok, _coordinates}, ExternalSource.coordinates(source)) do
-      case insert_if_missing(changeset) do
-        {:inserted, document} -> schedule_initial_permissions!(document)
-        :exists -> replace_content(changeset, requested_at)
-        {:error, _reason} = error -> error
-      end
-    else
-      replace_content(changeset, requested_at)
-    end
-  end
-
-  defp reset_chunks(document, true) do
-    {deleted_count, _} = Chunk.delete_by_document(document.id, invalidate?: false)
-    deleted_count
-  end
-
-  defp reset_chunks(_document, _reset?), do: 0
-
-  defp schedule_initial_permissions!(document) do
-    case schedule_permissions(document) do
-      {:ok, _document} = result -> result
-      {:error, reason} -> Repo.rollback(reason)
-    end
-  end
-
-  defp replace_content(changeset, requested_at) do
-    replace =
-      from(document in __MODULE__,
-        where:
-          is_nil(document.chunk_refresh_started_at) or
-            document.chunk_refresh_started_at < ^requested_at or
-            (document.chunk_refresh_started_at == ^requested_at and
-               is_nil(document.chunk_refresh_id)),
-        update: [
-          set: [
-            content: fragment("EXCLUDED.content"),
-            title: fragment("EXCLUDED.title"),
-            content_type: fragment("EXCLUDED.content_type"),
-            metadata: fragment("EXCLUDED.metadata"),
-            chunk_refresh_id: nil,
-            chunk_refresh_started_at: ^requested_at,
-            updated_at: fragment("EXCLUDED.updated_at")
-          ]
-        ]
-      )
-
-    changeset
-    |> Repo.insert(
-      on_conflict: replace,
-      conflict_target: :source,
-      returning: true,
-      stale_error_field: :chunk_refresh_started_at
-    )
-    |> case do
-      {:error, %Ecto.Changeset{errors: [chunk_refresh_started_at: {_message, [stale: true]}]}} ->
-        {:error, :stale_refresh}
-
-      result ->
-        result
-    end
   end
 
   @doc """

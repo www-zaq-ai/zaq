@@ -175,8 +175,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanelTest do
         mode: "async",
         total_chunks: 0,
         ingested_chunks: 0,
-        failed_chunks: 0,
-        chunks_count: 0
+        failed_chunks: 0
       }
 
       html =
@@ -199,7 +198,6 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanelTest do
         total_chunks: 5,
         ingested_chunks: 3,
         failed_chunks: 2,
-        chunks_count: 0,
         error: "Embedding dimension mismatch: expected 1536, got 1024"
       }
 
@@ -230,8 +228,7 @@ defmodule ZaqWeb.Components.DesignSystem.IngestionJobsPanelTest do
       mode: "async",
       total_chunks: 0,
       ingested_chunks: 0,
-      failed_chunks: 0,
-      chunks_count: 0
+      failed_chunks: 0
     }
   end
 end

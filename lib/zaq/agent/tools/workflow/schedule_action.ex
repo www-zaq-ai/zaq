@@ -30,19 +30,23 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleAction do
       scheduled_at: [type: :string, required: true]
     ]
 
-  alias Zaq.Engine.ActionSchedules
+  alias Zaq.Event
   alias Zaq.MapUtils
+  alias Zaq.NodeRouter
 
   @impl Jido.Action
-  def run(params, _context) do
+  def run(params, context) do
     with {:ok, scheduled_at} <- parse_utc_scheduled_at(MapUtils.fetch(params, :scheduled_at)),
          {:ok, job} <-
-           ActionSchedules.schedule_action(%{
-             schedule_id: MapUtils.fetch(params, :schedule_id),
-             action_key: MapUtils.fetch(params, :action_key),
-             params: MapUtils.fetch(params, :params),
-             scheduled_at: scheduled_at
-           }) do
+           schedule(
+             %{
+               schedule_id: MapUtils.fetch(params, :schedule_id),
+               action_key: MapUtils.fetch(params, :action_key),
+               params: MapUtils.fetch(params, :params),
+               scheduled_at: scheduled_at
+             },
+             context
+           ) do
       {:ok,
        %{
          schedule_id: MapUtils.fetch(job.args, :schedule_id),
@@ -50,6 +54,17 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleAction do
          scheduled_at: DateTime.to_iso8601(job.scheduled_at)
        }}
     end
+  end
+
+  defp schedule(request, context) do
+    event =
+      Event.new(request, :engine,
+        actor: context[:actor],
+        opts: [action: :schedule_action, confidential: true]
+      )
+
+    router = context[:node_router] || NodeRouter
+    router.dispatch(event).response
   end
 
   defp parse_utc_scheduled_at(value) when is_binary(value) do

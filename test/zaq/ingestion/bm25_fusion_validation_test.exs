@@ -13,7 +13,7 @@ defmodule Zaq.Ingestion.BM25FusionValidationTest do
     §3  Fusion ranking smoke test (native FTS)
     §4  query_extraction/2 end-to-end (native FTS)
 
-  Note: BM25/fusion tests insert chunks directly (bypass process_single_file)
+  BM25 and fusion tests seed the indexed chunks used for retrieval.
   so section path labels are fully controlled by the test.
   """
 
@@ -200,7 +200,7 @@ defmodule Zaq.Ingestion.BM25FusionValidationTest do
 
   defp create_doc do
     {:ok, doc} =
-      Document.upsert(%{
+      Document.create(%{
         source: "bm25_validation_#{System.unique_integer([:positive])}.md",
         content: "# BM25 Validation\n\nTest document.",
         content_type: "markdown"

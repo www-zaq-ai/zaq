@@ -66,7 +66,6 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.KnowledgeSources
   alias Zaq.Event
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.NodeRouter
 
   require Logger
@@ -390,7 +389,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
         actor: context[:actor],
         opts: [
           action: action,
-          document_processor: Map.get(context, :document_processor, DocumentProcessor)
+          document_processor: context[:document_processor]
         ]
       )
 
