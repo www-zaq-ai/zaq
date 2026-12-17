@@ -207,6 +207,12 @@ same guarded transaction.
 
 ## Modules
 
+The Ingestion file browser and Move dialog use the same paginated `ListDocuments`
+Action as agents and workflows. **Load more** continues the selected folder and
+source. Changing either starts a new listing. Ingestion status is added to the
+browsed records by the UI. The Move dialog sends the selected folder's ID to
+Channels and is available only when the data source advertises Move support.
+
 ### Public API (`Zaq.Ingestion`)
 
 The Ingestion role's `:get_ingestion_details` event fetches the persisted

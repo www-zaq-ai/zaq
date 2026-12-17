@@ -32,11 +32,14 @@ defmodule Zaq.Agent.Api do
     Status
   }
 
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.DataSource.{CreateDocument, ListDocuments}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Event
   alias Zaq.EventHop
+  alias Zaq.Events.TrustedContext
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
   alias Zaq.Utils.ParseUtils
@@ -52,6 +55,9 @@ defmodule Zaq.Agent.Api do
 
   - `:processing_status` — confidential, read-only canonical input references
     and processing states for the current Person, for Engine authorization/projection.
+
+  - `:list_documents` and `:create_document` — execute the document Actions with
+    the trusted event actor and route data-source operations to Channels.
 
   - `:invoke` — generic passthrough to `InternalBoundaries.invoke_request/1`.
 
@@ -100,6 +106,21 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, :processing_status, _context),
     do: %{event | response: RequestControl.processing_status(event), next_hop: nil}
+
+  def handle_event(%Event{request: params} = event, :list_documents, context)
+      when is_map(params),
+      do: run_document_action(event, ListDocuments, context)
+
+  def handle_event(
+        %Event{request: params, actor: %{user_id: user_id}} = event,
+        :create_document,
+        context
+      )
+      when is_map(params) and not is_nil(user_id),
+      do: run_document_action(event, CreateDocument, context)
+
+  def handle_event(%Event{} = event, :create_document, _context),
+    do: %{event | response: {:error, :unauthorized}}
 
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
@@ -250,6 +271,20 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
+  end
+
+  defp run_document_action(event, action, context) do
+    trusted_context =
+      event
+      |> TrustedContext.from_event()
+      |> Map.from_struct()
+      |> Map.put(:event_opts, event.opts)
+      |> Map.merge(Map.take(context || %{}, [:node_router]))
+
+    response =
+      ActionContract.execute(action, event.request, trusted_context, timeout: 0, max_retries: 0)
+
+    %{event | response: response}
   end
 
   # Channels build assigns from JSON (string keys); in-process callers such as

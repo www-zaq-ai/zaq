@@ -1351,6 +1351,7 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
              :download_items,
              :create_item,
              :update_item,
+             :move_item,
              :delete_item,
              :manage_item_permissions,
              :search_items,

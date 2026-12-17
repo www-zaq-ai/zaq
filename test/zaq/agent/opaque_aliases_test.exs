@@ -7,7 +7,14 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
   alias Zaq.Agent.{Factory, OpaqueAliases}
-  alias Zaq.Agent.Tools.DataSource.{DeleteDocument, DownloadDocument, SearchDocuments}
+
+  alias Zaq.Agent.Tools.DataSource.{
+    DeleteDocument,
+    DownloadDocument,
+    ListDocuments,
+    SearchDocuments
+  }
+
   alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown}
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
@@ -210,6 +217,54 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              OpaqueAliases.expand_tool_call(input_call, %{
                opaque_alias_scope: scope
              })
+  end
+
+  test "a listing exposes opaque aliases that download and delete can consume", %{scope: scope} do
+    handle = handle!("listed-file")
+    {:ok, record} = Provenance.seal(record("listed-file", handle))
+
+    assert {:ok, page} =
+             ListDocuments.validate_output(%{
+               records: [record],
+               count: 1,
+               pagination: %{cursor: "opaque-page", has_more?: true},
+               stats: %{}
+             })
+
+    context = %{opaque_alias_scope: scope}
+
+    assert {:ok, output} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: ListDocuments},
+               {:ok, page, []},
+               context
+             )
+
+    assert %{
+             "result" => %{
+               "records" => [
+                 %{"materialization_handle" => short_handle, "provenance_ref" => ref} = listed
+               ],
+               "pagination" => %{"cursor" => "opaque-page"}
+             }
+           } = output |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    assert String.starts_with?(short_handle, "mat_")
+    assert String.starts_with?(ref, "prov_")
+
+    download = %{
+      action_module: DownloadDocument,
+      arguments: %{materialization_handle: short_handle}
+    }
+
+    assert {:ok, %{arguments: %{materialization_handle: ^handle}}} =
+             OpaqueAliases.expand_tool_call(download, context)
+
+    delete = %{action_module: DeleteDocument, arguments: %{record: listed}}
+    assert {:ok, %{arguments: arguments}} = OpaqueAliases.expand_tool_call(delete, context)
+
+    assert {:ok, %{record: %Record{id: "listed-file"}}} =
+             DeleteDocument.validate_params(arguments)
   end
 
   test "search document provenance refs survive model turn formatting for delete validation", %{

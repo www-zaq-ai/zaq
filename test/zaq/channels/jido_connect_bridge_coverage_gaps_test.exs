@@ -22,6 +22,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
     :ok
   end
 
+  alias Jido.Connect.Google.Drive.Fields
   alias Jido.Connect.Spec
   alias StubIntegration, as: BridgeStubIntegration
   alias Zaq.Channels.JidoConnectBridge
@@ -48,7 +49,10 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
            verb: :list,
            auth_profile: :user,
            auth_profiles: [:user],
-           input: [%{name: :fields}, %{name: :page_size}]
+           input: [
+             %{name: :fields, metadata: %{presets: Fields.file_list_presets()}},
+             %{name: :page_size}
+           ]
          },
          %{
            id: "stub.permissions.list",
@@ -707,7 +711,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
              JidoConnectBridge.list_permissions(config, %{file_id: "missing-permission-id"})
   end
 
-  test "list_files sanitizes atom and tuple provider errors" do
+  test "resource listing sanitizes atom and tuple provider errors" do
     previous_jido_connect = Application.get_env(:zaq, :jido_connect_bridge_jido_connect_module)
 
     Application.put_env(
@@ -731,7 +735,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.provider == "google_drive"
     assert error.code == :provider_rate_limited
     assert error.retryable
@@ -742,7 +746,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       StubJidoConnectTupleProviderReason
     )
 
-    assert {:error, error2} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error2} = JidoConnectBridge.list_resources(config, %{})
     assert error2.provider == "{:google_drive, :v2}"
     assert error2.status == 500
   end
@@ -1232,7 +1236,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
     refute Map.has_key?(params, :collection_id)
   end
 
-  test "list_files leaves permission projection untouched when config provider is missing" do
+  test "resource listing leaves permission projection untouched for an atom provider" do
     previous_node_router = Application.get_env(:zaq, :jido_connect_bridge_node_router_module)
 
     Application.put_env(:zaq, :jido_connect_bridge_node_router_module, StubRuntimeNodeRouter)
@@ -1254,7 +1258,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
     Process.put(:stub_runtime_grant, grant)
 
     assert {:error, _reason} =
-             JidoConnectBridge.list_files(%{id: 123, provider: :google_drive}, %{
+             JidoConnectBridge.list_resources(%{id: 123, provider: :google_drive}, %{
                include_permissions: true
              })
   end
@@ -1693,7 +1697,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       assert token.scopes == ["read", "write"]
     end
 
-    test "list_files leaves permission fields unchanged for non-google providers" do
+    test "resource listing leaves permission fields unchanged for non-Drive providers" do
       previous_channels = Application.get_env(:zaq, :channels)
       previous_jido_connect = Application.get_env(:zaq, :jido_connect_bridge_jido_connect_module)
       previous_node_router = Application.get_env(:zaq, :jido_connect_bridge_node_router_module)
@@ -1754,7 +1758,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       config = insert_data_source_config(:sharepoint)
 
       assert {:ok, _page} =
-               JidoConnectBridge.list_files(config, %{
+               JidoConnectBridge.list_resources(config, %{
                  include_permissions: true,
                  fields: "id,name"
                })
@@ -1919,7 +1923,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
                JidoConnectBridge.handle_webhook(config, %{"headers" => %{}, "raw_body" => "{}"})
     end
 
-    test "list_files leaves permission params untouched for atom and non-google providers" do
+    test "resource listing leaves permission params untouched for atom and non-Drive providers" do
       previous_channels = Application.get_env(:zaq, :channels)
       previous_jido_connect = Application.get_env(:zaq, :jido_connect_bridge_jido_connect_module)
       previous_node_router = Application.get_env(:zaq, :jido_connect_bridge_node_router_module)
@@ -1955,7 +1959,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
         |> Map.put(:provider, :google_drive)
 
       assert {:ok, _page} =
-               JidoConnectBridge.list_files(atom_config, %{include_permissions: true})
+               JidoConnectBridge.list_resources(atom_config, %{include_permissions: true})
 
       assert_received {:invoke_files, atom_params, atom_opts}
       assert is_binary(atom_params[:fields] || atom_params["fields"])
@@ -1970,7 +1974,7 @@ defmodule Zaq.Channels.JidoConnectBridgeCoverageGapsTest do
       sharepoint_config = insert_data_source_config(:sharepoint)
 
       assert {:ok, _page} =
-               JidoConnectBridge.list_files(sharepoint_config, %{
+               JidoConnectBridge.list_resources(sharepoint_config, %{
                  include_permissions: true,
                  fields: "id,name"
                })

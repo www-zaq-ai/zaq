@@ -13,6 +13,13 @@ defmodule Zaq.Agent.Tools.DataSourceTool do
   def dispatch(action, request, context, error_prefix, on_ok \\ &default_on_ok/1)
 
   def dispatch(action, request, context, error_prefix, on_ok) do
+    action
+    |> dispatch_response(request, context)
+    |> format_response(error_prefix, on_ok)
+  end
+
+  @spec dispatch_response(atom(), map(), map()) :: term()
+  def dispatch_response(action, request, context) do
     :channels
     |> Helper.build_and_dispatch_invoke_event(
       request,
@@ -20,7 +27,6 @@ defmodule Zaq.Agent.Tools.DataSourceTool do
       TrustedContext.event_builder_opts(context)
     )
     |> Map.fetch!(:response)
-    |> format_response(error_prefix, on_ok)
   end
 
   @spec format_response(term(), String.t(), on_ok()) :: {:ok, map()} | {:error, String.t()}

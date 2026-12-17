@@ -188,7 +188,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     assert closed.assigns.credential_changeset == nil
   end
 
-  test "open_test passes BO actor context to root folder listing" do
+  test "open_test passes the BO actor and configured root to the listing" do
     use_data_source_bridge("google_drive", BridgeStubs.CaptureContext)
 
     config =
@@ -198,7 +198,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
         "provider" => "google_drive",
         "kind" => "data_source",
         "enabled" => true,
-        "settings" => %{"connect" => connect_settings()}
+        "settings" => %{"connect" => connect_settings(%{"root_selector" => "configured-root"})}
       })
       |> Repo.insert!()
       |> issue_active_grant!()
@@ -223,6 +223,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
 
     assert_received {:provider_live_list_files, params, context}
     assert params["config_id"] == config.id
+    assert params["filters"] == %{"parent" => "configured-root", "include_shared" => true}
     assert context.actor.person_id == 21
     assert context.actor.provider == "bo"
     assert context.skip_permissions == true
@@ -1341,9 +1342,8 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     assert meta.next_page_token == nil
     assert meta.truncated == false
 
-    assert updated.assigns.stats_errors_by_config[config.id] == %{
-             message: "Unknown provider error while fetching root folders."
-           }
+    assert %{message: "Unexpected document listing response"} =
+             updated.assigns.stats_errors_by_config[config.id]
   end
 
   test "save creates a new data source config" do
@@ -2461,7 +2461,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
            }
   end
 
-  test "open_test keeps nil provider errors as nil while marking metadata errored" do
+  test "open_test reports a malformed provider error" do
     config =
       %ChannelConfig{}
       |> ChannelConfig.changeset(%{
@@ -2501,7 +2501,9 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     assert meta.has_more? == false
     assert meta.next_page_token == nil
     assert meta.truncated == false
-    assert updated.assigns.stats_errors_by_config[config.id] == nil
+
+    assert %{message: "Unexpected document listing response"} =
+             updated.assigns.stats_errors_by_config[config.id]
   end
 
   test "save_credential bypasses global base URL check for non-oauth2 auth kinds" do
@@ -2689,7 +2691,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
 
       assert Enum.map(folders, & &1.name) == ["Alpha", "Bravo", "Zulu"]
       assert meta.pages_loaded == 2
-      assert meta.scanned_entries == 5
+      assert meta.scanned_entries == 4
       assert meta.matched_folders == 3
       assert meta.has_more? == false
       assert meta.next_page_token == nil
@@ -2844,11 +2846,11 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
       assert result.assigns.folder_info_modal.folder == nil
     end
 
-    test "open_test dedupes structurally equal records even without a binary id" do
+    test "open_test dedupes records with the same canonical id" do
       config =
         %ChannelConfig{}
         |> ChannelConfig.changeset(%{
-          "name" => "cfg-nil-id-#{System.unique_integer([:positive])}",
+          "name" => "cfg-duplicate-id-#{System.unique_integer([:positive])}",
           "provider" => "google_drive",
           "kind" => "data_source",
           "enabled" => true,
@@ -2859,7 +2861,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
         |> Repo.insert!()
         |> issue_active_grant!()
 
-      use_data_source_bridge(:google_drive, BridgeStubs.NilIdDuplicate)
+      use_data_source_bridge(:google_drive, BridgeStubs.DuplicateRecord)
 
       socket =
         socket_with(%{
@@ -3024,8 +3026,8 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
     end
   end
 
-  describe "normalize_root_folders_from_records with non-list input" do
-    test "open_test works when dispatch returns non-standard data" do
+  describe "malformed root folder pages" do
+    test "open_test reports a malformed records collection" do
       use_data_source_bridge(:google_drive, BridgeStubs.NonListRecordsPage)
 
       config =
@@ -3055,10 +3057,12 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLiveTest do
                )
 
       assert updated.assigns.root_folders_by_config[config.id] == []
-      assert updated.assigns.stats_errors_by_config[config.id] == nil
+
+      assert %{message: "Unexpected document listing response"} =
+               updated.assigns.stats_errors_by_config[config.id]
 
       assert updated.assigns.root_folder_meta_by_config[config.id] == %{
-               pages_loaded: 1,
+               pages_loaded: 0,
                scanned_entries: 0,
                matched_folders: 0,
                has_more?: false,
