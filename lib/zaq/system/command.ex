@@ -24,6 +24,7 @@ defmodule Zaq.System.Command do
   require Logger
 
   @default_timeout_ms 60_000
+  @max_receive_timeout_ms 4_294_967_295
 
   @type result :: {:ok, String.t()} | {:error, %{exit_code: term(), output: String.t()}}
 
@@ -42,7 +43,8 @@ defmodule Zaq.System.Command do
 
   ## Options
 
-    * `:timeout_ms` — hard timeout; defaults to #{@default_timeout_ms}ms.
+    * `:timeout_ms` — elapsed time limit, regardless of output activity;
+      defaults to #{@default_timeout_ms}ms.
     * `:log_label` — label used in error/timeout log lines; defaults to the
       executable's basename. Arguments are **never** logged (they may carry
       secrets/PII) — a caller that wants to log a command must do so itself.
@@ -58,6 +60,11 @@ defmodule Zaq.System.Command do
         {:error, %{exit_code: :enoent, output: "executable not found: #{executable}"}}
 
       resolved ->
+        deadline =
+          if timeout_ms == :infinity,
+            do: :infinity,
+            else: System.monotonic_time(:millisecond) + timeout_ms
+
         port =
           Port.open({:spawn_executable, resolved}, [
             :binary,
@@ -67,32 +74,43 @@ defmodule Zaq.System.Command do
             :stderr_to_stdout
           ])
 
-        collect_output(port, _chunks = [], timeout_ms, label)
+        collect_output(port, [], deadline, timeout_ms, label)
     end
   end
 
   # Accumulate raw output chunks. We deliberately do NOT use the port's
   # `{:line, _}` mode: it silently drops an unterminated final segment at EOF,
   # which would lose command output that does not end in a newline.
-  defp collect_output(port, chunks, timeout_ms, label) do
-    receive do
-      {^port, {:data, data}} ->
-        collect_output(port, [data | chunks], timeout_ms, label)
-
-      {^port, {:exit_status, 0}} ->
-        {:ok, finalize(chunks)}
-
-      {^port, {:exit_status, code}} ->
-        Logger.error("[Command] #{label} exited with code #{code}")
-        {:error, %{exit_code: code, output: finalize(chunks)}}
-    after
-      timeout_ms ->
+  defp collect_output(port, chunks, deadline, timeout_ms, label) do
+    # Queued output takes priority over a receive timeout, even with no wait.
+    case remaining_timeout_ms(deadline) do
+      remaining_ms when is_integer(remaining_ms) and remaining_ms <= 0 ->
         safe_close(port)
         drain(port)
         Logger.error("[Command] #{label} timed out after #{timeout_ms}ms")
         {:error, %{exit_code: :timeout, output: finalize(chunks)}}
+
+      remaining_ms ->
+        receive do
+          {^port, {:data, data}} ->
+            collect_output(port, [data | chunks], deadline, timeout_ms, label)
+
+          {^port, {:exit_status, 0}} ->
+            {:ok, finalize(chunks)}
+
+          {^port, {:exit_status, code}} ->
+            Logger.error("[Command] #{label} exited with code #{code}")
+            {:error, %{exit_code: code, output: finalize(chunks)}}
+        after
+          remaining_ms -> collect_output(port, chunks, deadline, timeout_ms, label)
+        end
     end
   end
+
+  defp remaining_timeout_ms(:infinity), do: :infinity
+
+  defp remaining_timeout_ms(deadline),
+    do: min(deadline - System.monotonic_time(:millisecond), @max_receive_timeout_ms)
 
   # Flush any port messages (data / late :exit_status) that arrived around the
   # timeout so they don't linger in the mailbox as process-lifetime garbage.

@@ -22,9 +22,45 @@ defmodule Zaq.Agent.TraceEvidence do
   alias Zaq.Agent.Tools.Error, as: ToolError
   alias Zaq.Contracts.Record
 
+  @max_entries 100
+  @capability_keys [
+    :materialization_handle,
+    "materialization_handle",
+    :provenance_ref,
+    "provenance_ref"
+  ]
+
   @doc "Prepares bounded metadata without inline artifact bytes or capabilities."
   @spec metadata(term()) :: term()
   def metadata(value), do: trace_value(value, false, 0)
+
+  @doc "Prepares tool arguments for traces, projecting RunAgent attachments to metadata."
+  @spec arguments(String.t() | nil, term()) :: term()
+  # An unnamed start may arrive before the event that identifies its tool.
+  def arguments(tool_name, args)
+      when tool_name in ["run_agent", "workflow.run_agent", nil] and is_map(args) do
+    args
+    |> Map.replace_lazy(:attachments, &trace_attachments/1)
+    |> Map.replace_lazy("attachments", &trace_attachments/1)
+    |> metadata()
+  end
+
+  def arguments(_tool_name, args), do: metadata(args)
+
+  defp trace_attachments(attachments) when is_list(attachments),
+    do: attachments |> Enum.take(@max_entries) |> Enum.map(&trace_attachment/1)
+
+  defp trace_attachments(attachment), do: trace_attachment(attachment)
+
+  defp trace_attachment(attachment) when is_map(attachment) do
+    descriptor =
+      attachment |> Map.drop([:attributes, "attributes"]) |> Record.attachment_metadata()
+
+    Map.merge(descriptor, Map.take(attachment, @capability_keys))
+  end
+
+  defp trace_attachment(nil), do: nil
+  defp trace_attachment(_attachment), do: "[omitted]"
 
   @doc "Prepares native-stream result evidence, retaining supported typed artifact bytes."
   @spec result(term()) :: term()
@@ -98,7 +134,7 @@ defmodule Zaq.Agent.TraceEvidence do
       |> List.to_tuple()
 
   defp trace_value(value, artifacts?, depth) when is_list(value),
-    do: value |> Enum.take(100) |> Enum.map(&trace_value(&1, artifacts?, depth + 1))
+    do: value |> Enum.take(@max_entries) |> Enum.map(&trace_value(&1, artifacts?, depth + 1))
 
   defp trace_value(value, _artifacts?, _depth)
        when is_nil(value) or is_boolean(value) or is_number(value) or is_atom(value), do: value
@@ -113,17 +149,9 @@ defmodule Zaq.Agent.TraceEvidence do
 
   defp trace_map(map, artifacts?, depth) do
     map
-    |> Enum.take(100)
+    |> Enum.take(@max_entries)
     |> Map.new(fn {key, _value} ->
-      capability? =
-        key in [
-          :materialization_handle,
-          "materialization_handle",
-          :provenance_ref,
-          "provenance_ref"
-        ]
-
-      {key, if(capability?, do: "[REDACTED]", else: nil)}
+      {key, if(key in @capability_keys, do: "[REDACTED]", else: nil)}
     end)
     |> Observe.sanitize_sensitive()
     |> Map.new(fn {key, redaction} ->

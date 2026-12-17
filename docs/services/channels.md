@@ -411,6 +411,8 @@ broadcasts for both the HTTP request and Engine preparation. Caller parameters
 cannot enable it. Failures arising within the Action's `run/2` become
 `confidential_http_request_failed` Jido errors with safe classification details
 before error logging; ordinary error behavior is preserved.
+Rejections during request validation, preparation or destination checks can
+confirm that no HTTP request was sent. See the [Extension Action failure contract](extension-actions.md#correlation-and-outcomes).
 
 Action parameters must be safe for ordinary validation diagnostics. Callers pass
 `credential_id`, not credential values: Engine prepares BO-managed credentials and

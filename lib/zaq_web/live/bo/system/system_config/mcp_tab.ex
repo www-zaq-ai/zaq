@@ -23,27 +23,43 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
 
   def panel(assigns) do
     ~H"""
-    <div class="bg-white rounded-2xl border border-black/[0.06] shadow-sm overflow-hidden">
-      <div class="px-8 py-5 border-b border-black/[0.06] bg-[#fafafa] flex items-center justify-between">
+    <div
+      class="rounded-2xl border shadow-sm overflow-hidden"
+      style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    >
+      <div
+        class="px-8 py-5 border-b flex items-center justify-between"
+        style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
+      >
         <div>
-          <h2 class="font-mono text-[0.95rem] font-bold text-black">MCP Administration</h2>
-          <p class="font-mono text-[0.75rem] text-black/40 mt-0.5">
+          <h2
+            class="font-mono text-[0.95rem] font-bold"
+            style="color: var(--zaq-text-color-body-default);"
+          >
+            MCP Administration
+          </h2>
+          <p
+            class="font-mono text-[0.75rem] mt-0.5"
+            style="color: var(--zaq-text-color-body-tertiary);"
+          >
             Manage Model Context Protocol endpoints and test tool loading.
           </p>
         </div>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="button"
           phx-click="new_mcp_endpoint"
-          class="font-mono text-[0.75rem] font-bold px-4 py-2 rounded-lg bg-[#03b6d4] text-white hover:bg-[#029ab3] transition-all"
+          variant={:primary}
+          class="zaq-focus-visible"
         >
           + Add MCP
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
 
       <form
         id="mcp-endpoint-filter-form"
         phx-change="filter_mcp_endpoints"
-        class="px-8 py-4 border-b border-black/[0.06] grid grid-cols-3 gap-3"
+        class="px-8 py-4 border-b grid grid-cols-3 gap-3"
+        style="border-color: var(--zaq-border-color-default);"
       >
         <input
           type="text"
@@ -51,31 +67,57 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
           value={@filter_name}
           phx-debounce="300"
           placeholder="Search by name"
-          class="font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
+          class="zaq-control-text"
         />
-        <select
-          name="mcp_filter_type"
-          class="font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
-        >
-          <option value="all" selected={@filter_type == "all"}>All types</option>
-          <option value="local" selected={@filter_type == "local"}>Local</option>
-          <option value="remote" selected={@filter_type == "remote"}>Remote</option>
-        </select>
-        <select
-          name="mcp_filter_status"
-          class="font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
-        >
-          <option value="all" selected={@filter_status == "all"}>All statuses</option>
-          <option value="enabled" selected={@filter_status == "enabled"}>Enabled</option>
-          <option value="disabled" selected={@filter_status == "disabled"}>Disabled</option>
-        </select>
+        <div class="relative">
+          <select
+            name="mcp_filter_type"
+            class="w-full zaq-control-select"
+          >
+            <option value="all" selected={@filter_type == "all"}>All types</option>
+            <option value="local" selected={@filter_type == "local"}>Local</option>
+            <option value="remote" selected={@filter_type == "remote"}>Remote</option>
+          </select>
+          <svg
+            class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+          </svg>
+        </div>
+        <div class="relative">
+          <select
+            name="mcp_filter_status"
+            class="w-full zaq-control-select"
+          >
+            <option value="all" selected={@filter_status == "all"}>All statuses</option>
+            <option value="enabled" selected={@filter_status == "enabled"}>Enabled</option>
+            <option value="disabled" selected={@filter_status == "disabled"}>Disabled</option>
+          </select>
+          <svg
+            class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+          </svg>
+        </div>
       </form>
 
       <div :if={@entries == []} class="px-8 py-10 text-center">
-        <p class="font-mono text-[0.85rem] text-black/50">No MCP entries found.</p>
+        <p class="font-mono text-[0.85rem]" style="color: var(--zaq-text-color-body-secondary);">
+          No MCP entries found.
+        </p>
       </div>
 
-      <div :if={@entries != []} class="divide-y divide-black/[0.06]">
+      <div :if={@entries != []} class="divide-y divide-[var(--zaq-border-color-default)]">
         <div :for={entry <- @entries} class="px-8 py-4 flex items-center justify-between gap-4">
           <div class="min-w-0 flex items-start gap-3">
             <div class="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg">
@@ -86,79 +128,101 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
             </div>
             <div class="min-w-0">
               <div class="flex items-center gap-2">
-                <p class="font-mono text-[0.82rem] font-semibold text-black truncate">{entry.name}</p>
+                <p
+                  class="font-mono text-[0.82rem] font-semibold truncate"
+                  style="color: var(--zaq-text-color-body-default);"
+                >
+                  {entry.name}
+                </p>
                 <span class={[
                   "h-2 w-2 rounded-full",
-                  if(entry.status == "enabled", do: "bg-emerald-500", else: "bg-red-500")
+                  if(entry.status == "enabled",
+                    do: "zaq-status-dot--active",
+                    else: "zaq-status-dot--inactive"
+                  )
                 ]} />
               </div>
-              <p class="font-mono text-[0.7rem] text-black/45 mt-0.5">
+              <p
+                class="font-mono text-[0.7rem] mt-0.5"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 {entry.type}<span :if={entry.predefined?}> · predefined</span>
               </p>
-              <p :if={entry.description} class="font-mono text-[0.7rem] text-black/35 mt-0.5 truncate">
+              <p
+                :if={entry.description}
+                class="font-mono text-[0.7rem] mt-0.5 truncate"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 {entry.description}
               </p>
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <button
+            <ZaqWeb.Components.DesignSystem.Button.button
               :if={not entry.persisted? and entry.predefined?}
               type="button"
               phx-click="enable_predefined_mcp"
               phx-value-predefined_id={entry.predefined_id}
-              class="font-mono text-[0.72rem] px-3 py-1.5 rounded-lg border border-black/10 text-black/70 hover:bg-black/[0.04]"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Enable
               <span :if={entry.auto_enabled} class="ml-1" title="Immediately available">⚡</span>
-            </button>
-            <button
+            </ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               :if={entry.persisted?}
               type="button"
               phx-click="edit_mcp_endpoint"
               phx-value-id={entry.id}
-              class="font-mono text-[0.72rem] px-3 py-1.5 rounded-lg border border-black/10 text-black/70 hover:bg-black/[0.04]"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Edit
-            </button>
-            <.loading_action_button
+            </ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               :if={entry.persisted?}
               id={"mcp-test-button-#{entry.id}"}
               phx-click="test_mcp_endpoint"
               phx-value-id={entry.id}
-              label="Test"
+              type="submit"
+              variant={:secondary}
+              class="zaq-focus-visible mcp-test-button"
+              loading
               loading_label="Testing..."
-              class="mcp-test-button font-mono text-[0.72rem] px-3 py-1.5 rounded-lg bg-[#03b6d4] text-white hover:bg-[#029ab3]"
-            />
+            >Test</ZaqWeb.Components.DesignSystem.Button.button>
           </div>
         </div>
       </div>
 
       <div
         :if={@total_count > 0}
-        class="px-8 py-3 border-t border-black/[0.06] flex items-center justify-between"
+        class="px-8 py-3 border-t flex items-center justify-between"
+        style="border-color: var(--zaq-border-color-default);"
       >
-        <span class="font-mono text-[0.68rem] text-black/40">
+        <span class="font-mono text-[0.68rem]" style="color: var(--zaq-text-color-body-tertiary);">
           {@page * @per_page - @per_page + 1}–{min(@page * @per_page, @total_count)} of {@total_count}
         </span>
         <div class="flex gap-1">
-          <button
+          <ZaqWeb.Components.DesignSystem.Button.button
             :if={@page > 1}
             type="button"
             phx-click="change_mcp_page"
             phx-value-page={@page - 1}
-            class="font-mono text-[0.7rem] px-3 py-1.5 rounded-lg border border-black/12 text-black/60 hover:bg-black/5"
+            variant={:secondary}
+            class="zaq-focus-visible"
           >
             ← Prev
-          </button>
-          <button
+          </ZaqWeb.Components.DesignSystem.Button.button>
+          <ZaqWeb.Components.DesignSystem.Button.button
             :if={@page * @per_page < @total_count}
             type="button"
             phx-click="change_mcp_page"
             phx-value-page={@page + 1}
-            class="font-mono text-[0.7rem] px-3 py-1.5 rounded-lg border border-black/12 text-black/60 hover:bg-black/5"
+            variant={:secondary}
+            class="zaq-focus-visible"
           >
             Next →
-          </button>
+          </ZaqWeb.Components.DesignSystem.Button.button>
         </div>
       </div>
     </div>
@@ -179,59 +243,63 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
       >
         <p
           :for={{msg, opts} <- Keyword.get_values(@form.errors, :base)}
-          class="whitespace-pre-line font-mono text-[0.72rem] text-red-500 bg-red-50 border border-red-100 rounded-xl px-3 py-2"
+          class="whitespace-pre-line font-mono text-[0.72rem] border rounded-xl px-3 py-2"
+          style="color: var(--zaq-text-color-body-danger); background-color: var(--zaq-surface-color-danger); border-color: var(--zaq-border-color-danger);"
         >
           {translate_error({msg, opts})}
         </p>
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1fr)_160px_160px]">
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Name
             </label>
             <input
               type="text"
               name="mcp_endpoint[name]"
               value={@form[:name].value}
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+              class="w-full zaq-control-text"
             />
           </div>
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Status
             </label>
-            <label class="h-11 px-1 inline-flex items-center gap-3 cursor-pointer">
-              <input
-                type="hidden"
-                name="mcp_endpoint[status]"
-                value={if @form[:status].value == "enabled", do: "enabled", else: "disabled"}
-              />
-              <input
-                type="checkbox"
-                checked={@form[:status].value == "enabled"}
-                class="sr-only peer"
-                phx-click={
-                  if @form[:status].value == "enabled" do
-                    JS.set_attribute({"value", "disabled"},
-                      to: "#mcp-endpoint-form input[name='mcp_endpoint[status]']"
-                    )
-                  else
-                    JS.set_attribute({"value", "enabled"},
-                      to: "#mcp-endpoint-form input[name='mcp_endpoint[status]']"
-                    )
-                  end
-                  |> JS.dispatch("change", to: "#mcp-endpoint-form")
-                }
-              />
-              <div class="w-11 h-6 bg-black/10 peer-checked:bg-[#03b6d4] rounded-full transition-colors after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-5 after:shadow-sm relative">
-              </div>
-              <span class="font-mono text-[0.78rem] text-black/70">
-                {if @form[:status].value == "enabled", do: "Enabled", else: "Disabled"}
-              </span>
-            </label>
+            <ZaqWeb.Components.DesignSystem.Switch.switch
+              name="mcp_endpoint[status]"
+              value={@form[:status].value}
+              checked={@form[:status].value == "enabled"}
+              mode={:enum}
+              on_value="enabled"
+              off_value="disabled"
+              on_label="Enabled"
+              off_label="Disabled"
+              label="Status"
+              phx-click={
+                if @form[:status].value == "enabled" do
+                  JS.set_attribute({"value", "disabled"},
+                    to: "#mcp-endpoint-form input[name='mcp_endpoint[status]']"
+                  )
+                else
+                  JS.set_attribute({"value", "enabled"},
+                    to: "#mcp-endpoint-form input[name='mcp_endpoint[status]']"
+                  )
+                end
+                |> JS.dispatch("change", to: "#mcp-endpoint-form")
+              }
+            />
           </div>
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Timeout (ms)
             </label>
             <input
@@ -239,7 +307,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
               min="1"
               name="mcp_endpoint[timeout_ms]"
               value={@form[:timeout_ms].value || 5000}
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+              class="w-full zaq-control-text"
             />
           </div>
         </div>
@@ -252,39 +320,65 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-[160px_minmax(0,1fr)]">
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Type
             </label>
-            <select
-              name="mcp_endpoint[type]"
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
-            >
-              <option value="local" selected={@form[:type].value == "local"}>local</option>
-              <option value="remote" selected={@form[:type].value == "remote"}>remote</option>
-            </select>
+            <div class="relative">
+              <select
+                name="mcp_endpoint[type]"
+                class="w-full zaq-control-select"
+              >
+                <option value="local" selected={@form[:type].value == "local"}>local</option>
+                <option value="remote" selected={@form[:type].value == "remote"}>remote</option>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </div>
 
           <div :if={@form[:type].value == "local"}>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Command
             </label>
             <input
               type="text"
               name="mcp_endpoint[command]"
               value={@form[:command].value || ""}
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+              class="w-full zaq-control-text"
             />
           </div>
 
           <div :if={@form[:type].value == "remote"}>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               URL
             </label>
             <input
               type="text"
               name="mcp_endpoint[url]"
               value={@form[:url].value || ""}
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa]"
+              class="w-full zaq-control-text"
             />
           </div>
         </div>
@@ -326,33 +420,39 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
         </div>
 
         <div>
-          <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+          <label
+            class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             Settings (JSON)
           </label>
           <textarea
             name="mcp_endpoint[settings_text]"
             rows="4"
-            class="w-full font-mono text-[0.84rem] text-black border border-black/10 rounded-xl px-4 py-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           >{@rows.settings}</textarea>
         </div>
       </.form>
 
       <:actions>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           :if={@action == :edit}
           type="button"
           phx-click="open_delete_mcp_endpoint_confirm"
-          class="inline-flex items-center gap-2 font-mono text-[0.8rem] px-4 py-2 rounded-lg border border-red-200 text-red-600 hover:bg-red-50"
+          variant={:tertiary}
+          danger
+          class="zaq-focus-visible"
         >
           <.icon name="hero-trash" class="h-4 w-4" /> Delete endpoint
-        </button>
-        <button
+        </ZaqWeb.Components.DesignSystem.Button.button>
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="submit"
           form="mcp-endpoint-form"
-          class="font-mono text-[0.8rem] font-bold px-4 py-2 rounded-lg bg-[#03b6d4] text-white hover:bg-[#029ab3]"
+          variant={:primary}
+          class="zaq-focus-visible"
         >
           Save endpoint
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </:actions>
 
       <ZaqWeb.Components.BOModal.confirm_dialog
@@ -378,17 +478,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
     ~H"""
     <div>
       <div class="mb-2 flex items-center justify-between">
-        <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider">
+        <label
+          class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider"
+          style="color: var(--zaq-text-color-body-secondary);"
+        >
           {@label}
         </label>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="button"
           phx-click="add_mcp_row"
           phx-value-collection={@collection}
-          class="font-mono text-[0.68rem] px-2 py-1 rounded border border-black/10 text-black/60 hover:bg-black/[0.04]"
+          variant={:secondary}
+          class="zaq-focus-visible"
         >
           + Add
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
       <div class="space-y-2">
         <div
@@ -400,7 +504,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
             name={"mcp_endpoint[#{@collection}_rows][#{idx}][value]"}
             value={row["value"]}
             placeholder={@placeholder}
-            class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           />
           <.mcp_row_delete_button collection={@collection} index={idx} />
         </div>
@@ -419,17 +523,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
     ~H"""
     <div>
       <div class="mb-2 flex items-center justify-between">
-        <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider">
+        <label
+          class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider"
+          style="color: var(--zaq-text-color-body-secondary);"
+        >
           {@label}
         </label>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="button"
           phx-click="add_mcp_row"
           phx-value-collection={@collection}
-          class="font-mono text-[0.68rem] px-2 py-1 rounded border border-black/10 text-black/60 hover:bg-black/[0.04]"
+          variant={:secondary}
+          class="zaq-focus-visible"
         >
           + Add
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
       <div class="space-y-2">
         <div
@@ -441,14 +549,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
             name={"mcp_endpoint[#{@collection}_rows][#{idx}][key]"}
             value={row["key"]}
             placeholder={@key_placeholder}
-            class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           />
           <input
             type="text"
             name={"mcp_endpoint[#{@collection}_rows][#{idx}][value]"}
             value={row["value"]}
             placeholder={@value_placeholder}
-            class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           />
           <.mcp_row_delete_button collection={@collection} index={idx} />
         </div>
@@ -466,17 +574,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
     ~H"""
     <div>
       <div class="mb-2 flex items-center justify-between">
-        <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider">
+        <label
+          class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider"
+          style="color: var(--zaq-text-color-body-secondary);"
+        >
           {@label}
         </label>
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           type="button"
           phx-click="add_mcp_row"
           phx-value-collection={@collection}
-          class="font-mono text-[0.68rem] px-2 py-1 rounded border border-black/10 text-black/60 hover:bg-black/[0.04]"
+          variant={:secondary}
+          class="zaq-focus-visible"
         >
           + Add
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
       <div class="space-y-2">
         <div
@@ -488,14 +600,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
             name={"mcp_endpoint[#{@collection}_rows][#{idx}][key]"}
             value={row["key"]}
             placeholder={@key_placeholder}
-            class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa]"
+            class="w-full zaq-control-text"
           />
           <.secret_input
             id={"mcp-#{@collection}-#{idx}"}
             name={"mcp_endpoint[#{@collection}_rows][#{idx}][value]"}
             value={row["value"]}
-            input_class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-lg h-10 px-3 pr-10 bg-[#fafafa]"
-            button_class="absolute right-3 top-1/2 -translate-y-1/2 text-black/30 hover:text-black/60"
+            input_class="w-full zaq-control-text zaq-control-secret"
+            button_class="zaq-control-secret-toggle"
             wrapper_class="relative"
           />
           <.mcp_row_delete_button collection={@collection} index={idx} />
@@ -510,17 +622,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.MCPTab do
 
   defp mcp_row_delete_button(assigns) do
     ~H"""
-    <button
+    <ZaqWeb.Components.DesignSystem.Button.button
       type="button"
       phx-click="remove_mcp_row"
       phx-value-collection={@collection}
       phx-value-index={@index}
       aria-label="Remove row"
       title="Remove row"
-      class="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-red-200 text-red-500 hover:bg-red-50 hover:text-red-600"
+      variant={:tertiary}
+      danger
+      icon_only
+      icon="hero-trash"
+      class="zaq-focus-visible"
     >
       <.icon name="hero-trash" class="h-4 w-4" />
-    </button>
+    </ZaqWeb.Components.DesignSystem.Button.button>
     """
   end
 end

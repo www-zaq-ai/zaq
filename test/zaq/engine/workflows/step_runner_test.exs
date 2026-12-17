@@ -2,6 +2,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.DateOperand
@@ -186,6 +187,26 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       assert length(action_logs) == 1
       assert hd(action_logs)["message"] == "step log"
     end
+  end
+
+  test "persists the public projection of attachment Records" do
+    run = create_run()
+
+    record = %Record{
+      id: "document",
+      kind: :file,
+      materialization_handle: "signed-handle",
+      provenance_ref: "signed-provenance",
+      raw: %{provider: "private"},
+      permissions: [%Record{id: "permission", kind: :permission, raw: %{acl: "private"}}]
+    }
+
+    params = run |> wp(OkAction, "read", 0) |> Map.put(:attachments, [record])
+
+    assert {:ok, _} = StepRunner.run(params, %{})
+
+    assert [%{input: %{"attachments" => [attachment]}}] = Workflows.list_step_runs(run.id)
+    assert attachment == record |> Jason.encode!() |> Jason.decode!()
   end
 
   describe "run/2 — JSON-safe serialization of temporal params" do

@@ -25,14 +25,32 @@ defmodule Zaq.Engine.Connect.MutationEvents do
   alias Zaq.Engine.Connect.{Credential, Grant, MutationEventWorker}
   alias Zaq.Repo
 
-  @doc "Persists a Connect changeset and its notification atomically; empty updates are silent."
-  @spec persist(Changeset.t(), String.t()) :: {:ok, Credential.t() | Grant.t()} | {:error, term()}
-  def persist(%Changeset{} = changeset, kind) do
-    Repo.transaction(fn -> persist_and_enqueue(changeset, kind) end)
+  @doc """
+  Persists a Connect changeset and its notification atomically; empty updates are silent.
+  A preparation function runs inside the same transaction when a dependency must be locked.
+  """
+  @spec persist(
+          Changeset.t() | (-> {:ok, Changeset.t()} | {:error, term()}),
+          String.t(),
+          keyword()
+        ) ::
+          {:ok, Credential.t() | Grant.t()} | {:error, term()}
+  def persist(changeset, kind, opts \\ [])
+
+  def persist(%Changeset{} = changeset, kind, opts),
+    do: persist(fn -> {:ok, changeset} end, kind, opts)
+
+  def persist(prepare, kind, opts) when is_function(prepare, 0) do
+    Repo.transaction(fn ->
+      case prepare.() do
+        {:ok, changeset} -> persist_and_enqueue(changeset, kind, opts)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
-  defp persist_and_enqueue(changeset, kind) do
-    case Repo.insert_or_update(changeset) do
+  defp persist_and_enqueue(changeset, kind, opts) do
+    case Repo.insert_or_update(changeset, opts) do
       {:ok, record} ->
         if changeset.data.__meta__.state == :built or map_size(changeset.changes) > 0,
           do: enqueue(record, kind)
@@ -46,9 +64,19 @@ defmodule Zaq.Engine.Connect.MutationEvents do
 
   @doc "Locks and reloads the deletion target so the event captures its persisted owner."
   @spec delete(Credential.t() | Grant.t()) :: {:ok, Credential.t() | Grant.t()} | {:error, term()}
-  def delete(%schema{id: id}) when schema in [Credential, Grant] do
+  def delete(%schema{id: id}) when schema in [Credential, Grant], do: delete(schema, id, [])
+
+  @doc "Deletes and notifies for a record selected by ID and trusted filters."
+  def delete(schema, id, filters) when schema in [Credential, Grant] do
     Repo.transaction(fn ->
-      record = Repo.one(from r in schema, where: r.id == ^id, lock: "FOR UPDATE")
+      query = where(schema, ^filters)
+
+      record =
+        Repo.one(from(r in query, where: r.id == ^id, lock: "FOR UPDATE"),
+          log: false,
+          telemetry_event: nil
+        )
+
       if is_nil(record), do: Repo.rollback(:not_found)
 
       deleted = Repo.delete!(Changeset.change(record))

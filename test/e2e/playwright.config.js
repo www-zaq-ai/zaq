@@ -2,6 +2,15 @@ const { defineConfig, devices } = require("@playwright/test");
 const path = require("path");
 
 const storybookOnly = !!process.env.STORYBOOK_ONLY;
+const storybookBrowser = process.env.STORYBOOK_BROWSER || "chromium";
+const storybookDevices = {
+  chromium: "Desktop Chrome",
+  firefox: "Desktop Firefox",
+  webkit: "Desktop Safari",
+};
+if (!Object.hasOwn(storybookDevices, storybookBrowser)) {
+  throw new Error("STORYBOOK_BROWSER must be chromium, firefox, or webkit");
+}
 const boAdminStorageState = path.join(__dirname, ".auth", "bo-admin.json");
 
 // Retries are deliberately 0. Do NOT bump this to mask flakes — the plan
@@ -16,9 +25,11 @@ module.exports = defineConfig({
   expect: {
     timeout: process.env.CI ? 20_000 : 15_000,
   },
-  reporter: process.env.CI
-    ? [["list"], ["html", { open: "never", outputFolder: "playwright-report" }]]
-    : [["list"]],
+  reporter: [
+    ["list"],
+    ...(process.env.CI ? [["html", { open: "never", outputFolder: "playwright-report" }]] : []),
+    ...(process.env.PLAYWRIGHT_JSON_OUTPUT_NAME ? [["json"]] : []),
+  ],
   use: {
     baseURL: "http://localhost:4002",
     trace: "retain-on-failure",
@@ -54,7 +65,7 @@ module.exports = defineConfig({
       testDir: "./specs",
       use: { ...devices["Desktop Firefox"], storageState: boAdminStorageState },
     },
-        {
+    {
       name: "journeys-webkit",
       testDir: "./specs",
       use: { ...devices["Desktop Safari"], storageState: boAdminStorageState },
@@ -67,7 +78,7 @@ module.exports = defineConfig({
     {
       name: "storybook",
       testDir: "./storybook-specs",
-      use: { ...devices["Desktop Chrome"], baseURL: "http://localhost:4000" },
+      use: { ...devices[storybookDevices[storybookBrowser]], baseURL: "http://localhost:4000" },
     },
   ],
 });

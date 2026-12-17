@@ -10,6 +10,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias ReqLLM.Provider.Adapter
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
@@ -162,7 +163,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      socket
      |> assign(:active_tab, :global)
      |> load_grpc_limit()
-     |> load_operation_forms([:small, :decision])}
+     |> load_operation_forms([:small, :decision, :transcription])}
   end
 
   def handle_params(%{"tab" => tab}, _uri, socket)
@@ -627,6 +628,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
            :outbound_http_policy_form,
            to_form(Map.put(changeset, :action, :validate), as: :outbound_http_policy)
          )}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "Unable to save outbound HTTP policy.")}
     end
   end
 
@@ -912,6 +916,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
       when event in ["validate_decision_model", "save_decision_model"] do
     action = if event == "save_decision_model", do: :save, else: :validate
     handle_operation_model(socket, :decision, params, action)
+  end
+
+  def handle_event(event, %{"transcription_model_config" => params}, socket)
+      when event in ["validate_transcription_model", "save_transcription_model"] do
+    action = if event == "save_transcription_model", do: :save, else: :validate
+    handle_operation_model(socket, :transcription, params, action)
   end
 
   def handle_event(event, %{"kind" => kind, "rag_model_config" => params}, socket)
@@ -1506,12 +1516,18 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     %{
       options:
         models
-        |> Enum.filter(&OperationModelConfig.supports?(&1, purpose))
+        |> Enum.filter(&operation_model_supported?(&1, purpose))
         |> Enum.map(&{&1.name || &1.id, &1.id})
         |> Enum.sort_by(&elem(&1, 0)),
-      manual?: not is_nil(credential) and models == []
+      manual?: purpose != :transcription and not is_nil(credential) and models == []
     }
   end
+
+  defp operation_model_supported?(model, :transcription),
+    do: ProviderSpec.transcription_model_supported?(model)
+
+  defp operation_model_supported?(model, purpose),
+    do: OperationModelConfig.supports?(model, purpose)
 
   defp handle_operation_model(socket, kind, params, action) do
     previous = socket.assigns.operation_model_forms[kind]
@@ -1539,7 +1555,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     settings = operation_model_settings(kind)
     request = Map.put(settings.request, :attrs, params)
 
-    case dispatch_engine(settings.save, request) do
+    case dispatch_engine(
+           settings.save,
+           request,
+           [confidential: true],
+           BOActor.build(socket.assigns.current_user)
+         ) do
       {:ok, saved} ->
         {:noreply,
          socket
@@ -1603,6 +1624,18 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
       request: %{},
       success: "Decision model settings saved.",
       error: "Could not save decision model settings. Please retry."
+    }
+  end
+
+  defp operation_model_settings(:transcription) do
+    %{
+      purpose: :transcription,
+      form_name: :transcription_model_config,
+      get: :system_config_get_transcription_model_config,
+      save: :system_config_save_transcription_model_config,
+      request: %{},
+      success: "Transcription model settings saved.",
+      error: "Could not save transcription model settings. Please retry."
     }
   end
 
@@ -1740,7 +1773,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     provider_id
     |> ProviderModels.models()
     |> Enum.any?(fn model ->
-      Enum.any?([:chat, :object, :rerank, :evaluate], fn operation ->
+      Enum.any?([:chat, :object, :rerank, :evaluate, :transcription], fn operation ->
         match?({:ok, _}, Adapter.resolve(model, operation))
       end)
     end)
@@ -2172,8 +2205,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   defp ai_oauth_error(:not_found), do: "AI credential was not found."
   defp ai_oauth_error(reason), do: "OAuth2 grant flow could not start: #{inspect(reason)}"
 
-  defp dispatch_engine(action, request \\ %{}) do
-    Events.build_and_dispatch_invoke_event(request, action, node_router: node_router_module())
+  defp dispatch_engine(action, request \\ %{}, event_opts \\ [], actor \\ nil) do
+    Events.build_and_dispatch_invoke_event(request, action,
+      node_router: node_router_module(),
+      actor: actor,
+      event_opts: event_opts
+    )
     |> Map.get(:response)
   end
 
@@ -2698,21 +2735,23 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     do: dispatch_engine(:connect_oauth_behaviours)
 
   defp engine_connect_fetch_credential(id),
-    do: dispatch_engine(:connect_fetch_credential, %{credential_id: id})
+    do: dispatch_engine(:connect_fetch_credential, %{credential_id: id}, confidential: true)
 
   defp engine_connect_change_credential(credential, attrs),
     do:
-      dispatch_engine(:system_config_connect_change_credential, %{
-        credential: credential,
-        attrs: attrs
-      })
+      dispatch_engine(
+        :system_config_connect_change_credential,
+        %{credential: credential, attrs: attrs},
+        confidential: true
+      )
 
   defp engine_connect_update_credential(credential, attrs),
     do:
-      dispatch_engine(:system_config_connect_update_credential, %{
-        credential: credential,
-        attrs: attrs
-      })
+      dispatch_engine(
+        :system_config_connect_update_credential,
+        %{credential: credential, attrs: attrs},
+        confidential: true
+      )
 
   defp engine_connect_list_grants(credential_id),
     do: dispatch_engine(:system_config_connect_list_grants, %{credential_id: credential_id})
@@ -2819,7 +2858,16 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     |> Map.put("blacklisted_hosts", split_text(params["blacklisted_hosts_text"]))
     |> Map.put("blacklisted_ips", split_text(params["blacklisted_ips_text"]))
     |> Map.put("blacklisted_cidrs", split_text(params["blacklisted_cidrs_text"]))
+    |> put_custom_authorization_schemes()
   end
+
+  defp put_custom_authorization_schemes(%{"custom_authorization_schemes_text" => text} = params)
+       when is_binary(text) do
+    names = if text == "", do: [], else: String.split(text, ["\r\n", "\n"], parts: 33)
+    Map.put(params, "custom_authorization_schemes", names)
+  end
+
+  defp put_custom_authorization_schemes(params), do: params
 
   defp normalize_http_credential_provider_params(params) do
     params

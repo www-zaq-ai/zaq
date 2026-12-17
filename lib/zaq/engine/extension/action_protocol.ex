@@ -52,15 +52,21 @@ defmodule Zaq.Engine.Extension.ActionProtocol do
   def valid_id?(id), do: is_binary(id) and byte_size(id) == 36 and Regex.match?(@uuid, id)
 
   @doc "Maps a known request variant to the internal Engine operation; no wire execution context is accepted."
-  @spec invocation(ActionRequest.t(), ActionLimits.t()) ::
+  @spec invocation(ActionRequest.t(), ActionLimits.t(), boolean()) ::
           {:ok, Invocation.t(), :SYNC | :ASYNC} | {:error, atom()}
-  def invocation(%ActionRequest{timeout_ms: timeout} = request, limits) do
-    if timeout in 1..limits.max_timeout_ms do
+  def invocation(request, limits, execution_timeout? \\ false)
+
+  def invocation(%ActionRequest{timeout_ms: timeout} = request, limits, execution_timeout?) do
+    if timeout in 1..limits.max_timeout_ms and valid_interruption?(request, execution_timeout?) do
       operation(request.operation, limits)
     else
       {:error, :INVALID_ARGUMENT}
     end
   end
+
+  defp valid_interruption?(%ActionRequest{interrupt_on_timeout: false}, _negotiated), do: true
+  defp valid_interruption?(%ActionRequest{operation: {:execute, _}}, true), do: true
+  defp valid_interruption?(_request, _negotiated), do: false
 
   defp operation({:list, list}, _depth),
     do:

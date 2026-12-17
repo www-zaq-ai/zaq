@@ -96,6 +96,57 @@ creates and renews the credentials; no certificate files need to be provisioned
 by the operator. Mount the shared directory read-only in ZAQ. Mount points may
 differ between containers.
 
+#### Back Office Gateway enrollment
+
+In **System Configuration → Gateway enrollment**, a super admin can prepare the
+installation fingerprint, submit the installation ID and token from authenticated
+Portal setup, and check or resume a saved attempt. The page reads status on
+opening; use **Check status** for subsequent results and **Resume enrollment**
+to retry the original request. After a definitive rejection and credential
+cleanup, enter a fresh token and correct the installation ID if needed. The
+prepared fingerprint is retained. Engine checks the current operator on each
+confidential request and sends it on the existing authenticated Extension
+stream. A transport timeout does not determine the Portal result; read status
+again before retrying. The Gateway persists signed binding state through
+ZAQ's encrypted settings Actions. See the [Gateway enrollment runbook](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/blob/commercial-gw-022/portal-enrollment/docs/portal-enrollment.md#operator-runbook)
+for trust, deployment, recovery and backup instructions.
+
+With a Gateway selecting `enrollment.manual.v1`, the same page supports a
+two-file transfer. Choose the method selected in
+Portal, submit the existing installation ID and token, download the encrypted
+request, and choose one signed `.zaq` response file to import. The Back Office
+accepts uploads up to 16 KiB; the compact JWS inside must not exceed 12 KiB.
+The Gateway verifies and stores the binding or permanent closure. ZAQ does
+not contact Portal for these operations. **Check status** recovers the
+durable result after a lost reply. Retries and replacements use the method
+reported for the previous attempt. If the Gateway cannot guard an Automatic
+replacement, reconnect with a Gateway that supports guarded retries and
+check status before continuing.
+Both enrollment methods use the existing encrypted
+[settings Actions](extension-actions.md#gateway-configuration-and-settings).
+Gateway owns the state format and transitions; ZAQ stores the value opaquely.
+Manual transfer requires negotiated Action reply and Extension envelope limits
+of at least 65,536 bytes. Guarded automatic restart additionally requires
+`enrollment.closure.auto.v1`.
+
+To prepare a local three-peer run:
+
+1. Use an isolated ZAQ database and apply its migrations.
+2. Configure the same HTTPS Portal origin at both peers. Start Gateway with
+   `GATEWAY_CONFIG=/absolute/gateway.toml cargo run --locked --bin commercial-gateway`.
+   Set `[portal_enrollment].binding_keys` and `[portal_enrollment.closure]`
+   `origin` and `keys` to the authorized Portal origin and public
+   verification keys. Start ZAQ with `ZAQ_EXTENSION_SHARED_ROOT`, the matching
+   Portal URL.
+3. Start Portal with `GATEWAY_BINDING_PORTAL_ID`, `GATEWAY_BINDING_SIGNING_KID`,
+   `GATEWAY_BINDING_MLDSA65_SIGNING_KEY`, `GATEWAY_ENROLLMENT_ENCRYPTION_ACTIVE_KEY_ID`,
+   and `GATEWAY_ENROLLMENT_ENCRYPTION_KEYS`. Enable automatic closure only if
+   both Gateway and Portal are configured for that opt-in.
+4. Block ZAQ and Gateway access to Portal while leaving it available to the
+   operator. Complete the BO file transfer, restart Gateway before
+   re-downloading or importing, and check that the cached request remains
+   byte-identical. Exercise closure and a guarded new attempt separately.
+
 No setting means **unconfigured**, with no probes. An invalid setting reports
 **error** without aborting startup. A configured root without a live publication
 is **unreachable** and retried automatically. Gateway restart publishes a new
@@ -179,10 +230,10 @@ can satisfy Health without enabling Actions. The matching Rust gateway uses the
 same protobuf and permits long-lived Connect streams.
 
 Correlation and stream state are transient. Reconnection negotiates afresh and
-does not replay operations or deliver late frames to a replacement stream. No
-durability, cancellation, automatic business retries or exactly-once execution is
-provided; invocation timeouts may leave side effects unknown. Commercial
-authorization and result interpretation remain gateway responsibilities.
+does not replay operations or deliver late frames to a replacement stream.
+[Action deadlines](extension-actions.md#deadlines-and-disconnection) can opt into
+best-effort interruption; side effects may remain unknown. Commercial authorization
+and result interpretation remain gateway responsibilities.
 
 After editing a schema, install the compiler version in `priv/proto/protoc.version`
 and regenerate using the locked Elixir protobuf dependency; no global generator

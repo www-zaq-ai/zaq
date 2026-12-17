@@ -5,9 +5,42 @@ defmodule Zaq.UserPortal.ConnectBootstrapTest do
   import Mox
   alias Zaq.Accounts
   alias Zaq.Accounts.User
+  alias Zaq.Engine.Extension.Health
   alias Zaq.Repo
   alias Zaq.System
   alias Zaq.UserPortal.{ClientMock, InstallationWorker, Onboarding}
+
+  @fingerprint String.duplicate("ab", 48)
+  @portal_url "https://portal.example.test"
+  @setup_id "a01ea0e2-ddc4-420d-89de-1580396498d3"
+  @enrollment_token String.duplicate("A", 43)
+
+  defmodule GatewayRuntime do
+    use GenServer
+
+    def start_link(state), do: GenServer.start_link(__MODULE__, state)
+
+    @impl true
+    def init(state), do: {:ok, state}
+
+    @impl true
+    def handle_call(:snapshot, _from, state) do
+      {:reply, %Health{status: state.health}, state}
+    end
+
+    def handle_call({:enrollment, _deadline, %{operation: {operation, request}}}, _from, state) do
+      send(state.test, {:gateway_operation, operation, request})
+
+      result =
+        case Map.fetch(state.replies, operation) do
+          {:ok, reply} when is_function(reply, 1) -> reply.(request)
+          {:ok, reply} -> reply
+          :error -> {:error, :unexpected_operation}
+        end
+
+      {:reply, result, state}
+    end
+  end
 
   setup :verify_on_exit!
 
@@ -91,6 +124,177 @@ defmodule Zaq.UserPortal.ConnectBootstrapTest do
     assert_admin_unchanged(admin)
     assert is_nil(System.get_ai_provider_credential_by_name("ZAQ Router"))
     refute_enqueued(worker: InstallationWorker)
+  end
+
+  test "a healthy Gateway enrolls only after registration and confirmation", %{admin: admin} do
+    gateway_runtime(:healthy, %{
+      status: {:ok, %{phase: :UNPREPARED}},
+      prepare: {:ok, prepared()},
+      start: fn request ->
+        {:ok,
+         %{
+           phase: :PENDING,
+           mode: :AUTOMATIC,
+           installation_id: request.installation_id,
+           operation_id: request.operation_id
+         }}
+      end
+    })
+
+    expect(ClientMock, :connect, fn "portal-token", true ->
+      assert Accounts.get_user!(admin.id).must_change_password
+      refute_received {:gateway_operation, _, _}
+      {:ok, connection(%{bind_token: "bind-token"})}
+    end)
+
+    expect(ClientMock, :confirm_connection, fn "ack-token" ->
+      refute Accounts.get_user!(admin.id).must_change_password
+      refute_received {:gateway_operation, _, _}
+      :ok
+    end)
+
+    expect(ClientMock, :bind, fn "bind-token", @fingerprint ->
+      assert_received {:gateway_operation, :status, _}
+      assert_received {:gateway_operation, :prepare, _}
+      {:ok, %{installation_id: @setup_id, token: @enrollment_token}}
+    end)
+
+    assert {:ok, %{id: admin_id}, _job_id, :ok} = finish_connect(admin)
+    assert admin_id == admin.id
+
+    assert_received {:gateway_operation, :start,
+                     %{
+                       installation_id: @setup_id,
+                       token: @enrollment_token,
+                       expected_previous_operation_id: nil
+                     }}
+
+    refute_received {:gateway_operation, _, _}
+
+    assert_enqueued(
+      worker: InstallationWorker,
+      args: %{
+        "installation_url" => "https://instance.example.com",
+        "deploy_on_own_cluster" => false
+      }
+    )
+  end
+
+  test "a Gateway that is still checking does not request binding", %{admin: admin} do
+    gateway_runtime(:checking)
+    expect(ClientMock, :connect, fn "portal-token" -> {:ok, connection()} end)
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, _, _, :ok} = finish_connect(admin)
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "an unconfirmed Connect does not use a returned bind token", %{admin: admin} do
+    gateway_runtime(:healthy)
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> {:error, :portal_unavailable} end)
+
+    assert {:ok, _, _, {:error, :portal_unavailable}} = finish_connect(admin)
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "Connect does not replace an existing Manual enrollment", %{admin: admin} do
+    gateway_runtime(:healthy, %{status: {:ok, %{phase: :MANUAL_REQUEST_READY, mode: :MANUAL}}})
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, _, _, :ok} = finish_connect(admin)
+    assert_received {:gateway_operation, :status, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "Connect does not redeem a token when Gateway is configured for another Portal", %{
+    admin: admin
+  } do
+    gateway_runtime(:healthy, %{status: {:ok, prepared("https://other.example.test")}})
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, _, _, {:ok, :gateway_enrollment_incomplete}} = finish_connect(admin)
+    assert_received {:gateway_operation, :status, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "a lost Start acknowledgement leaves Connect complete without retrying", %{admin: admin} do
+    gateway_runtime(:healthy, %{
+      status: {:ok, prepared()},
+      start: {:error, :outcome_unknown}
+    })
+
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    expect(ClientMock, :bind, fn "bind-token", @fingerprint ->
+      {:ok, %{installation_id: @setup_id, token: @enrollment_token}}
+    end)
+
+    assert {:ok, %{must_change_password: false}, _, {:ok, :gateway_enrollment_incomplete}} =
+             finish_connect(admin)
+
+    assert_received {:gateway_operation, :status, _}
+    assert_received {:gateway_operation, :start, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "a lost bind response leaves Connect complete and does not send Start", %{admin: admin} do
+    gateway_runtime(:healthy, %{status: {:ok, prepared()}})
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    expect(ClientMock, :bind, fn "bind-token", @fingerprint ->
+      {:error, :portal_unavailable}
+    end)
+
+    assert {:ok, %{must_change_password: false}, _, {:ok, :gateway_enrollment_incomplete}} =
+             finish_connect(admin)
+
+    assert_received {:gateway_operation, :status, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  defp finish_connect(admin),
+    do: Onboarding.connect_bootstrap(admin, "portal-token", "StrongPass1!")
+
+  defp expect_bind_token do
+    expect(ClientMock, :connect, fn "portal-token", true ->
+      {:ok, connection(%{bind_token: "bind-token"})}
+    end)
+  end
+
+  defp prepared(portal_url \\ @portal_url) do
+    %{
+      phase: :PREPARED,
+      operation_id: nil,
+      installation_id: nil,
+      cleanup_pending: false,
+      identity: %{fingerprint: @fingerprint},
+      portal_url: portal_url
+    }
+  end
+
+  defp gateway_runtime(health, replies \\ %{}) do
+    runtime =
+      start_supervised!({GatewayRuntime, %{test: self(), health: health, replies: replies}})
+
+    put_config(:extension_runtime, runtime)
+    put_config(:user_portal_base_url, @portal_url)
+  end
+
+  defp put_config(key, value) do
+    previous = Application.fetch_env(:zaq, key)
+    Application.put_env(:zaq, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:zaq, key, value)
+        :error -> Application.delete_env(:zaq, key)
+      end
+    end)
   end
 
   defp assert_admin_unchanged(admin) do

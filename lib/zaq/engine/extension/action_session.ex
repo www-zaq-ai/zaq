@@ -15,6 +15,7 @@ defmodule Zaq.Engine.Extension.ActionSession do
 
   defstruct limits: nil,
             generation: nil,
+            execution_timeout?: false,
             action_supervisor: nil,
             requests: %{},
             workers: %{},
@@ -41,8 +42,8 @@ defmodule Zaq.Engine.Extension.ActionSession do
   def settled?(session), do: map_size(session.requests) == 0 and map_size(session.replies) == 0
 
   @doc "Starts a fresh transport generation while retaining live worker monitors."
-  @spec configure(t(), term(), reference() | nil) :: t()
-  def configure(session, limits, generation) do
+  @spec configure(t(), term(), reference() | nil, boolean()) :: t()
+  def configure(session, limits, generation, execution_timeout? \\ false) do
     Enum.each(session.requests, fn {_id, request} -> cancel(request.timer) end)
     Enum.each(session.replies, fn {_seq, reply} -> cancel(reply.timer) end)
 
@@ -50,6 +51,7 @@ defmodule Zaq.Engine.Extension.ActionSession do
       new(session.action_supervisor)
       | limits: limits,
         generation: generation,
+        execution_timeout?: execution_timeout?,
         workers: session.workers
     }
   end
@@ -75,9 +77,15 @@ defmodule Zaq.Engine.Extension.ActionSession do
   end
 
   defp admit(session, id, request, received_at) do
-    case ActionProtocol.invocation(request, session.limits) do
+    case ActionProtocol.invocation(request, session.limits, session.execution_timeout?) do
       {:ok, invocation, mode} ->
         expires_at = received_at + request.timeout_ms
+
+        invocation =
+          if request.interrupt_on_timeout,
+            do: %{invocation | execution_deadline_ms: expires_at},
+            else: invocation
+
         admit_invocation(session, id, invocation, mode, expires_at)
 
       {:error, :unsupported_operation} ->

@@ -1,12 +1,22 @@
 defmodule Zaq.Engine.Extension.Actions do
   @moduledoc """
-  Translates Extension operations through Registry and the validated Action contract.
-  This is a transport consumer, not an Action catalog or alternate execution engine.
+  Exposes Registry tools and private system Actions through the validated Action contract.
   """
 
+  alias Jido.Action.Error.{ExecutionFailureError, TimeoutError}
   alias Jido.Action.Schema
+  alias Jido.Exec.Propagation
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Engine.Extension.{ActionJson, Invocation}
+  alias Zaq.Agent.Tools.General.HttpRequest
+  alias Zaq.Engine.Extension.{ActionJson, ConfidentialLogLevel, HttpCredentials, Invocation}
+  alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
+
+  alias Zaq.System.Actions.{
+    ReadPublicConfig,
+    ReadSetting,
+    WritePublicConfig,
+    WriteSetting
+  }
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionDescription,
@@ -16,6 +26,73 @@ defmodule Zaq.Engine.Extension.Actions do
   }
 
   alias Zaq.{Event, NodeRouter}
+
+  @base_context %{
+    skip_permissions: true,
+    event_opts: [confidential: true, credential_access: HttpCredentialContract.execution_access()],
+    extension: true
+  }
+  @settings_prefix "system.extension.gateway_state."
+  @http_not_dispatched_reasons %{
+    invalid_request: :HTTP_INVALID_REQUEST,
+    method_not_allowed: :HTTP_METHOD_NOT_ALLOWED,
+    configuration_rejected: :HTTP_CONFIGURATION_REJECTED,
+    dns_failed: :HTTP_DNS_FAILED
+  }
+
+  @system_actions [
+    %{
+      key: "system.read_public_config",
+      label: "Read public configuration",
+      description: "Read an allowlisted effective configuration value.",
+      strict_input?: true,
+      module: ReadPublicConfig
+    },
+    %{
+      key: "system.write_public_config",
+      label: "Write public configuration",
+      description: "Replace one writable global configuration value.",
+      strict_input?: true,
+      module: WritePublicConfig
+    },
+    %{
+      key: "system.read_setting",
+      label: "Read gateway setting",
+      description: "Read a gateway setting, optionally decrypting its value.",
+      module: ReadSetting
+    },
+    %{
+      key: "system.write_setting",
+      label: "Write gateway setting",
+      description: "Upsert a gateway setting in clear or encrypted form.",
+      module: WriteSetting
+    }
+  ]
+
+  @http_management_actions [
+                             {"http.list_providers", "List gateway-managed HTTP providers",
+                              HttpCredentials.ListProviders},
+                             {"http.save_provider", "Save a gateway-managed HTTP provider",
+                              HttpCredentials.SaveProvider},
+                             {"http.delete_provider", "Delete a gateway-managed HTTP provider",
+                              HttpCredentials.DeleteProvider},
+                             {"http.list_credentials", "List gateway-managed HTTP credentials",
+                              HttpCredentials.ListCredentials},
+                             {"http.save_credential", "Save a gateway-managed HTTP credential",
+                              HttpCredentials.SaveCredential},
+                             {"http.delete_credential",
+                              "Delete a gateway-managed HTTP credential",
+                              HttpCredentials.DeleteCredential}
+                           ]
+                           |> Enum.map(fn {key, label, module} ->
+                             %{
+                               key: key,
+                               label: label,
+                               description: label,
+                               strict_input?: true,
+                               module: module
+                             }
+                           end)
 
   @doc "Executes the confidential Engine hop and returns completion through a synchronous Event hop."
   @spec handle_event(Event.t()) :: Event.t()
@@ -52,8 +129,7 @@ defmodule Zaq.Engine.Extension.Actions do
   @doc "Executes an admitted operation with ZAQ-owned service permissions and safe failure messages."
   @spec execute(Invocation.t()) :: {atom(), term()}
   def execute(%Invocation{} = invocation) do
-    original_level = Logger.get_process_level(self())
-    Logger.put_process_level(self(), :none)
+    original_level = ConfidentialLogLevel.attach(:none)
 
     try do
       perform(invocation)
@@ -62,9 +138,7 @@ defmodule Zaq.Engine.Extension.Actions do
     catch
       _, _ -> failure(:INTERNAL, invocation.operation == :execute)
     after
-      if original_level,
-        do: Logger.put_process_level(self(), original_level),
-        else: Logger.delete_process_level(self())
+      ConfidentialLogLevel.detach(original_level)
     end
   end
 
@@ -80,7 +154,7 @@ defmodule Zaq.Engine.Extension.Actions do
     if size in 1..100 and byte_size(invocation.page_token) <= 256 and
          String.valid?(invocation.page_token) do
       entries =
-        extension_tools()
+        catalog()
         |> Enum.sort_by(& &1.key)
         |> Enum.filter(&(&1.key > invocation.page_token))
 
@@ -113,23 +187,45 @@ defmodule Zaq.Engine.Extension.Actions do
     with {:ok, descriptor} <- lookup(invocation.key),
          {:ok, params} <-
            ActionJson.decode_object(invocation.arguments_json, invocation.max_json_depth),
-         {:ok, _validated} <- ActionContract.validate(descriptor.module, params) do
-      execute_action(descriptor.module, params, invocation)
+         {:ok, _validated} <- validate_input(descriptor, params),
+         {:ok, timeout} <- execution_timeout(invocation.execution_deadline_ms) do
+      execute_action(descriptor.module, params, invocation, timeout)
     else
       :unknown -> failure(:UNKNOWN_ACTION)
+      :execution_deadline_exceeded -> failure(:DEADLINE_EXCEEDED)
       _ -> failure(:INVALID_ARGUMENT)
     end
   end
 
-  defp execute_action(module, params, invocation) do
-    context = %{skip_permissions: true, event_opts: [confidential: true], extension: true}
+  defp validate_input(%{module: module, strict_input?: true}, params) do
+    with {:ok, normalized} <- ActionContract.normalize(module, params) do
+      Zoi.parse(module.schema(), normalized)
+    end
+  end
 
-    # The stream owns waiting deadlines; Jido must not kill a timed-out side effect.
-    case ActionContract.execute(module, params, context,
-           max_retries: 0,
-           timeout: 0,
-           telemetry: :silent
-         ) do
+  defp validate_input(%{module: module}, params), do: ActionContract.validate(module, params)
+
+  defp execution_timeout(nil), do: {:ok, 0}
+
+  defp execution_timeout(deadline_ms) do
+    # Extension and the local Engine Action handler share the same monotonic clock.
+    remaining = deadline_ms - System.monotonic_time(:millisecond)
+    if remaining > 0, do: {:ok, remaining}, else: :execution_deadline_exceeded
+  end
+
+  defp execute_action(module, params, invocation, timeout) do
+    opts = [max_retries: 0, timeout: timeout, telemetry: :silent, trace_payload: false]
+
+    opts =
+      if timeout > 0 do
+        Keyword.put(opts, :context_propagators, [
+          ConfidentialLogLevel | Propagation.context_propagators()
+        ])
+      else
+        opts
+      end
+
+    case ActionContract.execute(module, params, action_context(module), opts) do
       {:ok, value} ->
         case ActionJson.encode(value, invocation.max_json_depth, invocation.max_result_bytes) do
           {:ok, json} -> {:result_json, json}
@@ -137,10 +233,33 @@ defmodule Zaq.Engine.Extension.Actions do
           :error -> failure(:RESULT_NOT_SERIALIZABLE, true)
         end
 
-      _ ->
-        failure(:ACTION_FAILED, true)
+      {:error, %TimeoutError{}} when timeout > 0 ->
+        failure(:DEADLINE_EXCEEDED, true)
+
+      error ->
+        execution_failure(module, error)
     end
   end
+
+  defp execution_failure(
+         HttpRequest,
+         {:error, %ExecutionFailureError{details: %{dispatch: :not_dispatched, reason: reason}}}
+       )
+       when is_map_key(@http_not_dispatched_reasons, reason) do
+    {:failure,
+     %ActionFailure{
+       code: :ACTION_FAILED,
+       effects_may_have_occurred: true,
+       http_not_dispatched_reason: Map.fetch!(@http_not_dispatched_reasons, reason)
+     }}
+  end
+
+  defp execution_failure(_module, _error), do: failure(:ACTION_FAILED, true)
+
+  defp action_context(module) when module in [ReadSetting, WriteSetting],
+    do: Map.put(@base_context, :settings_prefix, @settings_prefix)
+
+  defp action_context(_module), do: @base_context
 
   defp output_schema(module, invocation) do
     if function_exported?(module, :output_schema, 0) do
@@ -154,18 +273,19 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp lookup(key) do
-    case Enum.find(extension_tools(), &(&1.key == key)) do
-      nil ->
-        :unknown
-
-      descriptor ->
-        Code.ensure_loaded!(descriptor.module)
+    case Enum.find(catalog(), &(&1.key == key)) do
+      %{module: module} = descriptor ->
+        Code.ensure_loaded!(module)
         {:ok, descriptor}
+
+      _ ->
+        :unknown
     end
   end
 
-  defp extension_tools do
-    Enum.filter(Registry.tools(), &Map.get(&1, :extension_available, true))
+  defp catalog do
+    Enum.filter(Registry.tools(), &Map.get(&1, :extension_available, true)) ++
+      @system_actions ++ @http_management_actions
   end
 
   defp metadata(descriptor) do

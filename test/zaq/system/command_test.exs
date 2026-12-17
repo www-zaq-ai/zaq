@@ -1,5 +1,6 @@
 defmodule Zaq.System.CommandTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   @moduletag capture_log: true
 
@@ -74,6 +75,41 @@ defmodule Zaq.System.CommandTest do
       bin = fake_bin(~s(#!/bin/sh\nsleep 5\n))
 
       assert {:error, %{exit_code: :timeout}} = Command.run(bin, [], timeout_ms: 50)
+    end
+
+    property "output cadence cannot extend a command deadline" do
+      bin =
+        fake_bin("""
+        #!/bin/sh
+        printf 'started\\n'
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+          printf 'chunk\\n'
+          sleep "$1"
+        done
+        """)
+
+      check all(interval_ms <- integer(40..75), max_runs: 5) do
+        assert {:error, %{exit_code: :timeout, output: output}} =
+                 Command.run(bin, [Float.to_string(interval_ms / 1_000)], timeout_ms: 500)
+
+        assert String.starts_with?(output, "started\nchunk")
+      end
+    end
+
+    @tag timeout: 5_000
+    test "expires even when output is continuously available" do
+      producer = """
+      printf 'started\\n'
+      end=$(($(date +%s) + 2))
+      while [ "$(date +%s)" -lt "$end" ]; do
+        printf '%s\\n' chunk chunk chunk chunk chunk chunk chunk chunk || exit 1
+      done
+      """
+
+      assert {:error, %{exit_code: :timeout, output: output}} =
+               Command.run("/bin/sh", ["-c", producer], timeout_ms: 500)
+
+      assert String.starts_with?(output, "started\nchunk")
     end
   end
 

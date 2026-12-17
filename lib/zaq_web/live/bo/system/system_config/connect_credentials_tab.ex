@@ -21,46 +21,69 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialsTab do
 
   def panel(assigns) do
     ~H"""
-    <div class="bg-white rounded-2xl border border-black/[0.06] shadow-sm overflow-hidden">
-      <div class="px-8 py-5 border-b border-black/[0.06] bg-[#fafafa]">
-        <h2 class="font-mono text-[0.95rem] font-bold text-black">Auth Credentials</h2>
-        <p class="font-mono text-[0.75rem] text-black/40 mt-0.5">
+    <div
+      class="rounded-2xl border shadow-sm overflow-hidden"
+      style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    >
+      <div
+        class="px-8 py-5 border-b"
+        style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
+      >
+        <h2
+          class="font-mono text-[0.95rem] font-bold"
+          style="color: var(--zaq-text-color-body-default);"
+        >
+          Auth Credentials
+        </h2>
+        <p class="font-mono text-[0.75rem] mt-0.5" style="color: var(--zaq-text-color-body-tertiary);">
           Reusable Data Source and MCP credentials with related grants.
         </p>
       </div>
 
       <div :if={@credentials == []} class="px-8 py-10 text-center">
-        <p class="font-mono text-[0.85rem] text-black/50">No credentials configured yet.</p>
+        <p class="font-mono text-[0.85rem]" style="color: var(--zaq-text-color-body-secondary);">
+          No credentials configured yet.
+        </p>
       </div>
 
-      <div :if={@credentials != []} class="divide-y divide-black/[0.06]">
+      <div :if={@credentials != []} class="divide-y divide-[var(--zaq-border-color-default)]">
         <div
           :for={credential <- @credentials}
           class="px-8 py-4 flex items-center justify-between gap-4"
         >
           <div>
-            <p class="font-mono text-[0.82rem] font-semibold text-black">{credential.name}</p>
-            <p class="font-mono text-[0.7rem] text-black/50 mt-0.5">
+            <p
+              class="font-mono text-[0.82rem] font-semibold"
+              style="color: var(--zaq-text-color-body-default);"
+            >
+              {credential.name}
+            </p>
+            <p
+              class="font-mono text-[0.7rem] mt-0.5"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               {credential.provider} · {credential.auth_kind}
             </p>
           </div>
           <div class="flex items-center gap-2">
-            <button
+            <ZaqWeb.Components.DesignSystem.Button.button
               type="button"
               phx-click="open_connect_grants"
               phx-value-id={credential.id}
-              class="font-mono text-[0.72rem] px-3 py-1.5 rounded-lg border border-black/10 text-black/70 hover:bg-black/[0.04]"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               View grants
-            </button>
-            <button
+            </ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               type="button"
               phx-click="edit_connect_credential"
               phx-value-id={credential.id}
-              class="font-mono text-[0.72rem] px-3 py-1.5 rounded-lg border border-black/10 text-black/70 hover:bg-black/[0.04]"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Edit
-            </button>
+            </ZaqWeb.Components.DesignSystem.Button.button>
           </div>
         </div>
       </div>
@@ -78,10 +101,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialsTab do
       max_width_class="zaq-modal--width-3xl"
     >
       <div :if={@selected_grants == []} class="py-8 text-center">
-        <p class="font-mono text-[0.8rem] text-black/50">No grants for this credential.</p>
+        <p class="font-mono text-[0.8rem]" style="color: var(--zaq-text-color-body-secondary);">
+          No grants for this credential.
+        </p>
       </div>
 
-      <div :if={@selected_grants != []} class="divide-y divide-black/[0.06]">
+      <div :if={@selected_grants != []} class="divide-y divide-[var(--zaq-border-color-default)]">
         <div :for={grant <- @selected_grants} class="py-3 flex items-start justify-between gap-4">
           <div class="min-w-0">
             <div class="flex items-center gap-2">
@@ -89,41 +114,56 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialsTab do
                 "h-2 w-2 rounded-full",
                 grant_expiry_dot_class(grant)
               ]} />
-              <p class="font-mono text-[0.78rem] font-semibold text-black">
+              <p
+                class="font-mono text-[0.78rem] font-semibold"
+                style="color: var(--zaq-text-color-body-default);"
+              >
                 {grant.resource_type}:{grant.resource_id}
               </p>
             </div>
-            <p class="font-mono text-[0.68rem] text-black/55 mt-0.5">
+            <p
+              class="font-mono text-[0.68rem] mt-0.5"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               owner={grant.owner_type}:{grant.owner_id || "nil"} · status={grant.status}
             </p>
-            <p class="font-mono text-[0.68rem] text-black/45 mt-0.5">
+            <p
+              class="font-mono text-[0.68rem] mt-0.5"
+              style="color: var(--zaq-text-color-body-tertiary);"
+            >
               next refresh: {next_refresh_label(@selected_connect_refresh_schedule, grant)}
             </p>
-            <p class="font-mono text-[0.68rem] text-black/45 mt-0.5">
+            <p
+              class="font-mono text-[0.68rem] mt-0.5"
+              style="color: var(--zaq-text-color-body-tertiary);"
+            >
               scopes: {format_grant_scopes(grant.scopes)}
             </p>
           </div>
           <div class="flex items-center gap-2">
-            <p class="font-mono text-[0.68rem] text-black/45">
+            <p class="font-mono text-[0.68rem]" style="color: var(--zaq-text-color-body-tertiary);">
               expires: {if grant.expires_at, do: format_grant_datetime(grant.expires_at), else: "none"}
             </p>
-            <button
+            <ZaqWeb.Components.DesignSystem.Button.button
               :if={refreshable?(grant)}
               type="button"
               phx-click="trigger_connect_grant_refresh"
               phx-value-id={grant.id}
-              class="font-mono text-[0.68rem] px-2.5 py-1 rounded-lg border border-black/10 text-black/70 hover:bg-black/[0.04]"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Refresh now
-            </button>
-            <button
+            </ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               type="button"
               phx-click="delete_connect_grant"
               phx-value-id={grant.id}
-              class="font-mono text-[0.68rem] px-2.5 py-1 rounded-lg border border-red-200 text-red-600 hover:bg-red-50"
+              variant={:tertiary}
+              danger
+              class="zaq-focus-visible"
             >
               Erase
-            </button>
+            </ZaqWeb.Components.DesignSystem.Button.button>
           </div>
         </div>
       </div>
@@ -156,9 +196,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialsTab do
 
   defp grant_expiry_dot_class(grant) do
     cond do
-      is_nil(grant.expires_at) -> "bg-black/25"
-      DateTime.compare(grant.expires_at, DateTime.utc_now()) == :lt -> "bg-red-500"
-      true -> "bg-emerald-500"
+      is_nil(grant.expires_at) -> "bg-[var(--zaq-surface-color-elevated)]"
+      DateTime.compare(grant.expires_at, DateTime.utc_now()) == :lt -> "zaq-status-dot--inactive"
+      true -> "zaq-status-dot--active"
     end
   end
 

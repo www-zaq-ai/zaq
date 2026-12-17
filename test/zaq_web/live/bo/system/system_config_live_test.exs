@@ -12,6 +12,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Agent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.DiskBridge
@@ -19,10 +20,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Extension.HttpCredentials.{SaveCredential, SaveProvider}
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
   alias Zaq.System
   alias Zaq.System.EmbeddingConfig
+  alias Zaq.TestSupport.ModelCatalogFixture
   alias Zaq.UserPortal.{ClientMock, Onboarding}
 
   # Explicit non-mutating mount reads and the credential changeset builder; all other actions fail.
@@ -219,6 +222,53 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   end
 
   describe "outbound HTTP configuration" do
+    test "admins edit the custom Authorization allowlist and select a provider scheme", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
+
+      params = %{
+        "allowed_methods_text" => "GET",
+        "custom_authorization_schemes_text" => "GatewayEnrollment\ngatewayenrollment"
+      }
+
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "must contain up to 32 unique custom HTTP scheme names"
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+
+      params = Map.put(params, "custom_authorization_schemes_text", "GatewayEnrollment")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+
+      assert System.get_outbound_http_policy().custom_authorization_schemes == [
+               "GatewayEnrollment"
+             ]
+
+      assert render_click(view, "new_http_credential_provider") =~ "Custom Authorization scheme"
+
+      html =
+        render_submit(view, "save_http_credential_provider", %{
+          "http_credential_provider" => %{
+            "name" => "Enrollment provider",
+            "auth_kind" => "custom",
+            "placement" => "authorization",
+            "authorization_scheme" => "GatewayEnrollment",
+            "host_patterns_text" => "portal.example.com",
+            "enabled" => "true"
+          }
+        })
+
+      assert html =~ "HTTP credential provider saved."
+
+      assert [%{authorization_scheme: "GatewayEnrollment"}] =
+               System.list_http_credential_providers()
+
+      params = Map.put(params, "custom_authorization_schemes_text", "")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+    end
+
     test "saves global outbound HTTP policy", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
 
@@ -2127,7 +2177,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='args'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='args'][class*='zaq-btn-danger']"
              )
 
       render_change(view, "validate_mcp_endpoint", %{
@@ -2156,7 +2206,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='zaq-btn-danger']"
              )
     end
 
@@ -4120,6 +4170,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     end
 
     test "validate_image_to_text lists image-capable Codex models", %{conn: conn} do
+      ModelCatalogFixture.add_models!([
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-vision",
+          name: "Fixture Codex Vision Model",
+          modalities: %{input: [:text, :image], output: [:text]}
+        },
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-text-only",
+          modalities: %{input: [:text], output: [:text]}
+        },
+        %LLMDB.Model{provider: :openai, id: "fixture-codex-sparse", modalities: nil}
+      ])
+
       credential =
         ai_credential_fixture(%{
           name: "Codex Vision",
@@ -4138,8 +4203,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         })
 
       assert html =~ "image-to-text-config-form"
-      assert html =~ "GPT-5.3 Codex Spark"
-      assert html =~ ~s(data-select-value="gpt-5.3-codex-spark")
+      assert html =~ "Fixture Codex Vision Model"
+      assert html =~ ~s(data-select-value="fixture-codex-vision")
+      refute html =~ ~s(data-select-value="fixture-codex-text-only")
+      refute html =~ ~s(data-select-value="fixture-codex-sparse")
       assert html =~ ~s(id="image-to-text-model-select")
     end
 
@@ -5467,6 +5534,58 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       assert updated.metadata["auth_profile"] == "openai_chatgpt_codex"
     end
 
+    test "keeps Gateway credentials out of the editor and shared credential events confidential",
+         %{conn: conn} do
+      {:ok, _} = System.replace_http_authorization_schemes(["GatewayEnrollment"])
+      context = %{extension: true, event_opts: [confidential: true]}
+
+      {:ok, %{id: provider_id}} =
+        ActionContract.execute(
+          SaveProvider,
+          %{
+            name: "Gateway enrollment provider",
+            authorization_scheme: "GatewayEnrollment",
+            host_patterns: ["portal.example.test"],
+            enabled: true
+          },
+          context
+        )
+
+      {:ok, %{id: gateway_id}} =
+        ActionContract.execute(
+          SaveCredential,
+          %{
+            provider_id: provider_id,
+            name: "Private Gateway credential",
+            token: "gateway-secret"
+          },
+          context
+        )
+
+      {:ok, %{id: shared_id}} =
+        Connect.create_credential(%{
+          name: "Shared Google credential",
+          provider: "google_drive",
+          auth_kind: "oauth2",
+          request_format: "bearer",
+          client_id: "google-client",
+          client_secret: "shared-client-secret"
+        })
+
+      {:ok, view, html} = live(conn, ~p"/bo/system-config?tab=auth_credentials")
+      refute html =~ "Private Gateway credential"
+      assert :ok = Phoenix.PubSub.subscribe(Zaq.PubSub, "node_router:events")
+
+      denied = render_click(view, "edit_connect_credential", %{"id" => to_string(gateway_id)})
+      assert denied =~ "Credential not found."
+      refute denied =~ "gateway-secret"
+
+      render_click(view, "edit_connect_credential", %{"id" => to_string(shared_id)})
+      assert has_element?(view, "#edit-connect-credential-modal")
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^gateway_id}}}}
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^shared_id}}}}
+    end
+
     test "shows expired status, allows erase, and queues manual refresh", %{conn: conn} do
       {:ok, credential} =
         Connect.create_credential(%{
@@ -5517,7 +5636,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         |> render_click()
 
       assert html =~ "Grants — #{credential.name}"
-      assert html =~ "bg-red-500"
+      assert html =~ "zaq-status-dot--inactive"
       assert html =~ "scopes: scope.read"
 
       html =
@@ -7149,6 +7268,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp stub_response_for_action(:system_config_get_decision_model_config),
     do: %Zaq.System.OperationModelConfig{}
 
+  defp stub_response_for_action(:system_config_get_transcription_model_config),
+    do: %Zaq.System.OperationModelConfig{}
+
   defp stub_response_for_action(:system_config_embedding_ready), do: false
   defp stub_response_for_action(:system_config_get_global_default_agent_id), do: nil
   defp stub_response_for_action(:system_config_get_global_base_url), do: nil
@@ -8161,6 +8283,25 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       refute has_element?(
                view,
                "#ai-credential-provider-select [data-select-value='albert'][data-select-disabled='true']"
+             )
+    end
+
+    test "a provider offering only catalog transcription is selectable", %{conn: conn} do
+      with_catalog(fn providers, models ->
+        models =
+          Enum.reject(models, fn model ->
+            model.provider == :albert and model.id != "whisper-large-v3"
+          end)
+
+        {providers, models}
+      end)
+
+      {:ok, view, _} = live(conn, ~p"/bo/system-config?tab=ai_credentials")
+      view |> element("button[phx-click='new_ai_credential']") |> render_click()
+
+      assert has_element?(
+               view,
+               "#ai-credential-provider-select [data-select-value='albert'][data-select-disabled='false']"
              )
     end
 

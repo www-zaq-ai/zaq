@@ -67,6 +67,20 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Actions.EvaluateDecisions
     },
     %{
+      key: "general.transcribe_audio",
+      label: "Transcribe audio",
+      description:
+        "Transcribe an authorized audio Record using the global transcription model, returning text",
+      module: Zaq.Agent.Actions.TranscribeAudio
+    },
+    %{
+      key: "general.transcribe_image",
+      label: "Transcribe image",
+      description:
+        "Describe an authorized image Record or extract its text using a prompt and the configured image-to-text model",
+      module: Zaq.Agent.Actions.TranscribeImage
+    },
+    %{
       key: "general.decode_base64",
       label: "Decode Base64",
       description:
@@ -118,6 +132,13 @@ defmodule Zaq.Agent.Tools.Registry do
       label: "Ensure person",
       description: "Find or create a Person from a communication channel identifier",
       module: Zaq.Agent.Tools.People.EnsurePerson
+    },
+    %{
+      key: "people.notify_person",
+      label: "Notify person",
+      description:
+        "Send a person a notification via email or chat; reuse the same person and exact subject to continue an existing email thread",
+      module: Zaq.Agent.Tools.People.NotifyPerson
     },
     %{
       key: "people.update_person",
@@ -475,16 +496,16 @@ defmodule Zaq.Agent.Tools.Registry do
 
   def model_tool_capability(provider_id, model_id)
       when is_binary(provider_id) and is_binary(model_id) do
-    with %{capabilities: capabilities} <- ProviderModels.model(provider_id, model_id),
-         tools when is_map(tools) <- Map.get(capabilities || %{}, :tools),
-         enabled when is_boolean(enabled) <- Map.get(tools, :enabled) do
-      if enabled, do: :supported, else: :unsupported
-    else
-      _ -> :unknown
-    end
+    provider_id |> ProviderModels.model(model_id) |> model_tool_capability()
   end
 
   def model_tool_capability(_provider_id, _model_id), do: :unknown
+
+  @doc "Returns tool support from already-resolved model metadata."
+  @spec model_tool_capability(map() | nil) :: model_tool_capability()
+  def model_tool_capability(%{capabilities: %{tools: %{enabled: true}}}), do: :supported
+  def model_tool_capability(%{capabilities: %{tools: %{enabled: false}}}), do: :unsupported
+  def model_tool_capability(_model), do: :unknown
 
   @doc "Returns true only when provider model metadata confirms tool-calling support."
   @spec model_supports_tools?(String.t() | nil, String.t() | nil) :: boolean()

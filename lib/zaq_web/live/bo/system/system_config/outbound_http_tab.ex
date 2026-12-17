@@ -188,6 +188,25 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.OutboundHttpTab do
             </div>
           </div>
 
+          <div class="zaq-card-subtle p-5 zaq-layout-stack">
+            <Input.input
+              type="textarea"
+              id="outbound_http_policy_custom_authorization_schemes_text"
+              name="outbound_http_policy[custom_authorization_schemes_text]"
+              label="Permitted custom Authorization schemes"
+              value={join_lines(@policy_form[:custom_authorization_schemes].value)}
+              errors={
+                Enum.map(
+                  @policy_form[:custom_authorization_schemes].errors,
+                  &ZaqWeb.CoreComponents.translate_error/1
+                )
+              }
+              rows="3"
+            />
+            <p class="zaq-text-body-sm" style="color: var(--zaq-text-color-body-secondary)">
+              Enter one scheme name per line, such as GatewayEnrollment. Leave empty to disable all custom schemes.
+            </p>
+          </div>
           <div class="zaq-layout-inline zaq-layout-inline--end">
             <Button.button type="submit" icon="hero-shield-check">Save policy</Button.button>
           </div>
@@ -315,6 +334,15 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.OutboundHttpTab do
           Required for header/query placement and blank for authorization placement. Provider host patterns only narrow global policy.
         </p>
         <Input.input
+          field={@provider_form[:authorization_scheme]}
+          label="Custom Authorization scheme"
+          placeholder="GatewayEnrollment"
+          maxlength="64"
+        />
+        <p class="zaq-text-body-sm" style="color: var(--zaq-text-color-body-secondary)">
+          Select an approved scheme name for custom Authorization placement. Leave blank for other placements.
+        </p>
+        <Input.input
           type="textarea"
           id="http_credential_provider_host_patterns_text"
           name="http_credential_provider[host_patterns_text]"
@@ -396,7 +424,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.OutboundHttpTab do
   defp provider_badge_class(_), do: "zaq-pill zaq-text-caption zaq-pill--elevated"
 
   defp rendering_summary(provider) do
-    [provider.auth_kind, provider.placement, provider.parameter_name]
+    [
+      provider.auth_kind,
+      provider.placement,
+      provider.authorization_scheme,
+      provider.parameter_name
+    ]
     |> Enum.reject(&(&1 in [nil, ""]))
     |> Enum.join(" · ")
   end

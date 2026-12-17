@@ -45,7 +45,7 @@ const liveSocket = new LiveSocket("/live", Socket, {
     OntologyTree,
     ChartTooltip,
     liveViewHooks,
-    // Opt in only the People feature hooks; spreading the registry activates dormant hooks.
+    // Opt in to individual hooks; spreading the registry activates dormant hooks.
     "ZaqWeb.Components.DesignSystem.Checkbox.MixedCheckbox":
       liveViewHooks["ZaqWeb.Components.DesignSystem.Checkbox.MixedCheckbox"],
     "ZaqWeb.Components.DesignSystem.ChannelPriorityList.PriorityDrag":
@@ -56,6 +56,8 @@ const liveSocket = new LiveSocket("/live", Socket, {
       liveViewHooks["ZaqWeb.Components.DesignSystem.AccountMenu.AccountDisclosure"],
     "ZaqWeb.Components.DesignSystem.ModelModalities.ModalityTooltips":
       liveViewHooks["ZaqWeb.Components.DesignSystem.ModelModalities.ModalityTooltips"],
+    "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange":
+      liveViewHooks["ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange"],
     PeopleBulkDeleteDialog: liveViewHooks.DialogOverlay,
     PeoplePermissions,
     PeopleAuthForm,

@@ -64,6 +64,15 @@ defmodule Zaq.Agent.ErrorMessageTest do
       end
     end
 
+    test "a transport timeout wrapped by ReqLLM retains its diagnostic category" do
+      error = %ReqLLM.Error.API.Request{
+        cause: %Req.TransportError{reason: :timeout},
+        request_body: "private audio"
+      }
+
+      assert ErrorMessage.diagnostic_for(error) == %{reason: :timeout}
+    end
+
     property "diagnostics never format or retain arbitrary payloads, atoms or HTTP statuses" do
       check all(suffix <- string(:alphanumeric, min_length: 1, max_length: 40)) do
         private = "PRIVATE_ERROR_" <> suffix
@@ -183,6 +192,14 @@ defmodule Zaq.Agent.ErrorMessageTest do
 
       assert ErrorMessage.from_reason({:persist_failed, :db_down}) ==
                "I couldn't save this exchange, so I can't safely deliver the answer. Please try again."
+    end
+
+    test "explains a model response that stopped at its output limit" do
+      reason = {:failed, :error, {:incomplete_response, :length}}
+
+      assert ErrorMessage.from_reason(reason) =~ "reached its output limit"
+      assert ErrorMessage.error_type_for(reason) == :output_limit_reached
+      refute ErrorMessage.retryable?(reason)
     end
 
     test "maps incomplete provider responses to temporarily unavailable" do

@@ -24,8 +24,20 @@ defmodule Zaq.Agent.Tools.RegistryModelCatalogTest do
     assert Registry.model_supports_tools?("OpenAI", "gpt-4.1-mini")
   end
 
-  test "model_supports_tools? returns true for ReqLLM-only Codex model" do
-    assert Registry.model_supports_tools?("openai_codex", "gpt-5.3-codex-spark")
+  test "Codex fallback preserves explicit and unknown tool capabilities" do
+    ModelCatalogFixture.add_models!([
+      %LLMDB.Model{
+        provider: :openai,
+        id: "fixture-codex-tools",
+        capabilities: %{tools: %{enabled: true}}
+      },
+      %LLMDB.Model{provider: :openai, id: "fixture-codex-sparse", capabilities: nil}
+    ])
+
+    assert Registry.model_tool_capability("openai_codex", "fixture-codex-tools") == :supported
+    assert Registry.model_supports_tools?("openai_codex", "fixture-codex-tools")
+    assert Registry.model_tool_capability("openai_codex", "fixture-codex-sparse") == :unknown
+    refute Registry.model_supports_tools?("openai_codex", "fixture-codex-sparse")
   end
 
   test "model_supports_tools? handles map and nil capabilities with custom catalog" do

@@ -135,6 +135,11 @@ encodings, and returns a materialized file `Record`.
 ## Disk Documents
 
 `disk_document` is implemented by `Zaq.Storage.Materializers.DiskDocument`.
+Disk Records use the bundled extension mappings, including `audio/mp4` for M4A,
+`audio/ogg` for OGG and OGA, and `audio/flac` for FLAC. Storage returns the
+authorized file's name and MIME type alongside its bytes. Audio bytes are
+base64-encoded, and Materialization retains the encoding in Record attributes.
+No ingestion document is required.
 
 Locator fields:
 
@@ -152,6 +157,9 @@ Per-redemption options:
   document redemption. Storage currently ignores it until export conversion is implemented.
 
 The Disk handler dispatches byte reads to `:materialize_document` on Storage.
+Trusted callers can set `:materialization_max_bytes` in the redemption context.
+Storage authorizes the file before reading and returns `{:error, :file_too_large}`
+when the bytes exceed that limit. The context follows nested handles to Disk.
 When a verified Disk handle is scoped to a data-source configuration and
 canonical fields are requested, the materialization registry routes acquisition
 to Channels. Channels assembles the Record using Disk entries and effective

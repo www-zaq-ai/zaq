@@ -2,19 +2,32 @@
 
 set -euo pipefail
 
-BASE_REF="${GITHUB_BASE_REF:-main}"
+BASE="${CI_BASE_SHA:-}"
+if [ -z "$BASE" ]; then
+  BASE_REF="${GITHUB_BASE_REF:-main}"
+  git fetch --no-tags origin "$BASE_REF"
+  BASE="$(git merge-base "origin/${BASE_REF}" HEAD)"
+fi
 
-git fetch --no-tags --depth=1 origin "$BASE_REF"
+STYLE_PATHS=(
+  ':(glob)assets/**/*.css'
+  ':(glob)assets/**/*.scss'
+  ':(glob)assets/**/*.sass'
+  ':(glob)assets/**/*.pcss'
+  ':(glob)assets/**/*.js'
+  ':(glob)assets/**/*.ts'
+  ':(glob)assets/**/*.tsx'
+  ':(glob)lib/zaq_web/**/*.heex'
+  ':(glob)lib/zaq_web/**/*.eex'
+  ':(glob)lib/zaq_web/**/*.leex'
+  ':(glob)lib/zaq_web/**/*.ex'
+  ':(exclude)assets/vendor/**'
+  ':(exclude,glob)**/*.min.*'
+)
 
-VIOLATIONS="$({
-  git diff --unified=0 --no-color "origin/${BASE_REF}...HEAD" -- \
-    'assets/**/*.{css,scss,sass,pcss,js,ts,tsx}' \
-    'lib/zaq_web/**/*.{heex,eex,leex,ex}' \
-    ':(exclude)assets/vendor/**' \
-    ':(exclude)**/*.min.*' \
-  | rg -n '^\+[^+].*(#[0-9A-Fa-f]{3,8}\b|font-family\s*:)' \
-  | rg -v 'style-guard:allow' || true
-} )"
+DIFF="$(git diff --unified=0 --no-color "$BASE" HEAD -- "${STYLE_PATHS[@]}")"
+VIOLATIONS="$(rg -n '^\+[^+].*(#[0-9A-Fa-f]{3,8}\b|font-family\s*:)' <<< "$DIFF" |
+  rg -v 'style-guard:allow' || true)"
 
 if [ -n "$VIOLATIONS" ]; then
   printf '%s\n' "UI style guard failed (new hardcoded hex color or font-family):"
@@ -22,17 +35,11 @@ if [ -n "$VIOLATIONS" ]; then
   exit 1
 fi
 
-VIOLATIONS_FOUNDATIONS="$({
-  git diff --unified=0 --no-color "origin/${BASE_REF}...HEAD" -- \
-    'assets/**/*.{css,scss,sass,pcss,js,ts,tsx}' \
-    'lib/zaq_web/**/*.{heex,eex,leex,ex}' \
-    ':(exclude)assets/vendor/**' \
-    ':(exclude)**/*.min.*' \
+FOUNDATION_DIFF="$(git diff --unified=0 --no-color "$BASE" HEAD -- "${STYLE_PATHS[@]}" \
     ':(exclude)assets/css/foundations.css' \
-    ':(exclude)assets/css/semantics.css' \
-  | rg -n '^\+[^+].*var\(--color-(black|blue|neutral|system)-' \
-  | rg -v 'style-guard:allow' || true
-} )"
+    ':(exclude)assets/css/semantics.css')"
+VIOLATIONS_FOUNDATIONS="$(rg -n '^\+[^+].*var\(--color-(black|blue|neutral|system)-' <<< "$FOUNDATION_DIFF" |
+  rg -v 'style-guard:allow' || true)"
 
 if [ -n "$VIOLATIONS_FOUNDATIONS" ]; then
   printf '%s\n' "UI style guard failed (foundation palette variable used outside semantics.css):"

@@ -46,17 +46,14 @@ defmodule Zaq.TestSupport.MultiAgentOpenAIStub do
     model = Keyword.get(opts, :model, "test-model")
     call_id = Keyword.get(opts, :call_id, "call_test_1")
     fc_id = Keyword.get(opts, :fc_id, "fc_test_1")
-    args_json = Jason.encode!(args)
+    tool_calls_sse([{tool_name, args, call_id, fc_id}], model)
+  end
 
-    item = %{"type" => "function_call", "call_id" => call_id, "name" => tool_name, "id" => fc_id}
-
-    added = Jason.encode!(%{"item" => item, "output_index" => 0})
-    arg_delta = Jason.encode!(%{"delta" => args_json, "output_index" => 0, "call_id" => call_id})
-
-    arg_done =
-      Jason.encode!(%{"arguments" => args_json, "output_index" => 0, "call_id" => call_id})
-
-    done = Jason.encode!(%{"item" => Map.put(item, "arguments", args_json), "output_index" => 0})
+  @doc "One Responses API turn with calls of the form `{name, args, call_id, item_id}`."
+  @spec tool_calls_sse([{String.t(), map(), String.t(), String.t()}], String.t()) :: binary()
+  def tool_calls_sse(calls, model) do
+    items =
+      Enum.map_join(Enum.with_index(calls), fn {call, index} -> tool_call_item(call, index) end)
 
     completed =
       Jason.encode!(%{
@@ -66,6 +63,28 @@ defmodule Zaq.TestSupport.MultiAgentOpenAIStub do
           "usage" => %{"input_tokens" => 5, "output_tokens" => 1, "total_tokens" => 6}
         }
       })
+
+    items <>
+      """
+      event: response.completed
+      data: #{completed}
+
+      """
+  end
+
+  defp tool_call_item({tool_name, args, call_id, fc_id}, index) do
+    args_json = Jason.encode!(args)
+    item = %{"type" => "function_call", "call_id" => call_id, "name" => tool_name, "id" => fc_id}
+    added = Jason.encode!(%{"item" => item, "output_index" => index})
+
+    arg_delta =
+      Jason.encode!(%{"delta" => args_json, "output_index" => index, "call_id" => call_id})
+
+    arg_done =
+      Jason.encode!(%{"arguments" => args_json, "output_index" => index, "call_id" => call_id})
+
+    done =
+      Jason.encode!(%{"item" => Map.put(item, "arguments", args_json), "output_index" => index})
 
     """
     event: response.output_item.added
@@ -79,9 +98,6 @@ defmodule Zaq.TestSupport.MultiAgentOpenAIStub do
 
     event: response.output_item.done
     data: #{done}
-
-    event: response.completed
-    data: #{completed}
 
     """
   end

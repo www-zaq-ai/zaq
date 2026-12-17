@@ -54,4 +54,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
     json_name: "handoverClose",
     oneof: 0
   )
+
+  field(:enrollment_reply, 40,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentReply,
+    json_name: "enrollmentReply",
+    oneof: 0
+  )
 end

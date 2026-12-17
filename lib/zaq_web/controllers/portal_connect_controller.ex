@@ -94,6 +94,14 @@ defmodule ZaqWeb.PortalConnectController do
 
   defp report_confirmation(conn, :ok), do: conn
 
+  defp report_confirmation(conn, {:ok, :gateway_enrollment_incomplete}) do
+    put_flash(
+      conn,
+      :info,
+      "Portal connected. Gateway enrollment could not be confirmed. Check Gateway enrollment status before retrying."
+    )
+  end
+
   defp report_confirmation(conn, {:error, _}) do
     put_flash(
       conn,

@@ -16,7 +16,9 @@ defmodule Zaq.Materialization do
   @doc "Returns the shared request-time MIME option names for document materializers."
   def document_mime_options, do: @document_mime_options
 
-  @spec materialize(String.t(), map(), String.t(), map()) :: {:ok, map()} | {:error, String.t()}
+  @doc "Redeems a signed handle. Trusted callers can set `:materialization_max_bytes` for Disk reads."
+  @spec materialize(String.t(), map(), String.t(), map()) ::
+          {:ok, map()} | {:error, String.t() | :file_too_large}
   def materialize(
         handle,
         context \\ %{},
@@ -39,6 +41,7 @@ defmodule Zaq.Materialization do
          {:ok, handler, locator, options} <- Registry.resolve(type, locator, options) do
       case materialize_with_handler(handler, locator, context, options) do
         {:ok, payload} -> normalize_payload(payload, context, error_prefix, depth)
+        {:error, :file_too_large} = error -> error
         {:error, reason} -> {:error, "#{error_prefix}: #{format_reason(reason)}"}
         other -> {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
       end
@@ -90,21 +93,25 @@ defmodule Zaq.Materialization do
     do: normalize_record(record, context, prefix, depth)
 
   defp normalize_payload(%{content: content} = payload, _context, _prefix, _depth),
-    do:
-      {:ok,
-       %{
-         record: put_encoding(%Record{id: "materialized", kind: :file, content: content}, payload)
-       }}
+    do: normalize_content(content, payload)
 
   defp normalize_payload(%{"content" => content} = payload, _context, _prefix, _depth),
-    do:
-      {:ok,
-       %{
-         record: put_encoding(%Record{id: "materialized", kind: :file, content: content}, payload)
-       }}
+    do: normalize_content(content, payload)
 
   defp normalize_payload(other, _context, error_prefix, _depth),
     do: {:error, "#{error_prefix}: unexpected materialize response #{inspect(other)}"}
+
+  defp normalize_content(content, payload) do
+    record = %Record{
+      id: "materialized",
+      kind: :file,
+      content: content,
+      name: MapUtils.fetch(payload, :name),
+      mime_type: MapUtils.fetch(payload, :mime_type)
+    }
+
+    {:ok, %{record: put_encoding(record, payload)}}
+  end
 
   defp normalize_record(
          %Record{content: nil, materialization_handle: handle} = record,

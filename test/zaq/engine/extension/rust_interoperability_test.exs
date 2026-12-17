@@ -2,11 +2,109 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   use Zaq.DataCase, async: false
 
   alias GRPC.Client.Connection
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
+  alias Zaq.Engine.Extension.HttpCredentials.{SaveCredential, SaveProvider}
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
   alias Zaq.System, as: SystemConfig
+  alias Zaq.System.SecretConfig
+
+  @tag :commercial_gateway
+  test "the existing Rust probe discovers and reads scoped HTTP credentials over the unchanged wire" do
+    assert {:ok, ["GatewayEnrollment"]} =
+             SystemConfig.replace_http_authorization_schemes(["GatewayEnrollment"])
+
+    context = %{extension: true, event_opts: [confidential: true]}
+
+    assert {:ok, %{id: provider_id}} =
+             ActionContract.execute(
+               SaveProvider,
+               %{
+                 name: "Interop provider",
+                 authorization_scheme: "GatewayEnrollment",
+                 host_patterns: ["portal.example.com"],
+                 enabled: true
+               },
+               context
+             )
+
+    assert {:ok, %{id: id, name: name}} =
+             ActionContract.execute(
+               SaveCredential,
+               %{name: "Interop token", provider_id: provider_id, token: "fixture-token"},
+               context
+             )
+
+    root = Path.join(System.tmp_dir!(), "zgh-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+    arguments = Path.join(root, "arguments.json")
+    File.write!(arguments, Jason.encode!(%{provider_id: provider_id}))
+
+    gateway =
+      Rust.start!(root,
+        binary: System.fetch_env!("GATEWAY_ACTION_PROBE_BINARY"),
+        args: ["http.list_credentials", arguments],
+        notify: self()
+      )
+
+    on_exit(fn -> Rust.stop(gateway) end)
+    supervisor = start_supervised!({Task.Supervisor, []})
+
+    start_supervised!(
+      {Extension, name: nil, settings: [shared_root: root], action_supervisor: supervisor}
+    )
+
+    output = await_probe(gateway, "")
+
+    expected_size =
+      byte_size(Jason.encode!(%{items: [%{id: id, name: name, provider_id: provider_id}]}))
+
+    assert output =~ "output schema present true"
+    assert output =~ "SYNC: result JSON #{expected_size} bytes"
+    assert output =~ "ASYNC: result JSON #{expected_size} bytes"
+  end
+
+  @tag :commercial_gateway
+  test "real Rust settings Actions use the authenticated stream and private ZAQ settings" do
+    binary = System.fetch_env!("GATEWAY_ACTION_PROBE_BINARY")
+    portal_url = "https://example.test/portal"
+    previous_url = Application.fetch_env(:zaq, :user_portal_base_url)
+    Application.put_env(:zaq, :user_portal_base_url, portal_url)
+
+    on_exit(fn ->
+      case previous_url do
+        {:ok, value} -> Application.put_env(:zaq, :user_portal_base_url, value)
+        :error -> Application.delete_env(:zaq, :user_portal_base_url)
+      end
+    end)
+
+    root = Path.join(System.tmp_dir!(), "zgs-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(root)
+    on_exit(fn -> File.rm_rf!(root) end)
+
+    gateway =
+      Rust.start!(root,
+        binary: binary,
+        args: ["--system-settings", portal_url],
+        notify: self()
+      )
+
+    on_exit(fn -> Rust.stop(gateway) end)
+    action_supervisor = start_supervised!({Task.Supervisor, []})
+
+    start_supervised!(
+      {Extension, name: nil, settings: [shared_root: root], action_supervisor: action_supervisor}
+    )
+
+    await_probe(gateway, "")
+
+    stored = SystemConfig.get_config("system.extension.gateway_state.installation_state")
+    assert {:ok, value} = SecretConfig.decrypt_strict(stored)
+    refute value == ""
+  end
 
   @tag :commercial_gateway
   test "real Rust Connect lists and describes Actions and executes concurrent SYNC and ASYNC over mTLS UDS" do

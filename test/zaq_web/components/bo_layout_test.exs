@@ -1,9 +1,77 @@
 defmodule ZaqWeb.Components.BOLayoutTest do
   use ZaqWeb.ConnCase, async: true
+  use ExUnitProperties
 
   import Phoenix.LiveViewTest
 
   alias ZaqWeb.Components.BOLayout
+
+  test "sidebar selects Dashboard for its metrics pages and Agents for its root" do
+    for path <- [
+          "/bo/dashboard",
+          "/bo/dashboard/knowledge-base-metrics",
+          "/bo/dashboard/llm-performance",
+          "/bo/dashboard/conversations-metrics",
+          "/bo/agents"
+        ] do
+      href = if path == "/bo/agents", do: "/bo/agents", else: "/bo/dashboard"
+      assert "zaq-sidebar-nav-item-active" in sidebar_link_classes(path, href)
+    end
+  end
+
+  test "Ingestion selection includes its root and slash descendants with a path boundary" do
+    for path <- [
+          "/bo/ingestion",
+          "/bo/ingestion/",
+          "/bo/ingestion/disk",
+          "/bo/ingestion/google_drive"
+        ] do
+      assert "zaq-sidebar-nav-item-active" in sidebar_link_classes(path, "/bo/ingestion")
+    end
+
+    for path <- ["/bo/ingestion-old", "/bo/ingestions", "/bo/ingestionX", "/bo/agents"] do
+      classes = sidebar_link_classes(path, "/bo/ingestion")
+      assert "zaq-sidebar-nav-item" in classes
+      refute "zaq-sidebar-nav-item-active" in classes
+    end
+  end
+
+  property "Ingestion descendants select the link while non-slash suffixes do not" do
+    check all(
+            segments <-
+              list_of(string(:alphanumeric, min_length: 1, max_length: 12),
+                min_length: 1,
+                max_length: 3
+              ),
+            suffix <- string(:alphanumeric, min_length: 1, max_length: 12),
+            max_runs: 24
+          ) do
+      descendant = "/bo/ingestion/" <> Enum.join(segments, "/")
+      lookalike = "/bo/ingestion" <> suffix
+
+      assert "zaq-sidebar-nav-item-active" in sidebar_link_classes(descendant, "/bo/ingestion")
+      refute "zaq-sidebar-nav-item-active" in sidebar_link_classes(lookalike, "/bo/ingestion")
+    end
+  end
+
+  defp sidebar_link_classes(current_path, href) do
+    render_component(&BOLayout.bo_layout/1,
+      current_user: %{
+        username: "alice",
+        role: %{name: "admin"},
+        portal_consent: nil,
+        email: nil
+      },
+      page_title: "Navigation",
+      current_path: current_path,
+      inner_block: [%{inner_block: fn _, _ -> "Content" end}]
+    )
+    |> LazyHTML.from_document()
+    |> LazyHTML.query(~s(a[href="#{href}"]))
+    |> LazyHTML.attribute("class")
+    |> List.first()
+    |> String.split()
+  end
 
   test "bo_layout/1 renders page subtitle and tag slot in header" do
     html =

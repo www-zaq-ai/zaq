@@ -4,228 +4,69 @@ on:
   pull_request:
   merge_group:
     types: [checks_requested]
+  schedule:
+    - cron: '37 2 * * *'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Browser coverage
+        type: choice
+        options: [full, parity]
+        default: full
+
+permissions:
+  contents: read
 
 jobs:
-  e2e:
-    name: E2E ${{ matrix.browser }}
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
+  plan:
+    uses: ./.github/workflows/ci-plan.yml
 
-    # One runner per browser. Each leg has its own Postgres and Phoenix, so
-    # POST /e2e/reset stays a whole-node reset within its
-    # leg and no test isolation work is needed. PRs require all three browsers;
-    # the merge queue revalidates Chromium only. fail-fast stays off for PR coverage.
-    strategy:
-      fail-fast: false
-      matrix:
-        include: >-
-          ${{ fromJSON(
-            github.event_name == 'merge_group'
-              && '[{"browser":"chromium","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"}]'
-              || '[
-                {"browser":"chromium","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
-                {"browser":"firefox","runner":"ubuntu-24.04","postgres-image":"pgvector/pgvector:pg18"},
-                {"browser":"webkit","runner":"macos-15","postgres-image":""}
-              ]'
-          ) }}
+  chromium:
+    name: E2E Chromium
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.chromium == 'full' }}
+    uses: ./.github/workflows/e2e-browser.yml
+    with:
+      browser: chromium
+      runner: ubuntu-24.04
+      postgres-image: pgvector/pgvector:pg18
+      profile: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.chromium }}
+      candidate-profile: ${{ fromJSON(needs.plan.outputs.plan).candidate.browsers.chromium }}
 
-    services:
-      postgres:
-        # An empty image disables the service; macOS runs Postgres natively.
-        image: ${{ matrix.postgres-image }}
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: zaq_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+  firefox:
+    name: E2E Firefox
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.firefox != 'skip' }}
+    uses: ./.github/workflows/e2e-browser.yml
+    with:
+      browser: firefox
+      runner: ubuntu-24.04
+      postgres-image: pgvector/pgvector:pg18
+      profile: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.firefox }}
+      candidate-profile: ${{ fromJSON(needs.plan.outputs.plan).candidate.browsers.firefox }}
 
-    env:
-      MIX_ENV: test
-      MIX_BUILD_PATH: _build/test-e2e
-      E2E: "1"
-      E2E_AUTH_BROWSER: ${{ matrix.browser }}
-      PORT: "4002"
+  webkit:
+    name: E2E WebKit
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.webkit != 'skip' }}
+    uses: ./.github/workflows/e2e-browser.yml
+    with:
+      browser: webkit
+      runner: macos-26
+      postgres-image: ''
+      profile: ${{ fromJSON(needs.plan.outputs.plan).run.browsers.webkit }}
+      candidate-profile: ${{ fromJSON(needs.plan.outputs.plan).candidate.browsers.webkit }}
 
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install inotify-tools
-        if: runner.os == 'Linux'
-        timeout-minutes: 10
-        run: |
-          set -euo pipefail
-          # Browser dependencies only need Ubuntu, not optional runner repositories.
-          test -f /etc/apt/sources.list.d/ubuntu.sources
-          # Mirror fallback retains the runner's Ubuntu signing-key verification.
-          printf '%s\n' \
-            'https://archive.ubuntu.com/ubuntu/' \
-            'https://mirrors.edge.kernel.org/ubuntu/' \
-            | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
-          printf '%s\n' \
-            'https://security.ubuntu.com/ubuntu/' \
-            'https://mirrors.edge.kernel.org/ubuntu/' \
-            | sudo tee /etc/apt/apt-mirrors-security.txt > /dev/null
-          # Keep these bounds for Playwright's later APT dependency installation too.
-          printf '%s\n' \
-            'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' \
-            'Dir::Etc::sourceparts "-";' \
-            'Acquire::Retries "3";' \
-            'Acquire::http::Timeout "15";' \
-            'Acquire::https::Timeout "15";' \
-            'APT::Update::Error-Mode "any";' \
-            | sudo tee /etc/apt/apt.conf.d/80-e2e-network > /dev/null
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y --no-install-recommends inotify-tools
-
-      - name: Set up PostgreSQL 18 and pgvector on macOS
-        if: runner.os == 'macOS'
-        env:
-          E2E_PGDATA: ${{ runner.temp }}/zaq-e2e-postgres
-        run: |
-          set -euo pipefail
-
-          brew install postgresql@18 pgvector
-          PG_BIN="$(brew --prefix postgresql@18)/bin"
-          echo "${PG_BIN}" >> "${GITHUB_PATH}"
-
-          # An isolated, loopback-only cluster; trust is confined to this CI VM.
-          "${PG_BIN}/initdb" -D "${E2E_PGDATA}" -U postgres --auth=trust
-          "${PG_BIN}/pg_ctl" -D "${E2E_PGDATA}" \
-            -l "${RUNNER_TEMP}/zaq-e2e-postgres.log" \
-            -o "-h 127.0.0.1 -p 5432" -w -t 60 start
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          otp-version: "28.1"
-          elixir-version: "1.20.4"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "npm"
-          cache-dependency-path: test/e2e/package-lock.json
-
-      - name: Restore Mix cache
-        id: mix-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            deps
-            _build/test-e2e
-          key: ${{ runner.os }}-${{ runner.arch }}-mix-otp28.1-elixir1.20.4-e2e-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-mix-otp28.1-elixir1.20.4-e2e-
-
-      # `mix assets.setup` is `tailwind.install --if-missing` + `esbuild.install
-      # --if-missing`, which downloads ~83 MB of binaries to _build/{esbuild,tailwind}-*
-      # (top level, NOT under MIX_BUILD_PATH). Cached separately from the Mix cache
-      # so a compile-cache miss does not also re-download the toolchain.
-      - name: Restore asset tooling
-        id: tooling-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            _build/esbuild-*
-            _build/tailwind-*
-          key: ${{ runner.os }}-${{ runner.arch }}-assets-tooling-${{ hashFiles('config/config.exs') }}
-
-      - name: Restore asset build cache
-        id: assets-cache
-        uses: actions/cache@v4
-        with:
-          path: priv/static
-          key: ${{ runner.os }}-${{ runner.arch }}-assets-${{ hashFiles('assets/**') }}
-
-      - name: Report cache hits
-        run: |
-          echo "mix cache hit:           ${{ steps.mix-cache.outputs.cache-hit }}"
-          echo "asset tooling cache hit: ${{ steps.tooling-cache.outputs.cache-hit }}"
-          echo "asset build cache hit:   ${{ steps.assets-cache.outputs.cache-hit }}"
-
-      - name: Install Elixir dependencies
-        run: mix deps.get
-
-      - name: Install asset tooling
-        run: mix assets.setup
-
-      # Explicit, so compile time shows up as its own step instead of hiding inside
-      # `mix assets.build` (which aliases to "compile" first) or inside the test step.
-      - name: Compile
-        run: |
-          mix deps.compile
-          mix compile
-
-      - name: Build frontend assets
-        if: steps.assets-cache.outputs.cache-hit != 'true'
-        run: mix assets.build
-
-      - name: Install E2E dependencies
-        run: npm ci --prefix test/e2e
-
-      - name: Cache Playwright browsers
-        id: pw-cache
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
-          key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ matrix.browser }}-${{ hashFiles('test/e2e/package-lock.json') }}
-
-      - name: Install Playwright browser
-        run: npx --prefix test/e2e playwright install --with-deps ${{ matrix.browser }}
-
-      - name: Verify browser navigation lifecycle
-        run: node --test --test-name-pattern='^${{ matrix.browser }}:' test/e2e/support/bo-navigation.test.cjs
-
-      - name: Provision E2E database extensions as DBA
-        run: mix run --no-start .github/scripts/provision-test-database.exs postgres
-
-      # test:ci seeds the DB only — assets are built by the steps above. The
-      # developer-facing `test:journeys` still runs the full bootstrap.
-      - name: Run E2E suite (${{ matrix.browser }})
-        run: npm --prefix test/e2e run test:ci -- --project=journeys-${{ matrix.browser }}
-
-      - name: Upload Playwright artifacts
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-artifacts-${{ matrix.browser }}
-          path: |
-            test/e2e/playwright-report
-            test/e2e/test-results
-          if-no-files-found: ignore
-
-      - name: Stop native PostgreSQL
-        if: always() && runner.os == 'macOS'
-        env:
-          E2E_PGDATA: ${{ runner.temp }}/zaq-e2e-postgres
-        run: |
-          if [[ -f "${E2E_PGDATA}/postmaster.pid" ]]; then
-            "$(brew --prefix postgresql@18)/bin/pg_ctl" \
-              -D "${E2E_PGDATA}" -m fast -w -t 60 stop
-          fi
-
-  # The repository ruleset "Bypassable Main Branch" requires a check named
-  # exactly "User Journeys QA". The matrix above reports browser-specific
-  # checks, so this job carries the required name and fails if any leg failed.
-  # `if: always()` is required — a skipped job leaves the required check pending
-  # forever and blocks the PR just as hard as a failure.
   e2e-result:
     name: User Journeys QA
     if: always()
-    needs: [e2e]
+    needs: [plan, chromium, firefox, webkit]
     runs-on: ubuntu-latest
     steps:
-      - name: Check matrix result
-        if: ${{ needs.e2e.result != 'success' }}
-        run: |
-          echo "E2E matrix result: ${{ needs.e2e.result }}"
-          exit 1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+          CI_MANUAL_PROFILE: ${{ inputs.profile }}
+        run: node .github/scripts/ci-impact/result.cjs chromium firefox webkit

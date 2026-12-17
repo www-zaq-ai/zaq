@@ -95,7 +95,8 @@ defmodule Zaq.Agent.ServerManager do
     server fingerprint.
 
   - `:model`, `:credential_id`, `:strategy`,
-    `:advanced_options`, `:idle_time_seconds`, `:model_max_context_tokens` -> forced shutdown for tracked servers -
+    `:advanced_options`, `:idle_time_seconds`, `:model_max_context_tokens`,
+    `:generation_max_tokens`, `:reasoning_effort`, `:reasoning_budget_tokens` -> forced shutdown for tracked servers.
     Lazy restart will carry new settings, because these fields are both
     runtime-tracked and part of the fingerprint.
 
@@ -1007,7 +1008,10 @@ defmodule Zaq.Agent.ServerManager do
       configured_agent.advanced_options,
       configured_agent.active,
       configured_agent.idle_time_seconds,
-      configured_agent.model_max_context_tokens
+      configured_agent.model_max_context_tokens,
+      configured_agent.generation_max_tokens,
+      configured_agent.reasoning_effort,
+      configured_agent.reasoning_budget_tokens
     })
     |> Integer.to_string()
   end

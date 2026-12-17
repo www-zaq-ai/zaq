@@ -6,13 +6,16 @@
   features_version={@features_version}
 >
   <div class="flex justify-between items-center mb-6">
-    <p class="font-mono text-sm text-black/50">{length(@users)} users</p>
-    <a
+    <p class="font-mono text-sm" style="color: var(--zaq-text-color-body-secondary)">
+      {length(@users)} users
+    </p>
+    <ZaqWeb.Components.DesignSystem.Button.button
       href={~p"/bo/users/new"}
-      class="font-mono text-sm font-bold px-4 py-2 rounded-lg bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-colors"
+      variant={:primary}
+      class="zaq-focus-visible"
     >
       + New User
-    </a>
+    </ZaqWeb.Components.DesignSystem.Button.button>
   </div>
 
   <ZaqWeb.Components.DesignSystem.Table.table id="users-table">

@@ -4,7 +4,16 @@ defmodule Zaq.Agent do
   import Ecto.Query
 
   alias Ecto.Changeset
-  alias Zaq.Agent.{ConfiguredAgent, MCP, ProviderSpec, QueryFilters, ServerManager}
+
+  alias Zaq.Agent.{
+    ConfiguredAgent,
+    MCP,
+    ProviderModels,
+    ProviderSpec,
+    QueryFilters,
+    ServerManager
+  }
+
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
@@ -180,7 +189,7 @@ defmodule Zaq.Agent do
   def change_agent(%ConfiguredAgent{} = agent, attrs \\ %{}) do
     agent
     |> ConfiguredAgent.changeset(attrs)
-    |> apply_runtime_validations()
+    |> apply_runtime_validations(&catalog_model/2)
   end
 
   @spec provider_for_agent(ConfiguredAgent.t()) :: String.t() | nil
@@ -216,12 +225,17 @@ defmodule Zaq.Agent do
 
   defp preload_credential(other), do: other
 
-  defp apply_runtime_validations(%Changeset{} = changeset) do
+  defp apply_runtime_validations(
+         changeset,
+         resolve_model \\ &ProviderModels.model_for_credential/2
+       )
+
+  defp apply_runtime_validations(%Changeset{} = changeset, resolve_model) do
     credential = credential_from_changeset(changeset)
     provider = if credential, do: credential.provider
 
     changeset
-    |> validate_runtime_provider(credential)
+    |> validate_runtime_provider(credential, resolve_model)
     |> validate_tool_capability(provider)
     |> validate_mcp_endpoint_assignments()
   end
@@ -271,28 +285,33 @@ defmodule Zaq.Agent do
     end
   end
 
-  defp validate_runtime_provider(%Changeset{} = changeset, credential) do
-    case credential do
-      nil ->
-        changeset
+  defp catalog_model(credential, model_id),
+    do: ProviderModels.model(credential.provider, model_id)
 
-      %AIProviderCredential{} ->
-        configured_agent =
-          changeset
-          |> Changeset.apply_changes()
-          |> Map.put(:credential, credential)
+  defp validate_runtime_provider(%Changeset{} = changeset, nil, _resolve_model), do: changeset
 
-        case ProviderSpec.build(configured_agent) do
-          {:ok, _spec} ->
-            changeset
+  defp validate_runtime_provider(
+         %Changeset{} = changeset,
+         %AIProviderCredential{} = credential,
+         resolve_model
+       ) do
+    configured_agent =
+      changeset
+      |> Changeset.apply_changes()
+      |> Map.put(:credential, credential)
 
-          {:error, reason} ->
-            Changeset.add_error(
-              changeset,
-              :credential_id,
-              "selected provider cannot be used at runtime (#{reason})"
-            )
-        end
+    case ProviderSpec.build(configured_agent) do
+      {:ok, _spec} ->
+        model = resolve_model.(credential, configured_agent.model)
+
+        ConfiguredAgent.validate_token_budget(changeset, model)
+
+      {:error, reason} ->
+        Changeset.add_error(
+          changeset,
+          :credential_id,
+          "selected provider cannot be used at runtime (#{reason})"
+        )
     end
   end
 

@@ -36,6 +36,7 @@ defmodule Zaq.Channels.Api do
   alias Zaq.Channels.HttpClient
   alias Zaq.Channels.Materializers.CommunicationMedia
   alias Zaq.Channels.MessageFormatter
+  alias Zaq.Channels.ProviderCatalog
   alias Zaq.Channels.Web.{Command, Context, Message}
   alias Zaq.ConnectorConfig.Settings
   alias Zaq.Contracts.Record
@@ -716,7 +717,8 @@ defmodule Zaq.Channels.Api do
       )
       when is_map(params) do
     data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
-    %{event | response: data_source_module.export_options(provider, params)}
+    response = add_export_metadata(data_source_module.export_options(provider, params), provider)
+    %{event | response: response}
   end
 
   def handle_event(
@@ -981,10 +983,8 @@ defmodule Zaq.Channels.Api do
         :http_request,
         _context
       ) do
-    preparation_opts =
-      if Keyword.get(event.opts, :confidential) == true,
-        do: [action: :prepare_http_request, confidential: true],
-        else: [action: :prepare_http_request]
+    preparation_opts = Keyword.put(event.opts, :action, :prepare_http_request)
+    confidential? = event.opts[:confidential] == true
 
     response =
       request
@@ -992,13 +992,36 @@ defmodule Zaq.Channels.Api do
       |> NodeRouter.dispatch()
       |> Map.fetch!(:response)
       |> case do
-        {:ok, prepared} -> HttpClient.request(prepared)
-        {:error, _reason, _message} = error -> error
-        {:error, reason} -> {:error, reason}
-        other -> {:error, {:invalid_preparation_response, other}}
+        {:ok, prepared} ->
+          HttpClient.request(prepared, confidential: confidential?)
+
+        {:error, :method_not_allowed, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :method_not_allowed, error}}
+
+        {:error, _reason, _message} = error when confidential? ->
+          {:error, {:http_not_dispatched, :configuration_rejected, error}}
+
+        {:error, _reason, _message} = error ->
+          error
+
+        {:error, reason} ->
+          {:error, reason}
+
+        other ->
+          {:error, {:invalid_preparation_response, other}}
       end
 
-    %{event | response: response}
+    case response do
+      {:error, {:http_not_dispatched, reason, error}} ->
+        %{
+          event
+          | response: error,
+            assigns: Map.put(event.assigns, :http_not_dispatched_reason, reason)
+        }
+
+      other ->
+        %{event | response: other}
+    end
   end
 
   # A plain map never reaches the executor: only `Zaq.HttpRequest`
@@ -1025,6 +1048,26 @@ defmodule Zaq.Channels.Api do
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
   end
+
+  defp add_export_metadata({:ok, %{} = payload}, provider) do
+    formats =
+      payload
+      |> Map.get(
+        :export_formats_by_native_type,
+        Map.get(payload, "export_formats_by_native_type")
+      )
+      |> DataSourceBridge.normalize_export_formats_map()
+
+    {:ok,
+     Map.merge(payload, %{
+       export_formats_by_native_type: formats,
+       export_format_labels: ProviderCatalog.export_format_labels(),
+       suggested_export_defaults:
+         ProviderCatalog.suggested_export_defaults(to_string(provider), formats)
+     })}
+  end
+
+  defp add_export_metadata(response, _provider), do: response
 
   defp dispatch_webhook(module, provider, payload, nil),
     do: module.handle_webhook(provider, payload)

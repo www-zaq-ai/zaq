@@ -8,6 +8,7 @@ defmodule Zaq.Engine.Extension.Invocation do
   defstruct [
     :operation,
     :key,
+    :execution_deadline_ms,
     arguments_json: "{}",
     page_size: 0,
     page_token: "",
@@ -18,6 +19,7 @@ defmodule Zaq.Engine.Extension.Invocation do
   @type t :: %__MODULE__{
           operation: :list | :describe | :execute,
           key: String.t() | nil,
+          execution_deadline_ms: integer() | nil,
           arguments_json: binary(),
           page_size: non_neg_integer(),
           page_token: String.t(),

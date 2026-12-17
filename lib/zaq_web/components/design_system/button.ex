@@ -126,7 +126,7 @@ defmodule ZaqWeb.Components.DesignSystem.Button do
       {@inner_content}
     </span>
     <span
-      class="zaq-btn__loading hidden inline-flex items-center"
+      class="zaq-btn__loading hidden items-center"
       style="gap: var(--zaq-scale-8);"
     >
       <.icon name="hero-arrow-path" class="zaq-icon-sm animate-spin" />
@@ -199,8 +199,8 @@ defmodule ZaqWeb.Components.DesignSystem.Button do
 
   defp loading_toggle_classes(true) do
     [
-      "[&.phx-click-loading_.zaq-btn__label]:hidden",
-      "[&.phx-click-loading_.zaq-btn__loading]:inline-flex"
+      ~S([&.phx-click-loading_.zaq-btn\_\_label]:hidden),
+      ~S([&.phx-click-loading_.zaq-btn\_\_loading]:inline-flex)
     ]
   end
 

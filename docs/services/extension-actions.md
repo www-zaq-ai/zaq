@@ -7,8 +7,9 @@ a health-only streaming peer remains supported without Action access.
 
 ## Discovery and execution
 
-`ListActions` returns only Registry metadata: stable `key`, human-readable `name`,
-description and optional Action version. Entries are sorted by key. `page_size`
+`ListActions` returns metadata for Registry tools and private Extension Actions:
+stable `key`, human-readable `name`, description and optional Action version.
+Entries are sorted by key. `page_size`
 zero selects 50; 1–100 is accepted. `page_token` is the previous page's final
 key, used as an exclusive cursor, with a maximum of 256 UTF-8 bytes. An empty
 `next_page_token` ends enumeration. The catalog is not a durable snapshot.
@@ -27,8 +28,14 @@ encoded message, includes decoding, dispatch and serialization, and is not
 renewed by RELAYED. A request whose deadline has already passed at admission does
 not start a worker.
 
+With `actions.execution-timeout.v1` selected alongside `actions.v1`, Execute
+requests may set `interrupt_on_timeout: true`. ZAQ gives Jido the remaining
+`timeout_ms` budget when it starts the Action. Other operations and peers that
+did not select the capability cannot set the flag; ZAQ rejects these requests
+before dispatch. Omission or `false` leaves `timeout_ms` waiting-only.
+
 ZAQ uses confidential Engine Events, preserves the invocation ID as `trace_id`,
-and resolves the key through Registry. `ActionContract.execute/4` normalizes
+and resolves the key through the Extension catalog. `ActionContract.execute/4` normalizes
 arguments and invokes Jido with retries disabled. ZAQ creates trusted service
 context with explicit permission opt-ins; no actor, permission flags, module,
 callback, destination node or execution options are accepted from wire context.
@@ -45,6 +52,119 @@ must not be stringified, atomized from input, or truncated into successful resul
 Binary bodies require an Action-defined Base64 representation. HTTP statuses,
 including non-2xx, belong to the HTTP Action result, not the transport error code.
 Schema export is descriptive; it does not promise semantic version compatibility.
+
+## Gateway configuration and settings
+
+These Actions use the existing `actions.v1` capability. Discover them by key or
+describe their schemas before use. They are outside the configured Agent tool registry.
+
+### Public configuration
+
+`system.read_public_config` accepts `{"key":"…"}`. The Extension-only
+`system.write_public_config` accepts `{"key":"…","value":…}`. Both return
+`{"value":…}` on success, including `false` for a disabled policy.
+
+| Key | Access | Value |
+| --- | --- | --- |
+| `user_portal_base_url` | Read | Boot URL from `USER_PORTAL_BASE_URL`; restart ZAQ to change it. |
+| `custom_authorization_schemes` | Read/write | List of custom schemes. An empty list disables all custom schemes. |
+| `outbound_http_allowed_methods` | Read/write | Nonempty list of supported HTTP methods. Reads include the safe defaults when unset. |
+| `outbound_http_enabled` | Read/write | Boolean. Defaults to `false` when unset. |
+
+ZAQ returns the configured Portal URL unchanged. Gateway validates it and
+appends contract-defined endpoint paths. The URL does not identify a ZAQ
+installation or establish trust in a signing key.
+
+Each write atomically replaces only the selected field and returns the saved
+value after validation and normalization. Writes to that field are
+last-write-wins between Gateway and the Back Office. Other HTTP restrictions
+and provider host rules still apply. Read the effective setting again when
+reconciling a write whose result is unknown.
+
+Result errors use `{"error":"…"}`: `unknown_config_key` for an unlisted key,
+`read_only` for a write to the boot URL, `configuration_unavailable` for a
+missing boot URL, and `invalid_configuration` or `persistence_failed` for
+rejected values or failed writes. Invalid argument shapes use the
+`INVALID_ARGUMENT` failure envelope.
+
+Gateway callers use the public read for the effective method list and the public
+write to replace the method or scheme list. Coordinate the peer upgrade with
+the ZAQ catalog change.
+
+### Gateway-owned settings
+
+- `system.read_setting` accepts `{"key":"installation_state","decrypt":true}`.
+  Both fields are required. Absent entries return `{"found":false}`; present
+  entries return `{"found":true,"value":"..."}`. With `decrypt: false`, the
+  result is the stored string, including ciphertext if the value was encrypted.
+  With `decrypt: true`, plaintext, invalid ciphertext and unavailable keys all
+  fail the read of a present value.
+- `system.write_setting` takes `key`, `value` (string) and `encrypted` (boolean);
+  all are required. `encrypted: true` encrypts before storage. Successful writes
+  return `{}` after an ordinary atomic upsert. If writes overlap, the last write
+  to the row wins. ZAQ does not store a separate encryption-mode field.
+
+Keys are 1–128 lowercase ASCII letters, digits, underscores, dots or hyphens
+and start with a letter or digit. The negotiated complete-envelope bounds
+apply to requests and replies. Gateway owns any Base64 encoding needed to carry
+binary data as a string. PostgreSQL text cannot store a literal NUL; encode
+values containing it before using clear storage. Empty strings are stored as
+values, distinct from absence.
+
+State belongs to the ZAQ database and its configured authenticated gateway
+deployment. The settings Actions use keys as supplied unless trusted caller
+context provides a prefix. Extension supplies `system.extension.gateway_state.`.
+Reconnects and credential handover retain this namespace; request arguments
+cannot select a different prefix or access other ZAQ settings. Use separate
+ZAQ databases for separate trust domains. Gateway must select the intended ZAQ
+stream when multiple installations are connected.
+
+An execution failure such as a crypto failure uses the existing `ACTION_FAILED`
+outcome. It does not mean the entry is absent. On an explicit enrollment retry
+after an uncertain write, read the persisted key first, use it if present, and
+generate a new one only on a successful absent read. A prior write can still race
+that read and the next write. Surface read failures or inconsistent state for
+operator reconciliation, starting with another read. Never replay a write
+automatically. See
+[settings custody and backups](system-config.md#gateway-settings-custody).
+
+## Outbound HTTP management
+
+These Actions also use `actions.v1`. The authenticated gateway for this ZAQ
+database may manage HTTP providers and credentials it creates. This scope
+survives reconnects and changes to stream certificates. Existing BO-created
+records do not enter the scope, and callers cannot assign the scope in Action
+arguments. The Actions are outside the configured Agent tool registry.
+
+| Action | Arguments and success result |
+| --- | --- |
+| `http.list_providers` | `{}` lists scoped providers. Use `id` for a single lookup or `after_id` for the next page. |
+| `http.save_provider` | Takes `name`, `authorization_scheme`, `host_patterns`, `enabled`, and optional `id`. Returns the saved provider metadata. |
+| `http.delete_provider` | Takes `id`. Returns `{"deleted":true}` if removed. Delete referencing credentials first. |
+| `http.list_credentials` | Takes `provider_id` plus optional `id` or `after_id`. Returns only credential IDs, names, and provider IDs. |
+| `http.save_credential` | Takes `provider_id`, `name`, `token`, and optional `id`. Returns `id`, `name`, and `provider_id`. For replacement, supply the existing `id`. |
+| `http.delete_credential` | Takes `provider_id` and `id`. Returns `{"deleted":true}` and invalidates the reference for later dispatches. |
+
+List results have `items` and, when there is another page, `next_after_id`.
+Pages contain at most 50 records. An `id` filter takes precedence over
+`after_id`; a missing or unauthorized ID returns an empty list. A credential
+list for an unavailable provider returns `{"error":"not_found"}`.
+
+Schema violations use the existing `INVALID_ARGUMENT` failure. Domain errors
+use a result object with an `error` field. The operation's output schema
+enumerates its error values, including `not_found`, `name_taken`,
+`provider_in_use`, `invalid_configuration`, and storage or encryption failures.
+
+Send plaintext tokens only as `token` arguments to `http.save_credential` on
+the authenticated stream. ZAQ encrypts them in Connect storage and never
+returns them in management results. Use the returned ID as `credential_id`
+in `general.http_request`; literal Authorization headers remain invalid.
+Credentials survive restarts and are not deleted when a request is sent.
+The gateway decides when to retire them and whether an enrollment attempt
+should be repeated. After a disconnect or timeout, read back the current
+policy or scoped metadata before deciding how to reconcile. Metadata cannot
+confirm which token is stored; if needed, explicitly replace the token on the
+confirmed ID. ZAQ does not automatically replay writes or HTTP requests.
 
 ## Negotiation
 
@@ -96,6 +216,22 @@ after dispatch must not be interpreted as proof that no side effects occurred.
 No failure code grants permission to retry automatically. Safe messages exclude
 arguments, credentials, raw Action errors, stack traces and transport internals.
 
+For `general.http_request`, `ActionFailure.http_not_dispatched_reason` can
+provide a narrower guarantee: ZAQ rejected this invocation before sending any
+outbound HTTP request. The failure still uses `ACTION_FAILED` and
+`effects_may_have_occurred: true` because the Action itself started. No
+capability change is required; older peers can ignore the optional field.
+
+- `HTTP_INVALID_REQUEST`: local HTTP request validation failed.
+- `HTTP_METHOD_NOT_ALLOWED`: the outbound HTTP method allowlist blocked it.
+- `HTTP_CONFIGURATION_REJECTED`: local policy or credential preparation rejected it.
+- `HTTP_DNS_FAILED`: the explicit destination lookup before HTTP dispatch failed.
+
+An absent, unspecified or unknown reason provides no no-dispatch evidence.
+Transport errors, deadlines, lost replies and response validation failures do
+not set the field. This guarantee applies only to the correlated invocation,
+not any earlier attempt.
+
 ## Credits and receipts
 
 Every ActionReply has a stream-wide sequence starting at one and increasing by
@@ -140,9 +276,13 @@ runtime itself restarts.
 
 ## Deadlines and disconnection
 
-ZAQ emits one DEADLINE_EXCEEDED terminal reply when its waiting deadline expires;
-it does not cancel the Action. Execution capacity stays occupied until the actual
-worker exits. A late completion is discarded, never emitted as a second terminal.
+ZAQ emits one DEADLINE_EXCEEDED terminal reply when its waiting deadline expires.
+By default the Action can keep running. With `interrupt_on_timeout: true`, Jido
+also attempts to interrupt its Action runner. Interruption is best effort:
+a submitted database statement or an HTTP peer can still finish. This reply
+does not confirm rollback or that effects have stopped. Execution capacity
+stays occupied until the dispatch worker exits. A late completion is discarded,
+never emitted as a second terminal.
 
 Gateway local timeout may occur first. It stops delivering outcomes to the caller
 but retains bounded, generation-fenced bookkeeping for the ID until terminal reply
@@ -152,9 +292,9 @@ timing out cannot accumulate unlimited tombstones. After a terminal reply, no
 tombstone is needed because no second terminal is permitted. Unknown replies or
 outcomes from an old generation cannot resolve a new invocation.
 
-Disconnect makes unresolved outcomes unknown. Reconnection starts a fresh Hello,
-sequence and credit ledger. No automatic invocation replay, durable execution,
-cancellation or exactly-once execution is provided.
+Disconnect makes unresolved outcomes unknown and does not request interruption.
+Reconnection starts a fresh Hello, sequence and credit ledger. The transport
+provides no automatic invocation replay, durable execution or exactly-once execution.
 
 ## Verification and HTTP scope
 
@@ -171,6 +311,11 @@ Rust gateway, including byte-preserved JSON numbers above 2^53. The opt-in
 `GATEWAY_BINARY` and `GATEWAY_ACTION_PROBE_BINARY` to built binaries and run with
 `--include commercial_gateway`. The probe deliberately executes benign
 `arithmetic.add` twice, once in each mode.
+
+With a matching Gateway revision, the same Rust interoperability suite runs
+`action_probe --system-settings` against an isolated ZAQ database transaction.
+It checks Action discovery, the portal URL, clear and encrypted state, explicit
+decryption, overwrite and Health over the authenticated local stream.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

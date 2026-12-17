@@ -597,6 +597,10 @@ without safe permission mutation support return `:unsupported`.
   exception module and source module/function/arity; raw reasons and arguments are omitted.
   They return safe, non-retryable structured execution errors. Ordinary error strings remain compatible.
 
+### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
+- The resource registry supplies the output, filter, search and sort field lists in the tool definition and in `mode: "describe"`.
+- Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
+
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
 - Sends one subject/body to BO users selected with `resources.query` by dispatching a `:notify_users` event to the Engine node.
 - The tool accepts the `resources` list from `resources.query` with `resource_type: "user"`; only each user's `id` is trusted, and Engine resolves canonical account emails before Channels delivery.
@@ -857,6 +861,10 @@ hierarchy/origin metadata, never a native ID prefix or a tool-name guess.
   ReqLLM evaluation adapter; it never uses generation-provider fallback. Generation-only
   sampling options are omitted. ZAQRouter declares runtime and operation metadata and
   delegates decision and reranking execution to ReqLLM's shared catalog gateway.
+- Dedicated transcription uses the global transcription pair and requires a catalog
+  execution contract plus a ReqLLM transcription adapter. It retains the configured
+  provider and endpoint and omits generation sampling. Unknown models fail without
+  falling back to a chat model or another provider.
 - Dedicated reranking resolves catalog models before generation-provider fallback,
   retaining provider identity, aliases and execution contracts for ReqLLM's shared
   adapters. Generation rejects catalog models explicitly marked non-chat; native
@@ -908,6 +916,51 @@ HTTP execution with a monotonic `decision_deadline`; normal Jido execution owns
 the outer timeout and cancellation. See [system configuration](system-config.md)
 for model ownership and migration.
 
+### Audio transcription (`Zaq.Agent.Actions.TranscribeAudio`)
+
+Accepts `record: {materialization_handle: ...}` or a lazy file Record. Agent use
+requires explicit enablement of `general.transcribe_audio`; the semantic Record
+pipeline resolves opaque aliases. The Action invokes `DownloadDocument` as a
+nested Action for lazy inputs. Source handlers apply their normal authorization
+using trusted caller context. Nested traces record the lifecycle without the
+handle or audio bytes.
+
+A trusted, in-memory file Record from an earlier workflow step can supply its
+materialized bytes directly. This includes Records restored from a completed
+step's [workflow checkpoint](workflows.md#completed-step-replay).
+JSON-supplied content is rejected because Record
+provenance does not sign the bytes. Both paths decode declared base64 and check
+filename, audio MIME type, container signature, nonempty bytes and a 25 MiB limit
+(or a smaller artifact or catalog-declared model upload limit).
+
+The global transcription pair and ProviderSpec resolve the runtime. ReqLLM owns
+transcription requests, with no automatic retries and a 30-second deadline that
+trusted callers can shorten. Jido and StepRunner retain execution ownership.
+The Action declares a 60-second agent-tool budget for source materialization and
+inference; Factory discovers it through the shared per-tool timeout contract.
+Success returns only `%{text: transcript}`; empty transcripts and failures return
+bounded `transcription_*` codes without provider payloads or audio.
+
+### Image transcription (`Zaq.Agent.Actions.TranscribeImage`)
+
+Use the `general.transcribe_image` agent tool or a workflow Action node with a
+`record` and a non-blank `prompt`. The prompt can ask for visible text, an image
+description, or other text grounded in the image. The Action sends the prompt
+and image to the model configured in **System Config → RAG → Image to text**.
+The model must support multimodal text generation through ReqLLM.
+
+The Action accepts a lazy file Record or a signed handle (including an agent's
+opaque alias). Lazy inputs use `DownloadDocument` under the caller's access
+rules. A workflow can also pass a trusted materialized file Record, including
+one restored from a completed step. Serialized inline bytes are rejected.
+
+The Action accepts PNG, JPEG, GIF, and WebP up to 25 MiB, subject to lower source
+and provider limits. Inference has a 30-second deadline and is not retried.
+Success returns `%{text: text}`. The Action rejects responses marked as incomplete
+or refused, even if they contain text. Invalid Action parameters return Jido
+input validation errors. Execution failures return `image_transcription_*`
+codes without image bytes, credentials, or provider payloads.
+
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition
 - Prevents ad-hoc filter shaping across retrieval callers
@@ -935,6 +988,9 @@ for model ownership and migration.
 - Assistant messages use their original response body without added attribution.
   Legitimate body text and attachment functionality are preserved. Attachment
   formatting continues to use the exact runtime's opaque aliases for both roles.
+- `workflow.run_agent` forwards ordered Records as incoming attachments. It leaves
+  their handles unresolved. The receiving agent sees them through the ordinary
+  attachment presentation path and can request content with its enabled tools.
 - Persisted input uses the authorized stored-message projection, never a fresh
   clock or later incoming timestamp hint. For non-persisted Engine-resolved input,
   only an existing trusted source time is shown; otherwise the time annotation is
@@ -1036,6 +1092,8 @@ for model ownership and migration.
 - `RequestEstimator` estimates a full outbound request from messages, tools, schemas, options, model metadata, and structured-output config using the runtime fixed character/token coefficient.
 - Binary content-part data (including skill PDFs and images) is counted using its base64 representation, matching ReqLLM's JSON encoding without modifying model-bound bytes. This is a textual size heuristic, not a provider-specific media token count.
 - `RequestTransformer` is registered as the Jido ReAct `request_transformer` and runs before every model turn.
+- Configured agents request a generation limit per model call. Existing and new agents start at 4,096 tokens; reasoning uses the provider default unless explicitly configured. Dedicated fields override equivalent advanced JSON options. The transformer reserves the requested generation limit, then applies the 5% safety margin and any known separate input limit. Provider enforcement varies.
+- Save validates limits and reasoning controls advertised by the model catalog. Missing metadata permits saving an unverified setting. ReqLLM translates it at runtime; ZAQ surfaces a safe error if translation rejects the setting, reports ignoring it, or would raise the generation limit above the reservation.
 - Enforcement is non-destructive: it may omit older history from a provider request, but it does not truncate Jido's retained context/state.
 - Eviction removes oldest eligible logical history units without reordering retained
   messages. A leading system prompt stays leading; multiple or interleaved system
@@ -1043,6 +1101,7 @@ for model ownership and migration.
   kept or removed together, including when a unit intersects the active boundary.
 - Mandatory request material is preserved: system messages, the latest user turn, active ReAct/tool interaction, tools, and output schema. If mandatory material cannot fit after reserving output tokens and safety margin, the transformer returns `context_window_exceeded` instead of sending an invalid provider request.
 - `Zaq.Agent.ErrorMessage` maps `context_window_exceeded` failures to safe, actionable user-facing messages and metadata `error_type: :context_window_exceeded`.
+- A final answer that hits the provider's output limit is surfaced as `error_type: :output_limit_reached`. Visible partial text is returned with the notice; a completed tool call can still proceed to the next model turn.
 
 ### Prompt Security (`Zaq.Agent.PromptGuard`)
 - `validate/1` — blocks prompt injection and persona hijacking at entry point

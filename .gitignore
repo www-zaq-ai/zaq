@@ -120,4 +120,5 @@ db_snapshots/
 !/.github/scripts/provision-test-database.exs
 !/.github/scripts/extension_installation_test.exs
 !/.github/scripts/prerelease/
+!/.github/scripts/ci-impact/
 /.github/scripts/prerelease/node_modules/

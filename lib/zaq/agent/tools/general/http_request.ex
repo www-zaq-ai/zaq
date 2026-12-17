@@ -49,6 +49,8 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
     its diagnostics are unchanged, so Action inputs must be safe for ordinary
     validation logging. This flag is not a blanket secrecy guarantee for arbitrary
     inputs. Jido execution logging options remain caller-owned.
+    Trusted credential lookup options may travel as `:credential_access` on a
+    confidential invocation. They are never read from Action inputs.
   """
 
   use Zaq.Engine.Workflows.Action,
@@ -181,23 +183,26 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
   @impl Jido.Action
   def run(params, context) do
     node_router = Map.get(context, :node_router, NodeRouter)
-    confidential? = Keyword.get(Map.get(context, :event_opts, []), :confidential) == true
 
-    execute(params, node_router, confidential?)
+    opts =
+      context
+      |> Map.get(:event_opts, [])
+      |> Keyword.take([:confidential, :credential_access])
+      |> Keyword.put(:action, :http_request)
+
+    if opts[:confidential] == true do
+      execute(params, node_router, opts, true)
+    else
+      execute(params, node_router, Keyword.delete(opts, :confidential), false)
+    end
   end
 
-  defp execute(params, node_router, confidential?) do
-    opts =
-      if confidential?,
-        do: [action: :http_request, confidential: true],
-        else: [action: :http_request]
-
+  defp execute(params, node_router, opts, confidential?) do
     case HttpRequest.build(params) do
       {:ok, request} ->
         %{request: request}
         |> Event.new(:channels, opts: opts)
         |> node_router.dispatch()
-        |> Map.fetch!(:response)
         |> format_response(confidential?)
 
       error ->
@@ -219,34 +224,46 @@ defmodule Zaq.Agent.Tools.General.HttpRequest do
       end
   end
 
-  defp format_response({:ok, response}, _confidential?) when is_map(response), do: {:ok, response}
-  defp format_response(error, true), do: confidential_failure(error, :request)
+  defp format_response(%{response: {:ok, response}}, _confidential?) when is_map(response),
+    do: {:ok, response}
 
-  defp format_response(response, false),
+  defp format_response(%{assigns: %{http_not_dispatched_reason: reason}}, true),
+    do: confidential_failure({:http_not_dispatched, reason}, :request)
+
+  defp format_response(%{response: error}, true), do: confidential_failure(error, :request)
+
+  defp format_response(%{response: response}, false),
     do: DataSourceTool.format_response(response, "HTTP request failed", &{:ok, &1})
 
   # Jido logs returned errors; remove payload-bearing reasons before that boundary.
   defp confidential_failure(error, phase) do
-    reason =
-      case error do
-        {:error, reason} when reason in [:response_too_large, :invalid_response_headers] -> reason
-        {:error, {:transport_error, _}} -> :transport_error
-        _ -> :request_failed
-      end
-
+    classification = confidential_classification(error, phase)
     exception_type = if is_exception(error), do: error.__struct__, else: :unknown
 
     Logger.warning(
-      "[HttpRequest] confidential request failed phase=#{phase} reason=#{reason} " <>
+      "[HttpRequest] confidential request failed phase=#{phase} reason=#{classification.reason} " <>
         "exception_type=#{inspect(exception_type)}"
     )
 
-    {:error,
-     Error.execution_error("confidential_http_request_failed", %{
-       phase: phase,
-       reason: reason,
-       exception_type: exception_type,
-       retry: false
-     })}
+    details =
+      Map.merge(classification, %{phase: phase, exception_type: exception_type, retry: false})
+
+    {:error, Error.execution_error("confidential_http_request_failed", details)}
   end
+
+  defp confidential_classification({:error, _}, :validation),
+    do: %{reason: :invalid_request, dispatch: :not_dispatched}
+
+  defp confidential_classification({:http_not_dispatched, reason}, :request)
+       when reason in [:method_not_allowed, :configuration_rejected, :dns_failed],
+       do: %{reason: reason, dispatch: :not_dispatched}
+
+  defp confidential_classification({:error, reason}, :request)
+       when reason in [:response_too_large, :invalid_response_headers],
+       do: %{reason: reason}
+
+  defp confidential_classification({:error, {:transport_error, _}}, :request),
+    do: %{reason: :transport_error}
+
+  defp confidential_classification(_error, _phase), do: %{reason: :request_failed}
 end
