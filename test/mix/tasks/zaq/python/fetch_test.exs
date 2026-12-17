@@ -7,8 +7,14 @@ defmodule Mix.Tasks.Zaq.Python.FetchTest do
 
   @default_repo "www-zaq-ai/crawler-ingest"
 
-  test "bundles the shared Office image description dependencies" do
-    for filename <- ~w(office_images.py office_pipeline.py markdown_images.py) do
+  test "bundles the required Office conversion dependencies" do
+    for filename <- ~w(
+          office_images.py
+          office_paths.py
+          office_pipeline.py
+          markdown_images.py
+          xlsx_tables.py
+        ) do
       assert filename in Fetch.required_files()
     end
   end

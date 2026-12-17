@@ -17,7 +17,7 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
   def document_options(opts) do
     config = Zaq.System.get_image_to_text_config()
     api_key = opts[:api_key] || config.api_key
-    resolve_document_options(opts, config, api_key)
+    resolve_document_options(opts, config, api_key, &image_prompt/0)
   end
 
   @doc "Resolves Office vision options, limiting the stored key to its configured endpoint."
@@ -31,17 +31,19 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
     api_key = opts[:api_key] || stored_api_key
     api_key = if usable_api_key?(api_key), do: api_key
 
-    resolve_document_options(Keyword.put(opts, :endpoint, endpoint), config, api_key)
+    resolve_document_options(Keyword.put(opts, :endpoint, endpoint), config, api_key, fn ->
+      office_prompt(opts)
+    end)
   end
 
-  defp resolve_document_options(opts, config, api_key) do
+  defp resolve_document_options(opts, config, api_key, resolve_prompt) do
     cond do
       api_key not in [nil, ""] ->
         options = [
           api_key: api_key,
           endpoint: opts[:endpoint] || config.endpoint,
           model: opts[:model] || config.model,
-          prompt: image_prompt(),
+          prompt: resolve_prompt.(),
           on_progress: opts[:on_progress]
         ]
 
@@ -52,6 +54,14 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
 
       true ->
         {:ok, []}
+    end
+  end
+
+  defp office_prompt(opts) do
+    cond do
+      opts[:prompt] not in [nil, ""] -> opts[:prompt]
+      opts[:prompt_mode] not in [nil, ""] -> nil
+      true -> image_prompt()
     end
   end
 
@@ -109,7 +119,7 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
         {:error, :image_description_unavailable}
 
       true ->
-        Runner.run(script, args ++ build_args(opts),
+        Runner.run(script, args ++ build_args(script, opts),
           on_progress: opts[:on_progress],
           redact: api_key_for_redaction(opts[:api_key])
         )
@@ -124,31 +134,34 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
 
   defp usable_api_key?(key), do: is_binary(key) and String.trim(key) != ""
 
-  defp build_args(opts) do
+  defp build_args(script, opts)
+       when script in ["docx_to_md.py", "pptx_to_md.py", "xlsx_to_md.py"] do
+    vision_args(opts) ++ office_args(opts)
+  end
+
+  defp build_args(_script, opts), do: vision_args(opts)
+
+  defp vision_args(opts) do
     args = []
     args = if opts[:api_key], do: args ++ ["--api-key", opts[:api_key]], else: args
     args = if opts[:endpoint], do: args ++ ["--api-url", opts[:endpoint]], else: args
     args = if opts[:model], do: args ++ ["--model", opts[:model]], else: args
     args = if opts[:prompt], do: args ++ ["--prompt", opts[:prompt]], else: args
 
-    args =
-      args ++
-        (opts
-         |> Keyword.take([
-           :system_prompt,
-           :system_prompt_file,
-           :prompt_mode,
-           :request_timeout,
-           :images_dir,
-           :report,
-           :report_folder
-         ])
-         |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
-         |> OptionParser.to_argv())
+    args = args ++ option_args(opts, [:system_prompt, :system_prompt_file, :prompt_mode])
+    if opts[:clean] == false, do: args ++ ["--no-clean"], else: args
+  end
 
+  defp office_args(opts) do
+    args = option_args(opts, [:request_timeout, :images_dir, :report, :report_folder])
     args = if opts[:describe_images] == true, do: args ++ ["--describe-images"], else: args
-    args = if opts[:clean] == false, do: args ++ ["--no-clean"], else: args
-    args = if opts[:quiet] == true, do: args ++ ["--quiet"], else: args
-    args
+    if opts[:quiet] == true, do: args ++ ["--quiet"], else: args
+  end
+
+  defp option_args(opts, keys) do
+    opts
+    |> Keyword.take(keys)
+    |> Enum.reject(fn {_key, value} -> value in [nil, ""] end)
+    |> OptionParser.to_argv()
   end
 end

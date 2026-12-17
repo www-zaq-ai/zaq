@@ -256,14 +256,8 @@ defmodule Zaq.Ingestion.DocumentConversion do
            ImageToText.office_document_options(
              Keyword.put(opts, :require_image_descriptions, required)
            ) do
-      vision_opts =
-        if opts[:prompt_mode] in [nil, ""],
-          do: vision_opts,
-          else: Keyword.delete(vision_opts, :prompt)
-
       overrides =
         Keyword.take(opts, [
-          :prompt,
           :system_prompt,
           :system_prompt_file,
           :prompt_mode,

@@ -5,7 +5,41 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
 
   alias Zaq.Ingestion.Python.Runner
   alias Zaq.Ingestion.Python.Steps.ImageToText
+  alias Zaq.QueryRecorder
   alias Zaq.SystemConfigFixtures
+
+  test "Office prompt overrides skip the active template query" do
+    for {opts, expected} <- [
+          {[prompt: "Read the chart"], "Read the chart"},
+          {[prompt_mode: "transcribe"], nil},
+          {[prompt: "Read the chart", prompt_mode: "transcribe"], "Read the chart"}
+        ] do
+      assert {{:ok, vision}, queries} =
+               QueryRecorder.capture(fn ->
+                 ImageToText.office_document_options([api_key: "test-key"] ++ opts)
+               end)
+
+      assert vision[:prompt] == expected
+      refute Enum.any?(queries, &(&1.source == "prompt_templates"))
+    end
+  end
+
+  test "Office defaults and PDF conversion still load the active template" do
+    assert {{:ok, office}, office_queries} =
+             QueryRecorder.capture(fn ->
+               ImageToText.office_document_options(api_key: "test-key")
+             end)
+
+    assert {{:ok, pdf}, pdf_queries} =
+             QueryRecorder.capture(fn ->
+               ImageToText.document_options(api_key: "test-key", prompt_mode: "transcribe")
+             end)
+
+    assert Enum.any?(office_queries, &(&1.source == "prompt_templates"))
+    assert Enum.any?(pdf_queries, &(&1.source == "prompt_templates"))
+    assert is_binary(office[:prompt])
+    assert pdf[:prompt] == office[:prompt]
+  end
 
   # ---------------------------------------------------------------------------
   # run/3 — delegates to Runner.run/2 with flag-style args
@@ -95,6 +129,62 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToTextTest do
     test "returns a two-element tagged tuple" do
       result = ImageToText.run_single("/tmp/nonexistent.jpg", "/tmp/output.json", "some-key")
       assert match?({:ok, _}, result) or match?({:error, _}, result)
+    end
+  end
+
+  test "single images and folders receive shared vision flags without Office flags" do
+    with_fake_image_to_text_script()
+
+    opts = [
+      model: "vision-model",
+      clean: false,
+      describe_images: true,
+      request_timeout: 5,
+      images_dir: "assets",
+      report: "result.json",
+      report_folder: "reports",
+      quiet: true
+    ]
+
+    for run <- [&ImageToText.run/3, &ImageToText.run_single/3] do
+      assert {:ok, output} = run.("input", "output.json", opts)
+      assert output =~ "--model vision-model"
+      assert output =~ "--no-clean"
+
+      for flag <-
+            ~w(--describe-images --request-timeout --images-dir --report --report-folder --quiet) do
+        refute flag in String.split(output)
+      end
+    end
+  end
+
+  test "Office converters retain shared vision flags and mode-specific options" do
+    with_fake_image_to_text_script()
+    scripts = Runner.scripts_dir()
+
+    for script <- ~w(docx_to_md.py pptx_to_md.py xlsx_to_md.py) do
+      File.cp!(Path.join(scripts, "image_to_text.py"), Path.join(scripts, script))
+      opts = [describe_images: true, model: "vision-model", request_timeout: 5, quiet: true]
+
+      assert {:ok, output} =
+               ImageToText.run_converter(script, ["input"], [report: "result.json"] ++ opts)
+
+      assert output =~ "--model vision-model"
+      assert output =~ "--describe-images"
+      assert output =~ "--request-timeout 5"
+      assert output =~ "--report result.json"
+      assert output =~ "--quiet"
+
+      assert {:ok, output} =
+               ImageToText.run_converter(
+                 script,
+                 ["--input-folder", "input"],
+                 [report_folder: "reports"] ++ opts
+               )
+
+      assert output =~ "--report-folder reports"
+      assert {:ok, output} = ImageToText.run_converter(script, ["input"], images_dir: "assets")
+      assert output =~ "--images-dir assets"
     end
   end
 
