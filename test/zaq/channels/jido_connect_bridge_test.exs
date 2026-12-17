@@ -1653,6 +1653,18 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert permission.attributes["access_rights"] == ["delete", "edit", "move", "read"]
   end
 
+  test "native listing preserves the original file and permission payloads" do
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    assert {:ok, %{records: records}} = JidoConnectBridge.list_resources(config, %{})
+    assert %Record{raw: raw, permissions: [permission]} = Enum.find(records, &(&1.id == "f2"))
+    assert raw["id"] == "f2"
+    refute Map.has_key?(raw, :id)
+    assert raw["permissions"] == [permission.raw]
+    assert permission.raw["emailAddress"] == "owner@example.com"
+  end
+
   test "resource listing requests Drive permission fields when include_permissions is true" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
@@ -1749,6 +1761,32 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     end
   end
 
+  test "listing preserves false flags, an empty token and the caller's original filters" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    filters = %{"include_shared" => true, "trashed" => false, include_shared: false, kind: :file}
+
+    params = %{
+      "page_token" => "",
+      "include_permissions" => true,
+      include_permissions: false,
+      filters: filters
+    }
+
+    assert {:ok, %{filters: ^filters}} = JidoConnectBridge.list_files(config, params)
+
+    assert_received {:drive_page_request,
+                     %{
+                       page_token: "",
+                       kind: "file",
+                       trashed: false,
+                       include_shared: false,
+                       include_permissions: false
+                     }}
+  end
+
   test "Google Drive accepts and returns continuation tokens for a folder listing" do
     Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
     config = insert_data_source_config(:google_drive)
@@ -1799,6 +1837,23 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              )
 
     refute_received {:drive_update_request, _}
+  end
+
+  test "mixed-key moves reject extra edits before invoking the connector" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    params = %{"file_id" => "record", "config_id" => config.id, parent_id: "new-parent"}
+    context = %{skip_permissions: true}
+
+    assert {:error, :move_requires_separate_update} =
+             JidoConnectBridge.update_file(config, Map.put(params, "name", "renamed"), context)
+
+    refute_received {:drive_update_request, _}
+    assert {:ok, _} = JidoConnectBridge.update_file(config, params, context)
+
+    assert_received {:drive_update_request,
+                     %{item_id: "record", destination_parent_id: "new-parent"}}
   end
 
   test "a move requires a live edit grant on the normalized destination" do

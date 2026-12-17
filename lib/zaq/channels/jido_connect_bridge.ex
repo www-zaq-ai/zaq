@@ -83,6 +83,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   alias Zaq.Utils.Scopes
   require Logger
 
+  @move_keys [:file_id, :parent_id, :config_id]
   @provider_read_permissions MapSet.new(["read", "reader", "viewer", "commenter"])
   @provider_edit_permissions MapSet.new([
                                "edit",
@@ -101,7 +102,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def list_resources(config, params) when is_map(config) and is_map(params) do
-    with true <- map_get_map(params, [:filters, "filters"]) == %{} || {:error, :unsupported},
+    with true <- listing_filters(params) == %{} || {:error, :unsupported},
          {:ok, payload} <- invoke_intent(config, :list_resources, params) do
       map_file_page(payload, config, params)
     end
@@ -125,32 +126,33 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def list_files(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    filters = map_get_map(params, [:filters, "filters"])
-
-    page_size =
-      map_get_integer(params, [:page_size, "page_size"]) || ListRequest.default_page_size()
-
-    page_size = min(page_size, ListRequest.max_page_size())
-
-    input =
-      %{
-        parent_id: map_get_string(filters, [:parent, "parent"]),
-        kind: map_get_string(filters, [:kind, "kind"]),
-        trashed: read_any(filters, [:trashed, "trashed"]),
-        page_size: page_size,
-        page_token: read_any(params, [:page_token, "page_token"]),
-        include_shared: normalized_boolean(filters, [:include_shared, "include_shared"], true),
-        include_permissions:
-          normalized_boolean(params, [:include_permissions, "include_permissions"], false)
-      }
-      |> Map.reject(fn {_key, value} -> is_nil(value) end)
+    filters = listing_filters(params)
+    input = storage_list_input(params, filters)
 
     with {:ok, action} <- resolve_action(config.provider, :list_items),
          {:ok, payload} <- invoke_action(config, action, input),
          {:ok, page} <- file_storage_page(payload) do
       records = Enum.map(page.items, &map_storage_item(&1, config, params))
-      {:ok, record_page(records, params, page.next_page_token, page_size)}
+      {:ok, record_page(records, filters, page.next_page_token, input.page_size)}
     end
+  end
+
+  defp listing_filters(params), do: payload_map(MapUtils.present_value(params, :filters))
+
+  defp storage_list_input(params, filters) do
+    page_size = map_get_integer(params, :page_size) || ListRequest.default_page_size()
+
+    %{
+      parent_id: map_get_string(filters, :parent),
+      kind: map_get_string(filters, :kind),
+      trashed: MapUtils.metadata_value(filters, :trashed),
+      page_size: min(page_size, ListRequest.max_page_size()),
+      page_token: MapUtils.metadata_value(params, :page_token),
+      include_shared: to_boolean(MapUtils.metadata_value(filters, :include_shared), true),
+      include_permissions:
+        to_boolean(MapUtils.metadata_value(params, :include_permissions), false)
+    }
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
   end
 
   defp file_storage_page(payload) do
@@ -200,13 +202,14 @@ defmodule Zaq.Channels.JidoConnectBridge do
   @impl true
   def update_file(config, params, context \\ %{}) when is_map(config) and is_map(params) do
     params = provider_params(params)
+    move = atom_keys(params, @move_keys)
 
-    case read_stringish(params, [:parent_id, "parent_id"]) do
+    case read_stringish(move, [:parent_id]) do
       nil ->
         update_native_file(config, params)
 
       destination ->
-        move_storage_item(config, params, destination, TrustedContext.normalize(context))
+        move_storage_item(config, move, destination, TrustedContext.normalize(context))
     end
   end
 
@@ -218,7 +221,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp move_storage_item(config, params, destination, context) do
-    item_id = read_stringish(params, [:file_id, "file_id"])
+    item_id = read_stringish(params, [:file_id])
 
     with :ok <- validate_move_request(params),
          {:ok, tools} <- provider_tools(config.provider, :move_item),
@@ -232,10 +235,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp validate_move_request(params) do
-    changes =
-      Map.drop(params, [:file_id, "file_id", :parent_id, "parent_id", :config_id, "config_id"])
-
-    if map_size(changes) == 0, do: :ok, else: {:error, :move_requires_separate_update}
+    if Map.drop(params, @move_keys) == %{},
+      do: :ok,
+      else: {:error, :move_requires_separate_update}
   end
 
   defp authorize_move_destination(_config, _tools, _destination, %TrustedContext{
@@ -255,7 +257,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp file_storage_item(payload) do
-    case Item.new(read_any(payload, [:item, "item"]) || %{}) do
+    case Item.new(MapUtils.metadata_value(payload, :item) || %{}) do
       {:ok, item} -> {:ok, item}
       {:error, _} -> {:error, :invalid_file_storage_item}
     end
@@ -486,12 +488,12 @@ defmodule Zaq.Channels.JidoConnectBridge do
     with {:ok, payload} <- invoke_intent(config, :list_principals, params) do
       {permissions, complete?} = permission_entries(payload)
       next_cursor = read_stringish(payload, [:next_page_token, "next_page_token"])
-      page_size = map_get_integer(params, [:page_size, "page_size"])
+      page_size = map_get_integer(params, :page_size)
 
       {:ok,
        %RecordPage{
          resource_type: :permission,
-         records: Enum.map(permissions, &map_permission_record/1),
+         records: Enum.map(permissions, &map_native_permission/1),
          pagination: %{
            cursor: next_cursor,
            has_more?: is_binary(next_cursor) and next_cursor != "",
@@ -500,7 +502,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
            truncated?: false
          },
          stats: %{scanned: length(permissions), returned: length(permissions)},
-         filters: map_get_map(params, [:filters, "filters"]),
+         filters: listing_filters(params),
          metadata: if(complete?, do: %{}, else: %{incomplete_permission_projection?: true})
        }}
     end
@@ -853,14 +855,16 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp map_file_page(payload, config, params) when is_map(payload) and is_map(params) do
-    files = read_list(payload, [:files, "files"], []) |> Enum.filter(&is_map/1)
+    payload = atom_keys(payload, [:files, :next_page_token])
+    files = read_list(payload, [:files], []) |> Enum.filter(&is_map/1)
     records = Enum.map(files, &map_file_record(&1, config, params))
-    cursor = read_stringish(payload, [:next_page_token, "next_page_token"])
-    page_size = map_get_integer(params, [:page_size, "page_size"])
-    {:ok, record_page(records, params, if(cursor != "", do: cursor), page_size)}
+    cursor = read_stringish(payload, [:next_page_token])
+    next_cursor = if cursor != "", do: cursor
+    page_size = map_get_integer(params, :page_size)
+    {:ok, record_page(records, listing_filters(params), next_cursor, page_size)}
   end
 
-  defp record_page(records, params, next_cursor, page_size) do
+  defp record_page(records, filters, next_cursor, page_size) do
     count = length(records)
 
     %RecordPage{
@@ -874,7 +878,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
         truncated?: false
       },
       stats: %{scanned: count, returned: count},
-      filters: map_get_map(params, [:filters, "filters"]),
+      filters: filters,
       metadata: %{}
     }
   end
@@ -970,7 +974,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def watch_changes(config, params) when is_map(config) and is_map(params) do
-    mechanism = map_get_string(params, [:mechanism, "mechanism"]) || "webhook"
+    mechanism = map_get_string(params, :mechanism) || "webhook"
 
     with :ok <- ensure_supported_watch_mechanism(mechanism),
          {:ok, trigger} <- resolve_watch_trigger(config.provider, mechanism) do
@@ -1850,17 +1854,16 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp prepare_native_input(params, _provider, :create_item, action) do
-    with {:ok, descriptor} <- describe_action(action),
-         [_ | _] = fields <- read_any(descriptor, [:input, "input"]) do
-      names = Enum.map(fields, &read_stringish(&1, [:name, "name"]))
+    case descriptor_inputs(action) do
+      [] ->
+        params
 
-      opts =
-        if read_stringish(params, [:parent_id, "parent_id"]), do: [:kind, :path], else: [:kind]
+      fields ->
+        names = Enum.map(fields, &MapUtils.metadata_value(&1, :name))
+        opts = if MapUtils.metadata_value(params, :parent_id), do: [:kind, :path], else: [:kind]
 
-      undeclared = Enum.reject(opts, &(Atom.to_string(&1) in names))
-      Map.drop(params, undeclared ++ Enum.map(undeclared, &Atom.to_string/1))
-    else
-      _ -> params
+        undeclared = Enum.reject(opts, &(&1 in names or Atom.to_string(&1) in names))
+        Map.drop(params, undeclared ++ Enum.map(undeclared, &Atom.to_string/1))
     end
   end
 
@@ -1937,13 +1940,13 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp map_storage_permissions(permissions) do
     permissions
-    |> Enum.reject(&read_any(&1, [:deleted, "deleted"]))
+    |> Enum.reject(& &1.deleted)
     |> Enum.filter(&active_storage_permission?/1)
     |> Enum.map(&map_permission_record/1)
   end
 
   defp active_storage_permission?(permission) do
-    case read_any(permission, [:expires_at, "expires_at"]) do
+    case Map.get(permission, :expires_at) do
       nil ->
         true
 
@@ -1955,14 +1958,18 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
+  @native_file_keys ~w(id file_id type mimeType mime_type name title path web_view_link web_url
+                       size description owners icon_link icon created_time created_at modified_time
+                       modified_at encoding content content_base64 parents parent_id parent)a
   defp map_file_record(raw, config \\ nil, params \\ %{}) when is_map(raw) do
-    id = fetch_required_string!(raw, ["id", :id, "file_id", :file_id], "file")
+    file = atom_keys(raw, @native_file_keys, :string)
+    id = fetch_required_string!(file, [:id, :file_id], "file")
 
     record =
       document_record(
-        raw,
+        file,
         id,
-        infer_item_kind(raw),
+        infer_item_kind(file),
         map_embedded_permissions(raw),
         config,
         params
@@ -1973,26 +1980,25 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp document_record(raw, id, kind, permissions, config, params) do
     parent_ids = read_parent_ids(raw)
-    mime_type = read_stringish(raw, ["mimeType", :mimeType, "mime_type", :mime_type])
+    mime_type = read_stringish(raw, [:mimeType, :mime_type])
     {content, encoding} = extract_metadata_content(raw)
 
     %Record{
       id: id,
       kind: kind,
       content: content,
-      name: read_stringish(raw, ["name", :name, "title", :title]),
+      name: read_stringish(raw, [:name, :title]),
       parent_id: List.first(parent_ids),
       parent_ids: parent_ids,
       mime_type: mime_type,
-      path: read_stringish(raw, ["path", :path]),
-      url: read_stringish(raw, ["web_view_link", :web_view_link, "web_url", :web_url]),
-      size: read_integer(raw, ["size", :size, :size_bytes]),
-      description: read_stringish(raw, ["description", :description]),
+      path: read_stringish(raw, [:path]),
+      url: read_stringish(raw, [:web_view_link, :web_url]),
+      size: read_integer(raw, [:size, :size_bytes]),
+      description: read_stringish(raw, [:description]),
       owners: read_owners(raw),
-      icon: read_stringish(raw, ["icon_link", :icon_link, "icon", :icon, :icon_url]),
-      created_at: read_datetime(raw, ["created_time", :created_time, "created_at", :created_at]),
-      modified_at:
-        read_datetime(raw, ["modified_time", :modified_time, "modified_at", :modified_at]),
+      icon: read_stringish(raw, [:icon_link, :icon, :icon_url]),
+      created_at: read_datetime(raw, [:created_time, :created_at]),
+      modified_at: read_datetime(raw, [:modified_time, :modified_at]),
       lifecycle_state: :active,
       permissions: permissions,
       materialization_handle:
@@ -2002,9 +2008,9 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp extract_metadata_content(raw) when is_map(raw) do
-    declared_encoding = read_stringish(raw, ["encoding", :encoding])
-    content = read_any(raw, ["content", :content])
-    base64_content = read_stringish(raw, ["content_base64", :content_base64])
+    declared_encoding = read_stringish(raw, [:encoding])
+    content = Map.get(raw, :content)
+    base64_content = read_stringish(raw, [:content_base64])
 
     cond do
       not is_nil(content) -> {content, declared_encoding}
@@ -2037,25 +2043,23 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp materialization_handle(_config, _params, _file_id, _kind, _content, _mime_type), do: nil
 
+  @native_permission_keys ~w(id permission_id displayName display_name emailAddress email_address
+                             email principal_type type domain role inherited inherited? origin_resource_id
+                             permissionDetails.fileId channel principal_channel channel_identifier
+                             principal_key access_rights)a
+  defp map_native_permission(raw) do
+    fields = atom_keys(raw, @native_permission_keys, :string)
+    %{map_permission_record(fields) | raw: raw}
+  end
+
   defp map_permission_record(raw) when is_map(raw) do
-    id = fetch_required_string!(raw, ["id", :id, "permission_id", :permission_id], "permission")
+    id = fetch_required_string!(raw, [:id, :permission_id], "permission")
 
     %Record{
       id: id,
       kind: :permission,
       name:
-        read_stringish(raw, [
-          "displayName",
-          :displayName,
-          "display_name",
-          :display_name,
-          "emailAddress",
-          :emailAddress,
-          "email_address",
-          :email_address,
-          "email",
-          :email
-        ]),
+        read_stringish(raw, [:displayName, :display_name, :emailAddress, :email_address, :email]),
       parent_id: nil,
       parent_ids: [],
       mime_type: nil,
@@ -2077,32 +2081,18 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp permission_attributes(raw) when is_map(raw) do
     %{
-      "permission_id" => read_stringish(raw, ["id", :id, "permission_id", :permission_id]),
-      "principal_type" => read_stringish(raw, ["principal_type", :principal_type, "type", :type]),
+      "permission_id" => read_stringish(raw, [:id, :permission_id]),
+      "principal_type" => read_stringish(raw, [:principal_type, :type]),
       "principal" => permission_principal(raw),
       "principal_key" =>
-        read_stringish(raw, [
-          "emailAddress",
-          :emailAddress,
-          "email_address",
-          :email_address,
-          "email",
-          :email,
-          "domain",
-          :domain,
-          "id",
-          :id,
-          "permission_id",
-          :permission_id
-        ]),
-      "role" => read_stringish(raw, ["role", :role]),
+        read_stringish(raw, [:emailAddress, :email_address, :email, :domain, :id, :permission_id]),
+      "role" => read_stringish(raw, [:role]),
       "access_rights" => permission_access_rights(raw),
-      "inherited" => read_any(raw, ["inherited", :inherited, "inherited?", :inherited?]),
+      "inherited" => read_any(raw, [:inherited, :inherited?]),
       "origin_resource_id" =>
         read_stringish(raw, [
-          "permissionDetails.fileId",
+          :"permissionDetails.fileId",
           :permissionDetails_fileId,
-          "origin_resource_id",
           :origin_resource_id
         ])
     }
@@ -2112,7 +2102,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp map_embedded_permissions(raw) when is_map(raw) do
     case permission_entries(raw) do
-      {entries, true} -> Enum.map(entries, &map_permission_record/1)
+      {entries, true} -> Enum.map(entries, &map_native_permission/1)
       {_entries, false} -> nil
     end
   end
@@ -2146,38 +2136,33 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   defp permission_principal_channel(raw) do
     cond do
-      read_stringish(raw, ["emailAddress", :emailAddress, "email_address", :email_address]) ->
+      read_stringish(raw, [:emailAddress, :email_address]) ->
         "email"
 
-      read_stringish(raw, ["email", :email]) ->
+      read_stringish(raw, [:email]) ->
         "email"
 
       true ->
-        read_stringish(raw, ["channel", :channel, "principal_channel", :principal_channel])
+        read_stringish(raw, [:channel, :principal_channel])
     end
   end
 
   defp permission_principal_identifier(raw) do
     read_stringish(raw, [
-      "emailAddress",
       :emailAddress,
-      "email_address",
       :email_address,
-      "email",
       :email,
-      "channel_identifier",
       :channel_identifier,
-      "principal_key",
       :principal_key
     ])
   end
 
   defp permission_access_rights(raw) do
     raw
-    |> read_any(["access_rights", :access_rights])
+    |> Map.get(:access_rights)
     |> List.wrap()
     |> case do
-      [] -> [read_stringish(raw, ["role", :role])]
+      [] -> [read_stringish(raw, [:role])]
       rights -> rights
     end
     |> Enum.flat_map(&canonical_access_rights/1)
@@ -2199,7 +2184,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp canonical_access_rights(_value), do: []
 
   defp project_permissions(params, provider, intent, action) do
-    with true <- truthy?(read_any(params, [:include_permissions, "include_permissions"])),
+    with true <- truthy?(MapUtils.metadata_value(params, :include_permissions)),
          field when is_map(field) <- fields_input(action) do
       set_permission_projection(params, provider, intent, field)
     else
@@ -2208,10 +2193,13 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp set_permission_projection(params, provider, intent, field) do
-    fields = read_any(params, [:fields, "fields"])
-    metadata = read_any(field, [:metadata, "metadata"])
-    presets = read_any(metadata, [:presets, "presets"])
-    projection = read_any(presets, [:with_permissions, "with_permissions"])
+    fields = MapUtils.metadata_value(params, :fields)
+
+    projection =
+      field
+      |> MapUtils.metadata_value(:metadata)
+      |> MapUtils.metadata_value(:presets)
+      |> MapUtils.metadata_value(:with_permissions)
 
     cond do
       is_binary(fields) -> maybe_set_provider_permission_fields(provider, params, intent)
@@ -2221,25 +2209,18 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp fields_input(action) do
-    descriptor_inputs =
-      case describe_action(action) do
-        {:ok, descriptor} when is_map(descriptor) -> read_list(descriptor, [:input, "input"], [])
-        _ -> []
-      end
-
-    Enum.find(descriptor_inputs, &fields_input?/1) ||
-      Enum.find(read_list(action, [:input, "input"], []), &fields_input?/1)
+    Enum.find(descriptor_inputs(action), &fields_input?/1) ||
+      Enum.find(read_list(action, [:input], []), &fields_input?/1)
   end
 
-  defp fields_input?(entry) when is_map(entry) do
-    case Map.get(entry, :name) || Map.get(entry, "name") do
-      :fields -> true
-      "fields" -> true
-      _ -> false
+  defp descriptor_inputs(action) do
+    case describe_action(action) do
+      {:ok, %{input: fields}} when is_list(fields) -> fields
+      _ -> []
     end
   end
 
-  defp fields_input?(_), do: false
+  defp fields_input?(entry), do: MapUtils.metadata_value(entry, :name) in [:fields, "fields"]
 
   defp maybe_set_provider_permission_fields("google_drive", params, :get_item_metadata) do
     permission_fields =
@@ -2300,8 +2281,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp infer_item_kind(raw) do
-    type = read_stringish(raw, ["type", :type])
-    mime = read_stringish(raw, ["mimeType", :mimeType, "mime_type", :mime_type])
+    type = read_stringish(raw, [:type])
+    mime = read_stringish(raw, [:mimeType, :mime_type])
 
     if type in ["folder", "directory"] or mime == "application/vnd.google-apps.folder",
       do: :folder,
@@ -2309,12 +2290,12 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp read_parent_ids(raw) do
-    case read_any(raw, ["parents", :parents, :parent_ids]) do
+    case read_any(raw, [:parents, :parent_ids]) do
       list when is_list(list) ->
         Enum.filter(list, &is_binary/1)
 
       _ ->
-        case read_stringish(raw, ["parent_id", :parent_id, "parent", :parent]) do
+        case read_stringish(raw, [:parent_id, :parent]) do
           nil -> []
           value -> [value]
         end
@@ -2322,7 +2303,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp read_owners(raw) do
-    case read_any(raw, ["owners", :owners]) do
+    case Map.get(raw, :owners) do
       list when is_list(list) ->
         list
         |> Enum.filter(&is_map/1)
@@ -2336,21 +2317,16 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
-  defp normalize_owner(owner) when is_map(owner) do
+  @native_owner_keys ~w(display_name displayName name avatar_url photoLink emailAddress email id)a
+  defp normalize_owner(raw) when is_map(raw) do
+    owner = atom_keys(raw, @native_owner_keys, :string)
+
     %{
-      display_name:
-        read_stringish(owner, [
-          "display_name",
-          :display_name,
-          "displayName",
-          :displayName,
-          "name",
-          :name
-        ]),
-      photo_url: read_stringish(owner, ["avatar_url", :avatar_url, "photoLink", :photoLink]),
-      email: read_stringish(owner, ["emailAddress", :emailAddress, "email", :email]),
-      id: read_stringish(owner, ["id", :id]),
-      raw: owner
+      display_name: read_stringish(owner, [:display_name, :displayName, :name]),
+      photo_url: read_stringish(owner, [:avatar_url, :photoLink]),
+      email: read_stringish(owner, [:emailAddress, :email]),
+      id: read_stringish(owner, [:id]),
+      raw: raw
     }
   end
 
@@ -2383,12 +2359,6 @@ defmodule Zaq.Channels.JidoConnectBridge do
     end
   end
 
-  defp normalized_boolean(map, keys, default) when is_map(map) and is_list(keys) do
-    map
-    |> read_any(keys)
-    |> to_boolean(default)
-  end
-
   defp to_boolean(true, _default), do: true
   defp to_boolean(false, _default), do: false
   defp to_boolean("true", _default), do: true
@@ -2401,8 +2371,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp to_boolean(_value, default), do: default
 
   defp sanitize_error(%{message: message} = reason) when is_binary(message) do
-    provider = map_get_string(reason, [:provider, "provider"])
-    status = map_get_integer(reason, [:status, "status"])
+    provider = map_get_string(reason, :provider)
+    status = map_get_integer(reason, :status)
 
     details =
       reason
@@ -2470,8 +2440,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp maybe_from_struct(%_{} = struct), do: Map.from_struct(struct)
   defp maybe_from_struct(map), do: map
 
-  defp map_get_string(map, keys) do
-    case Enum.find_value(keys, &Map.get(map, &1)) do
+  defp map_get_string(map, key) do
+    case MapUtils.present_value(map, key) do
       nil -> nil
       value when is_binary(value) -> value
       value when is_atom(value) -> Atom.to_string(value)
@@ -2552,18 +2522,24 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp payload_map(value) when is_map(value), do: value
   defp payload_map(_value), do: %{}
 
-  defp map_get_integer(map, keys) do
-    case Enum.find_value(keys, &Map.get(map, &1)) do
+  defp map_get_integer(map, key) do
+    case MapUtils.present_value(map, key) do
       value when is_integer(value) -> value
       _ -> nil
     end
   end
 
-  defp map_get_map(map, keys) do
-    case Enum.find_value(keys, &Map.get(map, &1)) do
-      value when is_map(value) -> value
-      _ -> %{}
-    end
+  defp atom_keys(map, keys, preferred \\ :atom) do
+    put = if preferred == :string, do: &Map.put/3, else: &Map.put_new/3
+
+    Enum.reduce(keys, map, fn key, acc ->
+      string_key = Atom.to_string(key)
+
+      case Map.fetch(acc, string_key) do
+        {:ok, value} -> put.(Map.delete(acc, string_key), key, value)
+        :error -> acc
+      end
+    end)
   end
 
   defp map_get_atom(map, keys) do
@@ -3057,18 +3033,18 @@ defmodule Zaq.Channels.JidoConnectBridge do
   end
 
   defp file_storage_action(tools, operation) do
-    expected = FileStorage.metadata(operation)
+    %{contract: contract, operation: name} = FileStorage.metadata(operation)
 
     action =
-      Enum.find(tools, fn tool ->
-        with :file_storage <- map_get_atom(tool, [:resource, "resource"]),
-             {:ok, descriptor} <- describe_action(tool),
-             metadata when is_map(metadata) <- read_any(descriptor, [:metadata, "metadata"]) do
-          read_any(metadata, [:contract, "contract"]) == expected.contract and
-            read_any(metadata, [:operation, "operation"]) == expected.operation
-        else
-          _ -> false
-        end
+      Enum.find(tools, fn
+        %{resource: :file_storage} = tool ->
+          match?(
+            {:ok, %{metadata: %{contract: ^contract, operation: ^name}}},
+            describe_action(tool)
+          )
+
+        _ ->
+          false
       end)
 
     if action, do: {:ok, action}, else: {:error, :unsupported}
