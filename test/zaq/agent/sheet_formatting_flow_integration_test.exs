@@ -19,28 +19,12 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
   alias Zaq.TestSupport.{IntegrationAgent, MultiAgentOpenAIStub, OpenAIStub, ToolCallingLLMStub}
 
   @tools ~w(data_source.create_sheet data_source.update_sheet_values data_source.format_sheet_range)
-  @original_cell %{
-    "userEnteredValue" => %{"formulaValue" => "=A1*2"},
-    "userEnteredFormat" => %{
-      "textFormat" => %{"bold" => true, "italic" => true, "fontFamily" => "Arial"},
-      "numberFormat" => %{"type" => "NUMBER", "pattern" => "0.00"}
-    }
-  }
 
   setup tags do
     scope = "sheets-flow-#{Ecto.UUID.generate()}"
-
-    state =
-      start_supervised!(
-        {Agent,
-         fn -> %{cell: @original_cell, neighbor: @original_cell, values: nil, requests: []} end}
-      )
-
     parent = self()
 
-    handler = fn conn, body ->
-      google_response(conn, body, state, parent, tags[:format_failure])
-    end
+    handler = fn conn, body -> google_response(conn, body, parent, tags) end
 
     {child, endpoint} = OpenAIStub.server(handler, parent)
     start_supervised!(Supervisor.child_spec(child, id: :google_sheets_api))
@@ -70,10 +54,10 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     end
 
     config = sheets_config(scope)
-    {:ok, scope: scope, config_id: to_string(config.id), state: state}
+    {:ok, scope: scope, config_id: to_string(config.id)}
   end
 
-  test "selected formatting and a follow-up preserve formulas and unmentioned styles", context do
+  test "selected formatting and follow-up send only the requested style fields", context do
     arguments = formatting_params(context, "s1", %{background_color: "#FFFF00", bold: false})
     followup = formatting_params(context, "s1", %{background_color: "#FF0000"})
 
@@ -126,35 +110,20 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
       await_agent(agent, context.scope, outgoing.body)
     end
 
-    final = Agent.get(context.state, & &1)
-    assert final.cell["userEnteredValue"] == @original_cell["userEnteredValue"]
+    first = assert_format_request("s1")
 
-    assert final.cell["userEnteredFormat"]["textFormat"] == %{
-             "bold" => false,
-             "italic" => true,
-             "fontFamily" => "Arial"
-           }
-
-    assert final.cell["userEnteredFormat"]["numberFormat"] == %{
-             "type" => "NUMBER",
-             "pattern" => "0.00"
-           }
-
-    assert final.cell["userEnteredFormat"]["backgroundColorStyle"]["rgbColor"] == %{
-             "red" => 1.0,
-             "green" => 0.0,
-             "blue" => 0.0
-           }
-
-    assert final.neighbor == @original_cell
-    assert [first, second] = final.requests
-
-    assert first["requests"] |> hd() |> get_in(["repeatCell", "fields"]) ==
+    assert first["fields"] ==
              "userEnteredFormat.backgroundColorStyle,userEnteredFormat.textFormat.bold"
 
-    assert second["requests"] |> hd() |> get_in(["repeatCell", "fields"]) ==
-             "userEnteredFormat.backgroundColorStyle"
+    assert get_in(first, ["cell", "userEnteredFormat", "textFormat", "bold"]) == false
 
+    second = assert_format_request("s1")
+    assert second["fields"] == "userEnteredFormat.backgroundColorStyle"
+
+    assert get_in(second, ["cell", "userEnteredFormat", "backgroundColorStyle", "rgbColor"]) ==
+             %{"red" => 1.0, "green" => 0.0, "blue" => 0.0}
+
+    refute_received {:google_request, "POST", _, _}
     refute_received {:llm_stub_error, _}
   end
 
@@ -164,7 +133,7 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
   end
 
   @tag :format_failure
-  test "one prompt retains created values and reports a later formatting error as partial success",
+  test "one prompt reports partial success when formatting fails after writing values",
        context do
     run_composed_prompt(context, true)
   end
@@ -205,7 +174,6 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     refute "format_sheet_range" in names
     assert_received {:unselected_result, [%{output: output}]}
     assert output["ok"] == false
-    assert Agent.get(context.state, & &1.requests) == []
     refute_received {:google_request, _, _, _}
     assert {:ok, []} = Registry.resolve_modules([])
     assert agent.enabled_tool_keys == ["basic.noop"]
@@ -213,54 +181,19 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
 
   test "workflow steps execute and persist the same formatting Action through the real connector",
        context do
-    stub(Zaq.NodeRouterMock, :dispatch, fn
-      %Event{name: :workflow} = event -> event
-      %Event{request: {:broadcast, "workflow:" <> _, {:run_created, _}}} = event -> event
-      %Event{request: {:broadcast, "workflow_run:" <> _, {:step_updated, _}}} = event -> event
-    end)
-
-    assert {:ok, workflow} =
-             Workflows.create_workflow(%{
-               name: context.scope,
-               status: "draft",
-               steps: %{"nodes" => [], "edges" => []}
-             })
-
-    assert {:ok, run} =
-             Workflows.create_run(workflow, %{
-               "request" => nil,
-               "trace_id" => Ecto.UUID.generate()
-             })
-
-    params =
-      context
-      |> formatting_params("s1", %{bold: false})
-      |> Jason.encode!()
-      |> Jason.decode!()
-      |> Map.merge(%{
-        wrapped_module: FormatSheetRange,
-        run_id: run.id,
-        step_name: "format",
-        step_index: 0
-      })
-
-    assert {:ok, %{status: "formatted", record: %Record{kind: :spreadsheet}}} =
-             StepRunner.run(params, %{})
-
-    assert [step] = Workflows.list_step_runs(run.id)
-    assert step.status == "completed"
+    params = formatting_params(context, "s1", %{bold: false})
+    step = run_workflow_step(context.scope, "format", params)
     assert step.results["status"] == "formatted"
     assert step.results["record"]["id"] == "s1"
     assert step.results["record"]["attributes"]["range"] == "Sheet1!B4"
     assert step.results["record"]["attributes"]["applied_fields"] == ["bold"]
-    assert Agent.get(context.state, & &1.cell["userEnteredFormat"]["textFormat"]["bold"]) == false
+    request = assert_format_request("s1")
+    assert request["fields"] == "userEnteredFormat.textFormat.bold"
+    assert get_in(request, ["cell", "userEnteredFormat", "textFormat", "bold"]) == false
   end
 
-  test "copy Exec preserves destination formulas, values, validation and column widths",
-       context do
-    state = copy_fixture()
-    before_copy = Agent.get(state, & &1)
-
+  @tag :copy_format
+  test "copy Exec returns provenance and sends a format-only copy between tabs", context do
     assert {:ok, %{status: "formatted", record: %Record{content: nil} = record}} =
              Jido.Exec.run(FormatSheetRange, copying_params(context), %{})
 
@@ -268,54 +201,17 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     assert record.attributes["source_range"] == "'Q!''s'!A1:B1"
     assert record.attributes["range"] == "'sheet 1 copied'!A4:B4"
     assert record.attributes["applied_fields"] == ["format"]
-    assert_preserved_copy(state, before_copy)
+    assert_copy_request()
   end
 
+  @tag :copy_format
   test "copy workflow steps persist the same Action result and source/destination ranges",
        context do
-    state = copy_fixture()
-    before_copy = Agent.get(state, & &1)
-
-    stub(Zaq.NodeRouterMock, :dispatch, fn
-      %Event{name: :workflow} = event -> event
-      %Event{request: {:broadcast, "workflow:" <> _, {:run_created, _}}} = event -> event
-      %Event{request: {:broadcast, "workflow_run:" <> _, {:step_updated, _}}} = event -> event
-    end)
-
-    assert {:ok, workflow} =
-             Workflows.create_workflow(%{
-               name: context.scope,
-               status: "draft",
-               steps: %{"nodes" => [], "edges" => []}
-             })
-
-    assert {:ok, run} =
-             Workflows.create_run(workflow, %{
-               "request" => nil,
-               "trace_id" => Ecto.UUID.generate()
-             })
-
-    params =
-      context
-      |> copying_params()
-      |> Jason.encode!()
-      |> Jason.decode!()
-      |> Map.merge(%{
-        wrapped_module: FormatSheetRange,
-        run_id: run.id,
-        step_name: "copy-format",
-        step_index: 0
-      })
-
-    assert {:ok, %{status: "formatted", record: %Record{content: nil}}} =
-             StepRunner.run(params, %{})
-
-    assert [step] = Workflows.list_step_runs(run.id)
-    assert step.status == "completed"
+    step = run_workflow_step(context.scope, "copy-format", copying_params(context))
     assert step.results["record"]["attributes"]["source_range"] == "'Q!''s'!A1:B1"
     assert step.results["record"]["attributes"]["range"] == "'sheet 1 copied'!A4:B4"
     assert step.results["record"]["content"] == nil
-    assert_preserved_copy(state, before_copy)
+    assert_copy_request()
   end
 
   test "malformed connection IDs cannot select the default connection", context do
@@ -356,116 +252,86 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     }
   end
 
-  defp copy_fixture do
-    state =
-      start_supervised!(
-        Supervisor.child_spec(
-          {Agent,
-           fn ->
+  defp run_workflow_step(scope, name, arguments) do
+    stub(Zaq.NodeRouterMock, :dispatch, fn
+      %Event{name: :workflow} = event -> event
+      %Event{request: {:broadcast, "workflow:" <> _, {:run_created, _}}} = event -> event
+      %Event{request: {:broadcast, "workflow_run:" <> _, {:step_updated, _}}} = event -> event
+    end)
+
+    assert {:ok, workflow} =
+             Workflows.create_workflow(%{
+               name: scope,
+               status: "draft",
+               steps: %{"nodes" => [], "edges" => []}
+             })
+
+    assert {:ok, run} =
+             Workflows.create_run(workflow, %{
+               "request" => nil,
+               "trace_id" => Ecto.UUID.generate()
+             })
+
+    params =
+      arguments
+      |> Jason.encode!()
+      |> Jason.decode!()
+      |> Map.merge(%{
+        wrapped_module: FormatSheetRange,
+        run_id: run.id,
+        step_name: name,
+        step_index: 0
+      })
+
+    assert {:ok, %{status: "formatted", record: %Record{kind: :spreadsheet, content: nil}}} =
+             StepRunner.run(params, %{})
+
+    assert [step] = Workflows.list_step_runs(run.id)
+    assert step.status == "completed"
+    step
+  end
+
+  defp assert_copy_request do
+    assert_received {:google_request, "POST", "/v4/spreadsheets/s1:batchUpdate", request}
+
+    assert request["requests"] == [
              %{
-               source: [
-                 %{
-                   "userEnteredValue" => %{"stringValue" => "Header"},
-                   "userEnteredFormat" => %{"textFormat" => %{"bold" => true}},
-                   "dataValidation" => %{"condition" => %{"type" => "TEXT_EQ"}}
+               "copyPaste" => %{
+                 "source" => %{
+                   "sheetId" => 0,
+                   "startRowIndex" => 0,
+                   "endRowIndex" => 1,
+                   "startColumnIndex" => 0,
+                   "endColumnIndex" => 2
                  },
-                 %{
-                   "userEnteredValue" => %{"numberValue" => 42},
-                   "userEnteredFormat" => %{"numberFormat" => %{"type" => "CURRENCY"}}
-                 }
-               ],
-               destination: [
-                 Map.put(@original_cell, "dataValidation", %{"strict" => true}),
-                 %{"userEnteredValue" => %{"stringValue" => "Keep me"}}
-               ],
-               neighbor: @original_cell,
-               column_widths: %{0 => 120, 9 => 200},
-               requests: []
+                 "destination" => %{
+                   "sheetId" => 9,
+                   "startRowIndex" => 3,
+                   "endRowIndex" => 4,
+                   "startColumnIndex" => 0,
+                   "endColumnIndex" => 2
+                 },
+                 "pasteType" => "PASTE_FORMAT"
+               }
              }
-           end},
-          id: :copy_cells
-        )
-      )
-
-    {child, endpoint} = OpenAIStub.server(&copy_google_response(&1, &2, state), self())
-    start_supervised!(Supervisor.child_spec(child, id: :copy_google_api))
-
-    Application.put_env(
-      :jido_connect_google_sheets,
-      :google_sheets_api_base_url,
-      String.replace_suffix(endpoint, "/v1", "")
-    )
-
-    state
-  end
-
-  defp copy_google_response(conn, body, state) do
-    assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-sheets-token"]
-
-    case {conn.method, conn.request_path} do
-      {"GET", "/v4/spreadsheets/s1"} ->
-        {200,
-         %{
-           "spreadsheetId" => "s1",
-           "sheets" => [
-             sheet_metadata(0, "Q!'s"),
-             sheet_metadata(9, "sheet 1 copied")
            ]
-         }}
 
-      {"POST", "/v4/spreadsheets/s1:batchUpdate"} ->
-        request = Jason.decode!(body)
-
-        assert request["requests"] == [
-                 %{
-                   "copyPaste" => %{
-                     "source" => %{
-                       "sheetId" => 0,
-                       "startRowIndex" => 0,
-                       "endRowIndex" => 1,
-                       "startColumnIndex" => 0,
-                       "endColumnIndex" => 2
-                     },
-                     "destination" => %{
-                       "sheetId" => 9,
-                       "startRowIndex" => 3,
-                       "endRowIndex" => 4,
-                       "startColumnIndex" => 0,
-                       "endColumnIndex" => 2
-                     },
-                     "pasteType" => "PASTE_FORMAT"
-                   }
-                 }
-               ]
-
-        Agent.update(state, &apply_format_copy(&1, request))
-
-        {200, %{"spreadsheetId" => "s1", "replies" => [%{}]}}
-    end
+    refute_received {:google_request, "POST", _, _}
   end
 
-  defp apply_format_copy(snapshot, request) do
-    destination =
-      Enum.zip_with(snapshot.source, snapshot.destination, fn source, destination ->
-        Map.put(destination, "userEnteredFormat", source["userEnteredFormat"])
-      end)
+  defp assert_format_request(id) do
+    path = "/v4/spreadsheets/#{id}:batchUpdate"
+    assert_received {:google_request, "POST", ^path, %{"requests" => [%{"repeatCell" => repeat}]}}
 
-    %{snapshot | destination: destination, requests: snapshot.requests ++ [request]}
-  end
+    assert repeat["range"] == %{
+             "sheetId" => 0,
+             "startRowIndex" => 3,
+             "endRowIndex" => 4,
+             "startColumnIndex" => 1,
+             "endColumnIndex" => 2
+           }
 
-  defp assert_preserved_copy(state, before_copy) do
-    after_copy = Agent.get(state, & &1)
-    assert after_copy.source == before_copy.source
-    assert after_copy.neighbor == before_copy.neighbor
-    assert after_copy.column_widths == before_copy.column_widths
-    assert length(after_copy.requests) == 1
-
-    for {source, before_cell, after_cell} <-
-          Enum.zip([before_copy.source, before_copy.destination, after_copy.destination]) do
-      assert after_cell["userEnteredFormat"] == source["userEnteredFormat"]
-      assert after_cell["userEnteredValue"] == before_cell["userEnteredValue"]
-      assert after_cell["dataValidation"] == before_cell["dataValidation"]
-    end
+    repeat
   end
 
   defp run_composed_prompt(context, failure?) do
@@ -520,17 +386,19 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     if failure? do
       refute formatted["result"]["status"] == "formatted"
       assert outgoing.body == "Created and populated created-1; formatting failed."
-      assert Agent.get(context.state, & &1.cell) == @original_cell
     else
       assert formatted["result"]["status"] == "formatted"
       assert outgoing.body == "Created, populated and formatted created-1."
     end
 
     assert outgoing.metadata.error == false
-    assert Agent.get(context.state, & &1.values) == [["Report"]]
     assert_received {:google_request, "POST", "/v4/spreadsheets", _}
-    assert_received {:google_request, "PUT", "/v4/spreadsheets/created-1/values/Sheet1%21B4", _}
-    assert_received {:google_request, "POST", "/v4/spreadsheets/created-1:batchUpdate", _}
+
+    assert_received {:google_request, "PUT", "/v4/spreadsheets/created-1/values/Sheet1%21B4",
+                     %{"values" => [["Report"]]}}
+
+    assert_format_request("created-1")
+    refute_received {:google_request, "PUT", _, _}
     for {_message, result} <- turns, do: refute(Jason.encode!(result) =~ "test-sheets-token")
   end
 
@@ -652,7 +520,7 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
     config
   end
 
-  defp google_response(conn, body, state, parent, failure?) do
+  defp google_response(conn, body, parent, tags) do
     decoded = if body == "", do: nil, else: Jason.decode!(body)
     send(parent, {:google_request, conn.method, conn.request_path, decoded})
     assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer test-sheets-token"]
@@ -662,20 +530,29 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
         {200, %{"spreadsheetId" => "created-1", "properties" => %{"title" => "Styled report"}}}
 
       {"GET", "/v4/spreadsheets/" <> id} ->
-        {200,
-         %{
-           "spreadsheetId" => id,
-           "sheets" => [sheet_metadata(0, "Sheet1")]
-         }}
+        sheets =
+          if tags[:copy_format] do
+            [sheet_metadata(0, "Q!'s"), sheet_metadata(9, "sheet 1 copied")]
+          else
+            [sheet_metadata(0, "Sheet1")]
+          end
+
+        {200, %{"spreadsheetId" => id, "sheets" => sheets}}
 
       {"PUT", "/v4/spreadsheets/" <> _} ->
-        Agent.update(state, &Map.put(&1, :values, decoded["values"]))
-
         {200,
          %{"spreadsheetId" => "created-1", "updatedRange" => "Sheet1!B4", "updatedCells" => 1}}
 
       {"POST", "/v4/spreadsheets/" <> target} ->
-        google_batch_response(state, target, decoded, failure?)
+        if tags[:format_failure] do
+          {403, %{"error" => %{"message" => "Formatting denied"}}}
+        else
+          {200,
+           %{
+             "spreadsheetId" => String.replace_suffix(target, ":batchUpdate", ""),
+             "replies" => [%{}]
+           }}
+        end
     end
   end
 
@@ -687,33 +564,5 @@ defmodule Zaq.Agent.SheetFormattingFlowIntegrationTest do
         "gridProperties" => %{"rowCount" => 1000, "columnCount" => 26}
       }
     }
-  end
-
-  defp google_batch_response(_state, _target, _decoded, true),
-    do: {403, %{"error" => %{"message" => "Formatting denied"}}}
-
-  defp google_batch_response(state, target, decoded, _failure) do
-    Agent.update(state, fn snapshot ->
-      cell = Enum.reduce(decoded["requests"], snapshot.cell, &apply_repeat_cell/2)
-      %{snapshot | cell: cell, requests: snapshot.requests ++ [decoded]}
-    end)
-
-    {200,
-     %{"spreadsheetId" => String.replace_suffix(target, ":batchUpdate", ""), "replies" => [%{}]}}
-  end
-
-  defp apply_repeat_cell(%{"repeatCell" => repeat}, cell) do
-    assert repeat["range"] == %{
-             "sheetId" => 0,
-             "startRowIndex" => 3,
-             "endRowIndex" => 4,
-             "startColumnIndex" => 1,
-             "endColumnIndex" => 2
-           }
-
-    Enum.reduce(String.split(repeat["fields"], ","), cell, fn mask, updated ->
-      path = String.split(mask, ".")
-      put_in(updated, Enum.map(path, &Access.key(&1, %{})), get_in(repeat["cell"], path))
-    end)
   end
 end
