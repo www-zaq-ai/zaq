@@ -108,7 +108,26 @@ defmodule Zaq.Ingestion.Python.Steps.ImageToText do
     run_single(image_path, output_json, api_key: api_key)
   end
 
-  @doc "Runs a converter with vision options and rejects system prompts read from stdin."
+  @doc """
+  Runs a converter with vision options. The `:on_progress` callback receives progress maps.
+  The converter rejects `system_prompt_file: "-"` because it cannot read prompts from stdin.
+
+  ## Office image options
+
+  Set `describe_images: true` to include descriptions of embedded images in Markdown.
+  The converter removes temporary images and preserves existing Markdown if description fails.
+
+  - Configure vision with `:api_key`, `:endpoint` and `:model`. An explicit endpoint
+    requires its own API key.
+  - Use `:prompt` to override `:prompt_mode` (`"describe"` or `"transcribe"`).
+    Supply system instructions with `:system_prompt` or `:system_prompt_file`.
+  - Set `:request_timeout` in seconds. Use `clean: false` to skip response cleanup.
+  - For a single file, `:report` overrides `<output>.result.json`. For a folder,
+    `:report_folder` selects the directory for per-file reports.
+
+  To retain extracted images, set `:images_dir` without enabling descriptions.
+  Set `quiet: true` to suppress converter messages.
+  """
   def run_converter(script, args, opts) do
     cond do
       "-" in Keyword.get_values(opts, :system_prompt_file) ->

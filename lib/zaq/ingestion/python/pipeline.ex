@@ -2,9 +2,10 @@ defmodule Zaq.Ingestion.Python.Pipeline do
   @moduledoc """
   Elixir orchestrator for the PDF → clean markdown pipeline.
 
-  Calls each Python step script individually so steps can be
-  conditionally skipped. Steps 4 and 5 (image descriptions) are
-  skipped when no Scaleway API key is configured.
+  The pipeline uses the configured vision provider to describe images.
+  Without an API key, it skips image descriptions and produces text-only
+  Markdown by default. With `require_image_descriptions: true`, it returns
+  `{:error, :image_description_unavailable}` before conversion if the key is missing.
 
   ## Usage
 

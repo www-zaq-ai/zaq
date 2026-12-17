@@ -33,8 +33,8 @@ defmodule Zaq.Ingestion.DocumentConversion do
   @doc """
   Converts a materialized Record with the limits and progress reporting of its caller.
 
-  `image_handling` defaults to `describe` for PDF and `ignore` for Office. A
-  caller-supplied mode must be supported by the downloaded format.
+  PDF defaults to `describe`. When `image_handling` is omitted for Office,
+  ingestion uses configured vision and standalone conversion ignores images.
   """
   def convert(%{record: record} = request, context) do
     with {:ok, input} <- prepare(record, request[:image_handling], context),
@@ -63,7 +63,7 @@ defmodule Zaq.Ingestion.DocumentConversion do
     extension = RecordSource.download_extension(record, record)
 
     with :ok <- supported_extension(extension, context),
-         {:ok, mode} <- image_mode(extension, image_handling),
+         {:ok, mode} <- image_mode(extension, image_handling, context),
          {:ok, bytes} <-
            RecordSource.download_bytes(record, @max_input_bytes, context) do
       {:ok,
@@ -90,19 +90,22 @@ defmodule Zaq.Ingestion.DocumentConversion do
 
   defp supported_extension(_extension, _context), do: {:error, :unsupported_document_format}
 
-  defp image_mode(".pdf", mode) when mode in [nil, "describe"], do: {:ok, :describe}
+  defp image_mode(".pdf", mode, _context) when mode in [nil, "describe"], do: {:ok, :describe}
 
-  defp image_mode(extension, mode)
+  defp image_mode(extension, nil, %{ingestion_input: true}) when extension in @office_extensions,
+    do: {:ok, :auto}
+
+  defp image_mode(extension, mode, _context)
        when extension in @office_extensions and mode in [nil, "ignore"],
        do: {:ok, :ignore}
 
-  defp image_mode(extension, "describe") when extension in @office_extensions,
+  defp image_mode(extension, "describe", _context) when extension in @office_extensions,
     do: {:ok, :describe}
 
-  defp image_mode(extension, nil) when extension in @extensions_without_image_mode,
+  defp image_mode(extension, nil, _context) when extension in @extensions_without_image_mode,
     do: {:ok, :none}
 
-  defp image_mode(_extension, _mode), do: {:error, :unsupported_image_handling}
+  defp image_mode(_extension, _mode, _context), do: {:error, :unsupported_image_handling}
 
   @doc "Converts private input from `prepare/3` on the Ingestion node."
   @spec convert_prepared(map(), map()) :: {:ok, map()} | {:error, atom()}
@@ -298,7 +301,8 @@ defmodule Zaq.Ingestion.DocumentConversion do
   end
 
   defp conversion_options(_root, :ignore), do: [describe_images: false]
-  defp conversion_options(_root, _mode), do: []
+  defp conversion_options(_root, :auto), do: []
+  defp conversion_options(_root, :none), do: []
 
   defp finalize(markdown, _mode, limit) when byte_size(markdown) > limit,
     do: {:error, :markdown_too_large}
