@@ -32,6 +32,22 @@ defmodule Zaq.Agent.CitationNormalizerTest do
            ]
   end
 
+  test "labels enrich matching paths without becoming valid citation identities" do
+    path = "data_source/google_drive/1/file-id"
+    sources = [path, %{"path" => path, "label" => "Guide.pdf"}, "legacy.md"]
+
+    answer =
+      "See [[source:#{path}]], [[source:#{path}]] and [[source:legacy.md]]. [[source:Guide.pdf]]"
+
+    assert CitationNormalizer.normalize(answer, sources) == %{
+             body: "See [1], [1] and [2].",
+             sources: [
+               %{"index" => 1, "type" => "document", "path" => path, "label" => "Guide.pdf"},
+               %{"index" => 2, "type" => "document", "path" => "legacy.md"}
+             ]
+           }
+  end
+
   test "returns empty result for nil and non-binary input" do
     assert CitationNormalizer.normalize(nil, ["guide.md"]) == %{body: "", sources: []}
     assert CitationNormalizer.normalize(123, ["guide.md"]) == %{body: "", sources: []}

@@ -672,6 +672,22 @@ defmodule Zaq.Channels.ApiTest do
     assert %{delivered_outgoing | metadata: %{}} == outgoing
   end
 
+  test "sends a finalized reply without applying the channel formatter" do
+    outgoing = %Outgoing{body: "**Saved answer** [1]", channel_id: "c1", provider: :web}
+
+    event =
+      Event.new(outgoing, :channels,
+        opts: [
+          action: :deliver_outgoing,
+          bridge_module: StubCommunicationBridge,
+          preserve_delivery_body: true
+        ]
+      )
+
+    assert Api.handle_event(event, :deliver_outgoing, nil).response == {:ok, %{}}
+    assert_received {:bridge_send_reply, ^outgoing, _details}
+  end
+
   test "final publication derives tool steps without replacing internal invocation evidence" do
     calls = [
       %{

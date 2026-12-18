@@ -32,7 +32,7 @@ defmodule Zaq.Channels.WebBridge do
   alias Zaq.Channels.Web.{Command, Context, Delivery, Response}
   alias Zaq.Channels.Web.Message, as: WebMessage
   alias Zaq.Channels.Web.SyncReply
-  alias Zaq.Contracts.ToolStep
+  alias Zaq.Contracts.{Citation, ToolStep}
   alias Zaq.Engine.Conversations.{Conversation, MessageRating}
   alias Zaq.Engine.Conversations.Message, as: ConversationMessage
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
@@ -509,6 +509,7 @@ defmodule Zaq.Channels.WebBridge do
       history: context.history,
       skip_permissions: MapSet.member?(context.capabilities, :skip_permissions),
       node_router: Keyword.get(sink_opts, :node_router, NodeRouter),
+      use_finalized_answer: true,
       notify_execution_lifecycle: context.consumer == :widget
     ]
   end
@@ -1373,6 +1374,7 @@ defmodule Zaq.Channels.WebBridge do
       user_message_id: metadata_value(metadata, :user_message_id)
     }
     |> put_tool_steps(metadata)
+    |> Citation.put_public_sources(metadata_value(metadata, :sources))
   end
 
   defp final_payload(outgoing, metadata, :bo) do

@@ -197,6 +197,23 @@ defmodule Zaq.Agent.StreamEventsTest do
     assert next.sources == []
   end
 
+  test "source declarations deduplicate paths across legacy and labeled entries" do
+    path = "data_source/google_drive/1/file-id"
+    labeled = %{"path" => path, "label" => "Employee Handbook.pdf"}
+
+    result =
+      {:ok,
+       %ToolResult{
+         output: %{"sources" => [path, "legacy.md", labeled, %{"path" => "denied.md"}]}
+       }}
+
+    events = [event(:tool_completed, 1, %{result: result}, tool_call_id: "knowledge")]
+
+    assert {:ok, answer} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+    assert answer.sources == [labeled, "legacy.md", %{"path" => "denied.md"}]
+  end
+
   property "source union is stable under repeated completions" do
     check all(
             paths <- list_of(string(:alphanumeric, min_length: 1, max_length: 20), max_length: 15)

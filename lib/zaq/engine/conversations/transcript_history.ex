@@ -10,6 +10,7 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
   import Ecto.Query
 
   alias Zaq.Accounts.{People, Person}
+  alias Zaq.Contracts.Citation
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.ChannelHistoryUpdates
 
@@ -628,7 +629,7 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
     end
   end
 
-  @doc "Returns authorized content; internal presentation: :display adds only public tool facts."
+  @doc "Returns authorized content; `:display` adds public tool facts and citations."
   @spec list(Person.t() | nil, term(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def list(%Person{id: person_id} = person, transcript_id, opts)
       when is_integer(person_id) and person_id > 0 and is_list(opts) do
@@ -766,9 +767,10 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
 
     if presentation == :display do
       query
-      |> select_merge([_placement, message], %{trace: message.trace})
+      |> select_merge([_placement, message], %{trace: message.trace, sources: message.sources})
       |> Repo.all()
       |> present_messages()
+      |> Enum.map(&Citation.put_public_sources(&1, &1.sources))
       |> ToolHistory.present_canonical(id)
     else
       query |> Repo.all() |> present_messages()

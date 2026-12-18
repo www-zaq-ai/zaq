@@ -779,8 +779,31 @@ defmodule Zaq.Agent.Api do
     end
   end
 
-  defp schedule_persisted_outgoing(event, outgoing, persisted),
-    do: schedule_return_hop(event, enrich_outgoing_with_persistence(outgoing, persisted))
+  defp schedule_persisted_outgoing(event, outgoing, persisted) do
+    outgoing = enrich_outgoing_with_persistence(outgoing, persisted)
+    use_finalized_answer? = get_in(event.opts, [:pipeline_opts, :use_finalized_answer])
+
+    finalized_answer =
+      Map.get(persisted, :finalized_answer) || Map.get(persisted, "finalized_answer")
+
+    case {use_finalized_answer?, finalized_answer} do
+      {true, %{body: body, sources: sources}} ->
+        metadata =
+          outgoing.metadata
+          |> Map.drop(["answer", "sources"])
+          |> Map.merge(%{answer: body, sources: sources})
+
+        event = %{event | opts: Keyword.put(event.opts, :preserve_delivery_body, true)}
+        schedule_return_hop(event, %{outgoing | body: body, metadata: metadata})
+
+      {true, _no_answer} ->
+        metadata = Map.drop(outgoing.metadata, [:sources, "sources"])
+        schedule_return_hop(event, %{outgoing | metadata: metadata})
+
+      _ ->
+        schedule_return_hop(event, outgoing)
+    end
+  end
 
   defp log_persist_failure(%Event{} = event, reason) do
     Logger.error(
@@ -892,8 +915,7 @@ defmodule Zaq.Agent.Api do
        when is_map(persisted) do
     metadata =
       outgoing.metadata
-      |> Map.delete(:trace_artifacts)
-      |> Map.delete("trace_artifacts")
+      |> Map.drop([:trace_artifacts, "trace_artifacts"])
       |> maybe_put_persisted(
         :conversation_id,
         Map.get(persisted, :conversation_id) || Map.get(persisted, "conversation_id")

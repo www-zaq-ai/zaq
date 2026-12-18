@@ -412,6 +412,45 @@ defmodule Zaq.Engine.ConversationsTest do
       assert assistant.metadata["in_reply_to_message_id"] == input.id
     end
 
+    test "returns the saved citation labels and content on initial finalization and replay" do
+      incoming =
+        Incoming.new(%{
+          content: "Question",
+          channel_id: "channel-1",
+          author_id: "person-1",
+          provider: :mattermost
+        })
+
+      assert {:ok, binding} = admit_incoming(incoming)
+
+      path = "data_source/google_drive/1/file-id"
+      reference = %{"index" => 1, "type" => "document", "path" => path, "label" => "Guide.pdf"}
+
+      outcome = %{
+        answer: "See [[source:#{path}]]",
+        sources: [%{"path" => path, "label" => "Guide.pdf"}]
+      }
+
+      assert {:ok, finalized} =
+               Conversations.finalize_incoming(
+                 binding.user_message_id,
+                 binding.finalization_token,
+                 outcome
+               )
+
+      assert finalized.finalized_answer == %{body: "See [1]", sources: [reference]}
+
+      assert %{content: "See [1]", sources: [^reference]} =
+               Repo.get!(Message, finalized.assistant_message_id)
+
+      assert {:ok, ^finalized} =
+               Conversations.finalize_incoming(
+                 binding.user_message_id,
+                 binding.finalization_token,
+                 %{answer: "A different answer"}
+               )
+    end
+
     test "stores handled failure traces on the input without adding an assistant turn" do
       incoming =
         Incoming.new(%{

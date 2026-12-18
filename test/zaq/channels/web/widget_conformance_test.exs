@@ -62,6 +62,7 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
     assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
     owner = self()
     hold_response = Map.get(context, :hold_response, false)
+    answer = Map.get(context, :model_answer, "Widget answer")
     request_count = :atomics.new(1, [])
 
     {spec, endpoint} =
@@ -78,7 +79,7 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
           end
 
           if payload["stream"] do
-            text = Jason.encode!(%{"delta" => "Widget answer"})
+            text = Jason.encode!(%{"delta" => answer})
 
             completed =
               Jason.encode!(%{
@@ -94,7 +95,7 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
           else
             response =
               if String.ends_with?(conn.request_path, "chat/completions"),
-                do: OpenAIStub.chat_completion("Widget answer"),
+                do: OpenAIStub.chat_completion(answer),
                 else: %{
                   "id" => "resp_widget",
                   "object" => "response",
@@ -104,7 +105,7 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
                     %{
                       "type" => "message",
                       "role" => "assistant",
-                      "content" => [%{"type" => "output_text", "text" => "Widget answer"}]
+                      "content" => [%{"type" => "output_text", "text" => answer}]
                     }
                   ],
                   "usage" => %{"input_tokens" => 5, "output_tokens" => 2, "total_tokens" => 7}
@@ -251,6 +252,40 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
     assert encoded_user.timestamp == DateTime.to_iso8601(provider_time)
     assert encoded_assistant.timestamp == DateTime.to_iso8601(recorded_time)
     assert positions == [user.position, assistant.position]
+  end
+
+  @tag model_answer: "Widget answer [[memory:llm-general-knowledge]]"
+  test "live widget completion and restored history carry the same normalized citations", %{
+    config: config,
+    topic: topic
+  } do
+    {:ok, message} =
+      Message.new(%{
+        request_id: "citation-question",
+        message_id: Ecto.UUID.generate(),
+        timestamp: DateTime.utc_now(),
+        content: "Use general knowledge",
+        channel: "default",
+        mode: :async
+      })
+
+    assert {:ok, %Response{conversation_id: id}} =
+             AdapterFixture.ingress(message, config.id, topic)
+
+    assert_receive {:web_response, "response.message_complete",
+                    %Response{
+                      payload: %{body: "Widget answer [1]", sources: sources}
+                    }},
+                   30_000
+
+    assert sources == [%{"index" => 1, "type" => "memory", "label" => "llm-general-knowledge"}]
+
+    {:ok, history} =
+      Command.new(%{request_id: "history", type: :conversation_history, conversation_id: id})
+
+    assert %Response{
+             payload: %{messages: [_, %{content: "Widget answer [1]", sources: ^sources}]}
+           } = AdapterFixture.ingress(history, config.id, topic)
   end
 
   test "async fixture returns creation receipt and delivers a correlated final once", %{

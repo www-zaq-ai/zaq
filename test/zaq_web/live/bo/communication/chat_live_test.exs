@@ -7,6 +7,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
   import Zaq.SystemConfigFixtures
 
   alias Zaq.Accounts
+  alias Zaq.Agent.CitationNormalizer
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ServerManager
   alias Zaq.Channels.Web.{Command, Context, Response}
@@ -178,6 +179,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
   end
 
   defp stub_chat_answer(answer, sources) do
+    %{body: body, sources: citations} = CitationNormalizer.normalize(answer, sources)
+
     NodeRouterFake.put_dispatch(fn %Event{} = event ->
       %{event | response: :ok}
     end)
@@ -187,10 +190,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
       request_id = state.socket.assigns.current_request_id
 
       outgoing = %Outgoing{
-        body: answer,
+        body: body,
         channel_id: "bo",
         provider: :web,
-        metadata: %{error: false, sources: sources, confidence_score: 0.92}
+        metadata: %{error: false, sources: citations, confidence_score: 0.92}
       }
 
       send_response(view.pid, {:pipeline_result, request_id, outgoing, "What is ZAQ?"})
@@ -916,8 +919,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
       :pipeline_result,
       "req-final",
       %{
-        body: "  Final answer [[source:guide.md]]  ",
-        sources: ["guide.md"],
+        body: "  Final answer [1]  ",
+        sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}],
         metadata: %{confidence_score: 0.9, error: false}
       },
       "question"
@@ -986,10 +989,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
       :pipeline_result,
       nil,
       %{
-        body: "Pipeline answer [[source:guide.md]]",
+        body: "Pipeline answer [1]",
         channel_id: "bo",
         provider: :web,
-        sources: ["guide.md"],
+        sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}],
         metadata: %{
           answer: "Pipeline answer [[source:guide.md]]",
           assistant_message_id: "bot-db-1",
@@ -1422,6 +1425,31 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
     end)
 
     refute render(view) =~ "[source:"
+  end
+
+  test "a finalized document badge uses its filename and keeps its preview path", %{conn: conn} do
+    path = "data_source/google_drive/12/file-id"
+    assert {:ok, _document} = Document.create(%{source: path, title: "Guide.pdf"})
+    {:ok, view, _html} = live(conn, ~p"/bo/chat")
+
+    send_response(view.pid, {
+      :pipeline_result,
+      nil,
+      %{
+        body: "See [1]",
+        sources: [%{"index" => 1, "type" => "document", "path" => path, "label" => "Guide.pdf"}],
+        metadata: %{error: false}
+      },
+      "question"
+    })
+
+    assert_eventually(fn ->
+      has_element?(
+        view,
+        ~s([data-testid="source-chip"][phx-value-path="#{path}"]),
+        "[1] Guide.pdf"
+      )
+    end)
   end
 
   test "send_message keeps person identity and uses explicit BO permission bypass", %{conn: conn} do

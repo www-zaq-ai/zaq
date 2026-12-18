@@ -144,6 +144,13 @@ defmodule Zaq.Agent.ApiTest do
   defmodule CorrelationRouter do
     @answer "11111111-1111-4111-8111-111111111111"
     @other "22222222-2222-4222-8222-222222222222"
+    @citation_answer %{
+      assistant_message_id: @answer,
+      finalized_answer: %{
+        body: "See [1]",
+        sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}]
+      }
+    }
 
     def dispatch(event) do
       action = event.opts[:action]
@@ -156,6 +163,7 @@ defmodule Zaq.Agent.ApiTest do
           {:reserve_answer_identity, _} -> {:ok, %{assistant_message_id: @answer}}
           {:finalize_incoming, "conflict"} -> {:ok, %{assistant_message_id: @other}}
           {:finalize_incoming, "no-answer"} -> {:ok, %{assistant_message_id: nil}}
+          {:finalize_incoming, "citations"} -> {:ok, @citation_answer}
           {:finalize_incoming, _} -> {:ok, %{assistant_message_id: @answer}}
           _ -> :ok
         end
@@ -166,8 +174,95 @@ defmodule Zaq.Agent.ApiTest do
 
   defmodule NoAnswerPipeline do
     def run(%Incoming{} = incoming, _opts) do
-      Outgoing.from_pipeline_result(incoming, %{answer: "Unable to answer", error: true})
+      Outgoing.from_pipeline_result(incoming, %{
+        answer: "Unable to answer",
+        error: true,
+        sources: ["guide.md"]
+      })
     end
+  end
+
+  defmodule CitationPipeline do
+    def run(%Incoming{} = incoming, _opts) do
+      Outgoing.from_pipeline_result(incoming, %{
+        answer: "See [[source:guide.md]]",
+        sources: ["guide.md"]
+      })
+    end
+  end
+
+  test "opted-in deliveries use the saved answer in the existing outgoing fields" do
+    incoming = %Incoming{content: "Question", channel_id: "channel", provider: :web}
+
+    event =
+      pipeline_event(incoming,
+        trace_id: "citations",
+        opts: [
+          executor_module: CitationPipeline,
+          node_router: CorrelationRouter,
+          status_module: NoopStatus,
+          prompt_guard: PassthroughPromptGuard,
+          pipeline_opts: [use_finalized_answer: true]
+        ]
+      )
+
+    result = Api.handle_event(event, :run_pipeline, nil)
+    outgoing = result.request
+    reference = %{"index" => 1, "type" => "document", "path" => "guide.md"}
+
+    assert outgoing.body == "See [1]"
+    assert %{answer: "See [1]", sources: [^reference]} = outgoing.metadata
+    refute Map.has_key?(outgoing.metadata, :finalized_answer)
+    assert result.opts[:preserve_delivery_body]
+
+    assert_receive {:correlation_dispatch, :finalize_incoming, finalization}
+
+    assert %{answer: "See [[source:guide.md]]", sources: ["guide.md"]} =
+             finalization.request.outcome
+  end
+
+  test "deliveries without opt-in keep the original answer and formatting" do
+    incoming = %Incoming{content: "Question", channel_id: "channel", provider: :mattermost}
+
+    event =
+      pipeline_event(incoming,
+        trace_id: "citations",
+        opts: [
+          executor_module: CitationPipeline,
+          node_router: CorrelationRouter,
+          status_module: NoopStatus,
+          prompt_guard: PassthroughPromptGuard
+        ]
+      )
+
+    result = Api.handle_event(event, :run_pipeline, nil)
+
+    assert %Outgoing{body: "See [[source:guide.md]]", metadata: %{sources: ["guide.md"]}} =
+             result.request
+
+    refute Map.has_key?(result.request.metadata, :finalized_answer)
+    refute result.opts[:preserve_delivery_body]
+  end
+
+  test "an opted-in failed answer still goes through formatting without partial citations" do
+    incoming = %Incoming{content: "Question", channel_id: "channel", provider: :web_widget}
+
+    event =
+      pipeline_event(incoming,
+        trace_id: "no-answer",
+        opts: [
+          executor_module: NoAnswerPipeline,
+          node_router: CorrelationRouter,
+          status_module: NoopStatus,
+          prompt_guard: PassthroughPromptGuard,
+          pipeline_opts: [use_finalized_answer: true]
+        ]
+      )
+
+    result = Api.handle_event(event, :run_pipeline, nil)
+    assert %Outgoing{body: "Unable to answer", metadata: %{error: true}} = result.request
+    refute Map.has_key?(result.request.metadata, :sources)
+    refute result.opts[:preserve_delivery_body]
   end
 
   test "an explicit no-answer persistence result keeps reservation but marks absent stored identity" do

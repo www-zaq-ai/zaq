@@ -34,6 +34,7 @@ defmodule Zaq.Agent.StreamEvents do
   alias ReqLLM.ToolResult
   alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.Status
+  alias Zaq.Agent.Tools.KnowledgeSources
   alias Zaq.Agent.TraceEvidence
   alias Zaq.ConnectorConfig.LiveUpdates
   alias Zaq.Contracts.ToolStep
@@ -65,7 +66,7 @@ defmodule Zaq.Agent.StreamEvents do
           trace: [map()],
           trace_artifacts: [map()],
           tool_calls: [map()],
-          sources: [String.t()],
+          sources: [KnowledgeSources.entry()],
           termination_reason: term(),
           incoming: Incoming.t(),
           runtime_pid: pid() | nil
@@ -658,7 +659,7 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp declared_sources(output) when is_map(output) do
     case Map.get(output, :sources, Map.get(output, "sources")) do
-      sources when is_list(sources) -> Enum.filter(sources, &(is_binary(&1) and &1 != ""))
+      sources when is_list(sources) -> Enum.filter(sources, &KnowledgeSources.path/1)
       _ -> []
     end
   end
@@ -688,7 +689,7 @@ defmodule Zaq.Agent.StreamEvents do
         tool_calls
         |> Enum.reject(&nested?/1)
         |> Enum.flat_map(&Map.get(&1, "sources", []))
-        |> Enum.uniq(),
+        |> KnowledgeSources.deduplicate(),
       termination_reason: state.termination_reason,
       measurements: measurements(state),
       model: model(state),

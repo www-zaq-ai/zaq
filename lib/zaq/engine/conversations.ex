@@ -1512,7 +1512,11 @@ defmodule Zaq.Engine.Conversations do
 
   defp complete_finalization({:ok, %{assistant_message: %Message{} = assistant} = finalized}) do
     after_message_insert(get_conversation(assistant.conversation_id), assistant)
-    {:ok, Map.delete(finalized, :assistant_message)}
+
+    {:ok,
+     finalized
+     |> Map.delete(:assistant_message)
+     |> put_finalized_answer(assistant)}
   end
 
   defp complete_finalization({:ok, finalized}), do: {:ok, finalized}
@@ -1734,11 +1738,17 @@ defmodule Zaq.Engine.Conversations do
   end
 
   defp finalized_result(user_message, execution) when not is_nil(execution) do
-    %{
-      conversation_id: user_message.conversation_id,
-      user_message_id: user_message.id,
-      assistant_message_id: execution.public_answer_message_id
-    }
+    answer_id = execution.public_answer_message_id
+    assistant = answer_id && Repo.get(Message, answer_id)
+
+    put_finalized_answer(
+      %{
+        conversation_id: user_message.conversation_id,
+        user_message_id: user_message.id,
+        assistant_message_id: answer_id
+      },
+      assistant
+    )
   end
 
   defp finalized_result(user_message, nil) do
@@ -1751,12 +1761,20 @@ defmodule Zaq.Engine.Conversations do
           limit: 1
       )
 
-    %{
-      conversation_id: user_message.conversation_id,
-      user_message_id: user_message.id,
-      assistant_message_id: assistant && assistant.id
-    }
+    put_finalized_answer(
+      %{
+        conversation_id: user_message.conversation_id,
+        user_message_id: user_message.id,
+        assistant_message_id: assistant && assistant.id
+      },
+      assistant
+    )
   end
+
+  defp put_finalized_answer(result, %Message{content: body, sources: sources}),
+    do: Map.put(result, :finalized_answer, %{body: body, sources: sources})
+
+  defp put_finalized_answer(result, nil), do: result
 
   defp assistant_message_attrs(result, assistant_body, assistant_sources, artifacts) do
     %{
