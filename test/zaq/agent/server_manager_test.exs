@@ -3325,7 +3325,16 @@ defmodule Zaq.Agent.ServerManagerTest do
              )
 
     assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 1_000
-    assert Jido.AgentServer.whereis(Jido.registry_name(Zaq.Agent.Jido), scope) == nil
+
+    registry = Jido.registry_name(Zaq.Agent.Jido)
+
+    assert eventually(fn ->
+             case Jido.AgentServer.whereis(registry, scope) do
+               nil -> true
+               ^pid -> false
+               replacement -> flunk("retired runtime was replaced by #{inspect(replacement)}")
+             end
+           end)
   end
 
   test "history retirement retries busy probes and ignores superseded replies" do

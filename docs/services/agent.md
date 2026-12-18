@@ -98,6 +98,10 @@ flat context keys or model parameters. A tool parameter may identify a target;
 it does not supply authorization. For example, `Accounts.History` honors an
 explicit target person only under `context[:skip_permissions] == true`.
 
+Configured-agent tool calls carry `actor.configured_agent_id` from the runtime.
+This identifies whose tool grants to check while preserving the original caller's
+identity for the target tool's own permission checks.
+
 ---
 
 ## Configured-agent execution flow
