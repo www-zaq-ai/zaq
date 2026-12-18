@@ -16,7 +16,17 @@ defmodule Zaq.Identity.ExecutionActor do
   alias Zaq.Identity.ActorNormalizer
 
   @kinds [:bo_user, :channel_subject, :anonymous, :system]
-  @actor_keys [:person, :person_id, :kind, :subject, :id, :name, :provider, :user_id]
+  @actor_keys [
+    :person,
+    :person_id,
+    :kind,
+    :subject,
+    :id,
+    :name,
+    :provider,
+    :user_id,
+    :configured_agent_id
+  ]
   @person_keys [:id, :full_name, :team_ids]
   @type error :: :missing_execution_actor | :invalid_execution_actor
   @type kind :: :bo_user | :channel_subject | :anonymous | :system

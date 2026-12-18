@@ -16,8 +16,9 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown do
     name: "convert_document_to_markdown",
     description: """
     Convert a downloaded PDF, DOCX, PPTX, XLSX, CSV or Markdown file to Markdown.
-    Pass the Record returned by DownloadDocument. PDF describes embedded images;
-    Office formats ignore embedded images. Markdown and CSV take no image mode.
+    Pass the Record returned by DownloadDocument. PDF describes embedded images.
+    Office formats accept describe or ignore (default) for embedded images.
+    Description failures return an error. Markdown and CSV take no image mode.
     The returned content can be Markdown or a scoped content reference. Pass
     content unchanged, with name and mime_type, to CreateDocument if asked to save it.
     """,
@@ -30,7 +31,7 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown do
             description: "Materialized download"
           ),
         image_handling:
-          Zoi.string(description: "Optional; describe for PDF or ignore for Office")
+          Zoi.string(description: "Optional; PDF: describe; Office: describe or ignore (default)")
           |> Zoi.optional()
       }),
     output_schema:

@@ -380,16 +380,35 @@ defmodule Zaq.Agent.Factory do
         |> Keyword.put_new(:timeout, 300_000)
         |> put_runtime_tool_context(skill_integration)
         |> put_context_window(config)
-        |> put_execution_boundary()
+        |> put_execution_boundary(configured_agent.id, config[:execution_actor])
 
       ask_stream(server, query, ask_opts)
     end
   end
 
-  defp put_execution_boundary(opts) do
+  defp put_execution_boundary(opts, configured_agent_id, runtime_actor) do
     root = Ecto.UUID.generate()
     refs = Map.put(Keyword.get(opts, :extra_refs, %{}), :execution_root, root)
-    context = Map.put(Keyword.get(opts, :tool_context, %{}), :execution_root, root)
+
+    context =
+      opts
+      |> Keyword.get(:tool_context, %{})
+      |> Map.put(:execution_root, root)
+
+    context =
+      case Map.get(context, :actor, runtime_actor) do
+        %{} = actor ->
+          actor =
+            actor
+            |> Map.delete("configured_agent_id")
+            |> Map.put(:configured_agent_id, configured_agent_id)
+
+          Map.put(context, :actor, actor)
+
+        _ ->
+          context
+      end
+
     opts |> Keyword.put(:extra_refs, refs) |> Keyword.put(:tool_context, context)
   end
 

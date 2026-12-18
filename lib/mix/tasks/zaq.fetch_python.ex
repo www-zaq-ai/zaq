@@ -19,12 +19,15 @@ defmodule Mix.Tasks.Zaq.Python.Fetch do
   @default_dest "priv/python/crawler-ingest"
   @revision_file "priv/python/crawler-ingest.revision"
   @required_files ~w(
-    web_crawler.py
-    pipeline.py
     pdf_to_md.py
     docx_to_md.py
     pptx_to_md.py
     xlsx_to_md.py
+    xlsx_tables.py
+    office_images.py
+    office_paths.py
+    office_pipeline.py
+    markdown_images.py
     image_dedup.py
     image_to_text.py
     clean_md.py

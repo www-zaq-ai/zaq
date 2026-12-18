@@ -240,6 +240,19 @@ defmodule Zaq.Agent.Api do
     %{event | response: Agent.list_active_agents()}
   end
 
+  def handle_event(%Event{} = event, :authorize_scheduled_action, _context) do
+    response =
+      case event do
+        %Event{actor: %{configured_agent_id: id}, request: %{action_key: key}} ->
+          Agent.authorize_registered_tool(id, key)
+
+        _ ->
+          {:error, :action_not_authorized}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{} = event, :system_config_mcp_get_endpoint, _context) do
     case event.request do
       %{id: id} ->

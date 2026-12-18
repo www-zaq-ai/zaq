@@ -141,6 +141,80 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     refute_received {:embedded, _}
   end
 
+  @tag :real_python
+  test "queued Office indexing describes images by default and respects explicit ignore", %{
+    actor: actor
+  } do
+    description = "The quarterly chart shows a rise in revenue"
+
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, _body -> {200, OpenAIStub.chat_completion(description)} end,
+        self()
+      )
+
+    SystemConfigFixtures.seed_image_to_text_config(%{
+      endpoint: endpoint,
+      api_key: "office-test-key"
+    })
+
+    ignored = Map.put(office_input(), :image_handling, "ignore")
+    refute indexed_office_content(ignored, actor) =~ description
+    refute_received {:openai_request, _, _, _, _}
+
+    content = indexed_office_content(office_input(), actor)
+    assert_received {:openai_request, "POST", "/v1/chat/completions", "", _}
+    assert content =~ description
+  end
+
+  @tag :real_python
+  test "queued Office indexing without a key falls back only when descriptions are optional", %{
+    actor: actor
+  } do
+    SystemConfigFixtures.seed_image_to_text_config()
+    test = self()
+
+    stub_embeddings(fn text, conn ->
+      send(test, {:embedded, text})
+      Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
+    end)
+
+    fixtures = [
+      {"docx", "text between pictures must survive"},
+      {"pptx", "Text and slide boundaries must survive"}
+    ]
+
+    placeholders =
+      for {extension, expected} <- fixtures do
+        chunks = indexed_office_chunks(office_input(extension), actor)
+        stored = Enum.map_join(chunks, "\n", & &1.content)
+
+        embedded =
+          Enum.map_join(chunks, "\n", fn _ ->
+            assert_received {:embedded, text}
+            text
+          end)
+
+        refute_received {:embedded, _}
+
+        assert stored =~ expected
+        assert embedded =~ expected
+
+        for {destination, text} <- [chunks: stored, embeddings: embedded],
+            marker <- ["![", "data:image/", "ImageA.jpg"],
+            String.contains?(text, marker) do
+          {extension, destination, marker}
+        end
+      end
+
+    required = Map.put(office_input(), :image_handling, "describe")
+    root = enqueue(required, %{actor: actor})
+    for _ <- 1..3, do: Oban.drain_queue(queue: :ingestion, with_scheduled: true)
+    assert %{terminal: true, successful: false} = status(root, %{actor: actor})
+    assert Repo.get!(IngestJob, required.attempt_id).error =~ "image_description_unavailable"
+    assert List.flatten(placeholders) == []
+  end
+
   test "requires a trusted indexing actor before conversion or embedding" do
     input = input("# Private\n\nSource content.")
     test = self()
@@ -409,14 +483,39 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     |> Map.update!(:metadata, &Map.delete(&1, "section_id"))
   end
 
-  defp input(markdown) do
+  defp indexed_office_content(input, actor) do
+    stub_embeddings(fn _text, conn ->
+      Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
+    end)
+
+    input
+    |> indexed_office_chunks(actor)
+    |> Enum.map_join("\n", & &1.content)
+  end
+
+  defp indexed_office_chunks(input, actor) do
+    context = %{actor: actor}
+
+    input
+    |> enqueue(context)
+    |> complete(context)
+    |> list_chunks_by_document()
+  end
+
+  defp office_input(extension \\ "docx") do
+    name = "embedded-images.#{extension}"
+    path = Path.expand("../../../../fixtures/office_images/#{name}", __DIR__)
+    input(Base.encode64(File.read!(path)), name, "base64")
+  end
+
+  defp input(content, name \\ "source.md", encoding \\ "utf-8") do
     record = %Record{
       id: "index-source",
       kind: :file,
-      name: "source.md",
-      mime_type: "text/markdown",
-      content: markdown,
-      attributes: %{"provider" => "disk", "config_id" => "test", "encoding" => "utf-8"}
+      name: name,
+      mime_type: MIME.from_path(name),
+      content: content,
+      attributes: %{"provider" => "disk", "config_id" => "test", "encoding" => encoding}
     }
 
     {:ok, record} =

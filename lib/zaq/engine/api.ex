@@ -505,7 +505,7 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :noop, _context), do: event
 
   def handle_event(%Event{request: request} = event, :schedule_action, _context) do
-    %{event | response: ActionSchedules.schedule_action(request)}
+    %{event | response: ActionSchedules.schedule_action(request, event.actor)}
   end
 
   def handle_event(%Event{request: request} = event, :query_resources, _context) do

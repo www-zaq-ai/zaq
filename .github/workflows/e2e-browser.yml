@@ -59,27 +59,42 @@ jobs:
         run: |
           set -euo pipefail
           # Browser dependencies only need Ubuntu, not optional runner repositories.
-          test -f /etc/apt/sources.list.d/ubuntu.sources
-          # Mirror fallback retains the runner's Ubuntu signing-key verification.
-          printf '%s\n' \
-            'https://archive.ubuntu.com/ubuntu/' \
-            'https://mirrors.edge.kernel.org/ubuntu/' \
-            | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
-          printf '%s\n' \
-            'https://security.ubuntu.com/ubuntu/' \
-            'https://mirrors.edge.kernel.org/ubuntu/' \
-            | sudo tee /etc/apt/apt-mirrors-security.txt > /dev/null
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          original_sources=$(cat "$ubuntu_sources")
           # Keep these bounds for Playwright's later APT dependency installation too.
           printf '%s\n' \
             'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' \
             'Dir::Etc::sourceparts "-";' \
-            'Acquire::Retries "3";' \
+            'Acquire::Retries "1";' \
             'Acquire::http::Timeout "15";' \
             'Acquire::https::Timeout "15";' \
+            'Acquire::Languages "none";' \
             'APT::Update::Error-Mode "any";' \
             | sudo tee /etc/apt/apt.conf.d/80-e2e-network > /dev/null
-          sudo apt-get update -o APT::Update::Error-Mode=any
-          sudo apt-get install -y --no-install-recommends inotify-tools
+
+          install_inotify() {
+            local archive=$1 security=$2
+            # Change only the mirror URIs so the runner's suites and signing keys stay intact.
+            awk -v archive="$archive" -v security="$security" '
+              BEGIN { RS = ""; FS = OFS = "\n"; ORS = "\n\n" }
+              {
+                mirror = ($0 ~ /(^|\n)Suites:[^\n]*-security/ ? security : archive)
+                for (line = 1; line <= NF; line++) {
+                  if ($line ~ /^URIs:/) $line = "URIs: " mirror
+                }
+                print
+              }
+            ' <<< "$original_sources" | sudo tee "$ubuntu_sources" > /dev/null || return 1
+
+            sudo timeout --kill-after=10s 120s bash -ec \
+              'apt-get update && apt-get install -y --no-install-recommends inotify-tools'
+          }
+
+          if ! install_inotify 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/'; then
+            echo "::warning::Ubuntu package setup failed on the official mirrors; retrying with the fallback mirror"
+            fallback='https://mirror.math.princeton.edu/pub/ubuntu/'
+            install_inotify "$fallback" "$fallback"
+          fi
 
       - name: Set up PostgreSQL 18 and pgvector on macOS
         if: runner.os == 'macOS'
