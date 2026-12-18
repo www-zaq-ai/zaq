@@ -84,6 +84,36 @@ defmodule Zaq.System.CommandTest do
       assert {:error, %{exit_code: :timeout}} = Command.run(bin, [], timeout_ms: 50)
     end
 
+    @tag :tmp_dir
+    test "does not execute a command when its timeout has already expired", %{tmp_dir: dir} do
+      bin = fake_bin("#!/bin/sh\ntouch \"$1\"\n")
+
+      for timeout <- [0, -1] do
+        marker = Path.join(dir, "command-ran-#{timeout}")
+
+        assert {:error, %{exit_code: :timeout, output: ""}} =
+                 Command.run(bin, [marker], timeout_ms: timeout)
+
+        refute File.exists?(marker)
+      end
+    end
+
+    test "returns a runner failure when the runner exits before replying" do
+      bin = echo_args_bin()
+      env = Stream.map([:trigger], fn _ -> exit(:shutdown) end)
+
+      assert {:error, %{exit_code: :runner_failed, output: "command runner failed"}} =
+               Command.run(bin, [], env: env)
+    end
+
+    test "returns a runner failure when an Erlang error occurs before opening the port" do
+      bin = echo_args_bin()
+      env = Stream.map([:trigger], fn _ -> :erlang.error(:eacces) end)
+
+      assert {:error, %{exit_code: :runner_failed, output: "command runner failed"}} =
+               Command.run(bin, [], env: env)
+    end
+
     property "output cadence cannot extend a command deadline" do
       bin =
         fake_bin("""

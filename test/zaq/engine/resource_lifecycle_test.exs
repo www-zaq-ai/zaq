@@ -8,6 +8,158 @@ defmodule Zaq.Engine.ResourceLifecycleTest do
   alias Zaq.ResourceLifecycle.Events
   alias Zaq.TestSupport.ResourceLifecyclePeer
 
+  test "lifecycle authority accepts its configured node and reports unavailable without a coordinator" do
+    cookie = Ecto.UUID.generate() |> String.to_charlist()
+    {peer, peer_node} = start_peer(cookie)
+    event = Events.finish(holder())
+
+    :peer.call(peer, Application, :put_env, [:zaq, :resource_lifecycle_engine_node, peer_node])
+
+    assert {:error, :lifecycle_unavailable} =
+             :peer.call(peer, ResourceLifecycle, :handle_event, [event, :finish_resource_holder]).response
+
+    assert :ok = :peer.call(peer, ResourceLifecyclePeer, :start_engine, [])
+
+    assert :ok =
+             :peer.call(peer, ResourceLifecycle, :handle_event, [event, :finish_resource_holder]).response
+  end
+
+  test "malformed registration fields are rejected without poisoning the key" do
+    cleanup = cleanup_event()
+
+    for kind <- [:generation, :owner, :cleanup] do
+      key = resource()
+      holder = holder()
+
+      {invalid, expected} =
+        case kind do
+          :generation ->
+            {Events.register(put_elem(key, 2, nil), holder, cleanup, [self()]),
+             :invalid_lifecycle_event}
+
+          :owner ->
+            {Events.register(key, holder, cleanup, [self(), :not_a_pid]), :invalid_owner}
+
+          :cleanup ->
+            {Events.register(key, holder, nil, [self()]), :invalid_cleanup_event}
+        end
+
+      assert {:error, ^expected} = dispatch(invalid)
+
+      assert {:ok, %{resource: ^key}} =
+               dispatch(Events.register(key, holder, cleanup, [self()]))
+
+      assert :ok = dispatch(Events.finish(holder))
+    end
+  end
+
+  test "disconnected remote owners are rejected" do
+    cookie = Ecto.UUID.generate() |> String.to_charlist()
+    {peer, peer_node} = start_peer(cookie)
+    remote = :peer.call(peer, ResourceLifecyclePeer, :start_owner, [])
+    refute peer_node in Node.list(:connected)
+
+    assert {:error, :invalid_owner} =
+             dispatch(Events.register(resource(), holder(), cleanup_event(), [remote]))
+
+    :peer.call(peer, Process, :exit, [remote, :kill])
+  end
+
+  test "incarnations reject conflicting uses and settle before cleanup" do
+    key = resource()
+    holder = holder()
+    token = make_ref()
+    cleanup = test_cleanup_event(key)
+
+    assert {:ok, %{resource: ^key}} =
+             dispatch(Events.register(key, holder, cleanup, [self()], {token, self()}))
+
+    assert {:error, :resource_conflict} =
+             dispatch(Events.register(renew(key), holder, cleanup, [self()]))
+
+    assert {:ok, %{resource: ^key}} =
+             dispatch(Events.register(key, holder, cleanup, [self()], {token, self()}))
+
+    other_pid = start_supervised!({Agent, fn -> :alive end}, restart: :temporary)
+
+    assert {:error, :invalid_invocation} =
+             dispatch(Events.register(key, holder, cleanup, [self()], {token, other_pid}))
+
+    assert {:error, :invalid_invocation} =
+             dispatch(Events.register(key, holder, cleanup, [self()], {nil, self()}))
+
+    assert :ok = dispatch(Events.settle(renew(key), token, :keep))
+    fresh_token = make_ref()
+    assert :ok = dispatch(Events.settle(key, fresh_token, :keep))
+    assert :ok = dispatch(Events.finish(holder))
+
+    assert {:error, :resource_closing} =
+             dispatch(Events.register(renew(key), holder(), cleanup, [self()]))
+
+    assert :ok = dispatch(Events.settle(key, token, :keep))
+    assert_receive {:cleanup_started, ^key, _cleanup_pid}, 5_000
+    assert_receive {:cleanup_finished, ^key}, 5_000
+  end
+
+  test "invocation owner death settles use and starts cleanup" do
+    key = resource()
+    holder = holder()
+    invocation_owner = start_supervised!({Agent, fn -> :alive end}, restart: :temporary)
+
+    assert {:ok, %{resource: ^key}} =
+             dispatch(
+               Events.register(
+                 key,
+                 holder,
+                 test_cleanup_event(key),
+                 [self()],
+                 {make_ref(), invocation_owner}
+               )
+             )
+
+    monitor = Process.monitor(invocation_owner)
+    Agent.stop(invocation_owner)
+    assert_receive {:DOWN, ^monitor, :process, ^invocation_owner, _}, 5_000
+    assert_receive {:cleanup_started, ^key, _pid}, 5_000
+    assert_receive {:cleanup_finished, ^key}, 5_000
+  end
+
+  test "cleanup timeout kills attempt, retries, ignores stale messages and retires incarnation" do
+    key = resource()
+    holder = holder()
+    cleanup = test_cleanup_event(key, block: true)
+    assert {:ok, _} = dispatch(Events.register(key, holder, cleanup, [self()]))
+
+    task_supervisor = start_supervised!(Task.Supervisor)
+
+    close =
+      Task.Supervisor.async(task_supervisor, fn ->
+        dispatch(Events.close(identity(key), holder))
+      end)
+
+    assert_receive {:cleanup_started, ^key, first_pid}, 5_000
+    lifecycle = Process.whereis(ResourceLifecycle)
+    state = :sys.get_state(lifecycle)
+
+    [{ref, %{pid: ^first_pid}}] =
+      Enum.filter(state.jobs, fn {_ref, job} -> job.pid == first_pid end)
+
+    send(lifecycle, {:cleanup, key})
+    send(lifecycle, {make_ref(), :ok})
+    assert :ok = dispatch(Events.release(key, holder))
+    first_monitor = Process.monitor(first_pid)
+    send(lifecycle, {:cleanup_timeout, ref})
+
+    assert_receive {:DOWN, ^first_monitor, :process, ^first_pid, :killed}, 5_000
+    assert_receive {:cleanup_started, ^key, retry_pid}, 5_000
+    refute retry_pid == first_pid
+    send(retry_pid, {:allow_cleanup, key})
+    assert :ok = Task.await(close, 5_000)
+
+    assert {:error, :stale_resource} =
+             dispatch(Events.register(key, holder(), cleanup_event(), [self()]))
+  end
+
   test "completion fences late registrations even when there were no resources" do
     holder = holder()
     assert :ok = dispatch(Events.finish(holder))
@@ -212,6 +364,19 @@ defmodule Zaq.Engine.ResourceLifecycleTest do
 
   defp cleanup_event(session), do: CloseBrowserSession.event(session)
 
+  defp test_cleanup_event(key, opts \\ []) do
+    Zaq.Event.new(
+      %{action: :list, opts: [test_pid: self(), key: key, block: opts[:block]]},
+      :engine,
+      target_node: node(),
+      opts: [
+        action: :conversation,
+        confidential: true,
+        conversations_module: Zaq.TestSupport.ResourceLifecycleCleanup
+      ]
+    )
+  end
+
   defp dispatch(event), do: NodeRouter.dispatch(event).response
   defp dispatch(peer, event), do: :peer.call(peer, NodeRouter, :dispatch, [event]).response
 
@@ -238,5 +403,75 @@ defmodule Zaq.Engine.ResourceLifecycleTest do
       Process.sleep(20)
       assert_eventually(fun, attempts - 1)
     end
+  end
+end
+
+defmodule Zaq.Engine.ResourceLifecycleAuthorityTest do
+  use ExUnit.Case, async: false
+
+  alias Zaq.Engine.ResourceLifecycle
+  alias Zaq.ResourceLifecycle.Events
+
+  test "configured authority accepts local node names and catches coordinator self-calls" do
+    previous = Application.fetch_env(:zaq, :resource_lifecycle_engine_node)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, value} -> Application.put_env(:zaq, :resource_lifecycle_engine_node, value)
+        :error -> Application.delete_env(:zaq, :resource_lifecycle_engine_node)
+      end
+    end)
+
+    Application.put_env(:zaq, :resource_lifecycle_engine_node, node())
+    holder = {:test_request, make_ref()}
+    event = Events.close({:test_resource, make_ref()}, holder)
+    assert :ok = ResourceLifecycle.handle_event(event, :close_resource_attachment).response
+
+    Application.put_env(:zaq, :resource_lifecycle_engine_node, Atom.to_string(node()))
+    assert :ok = ResourceLifecycle.handle_event(event, :close_resource_attachment).response
+
+    Application.put_env(
+      :zaq,
+      :resource_lifecycle_engine_node,
+      :nonmatching_resource_lifecycle_node
+    )
+
+    assert {:error, :lifecycle_unavailable} =
+             ResourceLifecycle.handle_event(event, :close_resource_attachment).response
+
+    Application.put_env(:zaq, :resource_lifecycle_engine_node, node())
+    coordinator = Process.whereis(ResourceLifecycle)
+    test_pid = self()
+    ref = make_ref()
+
+    # The coordinator's own synchronous call exits immediately; the handler turns it into an unavailable response.
+    :sys.replace_state(coordinator, fn state ->
+      response = ResourceLifecycle.handle_event(event, :close_resource_attachment).response
+      send(test_pid, {ref, self(), response})
+      state
+    end)
+
+    assert_receive {^ref, ^coordinator, {:error, :lifecycle_unavailable}}
+    assert :ok = ResourceLifecycle.handle_event(event, :close_resource_attachment).response
+    assert Process.whereis(ResourceLifecycle) == coordinator
+  end
+end
+
+defmodule Zaq.TestSupport.ResourceLifecycleCleanup do
+  def list_conversations(opts) do
+    key = opts[:key]
+    send(opts[:test_pid], {:cleanup_started, key, self()})
+
+    if opts[:block] do
+      receive do
+        {:allow_cleanup, ^key} ->
+          :ok
+      after
+        5_000 -> raise "timed out waiting for cleanup permission for #{inspect(key)}"
+      end
+    end
+
+    send(opts[:test_pid], {:cleanup_finished, key})
+    :ok
   end
 end
