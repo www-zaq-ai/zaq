@@ -89,7 +89,7 @@ test.describe("BO History page", () => {
     ).not.toBeVisible();
   });
 
-  test("bulk selection bar and select-all", async ({ page, request }) => {
+  test("bulk selection bar and select-all", { tag: "@ui-parity" }, async ({ page, request }) => {
     const one = `E2E History Bulk One ${Date.now()}`;
     const two = `E2E History Bulk Two ${Date.now()}`;
     await createE2EConversation(request, { title: one, channel_type: "bo" });

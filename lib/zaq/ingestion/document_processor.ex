@@ -1,10 +1,7 @@
 defmodule Zaq.Ingestion.DocumentProcessor do
   @moduledoc """
-  Processes documents using layout-aware chunking.
-
-  Takes Markdown from `DocumentConversion` for structured chunking with `DocumentChunker`,
-  embedding generation via `Zaq.Embedding.Client`, and storage using
-  the `Zaq.Ingestion.Chunk` Ecto schema.
+  Builds chunk metadata, inserts precomputed vectors for authorized refreshes,
+  and retrieves indexed chunks.
 
   Exposes BM25+vector hybrid search via parallel `Task.async` with Elixir-side
   RRF fusion, and query extraction with optional caller-owned token budgets.
@@ -22,12 +19,9 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
   alias Zaq.Ingestion.{
     Chunk,
-    ChunkLanguages,
     Document,
     DocumentAccess,
     DocumentChunker,
-    DocumentConversion,
-    DocumentIngestionSummary,
     FTSBackend,
     KnowledgeChunks
   }
@@ -35,15 +29,11 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   alias Zaq.Ingestion.LanguageDetector
   alias Zaq.Repo
 
-  require Logger
-
   @doc """
   Returns the message used to replace chunk content when a user lacks access.
   Referenced in tests and the answering prompt migration.
   """
   defdelegate access_denied_message(), to: KnowledgeChunks
-
-  @supported_extensions ~w(.md .pdf .docx .pptx .xlsx .csv .png .jpg .jpeg)
 
   @rrf_k 60
 
@@ -64,7 +54,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     not Enum.any?(for(<<value::float-16 <- values>>, do: value), &(&1 != 0.0))
   end
 
-  defp validate_query_embedding(embedding) do
+  defp validate_nonzero_embedding(embedding) do
     if zero_halfvec?(embedding), do: {:error, :zero_norm_embedding}, else: :ok
   end
 
@@ -73,373 +63,32 @@ defmodule Zaq.Ingestion.DocumentProcessor do
     |> Keyword.get(:hybrid_search_limit, 20)
   end
 
-  defp chunk_processing_concurrency do
-    default = System.schedulers_online()
-
-    Application.get_env(:zaq, Zaq.Ingestion, [])
-    |> Keyword.get(:chunk_processing_concurrency, default)
-    |> normalize_concurrency(default)
-  end
-
-  defp chunk_processing_timeout do
-    Application.get_env(:zaq, Zaq.Ingestion, [])
-    |> Keyword.get(:chunk_processing_timeout, 90_000)
-  end
-
-  defp normalize_concurrency(value, _default) when is_integer(value) and value > 0, do: value
-  defp normalize_concurrency(_value, default), do: default
-
-  # ---------------------------------------------------------------------------
-  # Ingestion - folder / single file
-  # ---------------------------------------------------------------------------
-
-  @doc """
-  Processes all supported files in the given folder path.
-
-  Supported formats: `.md`, `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.png`, `.jpg`
-
-  ## Examples
-
-      iex> Zaq.Ingestion.DocumentProcessor.process_folder("docs/")
-      {:ok, %{processed: 5, failed: 0}}
-  """
-  def process_folder(folder_path) do
-    results =
-      folder_path
-      |> Path.join("*")
-      |> Path.wildcard()
-      |> Stream.filter(&supported_file?/1)
-      |> Enum.reduce(%{processed: 0, failed: 0, total: 0}, fn file_path, acc ->
-        case process_single_file(file_path) do
-          {:ok, _} -> %{acc | processed: acc.processed + 1, total: acc.total + 1}
-          {:error, _} -> %{acc | failed: acc.failed + 1, total: acc.total + 1}
-        end
-      end)
-
-    Logger.info(
-      "Processed #{results.total} files from #{folder_path} (ok=#{results.processed}, failed=#{results.failed})"
-    )
-
-    {:ok, %{processed: results.processed, failed: results.failed}}
-  end
-
-  defp supported_file?(file_path) do
-    Path.extname(file_path) in @supported_extensions
-  end
-
-  @doc """
-  Processes a single file: converts to markdown if needed, then reads ->
-  upserts document -> chunks -> embeds -> stores.
-
-  Supported formats: `.md`, `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.png`, `.jpg`
-  """
-  def process_single_file(file_path) do
-    process_single_file(file_path, [])
-  end
-
-  def process_single_file(file_path, opts) do
-    case process_single_file_with_report(file_path, opts) do
-      {:ok, document, %{failed_chunks: 0}} ->
-        {:ok, document}
-
-      {:ok, _document, %{failed_chunks: failed_chunks}} ->
-        {:error, "#{failed_chunks} chunks failed to store"}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
-  @doc """
-  Prepares a file for chunk ingestion without generating embeddings.
-
-  Returns `{ :ok, document, indexed_chunk_payloads }` where payloads are
-  `{chunk_payload_map, chunk_index}` tuples.
-
-  Converted Markdown is stored on the primary document; any files created while
-  converting are temporary materialization artifacts owned by the caller.
-  """
-  def prepare_file_chunks(file_path, opts \\ []) do
-    Logger.info("Preparing file chunks: #{file_path}")
-
-    with {:ok, content} <- DocumentConversion.read_file(file_path, opts),
-         {:ok, source} <- extract_source(content, file_path, opts),
-         {:ok, document} <-
-           store_document(
-             content,
-             source,
-             source_metadata(opts),
-             document_title(opts)
-           ) do
-      sections = DocumentChunker.parse_layout(content, format: :markdown)
-      chunks = DocumentChunker.chunk_sections(sections)
-
-      indexed_payloads =
-        chunks
-        |> Enum.with_index(1)
-        |> Enum.map(fn {chunk, index} -> {chunk_to_payload(chunk), index} end)
-
-      {:ok, document, indexed_payloads}
-    else
-      {:error, reason} = error ->
-        Logger.error("Failed to prepare chunks for #{file_path}: #{inspect(reason)}")
-        error
-    end
-  end
-
-  @doc """
-  Processes a single file and returns an ingestion report with chunk-level progress.
-
-  Converted Markdown is stored on the primary document.
-  """
-  def process_single_file_with_report(file_path, opts \\ []) do
-    Logger.info("Processing file: #{file_path}")
-
-    with {:ok, content} <- DocumentConversion.read_file(file_path, opts),
-         {:ok, source} <- extract_source(content, file_path, opts),
-         {:ok, document} <-
-           store_document(
-             content,
-             source,
-             source_metadata(opts),
-             document_title(opts)
-           ),
-         {:ok, report} <- process_and_store_chunks_report(content, document.id, opts) do
-      Logger.info("Successfully processed: #{source}")
-      {:ok, document, report}
-    else
-      {:error, reason} = error ->
-        Logger.error("Failed to process #{file_path}: #{inspect(reason)}")
-        error
-    end
-  end
-
   @doc false
   def sanitize_fts_query(text) do
     FTSBackend.impl().sanitize_query(text)
   end
 
   @doc """
-  Extracts the document source for indexing.
-
-  Data-source ingestion must pass `:source_override`; the fallback is only for
-  direct processor calls and uses the local artifact basename rather than any
-  mounted-volume knowledge.
+  Inserts a chunk with a dimension-checked vector. The caller owns refresh
+  authorization, fencing, and post-commit cache invalidation. The vector must
+  remain nonzero at half precision.
   """
-  def extract_source(content, file_path, opts) do
-    case Keyword.get(opts, :source_override) do
-      source when is_binary(source) and source != "" -> {:ok, source}
-      _ -> extract_source(content, file_path)
+  @spec insert_precomputed_chunk(pos_integer(), pos_integer(), String.t(), [String.t()], map(), [
+          number()
+        ]) ::
+          {:ok, Chunk.t()} | {:error, term()}
+  def insert_precomputed_chunk(document_id, index, content, section_path, metadata, embedding) do
+    with :ok <- validate_nonzero_embedding(embedding) do
+      insert_chunk(document_id, index, content, section_path, metadata, embedding)
     end
-  end
-
-  def extract_source(_content, file_path) do
-    {:ok, Path.basename(file_path)}
-  end
-
-  defp source_metadata(opts) do
-    opts
-    |> Keyword.get(:document_metadata, %{})
-  end
-
-  @doc """
-  Upserts a `Zaq.Ingestion.Document` record.
-  """
-  def store_document(content, source, metadata \\ %{}, title \\ nil) do
-    attrs =
-      %{content: content, source: source, metadata: metadata}
-      |> maybe_put_title(title)
-
-    case Document.upsert(attrs) do
-      {:ok, document} ->
-        Logger.info("Document stored with ID: #{document.id}, source: #{source}")
-        {:ok, document}
-
-      {:error, changeset} ->
-        Logger.error("Failed to store document: #{inspect(changeset)}")
-        {:error, changeset}
-    end
-  end
-
-  defp document_title(opts), do: Keyword.get(opts, :document_title)
-
-  defp maybe_put_title(attrs, title) when is_binary(title) and title != "",
-    do: Map.put(attrs, :title, title)
-
-  defp maybe_put_title(attrs, _title), do: attrs
-
-  @doc """
-  Chunks the content using `DocumentChunker`, generates embeddings,
-  and stores each chunk via the `Chunk` Ecto schema.
-  """
-  def process_and_store_chunks(content, document_id) do
-    case process_and_store_chunks_report(content, document_id, reset_chunks: true) do
-      {:ok, %{results: results, failed_chunks: 0}} ->
-        {:ok, results}
-
-      {:ok, %{results: results, failed_chunks: failed}} ->
-        Logger.error("Failed to store #{failed} out of #{length(results)} chunks")
-        first_error = Enum.find(results, &match?({:error, _}, &1))
-        Logger.error("First error example: #{inspect(first_error)}")
-        {:error, "#{failed} chunks failed to store"}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  @doc """
-  Chunks `content`, generates embeddings, and persists them for `document_id`.
-
-  Returns `{:ok, report}` on success or `{:error, reason}` on failure.
-
-  ## Options
-
-    * `:reset_chunks` - delete existing chunks before inserting (default `true`).
-    * `:retry_chunk_indices` - list of chunk indices to re-process without resetting all chunks.
-  """
-  def process_and_store_chunks_report(content, document_id, opts \\ []) do
-    reset_chunks = Keyword.get(opts, :reset_chunks, true)
-    retry_chunk_indices = Keyword.get(opts, :retry_chunk_indices)
-
-    if reset_chunks do
-      Chunk.delete_by_document(document_id)
-    end
-
-    sections = DocumentChunker.parse_layout(content, format: :markdown)
-    chunks = DocumentChunker.chunk_sections(sections)
-
-    Logger.info("Created #{length(chunks)} layout-aware chunks for document_id: #{document_id}")
-
-    selected_chunks = select_chunks(chunks, retry_chunk_indices)
-
-    results =
-      selected_chunks
-      |> Task.async_stream(
-        fn {chunk, index} ->
-          maybe_delete_chunk_before_store(reset_chunks, document_id, index)
-          {index, store_chunk_with_metadata(chunk, document_id, index)}
-        end,
-        timeout: chunk_processing_timeout(),
-        max_concurrency: chunk_processing_concurrency(),
-        ordered: false
-      )
-      |> Enum.map(fn
-        {:ok, result} -> result
-        {:exit, reason} -> {:error, reason}
-      end)
-
-    failed_chunk_indices =
-      results
-      |> Enum.flat_map(fn
-        {index, {:error, _}} -> [index]
-        _ -> []
-      end)
-
-    normalized_results =
-      results
-      |> Enum.map(fn
-        {index, result} when is_integer(index) -> result
-        {:error, reason} -> {:error, reason}
-      end)
-
-    case Enum.find(normalized_results, &structural_error?/1) do
-      nil ->
-        ingested_chunks = Chunk.count_by_document(document_id)
-        :ok = DocumentIngestionSummary.refresh_inline(document_id, chunks, results, reset_chunks)
-
-        {:ok,
-         %{
-           results: normalized_results,
-           total_chunks: length(chunks),
-           ingested_chunks: ingested_chunks,
-           failed_chunks: length(failed_chunk_indices),
-           failed_chunk_indices: failed_chunk_indices
-         }}
-
-      structural_error ->
-        Logger.error("Structural error while storing chunks: #{inspect(structural_error)}")
-        {:error, "Structural chunk processing error: #{inspect(structural_error)}"}
-    end
-  end
-
-  defp select_chunks(chunks, retry_chunk_indices) when is_list(retry_chunk_indices) do
-    retry_set = MapSet.new(retry_chunk_indices)
-
-    chunks
-    |> Enum.with_index(1)
-    |> Enum.filter(fn {_chunk, index} -> MapSet.member?(retry_set, index) end)
-  end
-
-  defp select_chunks(chunks, _retry_chunk_indices), do: Enum.with_index(chunks, 1)
-
-  defp maybe_delete_chunk_before_store(true, _document_id, _index), do: :ok
-
-  defp maybe_delete_chunk_before_store(false, document_id, index) do
-    Chunk.delete_by_document_and_index(document_id, index)
-    :ok
-  end
-
-  defp chunk_to_payload(%DocumentChunker.Chunk{} = chunk) do
-    %{
-      "language" => LanguageDetector.detect(chunk.content),
-      "section_id" => chunk.section_id,
-      "content" => chunk.content,
-      "section_path" => chunk.section_path,
-      "tokens" => chunk.tokens,
-      "metadata" => chunk.metadata,
-      "start_page" => chunk.start_page,
-      "end_page" => chunk.end_page,
-      "start_line" => chunk.start_line,
-      "end_line" => chunk.end_line
-    }
-  end
-
-  defp structural_error?({:error, :dimension_mismatch}), do: true
-  defp structural_error?({:error, %DBConnection.ConnectionError{}}), do: true
-  defp structural_error?({:error, %Postgrex.Error{}}), do: true
-  defp structural_error?(_), do: false
-
-  @doc """
-  Stores a single chunk: embeds the content, validates dimension, and inserts
-  via Ecto.
-  """
-  def store_chunk_with_metadata(%DocumentChunker.Chunk{} = chunk, document_id, index) do
-    # Embed the enriched input; persist only the verbatim content. The
-    # fallback stays at this call site — Zaq.Embedding.Client also serves
-    # query-time callers that must receive plain text.
-    case EmbeddingClient.embed(chunk.embedding_input || chunk.content) do
-      {:ok, embedding} ->
-        expected_dim = EmbeddingClient.dimension()
-
-        if length(embedding) != expected_dim do
-          Logger.error(
-            "Embedding dimension mismatch: expected #{expected_dim}, got #{length(embedding)}"
-          )
-
-          {:error, :dimension_mismatch}
-        else
-          insert_nonzero_chunk(chunk, document_id, index, embedding)
-        end
-
-      {:error, reason} ->
-        Logger.error("Failed to generate embedding for chunk #{index}: #{inspect(reason)}")
-        {:error, reason}
-    end
-  end
-
-  defp insert_nonzero_chunk(chunk, document_id, index, embedding) do
-    if zero_halfvec?(embedding),
-      do: {:error, :zero_norm_embedding},
-      else: insert_chunk(chunk, document_id, index, embedding)
   end
 
   # ---------------------------------------------------------------------------
   # Chunk insertion (Ecto)
   # ---------------------------------------------------------------------------
 
-  defp insert_chunk(%DocumentChunker.Chunk{} = chunk, document_id, index, embedding) do
-    language = LanguageDetector.detect(chunk.content)
+  defp insert_chunk(document_id, index, content, section_path, metadata, embedding) do
+    language = LanguageDetector.detect(content)
 
     search_configuration =
       case FTSBackend.impl() do
@@ -454,26 +103,20 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
     attrs = %{
       document_id: document_id,
-      content: chunk.content,
+      content: content,
       chunk_index: index,
-      section_path: chunk.section_path,
-      metadata: Map.put(build_metadata(chunk), "search_configuration", search_configuration),
+      section_path: section_path,
+      metadata:
+        metadata
+        |> Map.delete(:search_configuration)
+        |> Map.put("search_configuration", search_configuration),
       embedding: Pgvector.HalfVector.new(embedding),
       language: language
     }
 
     %Chunk{}
     |> Chunk.changeset(attrs)
-    |> Repo.insert()
-    |> case do
-      {:ok, record} ->
-        ChunkLanguages.invalidate()
-        {:ok, record}
-
-      {:error, changeset} ->
-        Logger.error("Failed to insert chunk #{index}: #{inspect(changeset)}")
-        {:error, changeset}
-    end
+    |> Repo.insert(mode: :savepoint)
   end
 
   @doc """
@@ -659,7 +302,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
 
   defp similarity_search_group_by(query_text, source_filter, language) do
     with {:ok, embedding} <- EmbeddingClient.embed(query_text),
-         :ok <- validate_query_embedding(embedding) do
+         :ok <- validate_nonzero_embedding(embedding) do
       embedding_vector = Pgvector.HalfVector.new(embedding)
       threshold = max_cosine_distance()
 
@@ -941,7 +584,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   """
   def similarity_search(query_text, limit \\ 5) do
     with {:ok, embedding} <- EmbeddingClient.embed(query_text),
-         :ok <- validate_query_embedding(embedding) do
+         :ok <- validate_nonzero_embedding(embedding) do
       embedding_vector = Pgvector.HalfVector.new(embedding)
       threshold = max_cosine_distance()
 
@@ -974,7 +617,7 @@ defmodule Zaq.Ingestion.DocumentProcessor do
   """
   def similarity_search_count(query_text) do
     with {:ok, embedding} <- EmbeddingClient.embed(query_text),
-         :ok <- validate_query_embedding(embedding) do
+         :ok <- validate_nonzero_embedding(embedding) do
       embedding_vector = Pgvector.HalfVector.new(embedding)
       limit = hybrid_search_limit()
 

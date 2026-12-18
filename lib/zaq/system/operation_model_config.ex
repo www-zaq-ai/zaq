@@ -13,7 +13,8 @@ defmodule Zaq.System.OperationModelConfig do
   end
 
   @doc "Validates a model selection; only generation selections accept sampling parameters."
-  @spec changeset(t(), map(), :generation | :decision | :reranking) :: Ecto.Changeset.t()
+  @spec changeset(t(), map(), :generation | :decision | :reranking | :transcription) ::
+          Ecto.Changeset.t()
   def changeset(config, attrs, purpose \\ :generation) do
     fields =
       if purpose == :generation,
@@ -41,11 +42,12 @@ defmodule Zaq.System.OperationModelConfig do
     |> validate_number(:top_p, greater_than: 0.0, less_than_or_equal_to: 1.0)
   end
 
-  defp validate_sampling(changeset, purpose) when purpose in [:decision, :reranking],
-    do: changeset
+  defp validate_sampling(changeset, purpose)
+       when purpose in [:decision, :reranking, :transcription],
+       do: changeset
 
-  @doc "Text output is required; an unknown catalog entry is handled by custom-model selection."
-  @spec supports?(map(), :generation | :decision | :reranking) :: boolean()
+  @doc "Checks explicit catalog capabilities for the selected operation."
+  @spec supports?(map(), :generation | :decision | :reranking | :transcription) :: boolean()
   def supports?(model, purpose \\ :generation)
 
   def supports?(model, :generation) do
@@ -60,4 +62,7 @@ defmodule Zaq.System.OperationModelConfig do
     output = get_in(model, [Access.key(:modalities, %{}), :output]) || []
     :decisions in output
   end
+
+  def supports?(%{execution: %{transcription: %{supported: true}}}, :transcription), do: true
+  def supports?(_model, :transcription), do: false
 end

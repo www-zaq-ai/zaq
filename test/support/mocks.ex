@@ -1,4 +1,3 @@
-Mox.defmock(Zaq.DocumentProcessorMock, for: Zaq.DocumentProcessorBehaviour)
 Mox.defmock(Zaq.NodeRouterMock, for: Zaq.NodeRouter.Behaviour)
 Mox.defmock(Zaq.UserPortal.ClientMock, for: Zaq.UserPortal.ClientBehaviour)
 Mox.defmock(Zaq.Channels.EmailBridge.ImapClientMock, for: Zaq.Channels.EmailBridge.ImapClient)

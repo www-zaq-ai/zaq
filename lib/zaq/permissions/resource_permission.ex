@@ -29,6 +29,8 @@ defmodule Zaq.Permissions.ResourcePermission do
   virtual field for convenience when the resource type is always known.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   use Ecto.Schema
   import Ecto.Changeset
 

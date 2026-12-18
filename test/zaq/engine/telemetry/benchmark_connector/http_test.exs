@@ -48,6 +48,18 @@ defmodule Zaq.Engine.Telemetry.BenchmarkConnector.HTTPTest do
              HTTP.pull_rollups(%{"since" => nil})
   end
 
+  test "pull_rollups/1 returns the transport error from Req" do
+    Req.Test.stub(HTTP, fn conn ->
+      assert conn.method == "POST"
+      assert conn.request_path == "/api/v1/telemetry/benchmarks"
+
+      Req.Test.transport_error(conn, :econnrefused)
+    end)
+
+    assert {:error, %Req.TransportError{reason: :econnrefused}} =
+             HTTP.pull_rollups(%{"since" => nil})
+  end
+
   test "includes bearer token when configured in env" do
     previous = Elixir.System.get_env("TELEMETRY_REMOTE_TOKEN")
     Elixir.System.put_env("TELEMETRY_REMOTE_TOKEN", "secret-token")

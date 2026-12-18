@@ -5,8 +5,18 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
   alias Jido.Chat.Incoming, as: ChatIncoming
   alias Zaq.Accounts.People
   alias Zaq.Agent.{Executor, ServerManager}
-  alias Zaq.Channels.{CommunicationBridge, JidoChatBridge}
-  alias Zaq.Engine.{ChannelConfig, Conversations, HistoryIngress}
+  alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Channels.{CommunicationBridge, EventNames, JidoChatBridge}
+
+  alias Zaq.Engine.{
+    ChannelConfig,
+    Conversations,
+    EventRegistry,
+    HistoryIngress,
+    IncomingMessageRouting,
+    Workflows
+  }
+
   alias Zaq.Engine.Conversations.Message
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Event
@@ -14,30 +24,29 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
   alias Zaq.Permissions.ChannelHistoryResource
   alias Zaq.TestSupport.{HistoryMediaAdapter, IntegrationAgent, MultiAgentOpenAIStub, OpenAIStub}
 
-  test "media-only capture remains downloadable by a later agent after runtime restart" do
-    owner = self()
+  @media_bytes Base.decode64!(
+                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII="
+               )
 
-    bytes =
-      Base.decode64!(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5WQAAAAASUVORK5CYII="
-      )
+  defp media_stub(answer, assert_initial_request) do
+    owner = self()
 
     handler = fn conn, body ->
       cond do
         conn.request_path == "/v1/media/native-file" ->
           send(owner, :downloaded_history_media)
-          {200, bytes}
+          {200, @media_bytes}
 
         MultiAgentOpenAIStub.tool_result?(body) ->
-          assert body =~ Base.encode64(bytes)
+          assert body =~ Base.encode64(@media_bytes)
           send(owner, :model_consumed_history_media)
 
-          {200,
-           MultiAgentOpenAIStub.text_sse("The historical image was analysed.", "gpt-4.1-mini")}
+          {200, MultiAgentOpenAIStub.text_sse(answer, "gpt-4.1-mini")}
 
         true ->
           refute body =~ "materialization_source"
-          refute body =~ "channel_config_id"
+          refute body =~ Base.encode64(@media_bytes)
+          assert_initial_request.(body)
           [_, handle] = Regex.run(~r/(mat_[A-Za-z0-9_-]+)/, body)
           send(owner, {:model_history_alias, handle})
 
@@ -52,6 +61,10 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
 
     {server, endpoint} = OpenAIStub.server(handler, owner)
     start_supervised!(server)
+    endpoint
+  end
+
+  defp channel_message(endpoint) do
     Code.ensure_loaded!(HistoryMediaAdapter)
     channels = Application.fetch_env!(:zaq, :channels)
 
@@ -105,7 +118,7 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
           kind: :image,
           filename: "photo.png",
           media_type: "image/png",
-          size_bytes: byte_size(bytes),
+          size_bytes: byte_size(@media_bytes),
           url: "https://wrong-provider-url.invalid/photo.png",
           metadata: %{file_id: "native-file"}
         }
@@ -113,6 +126,17 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
     }
 
     incoming = JidoChatBridge.to_internal(source, %{provider: :mattermost, id: config.id})
+    {incoming, person, config}
+  end
+
+  test "media-only capture remains downloadable by a later agent after runtime restart" do
+    endpoint =
+      media_stub("The historical image was analysed.", fn body ->
+        refute body =~ "channel_config_id"
+      end)
+
+    {incoming, person, config} = channel_message(endpoint)
+
     assert {:ok, capture} = HistoryIngress.capture(incoming)
     original = Repo.get!(Message, capture.message_id)
     assert original.content == ""
@@ -176,5 +200,100 @@ defmodule Zaq.Agent.AttachmentHistoryIntegrationTest do
       assert Repo.get!(Message, capture.message_id).attachments == original.attachments
       :ok = ServerManager.stop_server(agent)
     end
+  end
+
+  test "an incoming channel attachment triggers a workflow that delivers the media to its agent" do
+    start_supervised!(EventRegistry)
+    router = Application.fetch_env!(:zaq, :node_router)
+    Application.put_env(:zaq, :node_router, Zaq.NodeRouter)
+    on_exit(fn -> Application.put_env(:zaq, :node_router, router) end)
+
+    answer = "The workflow image was analysed."
+
+    endpoint =
+      media_stub(answer, fn body ->
+        assert MultiAgentOpenAIStub.latest_user_message(body) =~ "photo.png"
+      end)
+
+    {incoming, person, config} = channel_message(endpoint)
+    assert [attachment] = incoming.attachments
+    assert attachment.content == nil
+    assert attachment.provenance_ref == nil
+
+    assert {:ok, _} =
+             IncomingMessageRouting.upsert_rule(%{channel_config_id: config.id}, %{
+               routing_mode: :none
+             })
+
+    agent =
+      IntegrationAgent.create!(
+        endpoint,
+        "workflow-media-#{Ecto.UUID.generate()}",
+        "Analyse the attached image using its download handle.",
+        ["data_source.download_document"]
+      )
+
+    on_exit(fn -> ServerManager.stop_server(agent) end)
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Analyse channel attachment",
+        status: "active",
+        nodes: [
+          %{
+            name: "analyse",
+            type: "action",
+            module: inspect(RunAgent),
+            index: 0,
+            params: %{"agent_id" => agent.id, "input" => "Analyse the attached image"}
+          }
+        ],
+        edges: [
+          %{"from" => "start", "to" => "analyse", "mapping" => %{"attachments" => "attachments"}}
+        ]
+      })
+
+    event_name =
+      EventNames.message_received(incoming, :workflow_only, channel_config_id: config.id)
+
+    {:ok, trigger} =
+      Workflows.create_trigger(%{event_name: event_name, enabled: true})
+
+    assert {:ok, _} = Workflows.assign_workflow_to_trigger(trigger, workflow)
+    Phoenix.PubSub.subscribe(Zaq.PubSub, "workflow:#{workflow.id}")
+
+    assert :ok =
+             CommunicationBridge.route_incoming_message(
+               incoming,
+               [],
+               %{id: "media-author", provider: :mattermost, person: %{id: person.id}},
+               channel_config_id: config.id
+             )
+
+    assert_receive {:run_finished, %{id: run_id, status: status}}, 10_000
+    assert status == "completed", inspect(Enum.map(Workflows.list_step_runs(run_id), & &1.errors))
+
+    assert_received first
+                    when first == :downloaded_history_media or
+                           elem(first, 0) == :model_history_alias
+
+    assert {:model_history_alias, "mat_" <> _} = first
+    assert_received :downloaded_history_media
+    assert_received :model_consumed_history_media
+    assert_received {:openai_request, "POST", "/v1/responses", _, initial_request}
+    refute String.contains?(initial_request, attachment.materialization_handle)
+
+    assert %{status: "completed", input: input, results: %{"output" => ^answer}} =
+             Workflows.get_step_run_by_name(run_id, "analyse")
+
+    assert [%{"id" => "native-file", "materialization_handle" => handle}] = input["attachments"]
+    assert handle == attachment.materialization_handle
+
+    assert %{actor: %{"person" => %{"id" => person_id}}, assigns: assigns} =
+             Workflows.get_run!(run_id).source_event
+
+    assert person_id == person.id
+    assert assigns["skip_permissions"] == false
+    refute_received :downloaded_history_media
   end
 end

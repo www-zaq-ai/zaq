@@ -49,7 +49,9 @@ defmodule Zaq.Agent.ProviderSpec.Providers.Default do
 
     opts =
       if context.auth_kind == "none" do
-        Keyword.drop(opts, [:api_key, :access_token, :auth_mode])
+        opts
+        |> Keyword.drop([:api_key, :access_token])
+        |> Keyword.put(:auth_mode, :none)
       else
         opts = Keyword.delete(opts, :access_token)
 

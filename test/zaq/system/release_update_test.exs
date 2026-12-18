@@ -53,6 +53,21 @@ defmodule Zaq.System.ReleaseUpdateTest do
     assert {:error, {:invalid_version, "invalid"}} = ReleaseUpdate.check_for_update("invalid")
   end
 
+  test "returns GitHub transport errors" do
+    Req.Test.stub(HTTP, fn conn ->
+      Req.Test.transport_error(conn, :protocol_not_negotiated)
+    end)
+
+    assert {:error, %Req.TransportError{reason: :protocol_not_negotiated}} =
+             ReleaseUpdate.check_for_update("0.18.0")
+  end
+
+  test "rejects a missing supplied version without fetching a release" do
+    Req.Test.stub(HTTP, fn _conn -> flunk("GitHub should not be called") end)
+
+    assert {:error, :missing_version} = ReleaseUpdate.check_for_update(nil)
+  end
+
   test "returns error when github response is malformed" do
     Req.Test.stub(HTTP, fn conn ->
       Req.Test.json(conn, %{"name" => "latest"})

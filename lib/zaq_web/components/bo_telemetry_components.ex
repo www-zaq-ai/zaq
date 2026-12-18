@@ -188,17 +188,27 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
     <section
       id={@id}
       phx-hook="ChartTooltip"
-      class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      class="rounded-2xl border p-4 shadow-sm"
+      style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
     >
       <div class="mb-3 flex items-center justify-between">
-        <p class="font-mono text-[0.65rem] uppercase tracking-[0.18em] text-slate-500">{@title}</p>
+        <p
+          class="font-mono text-[0.65rem] uppercase tracking-[0.18em]"
+          style="color: var(--zaq-text-color-body-tertiary);"
+        >
+          {@title}
+        </p>
         <div class="flex items-center gap-2">
-          <span class="inline-flex items-center gap-1 font-mono text-[0.66rem] text-cyan-700">
+          <span
+            class="inline-flex items-center gap-1 font-mono text-[0.66rem]"
+            style="color: var(--zaq-text-color-body-accent);"
+          >
             <span class="inline-block h-2 w-2 rounded-full bg-[#03b6d4]" /> {@primary_label}
           </span>
           <span
             :if={!@secondary_chart.empty?}
-            class="inline-flex items-center gap-1 font-mono text-[0.66rem] text-slate-700"
+            class="inline-flex items-center gap-1 font-mono text-[0.66rem]"
+            style="color: var(--zaq-text-color-body-secondary);"
           >
             <span
               class="inline-block h-2 w-2 rounded-full"
@@ -208,13 +218,15 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           </span>
           <span
             :if={!@benchmark_chart.empty?}
-            class="inline-flex items-center gap-1 font-mono text-[0.66rem] text-amber-700"
+            class="inline-flex items-center gap-1 font-mono text-[0.66rem]"
+            style="color: var(--zaq-text-color-body-secondary);"
           >
             <span class="inline-block h-2 w-2 rounded-full bg-amber-500" /> benchmark
           </span>
           <span
             :if={!@baseline_chart.empty?}
-            class="inline-flex items-center gap-1 font-mono text-[0.66rem] text-rose-700"
+            class="inline-flex items-center gap-1 font-mono text-[0.66rem]"
+            style="color: var(--zaq-text-color-body-secondary);"
           >
             <span class="inline-block h-2 w-2 rounded-full bg-rose-600" /> {@baseline_label}
           </span>
@@ -223,9 +235,10 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
 
       <div
         :if={@chart.empty?}
-        class="grid h-32 place-items-center rounded-xl border border-dashed border-slate-200"
+        class="grid h-32 place-items-center rounded-xl border border-dashed"
+        style="border-color: var(--zaq-border-color-default);"
       >
-        <p class="font-mono text-xs text-slate-500">No data</p>
+        <p class="font-mono text-xs" style="color: var(--zaq-text-color-body-tertiary);">No data</p>
       </div>
 
       <svg :if={!@chart.empty?} viewBox={"0 0 #{@width} #{@height}"} class="h-40 w-full">
@@ -234,7 +247,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           y1={@chart.bottom}
           x2={@chart.right}
           y2={@chart.bottom}
-          stroke="#cbd5e1"
+          stroke="var(--zaq-border-color-strong)"
           stroke-width="1"
         />
         <line
@@ -242,7 +255,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           y1={@chart.top}
           x2={@chart.left}
           y2={@chart.bottom}
-          stroke="#cbd5e1"
+          stroke="var(--zaq-border-color-strong)"
           stroke-width="1"
         />
         <path d={@chart.area_path} fill="rgba(3, 182, 212, 0.12)" />
@@ -292,7 +305,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           cy={point.y}
           r="4.5"
           fill={point.color}
-          stroke="#ffffff"
+          stroke="var(--zaq-surface-color-raised)"
           stroke-width="1.5"
           class="cursor-pointer transition-all duration-200 hover:r-[6]"
           data-tip-label={point.label}
@@ -309,7 +322,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           cy={point.y}
           r="3.6"
           fill={point.color}
-          stroke="#ffffff"
+          stroke="var(--zaq-surface-color-raised)"
           stroke-width="1"
           class="cursor-pointer transition-all duration-200 hover:r-[5]"
           data-tip-label={
@@ -332,7 +345,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           cy={point.y}
           r="3.5"
           fill={point.color}
-          stroke="#ffffff"
+          stroke="var(--zaq-surface-color-raised)"
           stroke-width="1"
           class="cursor-pointer transition-all duration-200 hover:r-[5]"
           data-tip-label={point.label <> " benchmark"}
@@ -349,7 +362,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           cy={point.y}
           r="3.5"
           fill={point.color}
-          stroke="#ffffff"
+          stroke="var(--zaq-surface-color-raised)"
           stroke-width="1"
           class="cursor-pointer transition-all duration-200 hover:r-[5]"
           data-tip-label={point.label <> " " <> @baseline_label}
@@ -366,14 +379,15 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           y1={@chart.bottom}
           x2={tick.x}
           y2={@chart.bottom + 4}
-          stroke="#94a3b8"
+          stroke="var(--zaq-border-color-strong)"
           stroke-width="1"
         />
         <text
           :for={tick <- @chart.x_ticks}
           x={tick.x}
           y={@chart.bottom + 14}
-          fill="#64748b"
+          fill="currentColor"
+          style="color: var(--zaq-text-color-body-tertiary);"
           font-size="10"
           font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
           text-anchor={tick.anchor}
@@ -467,20 +481,33 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
     <section
       id={@id}
       phx-hook="ChartTooltip"
-      class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      class="rounded-2xl border p-4 shadow-sm"
+      style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
     >
-      <p class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em] text-slate-500">{@title}</p>
+      <p
+        class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em]"
+        style="color: var(--zaq-text-color-body-tertiary);"
+      >
+        {@title}
+      </p>
 
       <div class="flex items-center gap-4">
         <svg viewBox="0 0 120 120" class="h-28 w-28 shrink-0">
-          <circle cx="60" cy="60" r="42" fill="none" stroke="#e2e8f0" stroke-width="14" />
+          <circle
+            cx="60"
+            cy="60"
+            r="42"
+            fill="none"
+            stroke="var(--zaq-surface-color-elevated)"
+            stroke-width="14"
+          />
           <circle
             :if={@donut.empty?}
             cx="60"
             cy="60"
             r="42"
             fill="none"
-            stroke="#cbd5e1"
+            stroke="var(--zaq-border-color-strong)"
             stroke-width="14"
             stroke-dasharray="2 6"
           />
@@ -515,16 +542,25 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
         </svg>
 
         <div class="min-w-0 flex-1 space-y-1.5">
-          <p :if={@donut.empty?} class="font-mono text-xs text-slate-500">No data</p>
+          <p
+            :if={@donut.empty?}
+            class="font-mono text-xs"
+            style="color: var(--zaq-text-color-body-tertiary);"
+          >
+            No data
+          </p>
           <div :for={segment <- @donut.legend} class="flex items-center justify-between text-xs">
-            <span class="flex items-center gap-2 font-mono text-slate-600">
+            <span
+              class="flex items-center gap-2 font-mono"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               <span
                 class="inline-block h-2 w-2 rounded-full"
                 style={"background-color: #{segment.color}"}
               />
               {segment.label}
             </span>
-            <span class="font-mono text-slate-500">
+            <span class="font-mono" style="color: var(--zaq-text-color-body-tertiary);">
               {format_value(segment.value)} ({segment.percent}%)
             </span>
           </div>
@@ -566,15 +602,21 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
       data-pointer-x={@gauge.pointer_x}
       data-pointer-y={@gauge.pointer_y}
       data-gauge-ratio={@gauge.ratio}
-      class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      class="rounded-2xl border p-4 shadow-sm"
+      style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
     >
-      <p class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em] text-slate-500">{@label}</p>
+      <p
+        class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em]"
+        style="color: var(--zaq-text-color-body-tertiary);"
+      >
+        {@label}
+      </p>
 
       <svg viewBox="0 0 220 130" class="h-32 w-full">
         <polyline
           points={@gauge.base_points}
           fill="none"
-          stroke="#e2e8f0"
+          stroke="var(--zaq-surface-color-elevated)"
           stroke-width="14"
           stroke-linecap="round"
         />
@@ -591,7 +633,8 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           y1="110"
           x2={@gauge.pointer_x}
           y2={@gauge.pointer_y}
-          stroke="#0f172a"
+          stroke="currentColor"
+          style="color: var(--zaq-text-color-body-default);"
           stroke-width="2"
         />
         <line
@@ -605,16 +648,32 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
           stroke-dasharray="4 3"
           data-gauge-pointer="benchmark"
         />
-        <circle cx="110" cy="110" r="4" fill="#0f172a" />
+        <circle
+          cx="110"
+          cy="110"
+          r="4"
+          fill="currentColor"
+          style="color: var(--zaq-text-color-body-default);"
+        />
       </svg>
 
       <div class="mt-2 flex items-end justify-between">
-        <p class="text-2xl font-semibold text-slate-900">{format_value(@gauge.current)}</p>
+        <p
+          phx-no-format
+          class="text-2xl font-semibold"
+          style="color: var(--zaq-text-color-body-default);"
+        >{format_value(@gauge.current)}</p>
         <div class="text-right">
-          <p :if={@benchmark_gauge} class="font-mono text-[0.65rem] text-amber-600">
+          <p
+            :if={@benchmark_gauge}
+            class="font-mono text-[0.65rem]"
+            style="color: var(--zaq-text-color-body-secondary);"
+          >
             benchmark {format_value(@benchmark_gauge.current)}
           </p>
-          <p class="font-mono text-xs text-slate-500">{format_value(@min)} - {format_value(@max)}</p>
+          <p class="font-mono text-xs" style="color: var(--zaq-text-color-body-tertiary);">
+            {format_value(@min)} - {format_value(@max)}
+          </p>
         </div>
       </div>
     </section>
@@ -756,15 +815,22 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
     <section
       id={@id}
       phx-hook="ChartTooltip"
-      class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+      class="rounded-2xl border p-4 shadow-sm"
+      style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
     >
-      <p class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em] text-slate-500">{@title}</p>
+      <p
+        class="mb-3 font-mono text-[0.65rem] uppercase tracking-[0.18em]"
+        style="color: var(--zaq-text-color-body-tertiary);"
+      >
+        {@title}
+      </p>
 
       <div
         :if={@radar.empty?}
-        class="grid h-48 place-items-center rounded-xl border border-dashed border-slate-200"
+        class="grid h-48 place-items-center rounded-xl border border-dashed"
+        style="border-color: var(--zaq-border-color-default);"
       >
-        <p class="font-mono text-xs text-slate-500">No data</p>
+        <p class="font-mono text-xs" style="color: var(--zaq-text-color-body-tertiary);">No data</p>
       </div>
 
       <div :if={!@radar.empty?} class="flex flex-col gap-3 lg:flex-row lg:items-center">
@@ -773,7 +839,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
             :for={ring <- @radar.rings}
             points={ring}
             fill="none"
-            stroke="#e2e8f0"
+            stroke="var(--zaq-border-color-default)"
             stroke-width="1"
           />
           <line
@@ -782,7 +848,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
             y1={@radar.cy}
             x2={axis.x}
             y2={axis.y}
-            stroke="#cbd5e1"
+            stroke="var(--zaq-border-color-strong)"
             stroke-width="1"
           />
           <polygon
@@ -806,7 +872,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
             cy={point.y}
             r="4.5"
             fill={point.color}
-            stroke="#ffffff"
+            stroke="var(--zaq-surface-color-raised)"
             stroke-width="1.5"
             class="cursor-pointer"
             data-tip-label={point.label}
@@ -822,7 +888,7 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
             cy={point.y}
             r="3.8"
             fill="#f59e0b"
-            stroke="#ffffff"
+            stroke="var(--zaq-surface-color-raised)"
             stroke-width="1"
             class="cursor-pointer"
             data-tip-label={point.label <> " benchmark"}
@@ -838,27 +904,39 @@ defmodule ZaqWeb.Components.BOTelemetryComponents do
         <div class="grid flex-1 grid-cols-2 gap-2">
           <div
             :if={!@benchmark_radar.empty?}
-            class="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-2"
+            class="rounded-lg border px-2.5 py-2"
+            style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
           >
-            <p class="flex items-center gap-2 font-mono text-[0.65rem] text-amber-700">
+            <p
+              class="flex items-center gap-2 font-mono text-[0.65rem]"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               <span class="inline-block h-2 w-2 rounded-full bg-amber-500" /> Benchmark lane
             </p>
-            <p class="text-sm font-medium text-amber-700">Peer distant sample</p>
+            <p class="text-sm font-medium" style="color: var(--zaq-text-color-body-secondary);">
+              Peer distant sample
+            </p>
           </div>
           <div
             :for={axis <- @radar.legend}
             data-radar-label={axis.label}
             data-radar-color={axis.color}
-            class="rounded-lg border border-slate-200 px-2.5 py-2"
+            class="rounded-lg border px-2.5 py-2"
+            style="border-color: var(--zaq-border-color-default);"
           >
-            <p class="flex items-center gap-2 font-mono text-[0.65rem] text-slate-500">
+            <p
+              class="flex items-center gap-2 font-mono text-[0.65rem]"
+              style="color: var(--zaq-text-color-body-tertiary);"
+            >
               <span
                 class="inline-block h-2 w-2 rounded-full"
                 style={"background-color: #{axis.color}"}
               />
               {axis.label}
             </p>
-            <p class="text-sm font-medium text-slate-800">{format_value(axis.value)}</p>
+            <p class="text-sm font-medium" style="color: var(--zaq-text-color-body-default);">
+              {format_value(axis.value)}
+            </p>
           </div>
         </div>
       </div>

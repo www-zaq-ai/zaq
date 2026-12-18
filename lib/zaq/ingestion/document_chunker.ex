@@ -82,6 +82,8 @@ defmodule Zaq.Ingestion.DocumentChunker do
       :end_line
     ]
 
+    @type t :: %__MODULE__{}
+
     @doc """
     The text sent to the embedding model for `content` chunked under
     `section_path`.
@@ -162,6 +164,15 @@ defmodule Zaq.Ingestion.DocumentChunker do
         _ -> {:error, {:invalid_format, format}}
       end
     end
+  end
+
+  @doc "Splits Markdown or plain text into ordered chunks with one-based indices."
+  @spec indexed_chunks(String.t(), :markdown | :text) :: [{Chunk.t(), pos_integer()}]
+  def indexed_chunks(content, format) when format in [:markdown, :text] do
+    content
+    |> parse_layout(format: format)
+    |> chunk_sections()
+    |> Enum.with_index(1)
   end
 
   @doc """

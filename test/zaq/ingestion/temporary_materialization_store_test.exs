@@ -4,27 +4,23 @@ defmodule Zaq.Ingestion.TemporaryMaterializationStoreTest do
   alias Zaq.Contracts.Record
   alias Zaq.Ingestion.TemporaryMaterializationStore
 
-  test "writes markdown content in an isolated temporary root" do
-    record = record("markdown-file")
+  test "stages exact text and binary bytes with their converter extension, then cleans up" do
+    for {extension, bytes} <- [{".md", "# Temp"}, {".pdf", <<1, 2, 3>>}] do
+      root =
+        TemporaryMaterializationStore.with_original(
+          record("download"),
+          bytes,
+          extension,
+          fn stored ->
+            assert File.read!(stored.absolute_path) == bytes
+            assert Path.extname(stored.absolute_path) == extension
+            assert String.contains?(stored.root_path, "zaq_temporary_materializations")
+            stored.root_path
+          end
+        )
 
-    assert {:ok, stored} = TemporaryMaterializationStore.write_markdown(record, "# Temp")
-    assert File.read!(stored.absolute_path) == "# Temp"
-    assert stored.relative_path =~ ".md"
-    assert String.contains?(stored.root_path, "zaq_temporary_materializations")
-
-    File.rm_rf!(stored.root_path)
-  end
-
-  test "writes original binary content in an isolated temporary root" do
-    record = record("binary-file")
-
-    assert {:ok, stored} =
-             TemporaryMaterializationStore.write_original(record, <<1, 2, 3>>, ".pdf")
-
-    assert File.read!(stored.absolute_path) == <<1, 2, 3>>
-    assert String.ends_with?(stored.relative_path, ".pdf")
-
-    File.rm_rf!(stored.root_path)
+      refute File.exists?(root)
+    end
   end
 
   test "scoped staging keeps files private and cleans up converter output on failure" do

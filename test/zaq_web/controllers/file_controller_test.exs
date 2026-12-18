@@ -8,6 +8,7 @@ defmodule ZaqWeb.FileControllerTest do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Ingestion.Document
   alias Zaq.Repo
+  alias Zaq.Storage
   alias Zaq.Storage.Materializers.DiskDocument
   alias ZaqWeb.PreviewReference
 
@@ -139,15 +140,19 @@ defmodule ZaqWeb.FileControllerTest do
         })
         |> Repo.insert!()
 
-      {:ok, handle} = DiskDocument.issue("archives/pixel.png", %{"config_id" => config.id})
+      {:ok, entry} =
+        Storage.describe_document("archives/pixel.png",
+          config_id: config.id,
+          skip_permissions: true
+        )
 
       record = %Record{
-        id: "archives/pixel.png",
+        id: entry.id,
         kind: :file,
         name: "pixel.png",
         mime_type: "image/png",
-        materialization_handle: handle,
-        attributes: %{"provider" => "disk", "config_id" => "archives"}
+        materialization_handle: "obsolete-handle",
+        attributes: %{"provider" => "disk", "config_id" => to_string(config.id)}
       }
 
       token = PreviewReference.sign_record(record, user)

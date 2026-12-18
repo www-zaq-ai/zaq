@@ -20,6 +20,14 @@ if System.get_env("PHX_SERVER") do
   config :zaq, ZaqWeb.Endpoint, server: true
 end
 
+extension_settings =
+  case System.get_env("ZAQ_EXTENSION_SHARED_ROOT") do
+    nil -> []
+    root -> [shared_root: root]
+  end
+
+config :zaq, Zaq.Engine.Extension.Client, extension_settings
+
 llm_pool_size =
   System.get_env("REQ_LLM_POOL_SIZE") || System.get_env("REQ_LLM_POOL_COUNT") || "50"
 
@@ -165,6 +173,7 @@ if config_env() == :prod do
       ingestion: String.to_integer(System.get_env("OBAN_INGESTION_CONCURRENCY", "3")),
       ingestion_chunks:
         String.to_integer(System.get_env("OBAN_INGESTION_CHUNKS_CONCURRENCY", "6")),
+      ingestion_reconciliation: 2,
       conversations: String.to_integer(System.get_env("OBAN_CONVERSATIONS_CONCURRENCY", "5")),
       connect_maintenance: 1,
       connect_credential_notifications: 1,
@@ -177,6 +186,7 @@ if config_env() == :prod do
       default: 10
     ],
     plugins: [
+      {Oban.Plugins.Lifeline, rescue_after: :timer.minutes(30)},
       {Zaq.Oban.DynamicCron,
        crontab: [
          {"* * * * *", Zaq.Engine.Telemetry.Workers.AggregateRollupsWorker},
@@ -184,6 +194,8 @@ if config_env() == :prod do
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PullBenchmarksWorker},
          {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
          {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
+         {"*/5 * * * *", Zaq.Ingestion.ReconcileJobsWorker},
+         {"0 4 * * *", Zaq.Oban.PruneTrackedJobs},
          {"0 3 * * *", Zaq.System.UpdateBadgeWorker}
        ]}
     ],

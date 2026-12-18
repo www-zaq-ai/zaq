@@ -1,10 +1,87 @@
 defmodule Zaq.System.HttpCredentialProviderTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Zaq.Engine.Connect
   alias Zaq.System
   alias Zaq.System.HttpCredentialProvider
   alias Zaq.System.HttpCredentialProviderRef
+
+  test "custom Authorization requires a valid custom scheme name" do
+    base_attrs = %{
+      name: "Example API",
+      auth_kind: "custom",
+      placement: "authorization",
+      host_patterns: ["api.example.com"]
+    }
+
+    for attrs <- [
+          base_attrs,
+          Map.put(base_attrs, :authorization_scheme, "Bad Scheme"),
+          Map.put(base_attrs, :authorization_scheme, "bEaReR")
+        ] do
+      changeset = HttpCredentialProvider.changeset(%HttpCredentialProvider{}, attrs)
+
+      refute changeset.valid?
+
+      assert errors_on(changeset) == %{
+               authorization_scheme: ["must be a valid custom scheme name"]
+             }
+    end
+  end
+
+  test "built-in Authorization rejects a custom scheme" do
+    changeset =
+      HttpCredentialProvider.changeset(%HttpCredentialProvider{}, %{
+        name: "Example API",
+        auth_kind: "bearer",
+        placement: "authorization",
+        authorization_scheme: "Example-Signature",
+        host_patterns: ["api.example.com"]
+      })
+
+    refute changeset.valid?
+
+    assert errors_on(changeset) == %{
+             authorization_scheme: ["requires custom Authorization placement"]
+           }
+  end
+
+  property "custom schemes apply only to custom Authorization" do
+    check all(suffix <- string(:alphanumeric, min_length: 1, max_length: 56)) do
+      scheme = "Example-" <> suffix
+
+      base_attrs = %{
+        name: "Example API",
+        auth_kind: "custom",
+        host_patterns: ["api.example.com"],
+        authorization_scheme: scheme
+      }
+
+      authorization =
+        HttpCredentialProvider.changeset(
+          %HttpCredentialProvider{},
+          Map.put(base_attrs, :placement, "authorization")
+        )
+
+      assert authorization.valid?
+      assert Ecto.Changeset.get_field(authorization, :authorization_scheme) == scheme
+
+      for {placement, parameter_name} <- [{"header", "x-api-key"}, {"query", "api_key"}] do
+        changeset =
+          HttpCredentialProvider.changeset(
+            %HttpCredentialProvider{},
+            Map.merge(base_attrs, %{placement: placement, parameter_name: parameter_name})
+          )
+
+        refute changeset.valid?
+
+        assert errors_on(changeset) == %{
+                 authorization_scheme: ["requires custom Authorization placement"]
+               }
+      end
+    end
+  end
 
   test "validates and normalizes provider rendering metadata" do
     changeset =

@@ -5,9 +5,15 @@ defmodule Zaq.System do
   be managed at runtime from the back office.
   """
 
+  use Boundary,
+    top_level?: true,
+    check: [out: false],
+    exports: [AIProviderCredential, OperationModelConfig, WebBrowsingConfig]
+
   import Ecto.Query
 
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.Credential
@@ -21,6 +27,8 @@ defmodule Zaq.System do
   alias Zaq.System.{AIProviderCredential, AIProviderCredentialConfiguration}
   alias Zaq.System.Config
   alias Zaq.System.EmbeddingConfig
+  alias Zaq.System.GrpcConfig
+  alias Zaq.System.HttpAuthorizationSchemes
   alias Zaq.System.HttpCredentialProvider
   alias Zaq.System.HttpCredentialProviderRef
   alias Zaq.System.ImageToTextConfig
@@ -48,6 +56,7 @@ defmodule Zaq.System do
   @global_base_url_key "system.global.base_url"
   @system_language_key "system.global.language"
   @system_timezone_key "system.global.timezone"
+  @grpc_max_message_bytes_key "system.global.grpc_max_message_bytes"
   @outbound_http_policy_fields ~w(
     enabled
     block_loopback
@@ -68,32 +77,58 @@ defmodule Zaq.System do
     max_response_bytes
     follow_redirects
   )
+  @custom_authorization_schemes_field "custom_authorization_schemes"
 
   @skill_resource_prefix "system.agent_skills.resources"
   @web_browsing_prefix "system.web_browsing"
   @web_browsing_fields ~w(allowed_domains provider config_id scope_id folder_id folder_path)a
   # ── Generic key/value ─────────────────────────────────────────────────
 
-  @doc "Returns the stored value for `key`, or `nil`."
-  def get_config(key) do
-    case Repo.get_by(Config, key: key) do
+  @doc "Returns the stored value for `key`, or `nil`. Options are passed to the Repo."
+  def get_config(key, opts \\ []) do
+    case Repo.get_by(Config, [key: key], opts) do
       nil -> nil
       row -> row.value
     end
   end
 
-  @doc "Upserts a single config entry."
-  def set_config(key, value) do
-    string_value = to_string(value)
+  @doc """
+  Upserts a single config entry.
 
+  Use `empty_values: []` to preserve an empty string on insert. Other options
+  are passed to the Repo.
+  """
+  def set_config(key, value, opts \\ []) do
+    string_value = to_string(value)
+    {cast_opts, repo_opts} = Keyword.split(opts, [:empty_values])
     now = NaiveDateTime.utc_now() |> NaiveDateTime.truncate(:second)
 
     %Config{}
-    |> Config.changeset(%{key: key, value: string_value})
+    |> Config.changeset(%{key: key, value: string_value}, cast_opts)
     |> Repo.insert(
-      on_conflict: [set: [value: string_value, updated_at: now]],
-      conflict_target: :key
+      Keyword.merge(repo_opts,
+        on_conflict: [set: [value: string_value, updated_at: now]],
+        conflict_target: :key
+      )
     )
+  end
+
+  @doc "Returns the validated gRPC byte limit, defaulting to 64 MiB only when absent."
+  @spec get_grpc_max_message_bytes() :: {:ok, pos_integer()} | {:error, atom()}
+  def get_grpc_max_message_bytes do
+    case Repo.get_by(Config, key: @grpc_max_message_bytes_key) do
+      nil -> {:ok, GrpcConfig.default_max_message_bytes()}
+      config -> GrpcConfig.from_storage(config.value)
+    end
+  end
+
+  @doc "Saves a whole-MiB gRPC limit as bytes. Each Engine must restart to apply it."
+  @spec set_grpc_max_message_mib(term()) :: :ok | {:error, term()}
+  def set_grpc_max_message_mib(mib) do
+    with {:ok, bytes} <- GrpcConfig.from_mib(mib),
+         {:ok, _config} <- set_config(@grpc_max_message_bytes_key, bytes) do
+      :ok
+    end
   end
 
   @doc "Returns the global agent ID, or nil; `include_none: true` distinguishes an explicit None rule."
@@ -412,7 +447,8 @@ defmodule Zaq.System do
 
   @doc "Loads the global outbound HTTP security policy."
   def get_outbound_http_policy do
-    keys = Enum.map(@outbound_http_policy_fields, &"outbound_http.#{&1}")
+    fields = [@custom_authorization_schemes_field | @outbound_http_policy_fields]
+    keys = Enum.map(fields, &"outbound_http.#{&1}")
     rows = Repo.all(from c in Config, where: c.key in ^keys)
 
     raw =
@@ -437,6 +473,8 @@ defmodule Zaq.System do
       allowed_methods:
         parse_string_list(raw["allowed_methods"], OutboundHttpPolicy.safe_methods()),
       allowed_ports: parse_integer_list(raw["allowed_ports"]),
+      custom_authorization_schemes:
+        HttpAuthorizationSchemes.decode(raw[@custom_authorization_schemes_field]),
       max_timeout_ms: ParseUtils.parse_int(raw["max_timeout_ms"], 30_000),
       max_response_bytes: ParseUtils.parse_int(raw["max_response_bytes"], 100_000),
       follow_redirects: ParseUtils.parse_bool(raw["follow_redirects"], false)
@@ -446,12 +484,54 @@ defmodule Zaq.System do
   @doc "Persists a validated global outbound HTTP security policy."
   def save_outbound_http_policy(%Ecto.Changeset{valid?: true} = changeset) do
     policy = Ecto.Changeset.apply_changes(changeset)
-    persist_config_values(@outbound_http_policy_fields, "outbound_http", policy)
-    {:ok, get_outbound_http_policy()}
+
+    fields =
+      if Map.has_key?(changeset.params || %{}, @custom_authorization_schemes_field),
+        do: [@custom_authorization_schemes_field | @outbound_http_policy_fields],
+        else: @outbound_http_policy_fields
+
+    with {:ok, _} <- persist_config_fields(fields, "outbound_http", policy) do
+      {:ok, get_outbound_http_policy()}
+    end
   end
 
   def save_outbound_http_policy(%Ecto.Changeset{valid?: false} = changeset),
     do: {:error, changeset}
+
+  @doc "Atomically replaces only the global outbound HTTP enabled flag."
+  @spec replace_http_enabled(boolean()) :: {:ok, boolean()} | {:error, term()}
+  def replace_http_enabled(enabled) when is_boolean(enabled) do
+    changeset = OutboundHttpPolicy.changeset(%OutboundHttpPolicy{}, %{enabled: enabled})
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <- persist_config_fields(["enabled"], "outbound_http", policy) do
+      {:ok, policy.enabled}
+    end
+  end
+
+  def replace_http_enabled(_), do: {:error, :invalid_configuration}
+
+  @doc "Atomically replaces only the global outbound HTTP method allowlist."
+  @spec replace_http_allowed_methods([String.t()]) :: {:ok, [String.t()]} | {:error, term()}
+  def replace_http_allowed_methods(methods) do
+    changeset = OutboundHttpPolicy.allowed_methods_changeset(methods)
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <- persist_config_fields(["allowed_methods"], "outbound_http", policy) do
+      {:ok, policy.allowed_methods}
+    end
+  end
+
+  @doc "Atomically replaces only the global custom Authorization scheme allowlist."
+  def replace_http_authorization_schemes(schemes) do
+    changeset = OutboundHttpPolicy.scheme_changeset(schemes)
+
+    with {:ok, policy} <- Ecto.Changeset.apply_action(changeset, :update),
+         {:ok, _} <-
+           persist_config_fields([@custom_authorization_schemes_field], "outbound_http", policy) do
+      {:ok, policy.custom_authorization_schemes}
+    end
+  end
 
   # ── HTTP Credential Providers ────────────────────────────────────────
 
@@ -462,8 +542,20 @@ defmodule Zaq.System do
     |> Repo.all()
   end
 
+  @doc "Lists a bounded page of HTTP providers selected by trusted management options."
+  def list_http_credential_providers(opts) do
+    opts
+    |> http_credential_providers()
+    |> select([p], map(p, [:id, :name, :authorization_scheme, :host_patterns, :enabled]))
+    |> Repo.all_by_id(opts)
+  end
+
   @doc "Gets a BO-managed dynamic HTTP credential provider by id."
-  def get_http_credential_provider(id), do: Repo.get(HttpCredentialProvider, id)
+  def get_http_credential_provider(id, opts \\ []),
+    do: Repo.get(http_credential_providers(opts), id)
+
+  defp http_credential_providers(opts),
+    do: where(HttpCredentialProvider, ^Keyword.get(opts, :filters, []))
 
   @doc "Gets a BO-managed dynamic HTTP credential provider by id, raising when absent."
   def get_http_credential_provider!(id), do: Repo.get!(HttpCredentialProvider, id)
@@ -474,21 +566,77 @@ defmodule Zaq.System do
   end
 
   @doc "Creates a BO-managed dynamic HTTP credential provider."
-  def create_http_credential_provider(attrs \\ %{}) do
-    %HttpCredentialProvider{}
-    |> HttpCredentialProvider.changeset(attrs)
+  def create_http_credential_provider(attrs \\ %{}, opts \\ []) do
+    %HttpCredentialProvider{access_scope: Keyword.get(opts, :access_scope, "shared")}
+    |> change_http_credential_provider(attrs)
+    |> validate_http_provider_scheme()
     |> Repo.insert()
   end
 
   @doc "Updates a BO-managed dynamic HTTP credential provider."
   def update_http_credential_provider(%HttpCredentialProvider{} = provider, attrs) do
+    persist_http_credential_provider(provider, attrs, [])
+  end
+
+  @doc "Updates an HTTP provider selected by ID and trusted management options."
+  def update_http_credential_provider(id, attrs, opts) do
+    case get_http_credential_provider(id, opts) do
+      nil -> {:error, :not_found}
+      provider -> persist_http_credential_provider(provider, attrs, stale_error_field: :id)
+    end
+  end
+
+  defp persist_http_credential_provider(provider, attrs, opts) do
     provider
-    |> HttpCredentialProvider.changeset(attrs)
-    |> Repo.update()
+    |> change_http_credential_provider(attrs)
+    |> validate_http_provider_scheme()
+    |> Repo.update(opts)
+  end
+
+  defp validate_http_provider_scheme(changeset) do
+    scheme = Ecto.Changeset.get_field(changeset, :authorization_scheme)
+
+    selecting_scheme? =
+      Ecto.Changeset.changed?(changeset, :authorization_scheme) or
+        Ecto.Changeset.get_field(changeset, :enabled) == true
+
+    if changeset.valid? and is_binary(scheme) and selecting_scheme? and
+         is_nil(
+           HttpAuthorizationSchemes.resolve(
+             get_outbound_http_policy().custom_authorization_schemes,
+             scheme
+           )
+         ) do
+      Ecto.Changeset.add_error(
+        changeset,
+        :authorization_scheme,
+        "is not in the outbound HTTP allowlist"
+      )
+    else
+      changeset
+    end
   end
 
   @doc "Deletes a BO-managed dynamic HTTP credential provider."
-  def delete_http_credential_provider(%HttpCredentialProvider{} = provider) do
+  def delete_http_credential_provider(%HttpCredentialProvider{id: id}),
+    do: delete_http_credential_provider(id, [])
+
+  @doc "Deletes an unused provider selected by ID and trusted management options."
+  def delete_http_credential_provider(id, opts) do
+    query = http_credential_providers(opts)
+
+    Repo.transaction(fn ->
+      locked = Repo.one(from p in query, where: p.id == ^id, lock: "FOR UPDATE")
+
+      case locked && delete_unused_http_provider(locked) do
+        {:ok, deleted} -> deleted
+        {:error, reason} -> Repo.rollback(reason)
+        nil -> Repo.rollback(:not_found)
+      end
+    end)
+  end
+
+  defp delete_unused_http_provider(provider) do
     {:ok, provider_ref} = HttpCredentialProviderRef.format(provider.id)
 
     usage_count =
@@ -569,14 +717,15 @@ defmodule Zaq.System do
   end
 
   @doc "Whether a dedicated model selection has been saved, including an explicit empty selection."
-  @spec model_config_initialized?(:translation | :small | :reranking | :decision) :: boolean()
+  @spec model_config_initialized?(:translation | :small | :reranking | :decision | :transcription) ::
+          boolean()
   def model_config_initialized?(kind) when kind in [:translation, :small] do
     map_size(
       read_config_fields(operation_model_prefix(kind), ~w(credential_id model temperature top_p))
     ) > 0
   end
 
-  def model_config_initialized?(kind) when kind in [:reranking, :decision] do
+  def model_config_initialized?(kind) when kind in [:reranking, :decision, :transcription] do
     map_size(read_config_fields(specialized_model_prefix(kind), ~w(credential_id model))) > 0
   end
 
@@ -592,13 +741,19 @@ defmodule Zaq.System do
     # A custom endpoint cannot validate a model inherited from another credential.
     # Require the caller to explicitly select its model when changing credentials.
     allow_custom? =
-      not Map.has_key?(changeset.changes, :credential_id) or
-        Map.has_key?(attrs, :model) or Map.has_key?(attrs, "model")
+      kind != :transcription and
+        (not Map.has_key?(changeset.changes, :credential_id) or
+           Map.has_key?(attrs, :model) or Map.has_key?(attrs, "model"))
+
+    supports? =
+      if kind == :transcription,
+        do: &ProviderSpec.transcription_model_supported?/1,
+        else: &OperationModelConfig.supports?(&1, kind)
 
     changeset =
       validate_model_selection(
         changeset,
-        &OperationModelConfig.supports?(&1, kind),
+        supports?,
         allow_custom?
       )
 
@@ -627,8 +782,19 @@ defmodule Zaq.System do
           {:ok, OperationModelConfig.t()} | {:error, Ecto.Changeset.t()}
   def save_decision_model_config(attrs), do: save_specialized_model_config(:decision, attrs)
 
+  @doc "Returns the global transcription credential/model pair without resolving secrets."
+  @spec get_transcription_model_config() :: OperationModelConfig.t()
+  def get_transcription_model_config, do: get_specialized_model_config(:transcription)
+
+  @doc "Validates and atomically saves the global transcription selection."
+  @spec save_transcription_model_config(map()) ::
+          {:ok, OperationModelConfig.t()} | {:error, Ecto.Changeset.t()}
+  def save_transcription_model_config(attrs),
+    do: save_specialized_model_config(:transcription, attrs)
+
   defp specialized_model_prefix(:decision), do: "global.decision_model"
   defp specialized_model_prefix(:reranking), do: "rag.reranking"
+  defp specialized_model_prefix(:transcription), do: "global.transcription"
 
   @doc "Loads an independent translation or small-model selection, without resolving secrets."
   def get_operation_model_config(kind) when kind in [:translation, :small] do
@@ -1130,7 +1296,8 @@ defmodule Zaq.System do
       "rag.reranking.credential_id",
       "rag.translation.credential_id",
       "global.small_model.credential_id",
-      "global.decision_model.credential_id"
+      "global.decision_model.credential_id",
+      "global.transcription.credential_id"
     ]
     |> Enum.filter(fn key -> get_config(key) == id_value end)
   end
@@ -1165,7 +1332,8 @@ defmodule Zaq.System do
               "blacklisted_ips",
               "blacklisted_cidrs",
               "allowed_methods",
-              "allowed_ports"
+              "allowed_ports",
+              @custom_authorization_schemes_field
             ] do
     config
     |> Map.get(String.to_existing_atom(field))

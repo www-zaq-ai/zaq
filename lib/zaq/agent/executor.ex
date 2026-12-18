@@ -45,16 +45,16 @@ defmodule Zaq.Agent.Executor do
     ProviderSpec,
     RequestControl,
     ServerManager,
-    StreamEvents
+    StreamEvents,
+    Telemetry
   }
 
   alias Zaq.ConnectorConfig.LiveUpdates
-  alias Zaq.Engine.Conversations.MessageAuthor
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
-  alias Zaq.Engine.Telemetry
   alias Zaq.Event
   alias Zaq.Identity.ActorNormalizer
   alias Zaq.Identity.ExecutionActor
+  alias Zaq.NodeRouter
 
   @llm_usage_attribution "v1"
 
@@ -210,9 +210,9 @@ defmodule Zaq.Agent.Executor do
            {:ok, runtime_pid} <- resolve_runtime_pid(server_ref),
            {:ok, execution_opts} <-
              HistorySync.admit(execution_opts, server_id, runtime_pid, actor),
+           {:ok, presentation} <- input_presentation(incoming, execution_opts),
            question <-
-             (Keyword.get(execution_opts, :input_presentation) ||
-                MessageAuthor.from_input(incoming))
+             presentation
              |> Map.merge(%{content: question, attachments: incoming.attachments})
              |> InputPrompt.render_message(opaque_alias_scope: server_id),
            _ <-
@@ -243,6 +243,7 @@ defmodule Zaq.Agent.Executor do
                  source_filter: Keyword.get(execution_opts, :source_filter),
                  skip_permissions: Keyword.get(execution_opts, :skip_permissions, false),
                  actor: actor,
+                 config: Keyword.get(execution_opts, :config),
                  execution_history: Keyword.get(execution_opts, :execution_history),
                  node_router: Keyword.get(execution_opts, :node_router, Zaq.NodeRouter)
                }
@@ -338,6 +339,21 @@ defmodule Zaq.Agent.Executor do
     result
   end
 
+  defp input_presentation(incoming, opts) do
+    case Keyword.fetch(opts, :input_presentation) do
+      {:ok, presentation} when is_map(presentation) ->
+        {:ok, presentation}
+
+      _ ->
+        event =
+          Event.new(incoming, :engine,
+            opts: [action: :agent_input_presentation, confidential: true]
+          )
+
+        NodeRouter.dispatch(event).response
+    end
+  end
+
   # A streaming error after meaningful tokens were delivered keeps the answer
   # visible; deliver any buffered tail without replacing it with an error bubble.
   # Otherwise (failed before any content — e.g. budget/rate limit on the first
@@ -425,14 +441,32 @@ defmodule Zaq.Agent.Executor do
         server_manager_module
       )
 
-    Logger.error("Configured agent execution failed: #{inspect(reason)}")
+    configured_agent = maybe_configured_agent(selected_agent_result)
+    log_execution_error(reason, configured_agent, partial)
     record_execution_error(dims, reason)
     stop_failed_runtime(server_manager_module, selected_agent_result, opts, partial, reason)
 
     Outgoing.from_pipeline_result(
       incoming,
-      error_result(reason, maybe_configured_agent(selected_agent_result), partial)
+      error_result(reason, configured_agent, partial)
     )
+  end
+
+  defp log_execution_error(reason, agent, partial) do
+    if ErrorMessage.error_type_for(reason) == :output_limit_reached do
+      details = %{
+        model: Map.get(partial || %{}, :model) || Map.get(agent || %{}, :model),
+        generation_max_tokens: Map.get(agent || %{}, :generation_max_tokens),
+        finish_reason: :length,
+        run_usage:
+          (get_in(partial || %{}, [:usage]) || %{})
+          |> Map.take([:input_tokens, :output_tokens, :total_tokens, :reasoning_tokens])
+      }
+
+      Logger.error("Configured agent reached its model output limit: #{inspect(details)}")
+    else
+      Logger.error("Configured agent execution failed: #{inspect(reason)}")
+    end
   end
 
   defp enrich_provider_authentication_error(
@@ -804,11 +838,7 @@ defmodule Zaq.Agent.Executor do
     public_reason = ErrorMessage.public_reason_for(reason)
 
     %{
-      answer:
-        ErrorMessage.from_reason(
-          reason,
-          "Sorry, something went wrong while executing the selected agent."
-        ),
+      answer: execution_error_answer(reason, partial),
       error_type: ErrorMessage.error_type_for(reason),
       error_recovery: ErrorMessage.recovery_for(reason),
       error_retryable: ErrorMessage.retryable?(reason),
@@ -823,6 +853,20 @@ defmodule Zaq.Agent.Executor do
       sources: []
     }
     |> Map.merge(partial_execution_data(partial))
+  end
+
+  defp execution_error_answer(reason, partial) do
+    with :output_limit_reached <- ErrorMessage.error_type_for(reason),
+         %{truncated_answer: text} when is_binary(text) <- partial,
+         true <- String.trim(text) != "" do
+      text <> "\n\nThe model reached its output limit before finishing its answer."
+    else
+      _ ->
+        ErrorMessage.from_reason(
+          reason,
+          "Sorry, something went wrong while executing the selected agent."
+        )
+    end
   end
 
   defp partial_execution_data(partial) when is_map(partial) do

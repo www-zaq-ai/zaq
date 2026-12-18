@@ -65,13 +65,50 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewData do
 
   @spec load(String.t() | Record.t(), map(), keyword()) :: {:ok, map()} | {:error, :unauthorized}
   def load(%Record{} = record, current_user, opts) do
+    if ExternalSource.external?(record) do
+      load_source_preview(ExternalSource.source(record), current_user, opts)
+    else
+      load_inline_preview(record, current_user, opts)
+    end
+  end
+
+  def load(relative_path, current_user, opts) do
+    case ExternalSource.coordinates(relative_path) do
+      {:ok, _coordinates} -> load_source_preview(relative_path, current_user, opts)
+      :error -> load_local_preview(relative_path, current_user)
+    end
+  end
+
+  defp load_source_preview(source, current_user, opts) do
+    case fetch_source_record(source, current_user, opts) do
+      {:ok, record} ->
+        preview_source_record(record, source, current_user, opts)
+
+      {:error, :unauthorized} = error ->
+        error
+
+      {:error, _reason} ->
+        name = Path.basename(source)
+        {:ok, not_found_preview(source, name, Path.extname(name))}
+    end
+  end
+
+  defp preview_source_record(record, source, current_user, opts) do
+    case materialized_record(record, current_user, opts) do
+      {:ok, %{record: %Record{} = materialized}} ->
+        {:ok, preview_from_record(materialized, record, current_user)}
+
+      {:error, _reason} ->
+        {:ok, unavailable_preview(source, filename(record), ext(record))}
+    end
+  end
+
+  defp load_inline_preview(record, current_user, opts) do
     relative_path = record_source(record)
 
     if Ingestion.can_access_file?(relative_path, current_user) do
-      record
-      |> materialized_record(current_user, opts)
-      |> case do
-        {:ok, %{record: %Record{} = materialized}} ->
+      case materialized_record(%{record | materialization_handle: nil}, current_user, opts) do
+        {:ok, %{record: materialized}} ->
           {:ok, preview_from_record(materialized, record, current_user)}
 
         {:error, _reason} ->
@@ -82,53 +119,32 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewData do
     end
   end
 
-  def load(relative_path, current_user, opts) do
-    if Ingestion.can_access_file?(relative_path, current_user) do
-      case load_document_reference(relative_path, current_user, opts) do
-        {:ok, preview} ->
-          {:ok, preview}
-
-        :fallback ->
-          load_legacy_path(relative_path)
-      end
-    else
-      {:error, :unauthorized}
-    end
+  defp load_local_preview(relative_path, current_user) do
+    if Ingestion.can_access_file?(relative_path, current_user),
+      do: load_legacy_path(relative_path),
+      else: {:error, :unauthorized}
   end
 
   @spec load_raw(String.t(), map()) :: {:ok, map()} | {:error, term()}
   def load_raw(token, current_user) do
     with {:ok, payload} <- PreviewReference.verify(token, current_user),
          source when is_binary(source) <- payload["source"],
-         true <- Ingestion.can_access_file?(source, current_user) || {:error, :unauthorized},
-         {:ok, %{record: %Record{} = record}} <-
-           Materialization.materialize(
-             payload["handle"],
-             materialization_context(current_user),
-             "Preview materialization failed"
-           ),
+         {:ok, fresh} <- fetch_source_record(source, current_user, []),
+         {:ok, %{record: record}} <- materialized_record(fresh, current_user, []),
          {:ok, content} <- decode_content(record.content, record.attributes) do
-      filename = payload["filename"] || filename(record)
-
       {:ok,
        %{
          content: content,
-         filename: filename,
-         content_type: payload["mime_type"] || MIME.from_path(filename)
+         filename: filename(fresh),
+         content_type: record.mime_type || fresh.mime_type || MIME.from_path(filename(fresh))
        }}
     end
   end
 
-  defp load_document_reference(relative_path, current_user, opts) do
-    case Document.get_by_source(relative_path) do
-      %Document{metadata: %{"materialization_handle" => handle}} = doc when is_binary(handle) ->
-        doc
-        |> record_from_document(handle)
-        |> load(current_user, opts)
-
-      _ ->
-        :fallback
-    end
+  defp fetch_source_record(source, current_user, opts) do
+    if Ingestion.can_access_file?(source, current_user),
+      do: ExternalSource.fetch_record(source, materialization_context(current_user, opts)),
+      else: {:error, :unauthorized}
   end
 
   defp load_legacy_path(relative_path) do
@@ -303,28 +319,6 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewData do
 
   defp load_content(_full_path, _ext), do: {:binary, nil, nil}
 
-  defp record_from_document(%Document{} = doc, handle) do
-    metadata = doc.metadata || %{}
-    name = metadata["provider_name"] || doc.title || Path.basename(doc.source)
-
-    %Record{
-      id: metadata["provider_file_id"] || doc.source,
-      kind: :file,
-      name: name,
-      path: doc.source,
-      mime_type: metadata["provider_mime_type"] || MIME.from_path(name),
-      size: metadata["provider_size"],
-      modified_at: doc.updated_at,
-      materialization_handle: handle,
-      attributes: %{
-        "provider" => metadata["provider"],
-        "config_id" => metadata["provider_config_id"],
-        "provider_record_id" => metadata["provider_file_id"] || doc.source,
-        "source" => doc.source
-      }
-    }
-  end
-
   defp not_found_preview(relative_path, filename, ext) do
     %{
       relative_path: relative_path,
@@ -382,7 +376,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewData do
     end
   end
 
-  defp materialization_context(current_user, opts \\ []) do
+  defp materialization_context(current_user, opts) do
     context = %{
       actor: BOActor.build(current_user)
     }

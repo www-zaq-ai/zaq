@@ -102,6 +102,10 @@ defmodule Zaq.MixProject do
       # Preserve trailers on empty chunked HTTP/1.1 responses (sneako/finch#412).
       # Remove this override when a compatible Hex release contains the fix (zaq-bjp).
       {:finch, github: "sneako/finch", branch: "main", override: true},
+      {:grpc, "~> 1.1.0"},
+      {:grpc_server, "~> 1.1.0", only: :test},
+      {:gun, "~> 2.7.0"},
+      {:protobuf, "~> 0.17"},
       # Wake queued Finch callers after borrower cancellation (upstream PR #54).
       # Replace this pin with a Hex release containing the fix when available.
       {:nimble_pool,
@@ -120,7 +124,7 @@ defmodule Zaq.MixProject do
       {:hammer, "~> 7.5.0"},
       {:pgvector, "~> 0.3.1"},
       {:oban, "~> 2.20.3"},
-      {:mdex, "~> 0.13.5"},
+      {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
       {:lingua, "~> 0.3.6"},
@@ -128,9 +132,7 @@ defmodule Zaq.MixProject do
       {:sage, "~> 0.6.3"},
 
       # Jido Ecosystem
-      # {:llm_db, "~> 2026.5", runtime: false, override: true},
-      # https://github.com/agentjido/llmdb/pull/389
-      {:llm_db, github: "agentjido/llmdb", runtime: false, override: true},
+      {:llm_db, github: "agentjido/llmdb", tag: "2026.12.1", runtime: false, override: true},
       {:jido, "~> 2.4"},
       {:jido_action, github: "agentjido/jido_action", branch: "main", override: true},
       {:lua, "~> 1.0.2"},
@@ -151,49 +153,37 @@ defmodule Zaq.MixProject do
       {:jido_chat_telegram, github: "agentjido/jido_chat_telegram", branch: "main"},
       {:jido_chat_whatsapp, github: "jfayad/jido_chat_whatsapp", branch: "main"},
       {:qr_code, "~> 3.2.0"},
-      {:jido_ai, github: "jfayad/jido_ai", branch: "main", override: true},
+      {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
-      # Bump zoi to avoid conflicts with deps using the old 0.17.1 (jido_connect)
-      {:zoi, "~> 0.18.11", override: true},
+      {:zoi, "~> 0.20.0", override: true},
       {:jido_mcp, "~> 1.1.0"},
       {:jido_studio, github: "agentjido/jido_studio"},
       {:jido_runic, github: "agentjido/jido_runic", branch: "main"},
       {:gen_stage, "~> 1.2"},
       {:flow, "~> 1.2"},
-      # {:req_llm, "~> 1.16"},
-      # https://github.com/agentjido/req_llm/pull/1257
-      {:req_llm, github: "agentjido/req_llm", override: true},
-      # {:jido_connect,
-      #  path:
-      #    "/Users/julien/Documents/Repos/Github/OSS/jido/connect/jido_connect/apps/jido_connect",
-      #  override: true},
-      # {:jido_connect_google_drive,
-      #  path:
-      #    "/Users/julien/Documents/Repos/Github/OSS/jido/connect/jido_connect/apps/jido_connect_google_drive",
-      #  override: true},
+      {:req_llm, github: "agentjido/req_llm", branch: "main", override: true},
       {:jido_connect,
        github: "agentjido/jido_connect",
-       branch: "main",
+       ref: "0a318b368b1441834625c47f3a84a81710e50a81",
+       depth: 1,
        sparse: "apps/jido_connect",
        override: true},
       {:jido_connect_google,
        github: "agentjido/jido_connect",
-       branch: "main",
+       ref: "0a318b368b1441834625c47f3a84a81710e50a81",
+       depth: 1,
        sparse: "apps/jido_connect_google",
        override: true},
-      {
-        :jido_connect_google_drive,
-        # Temporary: pinned until the upstream main-branch Google Drive regression is fixed.
-        # Tracked: https://github.com/agentjido/jido_connect/issues/45
-        # ref: "548dc6423fb80e2bed6d2a77ec92aca72cb87aa2",
-        github: "jfayad/jido_connect",
-        branch: "jido_con-l3g/google-drive-upload",
-        sparse: "apps/jido_connect_google_drive",
-        override: true
-      },
+      {:jido_connect_google_drive,
+       github: "agentjido/jido_connect",
+       ref: "0a318b368b1441834625c47f3a84a81710e50a81",
+       depth: 1,
+       sparse: "apps/jido_connect_google_drive",
+       override: true},
       {:jido_connect_google_sheets,
        github: "agentjido/jido_connect",
-       branch: "main",
+       ref: "0a318b368b1441834625c47f3a84a81710e50a81",
+       depth: 1,
        sparse: "apps/jido_connect_google_sheets",
        override: true},
 

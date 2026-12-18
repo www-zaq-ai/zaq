@@ -182,6 +182,38 @@ or host browser profiles are mounted into the browser container.
 
 ## Running Tests
 
+### Playwright browser profiles
+
+`mix e2e` runs all journey specs on Chromium, Firefox, and WebKit. Install them
+with `npm exec --prefix test/e2e -- playwright install chromium firefox webkit`.
+To run just the browser-sensitive journeys, use `npm --prefix test/e2e run
+test:parity`. To check the component previews on another browser, run
+`STORYBOOK_BROWSER=firefox mix storybook` or `STORYBOOK_BROWSER=webkit mix
+storybook` with the development assets built.
+
+The `@ui-parity` tag selects existing real-page tests: keyboard and touch
+interactions, responsive layouts, modals, searchable selectors, file uploads,
+and LiveView updates. Keep browser-specific regressions in this profile. The CI
+browser workers also run the navigation lifecycle checks for their engine.
+
+| GitHub Actions event | Chromium | Firefox and WebKit |
+| --- | --- | --- |
+| PR, including impact shadow runs | Full | Parity |
+| Merge queue | Full | — |
+| Nightly on the default branch (02:37 UTC) | Full | Full |
+| Manual **E2E** workflow (default profile) | Full | Full |
+
+Set the repository Actions variable `ZAQ_PR_BROWSER_PROFILE=full` to restore
+full Firefox and WebKit PR runs independently of impact selection. Manual runs
+can also select the parity profile.
+Compare the full inventory with `--list --project=journeys-firefox` and the
+parity inventory by adding `--grep '@ui-parity\b'` to `npm exec --prefix
+test/e2e -- playwright test --config test/e2e/playwright.config.js`. The job
+summary compares actual results with the candidate when they differ; browser
+artifacts retain the HTML report, JSON results and failure traces. See
+[PR validation and rollout](workflows.md#pr-validation-and-rollout) before
+enabling selection on PRs.
+
 ### Channel history execution journey (isolated, no reset)
 
 After explicit PR B behavior approval, the consolidated history browser journeys

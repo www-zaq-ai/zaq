@@ -4,9 +4,13 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
 
   import Zaq.SystemConfigFixtures
 
+  alias Jido.Action.Error.{ExecutionFailureError, InvalidInputError}
   alias Jido.AI.Context, as: AIContext
   alias Zaq.Agent
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
 
   @ctx %{run_id: "test-run-1"}
 
@@ -132,6 +136,119 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
 
   # ── Tests ──────────────────────────────────────────────────────────────────────
 
+  describe "attachments" do
+    property "ignores extra Record values regardless of their parameter name" do
+      check all(suffix <- string(:alphanumeric, min_length: 1)) do
+        record = %Record{id: "document", kind: :file, content: "Attachment contents"}
+
+        params = %{
+          "agent_id" => 42,
+          "input" => "Read {{title}}: {{content}}",
+          "row" => %{"title" => "report"},
+          "record_#{suffix}" => record,
+          "attachments" => record
+        }
+
+        assert {:ok, _response} = ActionContract.execute(RunAgent, params, ok_ctx(), timeout: 0)
+
+        assert_received {:dispatched,
+                         %{request: %{content: "Read report: ", attachments: [^record]}}}
+      end
+    end
+
+    test "traces serialized attachment metadata without changing execution arguments" do
+      {:ok, record} =
+        Provenance.seal(%Record{id: "document", kind: :file, content: "private body"})
+
+      attachment = record |> Jason.encode!() |> Jason.decode!()
+      call_id = "parent"
+      notify = fn event -> send(self(), {:tool_event, event}) end
+      context = ok_ctx(%{tool_call_id: call_id, on_tool_event: notify})
+
+      assert {:ok, _response} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{"agent_id" => 42, "input" => "review", "attachments" => attachment},
+                 context,
+                 timeout: 0
+               )
+
+      assert_received {:tool_event,
+                       %{
+                         kind: :tool_started,
+                         data: %{arguments: %{"attachments" => trace_attachment}}
+                       }}
+
+      assert trace_attachment == %{
+               "id" => "document",
+               "kind" => "file",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }
+
+      assert_received {:dispatched, %{request: %{attachments: [^record]}}}
+    end
+
+    test "defaults to an empty list and keeps the text input required" do
+      assert {:ok, _response} =
+               ActionContract.execute(RunAgent, %{agent_id: 42, input: "say hi"}, ok_ctx(),
+                 timeout: 0
+               )
+
+      assert_received {:dispatched, %{request: %{content: "say hi", attachments: []}}}
+
+      assert {:error, _error} = ActionContract.validate(RunAgent, %{agent_id: 42})
+    end
+
+    property "forwards canonical Records in order without using them as template variables" do
+      check all(ids <- list_of(string(:alphanumeric, min_length: 1))) do
+        attachments = Enum.map(ids, &%Record{id: &1, kind: :file})
+
+        assert {:ok, _response} =
+                 ActionContract.execute(
+                   RunAgent,
+                   %{
+                     agent_id: 42,
+                     input: "Read this:{{attachments}}",
+                     attachments: attachments,
+                     row: %{"attachments" => attachments}
+                   },
+                   ok_ctx(),
+                   timeout: 0
+                 )
+
+        assert_received {:dispatched,
+                         %{request: %{content: "Read this:", attachments: ^attachments}}}
+
+        refute_received {:dispatched, _event}
+      end
+    end
+
+    test "rejects an invalid serialized Record without dispatching the agent" do
+      assert {:error, %InvalidInputError{}} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{
+                   "agent_id" => 42,
+                   "input" => "read",
+                   "attachments" => [%{"id" => "missing-kind"}]
+                 },
+                 ok_ctx()
+               )
+
+      refute_received {:dispatched, _event}
+    end
+
+    test "keeps the normal agent failure result when attachments are present" do
+      assert {:error, %ExecutionFailureError{message: "agent_failed:llm_timeout"}} =
+               ActionContract.execute(
+                 RunAgent,
+                 %{agent_id: 42, input: "read", attachments: [%Record{id: "file", kind: :file}]},
+                 %{node_router: FailingRouter}
+               )
+    end
+  end
+
   describe "run/2 — dispatch shape" do
     test "dispatches a :run_pipeline event to the agent node" do
       agent = create_agent()
@@ -256,6 +373,29 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgentTest do
       # The child is a different agent name, so it cannot collide with the parent.
       assert event.request.metadata[:run_id] == nil
       assert event.request.provider == nil
+    end
+
+    test "nested agent dispatch carries scoped config and inherits the parent workflow run" do
+      agent = create_agent()
+      config = Zaq.TestSupport.AgentConfig
+
+      parent = %Zaq.Engine.Messages.Incoming{
+        content: "delegate",
+        channel_id: "workflow:parent-run",
+        provider: nil,
+        metadata: %{run_id: "parent-run", step_index: 3}
+      }
+
+      assert {:ok, _} =
+               RunAgent.run(
+                 %{agent_id: agent.id, input: "hello"},
+                 %{node_router: OkRouter, incoming: parent, config: config}
+               )
+
+      assert_received {:dispatched, event}
+      assert event.opts[:config] == config
+      assert event.request.metadata == %{run_id: "parent-run"}
+      refute event.opts[:pipeline_opts][:skip_permissions]
     end
 
     test "carries no run marker when neither run_id nor incoming is present" do

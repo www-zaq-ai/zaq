@@ -19,7 +19,7 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
       provider: provider,
       config_id: config_id,
       scope_id: scope_id,
-      filters: source_filters(scope, scope_id),
+      filters: value(scope, :filters) || %{},
       label: value(scope, :label) || fallback_label(config),
       path: value(scope, :path)
     }
@@ -66,22 +66,20 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
   def folder_label(%{folder_id: id}) when not is_nil(id), do: "root"
   def folder_label(_), do: "No folder selected"
 
-  def list_params(source, parent_id, include_permissions \\ false) do
-    source_filters = source.filters || %{}
-
-    filters =
-      if parent_id in [nil, "", Map.get(source_filters, "parent")] do
-        source_filters
-      else
-        Map.merge(source_filters, %{"parent" => parent_id, "include_shared" => false})
-      end
-
-    %{
-      "config_id" => source.config_id,
-      "filters" => filters,
-      "include_permissions" => include_permissions
-    }
+  def listing_params(source, parent_id, options \\ %{}) do
+    source
+    |> Map.take([:provider, :config_id, :scope_id])
+    |> Map.put(:parent_id, parent_id)
+    |> Map.merge(options)
+    |> Map.reject(fn {key, value} -> is_nil(value) or (key != :page_token and value == "") end)
   end
+
+  def next_page_token(%{pagination: %{has_more?: true, cursor: token}}, used_tokens)
+      when is_binary(token) do
+    if not MapSet.member?(used_tokens, token), do: token
+  end
+
+  def next_page_token(_page, _used_tokens), do: nil
 
   def destination_params(source, stack) do
     folder_parent_id = stack |> List.last() |> provider_parent_id()
@@ -126,13 +124,6 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowser do
 
   defp value(map, key) when is_atom(key) do
     Map.get(map, key) || Map.get(map, Atom.to_string(key))
-  end
-
-  defp source_filters(scope, scope_id) do
-    case value(scope, :filters) do
-      filters when is_map(filters) -> filters
-      _ -> %{"parent" => scope_id}
-    end
   end
 
   defp string_or(nil, fallback), do: to_string(fallback)

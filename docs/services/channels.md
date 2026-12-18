@@ -541,6 +541,8 @@ broadcasts for both the HTTP request and Engine preparation. Caller parameters
 cannot enable it. Failures arising within the Action's `run/2` become
 `confidential_http_request_failed` Jido errors with safe classification details
 before error logging; ordinary error behavior is preserved.
+Rejections during request validation, preparation or destination checks can
+confirm that no HTTP request was sent. See the [Extension Action failure contract](extension-actions.md#correlation-and-outcomes).
 
 Action parameters must be safe for ordinary validation diagnostics. Callers pass
 `credential_id`, not credential values: Engine prepares BO-managed credentials and
@@ -803,7 +805,18 @@ SharePoint). Disk continues to expose one scope per volume. An explicit empty
 filter map is valid and must not be replaced with a parent inferred from the scope
 identity. BO browsers preserve these filters at the root and use canonical Record
 IDs, not joined display paths, when entering folders. Child listings disable
-shared-item inclusion; returning to the root restores the source filters.
+shared-item inclusion by default; returning to the root restores the source filters.
+BO document browsers dispatch to the Agent role through `NodeRouter` to run
+`ListDocuments`. The Action then routes listing and source-scope requests to
+Channels. Channels returns a `RecordPage` with pagination and signed Records.
+
+`JidoConnectBridge` maps ZAQ list filters and move destinations to actions that
+advertise `file_storage.v1` in the JidoConnect catalog. A native list action alone
+supports resource listing and statistics; canonical document browsing requires
+the normalized list action. Connector packages own provider queries, page
+tokens, field projections, and move semantics. Channels
+checks the source and destination permissions when moving a record. With
+FileStorage v1, a move and a metadata edit are separate requests.
 
 Data-source file callbacks receive `%Zaq.Events.TrustedContext{}` separately from provider
 parameters. `Zaq.Channels.Api` derives it only from the incoming event envelope; bridges must
@@ -880,7 +893,7 @@ Channels action after locator and actor validation.
 - `:data_source_download_resource`
 - `:data_source_list_files`
 - `:data_source_create_file`
-- `:data_source_get_file`
+- `:data_source_get_file` — returns a signed metadata Record.
 - `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`; Channels verifies record provenance, derives provider/config/file identity from signed claims, and forwards only update fields to the provider bridge. The agent-facing `update_document` tool requires mutations under `changes` (`name`, `content`, `path`, `parent_id`, `mime_type`); `path` means destination parent path and must be omitted for content-only edits and renames.
 - `:data_source_delete_file` — accepts `%{record: %Zaq.Contracts.Record{}}`; Channels translates the record to provider parameters at the data-source bridge boundary.
 - `:data_source_search_files`

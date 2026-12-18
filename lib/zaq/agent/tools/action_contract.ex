@@ -184,15 +184,18 @@ defmodule Zaq.Agent.Tools.ActionContract do
   defp result_evidence(result), do: {"unknown", result}
 
   defp emit(invocation, module, kind, data) do
+    tool_name = action_name(module)
+
     data =
       data
       |> trace_payload(invocation.trace_payload?)
       |> Map.new(fn {key, value} ->
-        # Arguments never carry artifact bytes, even on the agent route.
         evidence =
-          if key == :result and invocation.artifacts?,
-            do: TraceEvidence.result(value),
-            else: TraceEvidence.metadata(value)
+          case key do
+            :arguments -> TraceEvidence.arguments(tool_name, value)
+            :result when invocation.artifacts? -> TraceEvidence.result(value)
+            _ -> TraceEvidence.metadata(value)
+          end
 
         {key, evidence}
       end)
@@ -210,7 +213,7 @@ defmodule Zaq.Agent.Tools.ActionContract do
         request_id: invocation.request_id,
         run_id: invocation.run_id,
         tool_call_id: invocation.tool_call_id,
-        tool_name: action_name(module),
+        tool_name: tool_name,
         data: data
       })
 

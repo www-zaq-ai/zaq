@@ -10,16 +10,36 @@ defmodule Zaq.Ingestion.JobLifecycle do
   @pubsub Zaq.PubSub
   @topic "ingestion:jobs"
 
+  def queue_version, do: 2
+
+  def reject_obsolete_job(id) do
+    case Repo.get(IngestJob, id) do
+      %IngestJob{status: status} = job when status in ["pending", "processing"] ->
+        mark_failed(job, "Unsupported job version; enqueue the document again.")
+
+      _ ->
+        :ok
+    end
+
+    {:cancel, :unsupported_job_version}
+  end
+
   @spec transition(IngestJob.t(), map()) :: {:ok, IngestJob.t()} | {:error, Ecto.Changeset.t()}
   def transition(%IngestJob{} = job, attrs) when is_map(attrs) do
     job
-    |> IngestJob.changeset(attrs)
-    |> clear_finished_preparation()
-    |> Repo.update()
+    |> save(attrs)
     |> tap(fn
       {:ok, updated} -> broadcast_update(updated)
       _ -> :ok
     end)
+  end
+
+  @doc "Persists a lifecycle change inside a transaction; notify subscribers after commit."
+  def save(job, attrs) do
+    job
+    |> IngestJob.changeset(attrs)
+    |> clear_finished_preparation()
+    |> Repo.update()
   end
 
   @spec transition!(IngestJob.t(), map()) :: IngestJob.t()
@@ -40,12 +60,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
     })
   end
 
-  @spec mark_completed!(IngestJob.t(), map()) :: IngestJob.t()
-  def mark_completed!(%IngestJob{} = job, attrs) when is_map(attrs) do
-    attrs = Map.merge(%{status: "completed", completed_at: DateTime.utc_now()}, attrs)
-    transition!(job, attrs)
-  end
-
   @spec mark_failed(IngestJob.t(), String.t(), keyword()) ::
           {:ok, IngestJob.t()} | {:error, Ecto.Changeset.t()}
   def mark_failed(%IngestJob{} = job, error_message, opts \\ []) when is_binary(error_message) do
@@ -59,25 +73,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
       end
 
     transition(job, attrs)
-  end
-
-  @spec mark_failed!(IngestJob.t(), String.t(), keyword()) :: IngestJob.t()
-  def mark_failed!(%IngestJob{} = job, error_message, opts \\ []) when is_binary(error_message) do
-    attrs = %{status: "failed", error: error_message}
-
-    attrs =
-      if Keyword.get(opts, :completed, false) do
-        Map.put(attrs, :completed_at, DateTime.utc_now())
-      else
-        attrs
-      end
-
-    transition!(job, attrs)
-  end
-
-  @spec mark_pending_retry!(IngestJob.t(), String.t()) :: IngestJob.t()
-  def mark_pending_retry!(%IngestJob{} = job, error_message) when is_binary(error_message) do
-    transition!(job, %{status: "pending", error: error_message})
   end
 
   @doc """
@@ -158,6 +153,6 @@ defmodule Zaq.Ingestion.JobLifecycle do
     job
   end
 
-  @doc "Re-broadcasts a job after its document summary has been committed."
+  @doc "Re-broadcasts a job after its enclosing transaction commits."
   def notify(%IngestJob{} = job), do: broadcast_update(job)
 end

@@ -330,6 +330,10 @@ defmodule Zaq.Agent.ServerManagerTest do
       send(state[:notify_pid], {operation, value})
       {:reply, state[String.to_atom("#{operation}_response")], state}
     end
+
+    def handle_call(:which_children, _from, state) do
+      {:reply, state[:which_children_response], state}
+    end
   end
 
   defmodule RaisingStrategyAgent do
@@ -1061,7 +1065,7 @@ defmodule Zaq.Agent.ServerManagerTest do
     pid_before = Jido.AgentServer.whereis(registry, key)
     assert is_pid(pid_before)
 
-    {:ok, updated_agent} = Agent.update_agent(configured_agent, %{model_max_context_tokens: 3000})
+    {:ok, updated_agent} = Agent.update_agent(configured_agent, %{model_max_context_tokens: 4500})
 
     assert {:ok, _server_ref} =
              ServerManager.ensure_server(
@@ -1075,6 +1079,51 @@ defmodule Zaq.Agent.ServerManagerTest do
 
     assert is_pid(pid_after)
     refute pid_before == pid_after
+  end
+
+  test "ensure_server refreshes cached generation_max_tokens" do
+    assert_budget_option_refresh(%{
+      provider: "openai",
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-4.1-mini",
+      field: :generation_max_tokens,
+      initial_value: 4_096,
+      updated_value: 6_144,
+      expected_option: :max_tokens,
+      initial_option: 4_096,
+      updated_option: 6_144
+    })
+  end
+
+  test "ensure_server refreshes cached reasoning_effort" do
+    assert_budget_option_refresh(%{
+      provider: "openai",
+      endpoint: "https://api.openai.com/v1",
+      model: "gpt-6.2-sol",
+      field: :reasoning_effort,
+      initial_value: "low",
+      updated_value: "medium",
+      expected_option: :reasoning_effort,
+      initial_option: :low,
+      updated_option: :medium,
+      generation_max_tokens: 8_192
+    })
+  end
+
+  test "ensure_server refreshes cached reasoning_budget_tokens" do
+    assert_budget_option_refresh(%{
+      provider: "google",
+      endpoint: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash-native-audio-latest",
+      field: :reasoning_budget_tokens,
+      initial_value: 1_024,
+      updated_value: 2_048,
+      expected_option: :reasoning_token_budget,
+      initial_option: 1_024,
+      updated_option: 2_048,
+      reasoning_effort: nil,
+      generation_max_tokens: 8_192
+    })
   end
 
   test "stop_server accepts string id and removes runtime server" do
@@ -1115,6 +1164,86 @@ defmodule Zaq.Agent.ServerManagerTest do
     assert :ok = ServerManager.stop_server(configured_agent)
     assert_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 1_000
   end
+
+  defp assert_budget_option_refresh(config) do
+    credential =
+      ai_credential_fixture(%{
+        name: "Budget Refresh Credential #{System.unique_integer([:positive, :monotonic])}",
+        provider: config.provider,
+        endpoint: config.endpoint,
+        api_key: "x"
+      })
+
+    agent_options = %{
+      name: "Budget Refresh Agent #{System.unique_integer([:positive, :monotonic])}",
+      job: "Prompt",
+      model: config.model,
+      credential_id: credential.id,
+      strategy: "react",
+      active: true,
+      conversation_enabled: false,
+      enabled_tool_keys: [],
+      advanced_options: %{},
+      model_max_context_tokens: 16_000
+    }
+
+    agent_options =
+      agent_options
+      |> maybe_put(:generation_max_tokens, Map.get(config, :generation_max_tokens))
+      |> maybe_put(:reasoning_effort, Map.get(config, :reasoning_effort))
+
+    {:ok, agent} = Agent.create_agent(Map.put(agent_options, config.field, config.initial_value))
+    scope = "budget-refresh:#{agent.id}"
+    {:ok, ref} = ServerManager.ensure_server(agent, scope, nil, actor: @execution_actor)
+    original_pid = GenServer.whereis(ref)
+    assert is_pid(original_pid)
+
+    on_exit(fn ->
+      pid = GenServer.whereis(ref)
+      monitor_ref = if is_pid(pid), do: Process.monitor(pid)
+      ServerManager.stop_server(agent, scope)
+
+      if is_pid(pid) do
+        assert_receive {:DOWN, ^monitor_ref, :process, ^pid, _reason}, 1_000
+      end
+    end)
+
+    assert_cached_budget_option(original_pid, config, config.initial_option)
+
+    original_monitor = Process.monitor(original_pid)
+    {:ok, updated_agent} = Agent.update_agent(agent, %{config.field => config.updated_value})
+
+    assert {:ok, ^ref} =
+             ServerManager.ensure_server(updated_agent, scope, nil, actor: @execution_actor)
+
+    assert_receive {:DOWN, ^original_monitor, :process, ^original_pid, _reason}, 1_000
+    replacement_pid = GenServer.whereis(ref)
+    assert is_pid(replacement_pid)
+    refute replacement_pid == original_pid
+    assert Process.alive?(replacement_pid)
+    assert_cached_budget_option(replacement_pid, config, config.updated_option)
+
+    {:ok, same_agent} = Agent.update_agent(updated_agent, %{config.field => config.updated_value})
+
+    assert {:ok, ^ref} =
+             ServerManager.ensure_server(same_agent, scope, nil, actor: @execution_actor)
+
+    assert GenServer.whereis(ref) == replacement_pid
+    assert_cached_budget_option(replacement_pid, config, config.updated_option)
+  end
+
+  defp assert_cached_budget_option(pid, config, expected_value) do
+    {:ok, status} = Jido.AgentServer.status(pid)
+    options = status.raw_state.runtime_config.llm_opts
+    assert Keyword.fetch!(options, config.expected_option) == expected_value
+
+    if Map.has_key?(config, :generation_max_tokens) do
+      assert Keyword.fetch!(options, :max_tokens) == config.generation_max_tokens
+    end
+  end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
   test "init starts no servers — supervision tree is empty on start" do
     # init/1 no longer pre-spawns any servers; all spawning is lazy per-message.
@@ -2481,18 +2610,10 @@ defmodule Zaq.Agent.ServerManagerTest do
   end
 
   test "drain timeout kills in-flight server and next message uses replacement pid" do
-    previous_timeout = Application.get_env(:zaq, :agent_server_drain_timeout_ms)
     previous_force_drain = Application.get_env(:zaq, :agent_server_force_drain)
-    Application.put_env(:zaq, :agent_server_drain_timeout_ms, 200)
     Application.put_env(:zaq, :agent_server_force_drain, true)
 
     on_exit(fn ->
-      if is_nil(previous_timeout) do
-        Application.delete_env(:zaq, :agent_server_drain_timeout_ms)
-      else
-        Application.put_env(:zaq, :agent_server_drain_timeout_ms, previous_timeout)
-      end
-
       if is_nil(previous_force_drain) do
         Application.delete_env(:zaq, :agent_server_force_drain)
       else
@@ -2547,12 +2668,19 @@ defmodule Zaq.Agent.ServerManagerTest do
       })
 
     server_id = "configured_agent_#{configured_agent.id}:drain_timeout"
+    config = Zaq.TestSupport.ColdAgentConfig
+    :code.delete(config)
+    assert :code.soft_purge(config)
+    refute :code.is_loaded(config)
 
     assert {:ok, server_ref} =
              ServerManager.ensure_server(configured_agent, server_id, nil,
-               actor: @execution_actor
+               actor: @execution_actor,
+               config: config,
+               test_drain_timeout_ms: 200
              )
 
+    assert :sys.get_state(ServerManager).drain_timeouts[server_id] == 200
     assert {:via, Registry, {registry, ^server_id}} = server_ref
 
     pid_before = Jido.AgentServer.whereis(registry, server_id)
@@ -3100,6 +3228,296 @@ defmodule Zaq.Agent.ServerManagerTest do
     end
   end
 
+  test "a native target without a live lease accepts nil but rejects a stale token" do
+    {_agent, scope, pid} = start_history_runtime("target-without-lease")
+    target = %{server_id: scope, runtime_pid: pid, lease_token: nil, request_id: "native-target"}
+
+    assert :ok = ServerManager.current_request_target(target)
+
+    assert {:error, :stale_runtime} =
+             ServerManager.current_request_target(%{target | lease_token: make_ref()})
+
+    assert Process.alive?(pid)
+  end
+
+  test "aborting an old owned lease clears its history without stopping its replacement" do
+    server_id = "abort-replaced:#{System.unique_integer([:positive])}"
+    registry = Jido.registry_name(Zaq.Agent.Jido)
+    replacement_pid = start_registered_dummy_server(registry, server_id)
+    on_exit(fn -> stop_registered_dummy_server(replacement_pid) end)
+    replacement_pid_monitor = Process.monitor(replacement_pid)
+
+    old_pid =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             :stop -> :ok
+           end
+         end},
+        id: make_ref()
+      )
+
+    old_pid_monitor = Process.monitor(old_pid)
+
+    history =
+      HistoryLifecycle.initialize(%{}, server_id, old_pid, %{"transcript" => 0}, @execution_actor)
+
+    {:reply, {:ok, lease}, history} =
+      HistoryLifecycle.begin_request(history, server_id, old_pid, {self(), make_ref()})
+
+    send(old_pid, :stop)
+    assert_receive {:DOWN, ^old_pid_monitor, :process, ^old_pid, :normal}, 1_000
+
+    state = %{
+      empty_server_manager_state()
+      | server_to_agent: %{server_id => 77},
+        history: history
+    }
+
+    rest = Map.delete(state, :history)
+
+    assert {:reply, :ok, next_state} =
+             ServerManager.handle_call(
+               {:abort_history_request, server_id, lease.token},
+               {self(), make_ref()},
+               state
+             )
+
+    assert next_state.history == %{}
+    assert Map.delete(next_state, :history) == rest
+    assert Registry.lookup(registry, server_id) == [{replacement_pid, nil}]
+    assert Process.alive?(replacement_pid)
+
+    assert {:reply, {:error, :stale_history_lease}, ^next_state} =
+             ServerManager.handle_call(
+               {:abort_history_request, server_id, lease.token},
+               {self(), make_ref()},
+               next_state
+             )
+
+    stop_registered_dummy_server(replacement_pid)
+    assert_receive {:DOWN, ^replacement_pid_monitor, :process, ^replacement_pid, :normal}, 1_000
+  end
+
+  test "legacy idle retirement retries a busy result and then stops the runtime" do
+    {_agent, scope, pid} = start_history_runtime("legacy-idle-retry")
+    monitor = Process.monitor(pid)
+    empty_state = empty_server_manager_state()
+
+    assert {:noreply, ^empty_state} =
+             ServerManager.handle_info(
+               {:history_idle_result, scope, pid, :idle, {:error, :runtime_busy}},
+               empty_state
+             )
+
+    assert_receive {:expire_server, ^scope, ^pid}, 1_000
+
+    assert {:noreply, ^empty_state} =
+             ServerManager.handle_info({:expire_server, scope, pid}, empty_state)
+
+    assert_receive {:history_idle_result, ^scope, ^pid, :idle, _actual_result}, 1_000
+
+    assert {:noreply, ^empty_state} =
+             ServerManager.handle_info(
+               {:history_idle_result, scope, pid, :idle, :ok},
+               empty_state
+             )
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 1_000
+    assert Jido.AgentServer.whereis(Jido.registry_name(Zaq.Agent.Jido), scope) == nil
+  end
+
+  test "history retirement retries busy probes and ignores superseded replies" do
+    {_agent, scope, pid} = start_history_runtime("history-retirement-retry")
+    monitor = Process.monitor(pid)
+    live_state = :sys.get_state(ServerManager)
+    history_entry = Map.fetch!(live_state.history, scope)
+    state = %{empty_server_manager_state() | history: %{scope => history_entry}}
+
+    assert {:noreply, requested} =
+             ServerManager.handle_info({:expire_server, scope, pid}, state)
+
+    first_ref = requested.history[scope].retirement
+    assert is_reference(first_ref)
+    assert_receive {:history_idle_result, ^scope, ^pid, ^first_ref, _actual_result}, 1_000
+
+    assert {:noreply, retrying} =
+             ServerManager.handle_info(
+               {:history_idle_result, scope, pid, first_ref, {:error, :runtime_busy}},
+               requested
+             )
+
+    assert retrying.history[scope].retirement == :requested
+    assert Process.alive?(pid)
+
+    assert {:noreply, ^retrying} =
+             ServerManager.handle_info(
+               {:history_idle_result, scope, pid, first_ref, :ok},
+               retrying
+             )
+
+    assert_receive {:check_history_retirements, ^scope, ^pid}, 1_000
+
+    assert {:noreply, checking} =
+             ServerManager.handle_info({:check_history_retirements, scope, pid}, retrying)
+
+    second_ref = checking.history[scope].retirement
+    assert is_reference(second_ref)
+    refute second_ref == first_ref
+    assert_receive {:history_idle_result, ^scope, ^pid, ^second_ref, _actual_result}, 1_000
+
+    assert {:noreply, stopping} =
+             ServerManager.handle_info(
+               {:history_idle_result, scope, pid, second_ref, :ok},
+               checking
+             )
+
+    assert stopping.history[scope].retirement == :stopping
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _reason}, 1_000
+  end
+
+  test "authentication ticks without an expiry leave the current runtime alone" do
+    {_agent, scope, pid} = start_history_runtime("authentication-without-expiry")
+
+    for credential_dependencies <- [
+          %{},
+          %{scope => %{credential_id: 1, effective_person_id: nil, grant_id: 2, expires_at: nil}}
+        ] do
+      state = %{empty_server_manager_state() | credential_dependencies: credential_dependencies}
+
+      assert {:noreply, ^state} =
+               ServerManager.handle_info({:expire_authentication, scope, pid}, state)
+
+      assert Process.alive?(pid)
+    end
+  end
+
+  test "ensure_server fails closed for a live registry entry with a non-Jido status reply" do
+    config = valid_configured_agent(System.unique_integer([:positive]))
+    scope = "invalid-status:#{config.id}"
+    registry = Jido.registry_name(Zaq.Agent.Jido)
+    pid = start_registered_status_stub(registry, scope)
+    on_exit(fn -> stop_registered_dummy_server(pid) end)
+    before = :sys.get_state(ServerManager)
+
+    assert {:error, :missing_execution_actor} =
+             ServerManager.ensure_server(config, scope, nil, actor: @execution_actor)
+
+    assert Registry.lookup(registry, scope) == [{pid, nil}]
+    assert :sys.get_state(ServerManager) == before
+  end
+
+  test "ensure_server fails closed when the current runtime status snapshot raises" do
+    config = valid_configured_agent(System.unique_integer([:positive]))
+    scope = "raising-status:#{config.id}"
+    registry = Jido.registry_name(Zaq.Agent.Jido)
+
+    pid =
+      start_registered_status_stub(
+        registry,
+        scope,
+        %Jido.AgentServer.State{
+          id: scope,
+          agent_module: RaisingStrategyAgent,
+          agent: %{state: %{requests: %{}}},
+          lifecycle: %{},
+          registry: registry,
+          jido: Zaq.Agent.Jido
+        }
+      )
+
+    on_exit(fn -> stop_registered_dummy_server(pid) end)
+    before = :sys.get_state(ServerManager)
+
+    assert {:error, :missing_execution_actor} =
+             ServerManager.ensure_server(config, scope, nil, actor: @execution_actor)
+
+    assert Registry.lookup(registry, scope) == [{pid, nil}]
+    assert :sys.get_state(ServerManager) == before
+  end
+
+  test "ensure_server handles a runtime exit while requesting its status" do
+    config = valid_configured_agent(System.unique_integer([:positive]))
+    scope = "exiting-status-ensure:#{config.id}"
+    pid = start_registered_exiting_status_stub(Jido.registry_name(Zaq.Agent.Jido), scope)
+    monitor = Process.monitor(pid)
+    manager_pid = Process.whereis(ServerManager)
+    before = :sys.get_state(ServerManager)
+
+    assert {:error, :missing_execution_actor} =
+             ServerManager.ensure_server(config, scope, nil, actor: @execution_actor)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :shutdown}, 1_000
+    assert Process.whereis(ServerManager) == manager_pid
+    assert :sys.get_state(ServerManager) == before
+  end
+
+  test "history admission handles a runtime exit while requesting its status" do
+    scope = "exiting-status-history:#{System.unique_integer([:positive])}"
+    pid = start_registered_exiting_status_stub(Jido.registry_name(Zaq.Agent.Jido), scope)
+    monitor = Process.monitor(pid)
+    history = HistoryLifecycle.initialize(%{}, scope, pid, %{"transcript" => 0})
+
+    state = %{empty_server_manager_state() | history: history}
+
+    assert {:reply, {:error, :stale_runtime}, next_state} =
+             ServerManager.handle_call(
+               {:begin_history_request, scope, pid, @execution_actor},
+               {self(), make_ref()},
+               state
+             )
+
+    assert next_state.history == history
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :shutdown}, 1_000
+  end
+
+  test "startup skips restarting children and kills survivors reported not found" do
+    survivor =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             :release -> :ok
+           end
+         end},
+        id: make_ref()
+      )
+
+    monitor = Process.monitor(survivor)
+
+    swap_dynamic_supervisor(
+      which_children_response: [
+        {:undefined, :restarting, :worker, []},
+        {:undefined, survivor, :worker, []}
+      ],
+      terminate_child_response: {:error, :not_found}
+    )
+
+    assert {:ok, state} = ServerManager.init([])
+    assert state == empty_server_manager_state()
+    assert_receive {:terminate_child, ^survivor}
+    refute_receive {:terminate_child, _}
+    assert_receive {:DOWN, ^monitor, :process, ^survivor, :killed}, 1_000
+  end
+
+  test "startup tolerates an absent dynamic supervisor" do
+    assert :ok =
+             Supervisor.terminate_child(Zaq.Agent.Supervisor, Zaq.Agent.AgentServerSupervisor)
+
+    on_exit(fn ->
+      assert {:ok, restored_pid} =
+               Supervisor.restart_child(Zaq.Agent.Supervisor, Zaq.Agent.AgentServerSupervisor)
+
+      assert is_pid(restored_pid)
+    end)
+
+    assert Process.whereis(Zaq.Agent.AgentServerSupervisor) == nil
+    assert {:ok, state} = ServerManager.init([])
+    assert state == empty_server_manager_state()
+  end
+
   defp start_history_runtime(label) do
     agent = valid_configured_agent(System.unique_integer([:positive]))
     scope = "#{label}:#{agent.id}"
@@ -3235,6 +3653,24 @@ defmodule Zaq.Agent.ServerManagerTest do
       end)
 
     assert_receive {:status_stub_registered, ^pid, ^server_id}, 1_000
+    pid
+  end
+
+  defp start_registered_exiting_status_stub(registry, server_id) do
+    parent = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, _} = Registry.register(registry, server_id, nil)
+        send(parent, {:exiting_status_stub_registered, self(), server_id})
+
+        receive do
+          {:"$gen_call", _from, :get_state} -> exit(:shutdown)
+          :stop -> :ok
+        end
+      end)
+
+    assert_receive {:exiting_status_stub_registered, ^pid, ^server_id}, 1_000
     pid
   end
 

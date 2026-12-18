@@ -34,10 +34,11 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
   scope and contending (`:busy`). Different runs — and different run_agent steps
   within a run — are isolated.
 
-  - **Workflow node** (context has `:run_id`) → incoming carries `metadata.run_id`.
-  - **Agent tool call** (context has the parent `:incoming`, e.g. Agent A's LLM
-    calls `run_agent` to run Agent B) → no run marker; the standard person/identity
-    scope applies. B is a different agent name, so it cannot collide with A.
+  - A workflow step carries its run ID and step index in the incoming metadata.
+  - An agent tool call inherits the parent incoming request's run ID when present.
+    Other tool calls use the standard identity scope.
+
+  The execution context's `:config` provider travels in the event options.
 
   Identity and permissions also flow from the context as data: the triggering
   `:actor` is forwarded onto the event, and `skip_permissions` is taken from the
@@ -47,6 +48,10 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
 
   - `agent_id` — required. ID of the configured agent (same identifier channels use).
   - `input`    — required. The user message / task prompt (supports `{{variable}}`).
+  - `attachments` — optional canonical Record or ordered list of Records
+    (default `[]`). Accepts structs or public JSON with signed provenance or
+    a signed lazy-file handle. The receiving agent gets an attachment list
+    with handles still unresolved. Attachments are excluded from template substitution.
   - `context`  — optional. Ordered list of prior turns to seed the agent. Each turn
     is a **string-keyed map** (not a tuple), e.g.
     `%{"role" => "user", "content" => "hi"}`, where `"role"` is `"user"`,
@@ -78,39 +83,39 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
       # => {:ok, %{output: "Hi John..."}}
   """
 
+  alias Zaq.Contracts.Record
+
+  @attachment Record.zoi_type(verify_provenance: false, allow_handle_only: true)
+
   use Zaq.Engine.Workflows.Action,
     name: "run_agent",
-    description: "Run a configured agent with template-variable substitution.",
-    schema: [
-      agent_id: [type: :integer, required: true, doc: "ID of the configured agent."],
-      input: [
-        type: :string,
-        required: true,
-        doc: "Task/user message. Supports {{variable}} substitution."
-      ],
-      context: [
-        # {:list, :any}, not {:list, :map}: as an LLM tool, args arrive as
-        # string-keyed maps decoded from JSON, and NimbleOptions' :map type rejects
-        # non-atom keys. Each entry's shape is validated in normalize_context_entry/2.
-        type: {:list, :any},
-        required: false,
-        default: [],
-        doc:
-          ~s|Ordered prior turns to seed the agent. Each entry is a string-keyed map | <>
-            ~s|whose "role" is "user", "assistant", or "tool", plus "content" | <>
-            ~s|(supports {{variable}}). Extra keys depend on the role: "assistant" may | <>
-            ~s|add "tool_calls"; "tool" may add "tool_call_id" and "name". | <>
-            ~s|E.g. %{"role" => "user", "content" => "hi"}.|
-      ],
-      context_max_size: [
-        type: :integer,
-        required: false,
-        doc:
-          "Optional token budget for the seeded context (default 5000). When the " <>
-            "seed turns exceed it, the oldest are dropped (newest kept) before the " <>
-            "context is built."
-      ]
-    ],
+    description: "Run a configured agent with a text task and optional Record attachments.",
+    schema:
+      Zoi.object(%{
+        agent_id: Zoi.integer(description: "ID of the configured agent."),
+        input: Zoi.string(description: "Task/user message. Supports {{variable}} substitution."),
+        attachments:
+          Zoi.union([Zoi.list(@attachment), @attachment],
+            description:
+              "A canonical Record or an ordered list. Pass Records as returned by their tools."
+          )
+          |> Zoi.default([]),
+        context:
+          Zoi.list(Zoi.any(),
+            description: """
+            Ordered prior turns to seed the agent. Each is a string-keyed map with
+            "role" ("user", "assistant", or "tool") and "content" (supports {{variable}}).
+            Assistant turns may include "tool_calls"; tool turns may include "tool_call_id" and "name".
+            """
+          )
+          |> Zoi.default([]),
+        context_max_size:
+          Zoi.integer(
+            description:
+              "Token budget for seeded context (default 5000). Oldest turns drop first."
+          )
+          |> Zoi.optional()
+      }),
     output_schema: [
       output: [type: :string, required: true, doc: "Agent response text."]
     ]
@@ -149,11 +154,12 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     node_router = node_router(context)
     vars = build_vars(params)
     resolved_input = substitute(input, vars)
+    attachments = params |> fetch_param(:attachments) |> List.wrap()
     ai_context = build_context(params, vars)
     context_max_size = context_max_size(params)
 
     resolved_input
-    |> build_incoming(context, context_max_size)
+    |> build_incoming(attachments, context, context_max_size)
     |> build_event(agent_id, context, ai_context)
     |> node_router.dispatch()
     |> Map.get(:response)
@@ -168,9 +174,10 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
   # metadata.run_id (and metadata.step_index) carry the run/step identity as data
   # only. The scope decision belongs to Executor.derive_scope/2, which maps them to
   # "workflow:run:<run_id>:step:<step_index>" — one isolated agent server per step.
-  defp build_incoming(content, context, context_max_size) do
+  defp build_incoming(content, attachments, context, context_max_size) do
     %Incoming{
       content: content,
+      attachments: attachments,
       channel_id: channel_id(context),
       author_id: author_id(context),
       provider: nil,
@@ -178,11 +185,6 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     }
   end
 
-  # Carry the run id (and step index, when present) as data when running as a
-  # workflow node; nothing extra for a tool call (the standard person/identity scope
-  # applies, and B != A by name). The step index lets `derive_scope/2` give each
-  # `run_agent` step its own server (`"workflow:run:<run_id>:step:<step_index>"`), so
-  # two run_agent steps in one run never contend on a shared server.
   defp incoming_metadata(context, context_max_size) do
     context
     |> run_markers()
@@ -234,6 +236,7 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     |> Event.new(:agent,
       opts: [
         action: :run_pipeline,
+        config: Map.get(context, :config),
         pipeline_opts: pipeline_opts(context, ai_context)
       ]
     )
@@ -262,7 +265,16 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     end
   end
 
-  defp run_id(context), do: Map.get(context, :run_id) || Map.get(context, "run_id")
+  defp run_id(context) do
+    Map.get(context, :run_id) || Map.get(context, "run_id") || parent_run_id(context)
+  end
+
+  defp parent_run_id(context) do
+    case parent_incoming(context) do
+      %Incoming{metadata: %{run_id: run_id}} when is_binary(run_id) -> run_id
+      _ -> nil
+    end
+  end
 
   defp parent_incoming(context) do
     case Map.get(context, :incoming) || Map.get(context, "incoming") do
@@ -451,17 +463,19 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
   # Nested maps (e.g. `row` as set by EnsurePerson) are spread one level deep
   # so their keys become top-level {{variable}} substitutions. Flat keys always
   # win over keys that came from a nested map. Internal workflow keys
-  # (__cascade__) and the structured `context` param are excluded entirely.
+  # (__cascade__) and the structured context and attachment params are excluded.
   defp build_vars(params) do
     dropped =
       Map.drop(params, [
         :agent_id,
         :input,
+        :attachments,
         :context,
         :context_max_size,
         :__cascade__,
         "agent_id",
         "input",
+        "attachments",
         "context",
         "context_max_size",
         "__cascade__"
@@ -470,8 +484,15 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     nested_vars =
       dropped
       |> Enum.flat_map(fn
+        {_k, %Record{}} ->
+          []
+
         {_k, v} when is_map(v) ->
-          Enum.map(v, fn {nk, nv} -> {to_string(nk), to_string_safe(nv)} end)
+          if record_projection?(v) do
+            []
+          else
+            v |> Map.drop([:attachments, "attachments"]) |> template_entries()
+          end
 
         _ ->
           []
@@ -481,9 +502,36 @@ defmodule Zaq.Agent.Tools.Workflow.RunAgent do
     flat_vars =
       dropped
       |> Enum.reject(fn {_k, v} -> is_map(v) end)
-      |> Map.new(fn {k, v} -> {to_string(k), to_string_safe(v)} end)
+      |> template_entries()
+      |> Map.new()
 
     Map.merge(nested_vars, flat_vars)
+  end
+
+  defp template_entries(values) do
+    for {key, value} <- values, not contains_record?(value) do
+      {to_string(key), to_string_safe(value)}
+    end
+  end
+
+  defp contains_record?(%Record{}), do: true
+  defp contains_record?(%_{}), do: false
+
+  defp contains_record?(map) when is_map(map),
+    do: record_projection?(map) or Enum.any?(map, fn {_key, value} -> contains_record?(value) end)
+
+  defp contains_record?(list) when is_list(list), do: Enum.any?(list, &contains_record?/1)
+  defp contains_record?(_value), do: false
+
+  # Qualified edge mappings can leave the same Record in an upstream fact.
+  # After a JSONB reload, its public shape is the only type information left.
+  defp record_projection?(map) do
+    is_binary(fetch_param(map, :id)) and not is_nil(fetch_param(map, :kind)) and
+      (is_binary(fetch_param(map, :materialization_handle)) or
+         is_binary(fetch_param(map, :provenance_ref)) or
+         Enum.all?([:content, :materialization_handle, :provenance_ref], fn key ->
+           Map.has_key?(map, key) or Map.has_key?(map, Atom.to_string(key))
+         end))
   end
 
   defp substitute(template, vars) when is_binary(template) do

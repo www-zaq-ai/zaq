@@ -8,12 +8,17 @@ defmodule Zaq.Engine.OutboundHttpTest do
   alias Zaq.System.{HttpCredentialProvider, HttpCredentialProviderRef, OutboundHttpPolicy}
 
   defmodule ConnectStub do
-    def fetch_credential(id), do: Process.get({__MODULE__, :fetch_credential}).(id)
+    def fetch_credential(id, _opts), do: Process.get({__MODULE__, :fetch_credential}).(id)
   end
 
   defmodule SystemStub do
-    def get_outbound_http_policy,
-      do: %OutboundHttpPolicy{enabled: true, allowed_methods: ~w(GET POST)}
+    def get_outbound_http_policy do
+      %OutboundHttpPolicy{
+        enabled: true,
+        allowed_methods: ~w(GET POST),
+        custom_authorization_schemes: Process.get({__MODULE__, :schemes}, [])
+      }
+    end
 
     def get_http_credential_provider(id),
       do: Process.get({__MODULE__, :get_http_credential_provider}).(id)
@@ -121,6 +126,23 @@ defmodule Zaq.Engine.OutboundHttpTest do
              {:error, :credential_provider_invalid, "credential provider rendering is invalid"}
 
     refute inspect(result) =~ "custom-secret"
+  end
+
+  test "rejects unsafe Authorization material at dispatch even with an approved provider" do
+    Process.put({SystemStub, :schemes}, ["GatewayEnrollment"])
+
+    Process.put({SystemStub, :get_http_credential_provider}, fn 7 ->
+      provider(%{auth_kind: "custom", authorization_scheme: "gatewayenrollment"})
+    end)
+
+    for token <- ["prefix\r\nInjected: secret", "prefix\0secret", "prefix secret"] do
+      Process.put({ConnectStub, :fetch_credential}, fn 42 ->
+        {:ok, credential(%{api_key: token})}
+      end)
+
+      assert {:error, :credential_secret_invalid, "credential Authorization value is invalid"} =
+               prepare(%{credential_id: 42})
+    end
   end
 
   defp prepare(overrides) do

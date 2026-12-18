@@ -1,5 +1,6 @@
 defmodule ZaqWeb.Helpers.MarkdownTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias ZaqWeb.Helpers.Markdown
 
@@ -124,6 +125,30 @@ defmodule ZaqWeb.Helpers.MarkdownTest do
       assert html =~ "<li>"
       assert html =~ "one"
       assert html =~ "two"
+    end
+  end
+
+  describe "render/2 fallback" do
+    test "returns escaped preformatted original Markdown when conversion fails" do
+      content = ~S|**Bold** <em title="a&b">it's literal</em>|
+
+      assert Markdown.render(content, smart: :invalid) ==
+               "<pre>**Bold** &lt;em title=&quot;a&amp;b&quot;&gt;it&#39;s literal&lt;/em&gt;</pre>"
+    end
+
+    property "returns the original content as the only text child of pre" do
+      check all(
+              fragments <-
+                list_of(
+                  member_of(["ab", "é", "🙂", "\n", "<em>x</em>", "&lt;", "\"", "'", "**"]),
+                  max_length: 20
+                )
+            ) do
+        content = "literal: " <> Enum.join(fragments)
+        html = Markdown.render(content, smart: :invalid)
+
+        assert LazyHTML.to_tree(LazyHTML.from_fragment(html)) == [{"pre", [], [content]}]
+      end
     end
   end
 end

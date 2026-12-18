@@ -4,6 +4,8 @@ defmodule Zaq.Agent.Tools.People.NotifyPersonTest do
   import Mox
   setup :verify_on_exit!
 
+  alias Jido.Action.Schema
+  alias Jido.Action.Tool
   alias Zaq.Accounts.People
   alias Zaq.Accounts.Person
   alias Zaq.Agent.Tools.People.EnsurePerson
@@ -46,7 +48,7 @@ defmodule Zaq.Agent.Tools.People.NotifyPersonTest do
 
   describe "schema/0" do
     test "does not expose channel or sheet-specific fields" do
-      keys = Keyword.keys(NotifyPerson.schema())
+      keys = Schema.known_keys(NotifyPerson.schema())
 
       assert :person in keys
       assert :subject in keys
@@ -60,6 +62,67 @@ defmodule Zaq.Agent.Tools.People.NotifyPersonTest do
   end
 
   describe "Jido execution" do
+    test "accepts a person object from JSON tool arguments" do
+      arguments = %{
+        "person" => %{"id" => 123, "full_name" => "Alex Example"},
+        "subject" => "Report ready",
+        "message" => "The report is ready."
+      }
+
+      params = Tool.convert_params_using_schema(arguments, NotifyPerson.schema())
+
+      assert {:ok, %{notified: true, person_id: 123}} =
+               Jido.Exec.run(NotifyPerson, params, %{node_router: OkRouter}, timeout: 0)
+
+      assert_received {:dispatched, event}
+
+      assert event.request == %{
+               person_id: 123,
+               subject: "Report ready",
+               message: "The report is ready."
+             }
+    end
+
+    test "advertises person as a required JSON object" do
+      schema =
+        NotifyPerson.schema()
+        |> Schema.to_json_schema()
+        |> Jason.encode!()
+        |> Jason.decode!()
+
+      assert schema["properties"]["person"]["type"] == "object"
+      assert Enum.sort(schema["required"]) == ["message", "person", "subject"]
+    end
+
+    property "preserves person IDs across workflow and JSON input shapes" do
+      check all(id <- positive_integer()) do
+        for person <- [%{id: id}, %{"id" => id}, %Person{id: id}] do
+          assert {:ok, %{notified: true, person_id: ^id}} =
+                   Jido.Exec.run(
+                     NotifyPerson,
+                     %{person: person, subject: "Hello", message: "Body"},
+                     %{node_router: OkRouter},
+                     timeout: 0
+                   )
+
+          assert_received {:dispatched, event}
+          assert event.request.person_id == id
+        end
+      end
+    end
+
+    test "rejects a JSON person without an ID before dispatch" do
+      assert {:error, _} =
+               Jido.Exec.run(
+                 NotifyPerson,
+                 %{person: %{"full_name" => "Alex Example"}, subject: "Hello", message: "Body"},
+                 %{node_router: OkRouter},
+                 timeout: 0
+               )
+
+      refute_received {:dispatched, _}
+    end
+
     test "parameter confidentiality cannot change trusted defaults" do
       assert {:ok, _} =
                Jido.Exec.run(

@@ -1,13 +1,53 @@
 defmodule Zaq.Agent do
   @moduledoc "Context for BO-managed custom agents."
 
+  use Boundary,
+    top_level?: true,
+    check: [aliases: true],
+    deps:
+      Zaq.role_deps() ++
+        [
+          Zaq.Accounts.People,
+          Zaq.Accounts.Person,
+          Zaq.Channels.EventNames,
+          Zaq.Channels.Events,
+          Zaq.ConnectorConfig.LiveUpdates,
+          Zaq.Engine.Connect.ResolvedCredential,
+          Zaq.Engine.Events,
+          Zaq.Engine.Messages,
+          Zaq.Engine.Resources.Fields,
+          Zaq.Engine.Workflows.Action,
+          Zaq.Engine.Workflows.EdgeCondition,
+          Zaq.Engine.Workflows.FactLookup,
+          Zaq.Engine.Workflows.Node,
+          Zaq.Engine.Workflows.Step.Node,
+          Zaq.HttpRequest,
+          Zaq.Ingestion.Events,
+          Zaq.Materialization,
+          Zaq.Materialization.Handle,
+          {Zaq.Permissions.ResourcePermission, :compile},
+          Zaq.Repo,
+          Zaq.System,
+          Zaq.System.Command,
+          Zaq.Types.EncryptedString
+        ]
+
   import Ecto.Query
 
   alias Ecto.Changeset
-  alias Zaq.Agent.{ConfiguredAgent, MCP, ProviderSpec, QueryFilters, ServerManager}
+
+  alias Zaq.Agent.{
+    ConfiguredAgent,
+    MCP,
+    ProviderModels,
+    ProviderSpec,
+    QueryFilters,
+    ServerManager
+  }
+
   alias Zaq.Agent.Tools.Registry
-  alias Zaq.Engine.ChannelConfig
-  alias Zaq.Engine.IncomingMessageRoutingRule
+  alias Zaq.Event
+  alias Zaq.NodeRouter
   alias Zaq.Repo
   alias Zaq.System
   alias Zaq.System.AIProviderCredential
@@ -157,7 +197,7 @@ defmodule Zaq.Agent do
   def delete_agent(%ConfiguredAgent{} = agent) do
     usage_locations = usage_locations_for_agent(agent.id)
 
-    if usage_locations == [] do
+    if usage_locations == {:ok, []} do
       # Stop runtime first so a successful row delete cannot leave an orphaned
       # long-lived agent server behind if the node crashes before cleanup.
       # A concurrent admin update can still reference the agent after this check;
@@ -165,14 +205,14 @@ defmodule Zaq.Agent do
       _ = ServerManager.stop_server(agent)
 
       case usage_locations_for_agent(agent.id) do
-        [] ->
+        {:ok, []} ->
           Repo.delete(agent)
 
-        late_usage_locations ->
-          {:error, in_use_changeset(agent, late_usage_locations)}
+        error_or_usage ->
+          usage_error(agent, error_or_usage)
       end
     else
-      {:error, in_use_changeset(agent, usage_locations)}
+      usage_error(agent, usage_locations)
     end
   end
 
@@ -180,7 +220,7 @@ defmodule Zaq.Agent do
   def change_agent(%ConfiguredAgent{} = agent, attrs \\ %{}) do
     agent
     |> ConfiguredAgent.changeset(attrs)
-    |> apply_runtime_validations()
+    |> apply_runtime_validations(&catalog_model/2)
   end
 
   @spec provider_for_agent(ConfiguredAgent.t()) :: String.t() | nil
@@ -216,12 +256,17 @@ defmodule Zaq.Agent do
 
   defp preload_credential(other), do: other
 
-  defp apply_runtime_validations(%Changeset{} = changeset) do
+  defp apply_runtime_validations(
+         changeset,
+         resolve_model \\ &ProviderModels.model_for_credential/2
+       )
+
+  defp apply_runtime_validations(%Changeset{} = changeset, resolve_model) do
     credential = credential_from_changeset(changeset)
     provider = if credential, do: credential.provider
 
     changeset
-    |> validate_runtime_provider(credential)
+    |> validate_runtime_provider(credential, resolve_model)
     |> validate_tool_capability(provider)
     |> validate_mcp_endpoint_assignments()
   end
@@ -271,28 +316,33 @@ defmodule Zaq.Agent do
     end
   end
 
-  defp validate_runtime_provider(%Changeset{} = changeset, credential) do
-    case credential do
-      nil ->
-        changeset
+  defp catalog_model(credential, model_id),
+    do: ProviderModels.model(credential.provider, model_id)
 
-      %AIProviderCredential{} ->
-        configured_agent =
-          changeset
-          |> Changeset.apply_changes()
-          |> Map.put(:credential, credential)
+  defp validate_runtime_provider(%Changeset{} = changeset, nil, _resolve_model), do: changeset
 
-        case ProviderSpec.build(configured_agent) do
-          {:ok, _spec} ->
-            changeset
+  defp validate_runtime_provider(
+         %Changeset{} = changeset,
+         %AIProviderCredential{} = credential,
+         resolve_model
+       ) do
+    configured_agent =
+      changeset
+      |> Changeset.apply_changes()
+      |> Map.put(:credential, credential)
 
-          {:error, reason} ->
-            Changeset.add_error(
-              changeset,
-              :credential_id,
-              "selected provider cannot be used at runtime (#{reason})"
-            )
-        end
+    case ProviderSpec.build(configured_agent) do
+      {:ok, _spec} ->
+        model = resolve_model.(credential, configured_agent.model)
+
+        ConfiguredAgent.validate_token_budget(changeset, model)
+
+      {:error, reason} ->
+        Changeset.add_error(
+          changeset,
+          :credential_id,
+          "selected provider cannot be used at runtime (#{reason})"
+        )
     end
   end
 
@@ -325,33 +375,20 @@ defmodule Zaq.Agent do
   end
 
   defp usage_locations_for_agent(agent_id) do
-    IncomingMessageRoutingRule
-    |> where([rule], rule.configured_agent_id == ^agent_id)
-    |> join(:left, [rule], config in ChannelConfig, on: config.id == rule.channel_config_id)
-    |> preload([rule, config], channel_config: config)
-    |> Repo.all()
-    |> Enum.map(&routing_rule_usage/1)
+    event = Event.new(%{agent_id: agent_id}, :engine, opts: [action: :agent_routing_usage])
+    NodeRouter.dispatch(event).response
   end
 
-  defp routing_rule_usage(%IncomingMessageRoutingRule{retrieval_channel_id: id})
-       when not is_nil(id),
-       do: "incoming routing channel rule #{id}"
+  defp usage_error(agent, {:ok, locations}), do: {:error, in_use_changeset(agent, locations)}
 
-  defp routing_rule_usage(%IncomingMessageRoutingRule{topic_id: topic_id, channel_config: config})
-       when not is_nil(topic_id),
-       do: "incoming routing topic #{provider_label(config)}:#{topic_id}"
+  defp usage_error(agent, _error) do
+    changeset =
+      agent
+      |> Changeset.change()
+      |> Changeset.add_error(:base, "Could not check agent routing usage")
 
-  defp routing_rule_usage(%IncomingMessageRoutingRule{
-         channel_config_id: id,
-         channel_config: config
-       })
-       when not is_nil(id),
-       do: "incoming routing provider #{provider_label(config)}"
-
-  defp routing_rule_usage(_rule), do: "incoming routing global default"
-
-  defp provider_label(%ChannelConfig{provider: provider}), do: provider
-  defp provider_label(_config), do: "unknown"
+    {:error, changeset}
+  end
 
   defp in_use_changeset(%ConfiguredAgent{} = agent, usage_locations) do
     message =

@@ -1,49 +1,10 @@
 defmodule Zaq.E2E.DocumentProcessorFake do
   @moduledoc false
 
-  @behaviour Zaq.DocumentProcessorBehaviour
-
   import Ecto.Query
 
-  alias Zaq.E2E.ProcessorState
   alias Zaq.Ingestion.{Chunk, Document, DocumentAccess}
   alias Zaq.Repo
-  alias Zaq.Storage.FileExplorer
-
-  @impl true
-  def process_single_file(file_path, opts \\ []) do
-    case ProcessorState.check_and_consume() do
-      :fail ->
-        {:error, "Structural error: simulated e2e failure"}
-
-      :ok ->
-        do_process(file_path, opts)
-    end
-  end
-
-  defp do_process(file_path, opts) do
-    with {:ok, content} <- File.read(file_path),
-         {:ok, source} <- extract_source(file_path, opts),
-         :ok <- maybe_write_temporary_markdown(file_path, source),
-         source_metadata = document_metadata(opts),
-         {:ok, document} <-
-           Document.upsert(%{
-             source: source,
-             content: content,
-             metadata: source_metadata
-           }),
-         :ok <- upsert_chunk(document.id, content) do
-      {:ok, document}
-    end
-  end
-
-  defp maybe_write_temporary_markdown(file_path, source) do
-    if Path.extname(file_path) in [".pdf", ".docx", ".pptx", ".xlsx", ".png", ".jpg", ".jpeg"] do
-      File.write(Path.rootname(file_path) <> ".md", "# Converted\n\nGenerated for `#{source}`.\n")
-    else
-      :ok
-    end
-  end
 
   def query_extraction(query, access_opts \\ []) do
     person_id = Keyword.get(access_opts, :person_id)
@@ -89,45 +50,6 @@ defmodule Zaq.E2E.DocumentProcessorFake do
 
   defdelegate limit_chunks(chunks, maximum \\ 100, token_budget \\ nil),
     to: Zaq.Ingestion.DocumentProcessor
-
-  defp extract_source(file_path) do
-    base = FileExplorer.base_path() |> Path.expand()
-    expanded = Path.expand(file_path)
-
-    source =
-      case String.split(expanded, base <> "/", parts: 2) do
-        [_, rel] when rel != "" -> rel
-        _ -> Path.basename(file_path)
-      end
-
-    {:ok, source}
-  end
-
-  defp extract_source(file_path, opts) do
-    case Keyword.get(opts, :source_override) do
-      source when is_binary(source) and source != "" -> {:ok, source}
-      _ -> extract_source(file_path)
-    end
-  end
-
-  defp document_metadata(opts), do: Keyword.get(opts, :document_metadata, %{})
-
-  defp upsert_chunk(document_id, content) do
-    Chunk.delete_by_document(document_id)
-
-    attrs = %{
-      document_id: document_id,
-      content: String.slice(String.trim(content), 0, 4000),
-      chunk_index: 1,
-      section_path: [],
-      metadata: %{"synthetic" => true}
-    }
-
-    case Chunk.create(attrs) do
-      {:ok, _chunk} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
 
   defp tokenize(query) do
     query

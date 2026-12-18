@@ -2,10 +2,41 @@ defmodule Zaq.Agent.RuntimeSyncTest do
   use Zaq.DataCase, async: false
 
   alias Jido.MCP.JidoAI.ProxyRegistry
+  alias Zaq.Agent
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP.Endpoint
   alias Zaq.Agent.RuntimeSync
   alias Zaq.Agent.Skills
+
+  defmodule RecordingServerManager do
+    alias Zaq.Agent.ConfiguredAgent
+
+    def sync_runtime(%ConfiguredAgent{} = agent) do
+      send(self(), {:sync_runtime_called, agent})
+
+      {:ok,
+       %{
+         runtime: %{strategy: :stopped_pending_lazy_restart},
+         stopped_server_ids: ["configured_agent_#{agent.id}"]
+       }}
+    end
+
+    def stop_server(%ConfiguredAgent{} = agent) do
+      send(self(), {:stop_server_called, agent})
+      :ok
+    end
+  end
+
+  defmodule RoutedRuntimeSync do
+    alias Zaq.Agent.RuntimeSync
+    alias Zaq.Agent.RuntimeSyncTest.RecordingServerManager
+
+    def configured_agent_updated(agent_id, attrs) do
+      RuntimeSync.configured_agent_updated(agent_id, attrs,
+        server_manager_module: RecordingServerManager
+      )
+    end
+  end
 
   # Persists a real MCP endpoint row with an explicit id so `Skills.create_skill`
   # existence validation passes while the tests keep using the literal ids their
@@ -20,6 +51,77 @@ defmodule Zaq.Agent.RuntimeSyncTest do
       timeout_ms: 5000,
       url: "http://localhost:8000/mcp"
     })
+  end
+
+  defp dispatch_agent_update(agent_id, attrs) do
+    Zaq.Event.new(%{id: agent_id, attrs: attrs}, :agent,
+      opts: [action: :configured_agent_updated, runtime_sync_module: RoutedRuntimeSync]
+    )
+    |> Zaq.NodeRouter.dispatch()
+    |> Map.fetch!(:response)
+  end
+
+  defp create_runtime_sync_agent!(attrs) do
+    credential =
+      Zaq.SystemConfigFixtures.ai_credential_fixture(%{provider: attrs.provider})
+
+    {:ok, agent} =
+      Agent.create_agent(%{
+        name: "Runtime sync #{System.unique_integer([:positive])}",
+        job: "Test runtime refresh",
+        active: true,
+        model: attrs.model,
+        credential_id: credential.id,
+        model_max_context_tokens: 16_000,
+        enabled_tool_keys: [],
+        enabled_mcp_endpoint_ids: [],
+        enabled_skill_ids: [],
+        generation_max_tokens: attrs.generation_max_tokens,
+        reasoning_effort: attrs.reasoning_effort,
+        reasoning_budget_tokens: attrs.reasoning_budget_tokens
+      })
+
+    agent
+  end
+
+  defp assert_runtime_field_refresh(agent, field, initial_value, updated_value) do
+    assert Map.fetch!(agent, field) == initial_value
+
+    assert {:ok, %{agent: updated_agent} = result} =
+             dispatch_agent_update(agent.id, %{field => updated_value})
+
+    assert updated_agent.id == agent.id
+    assert Map.fetch!(updated_agent, field) == updated_value
+    persisted_agent = Agent.get_agent!(agent.id)
+    assert persisted_agent.id == agent.id
+    assert Map.fetch!(persisted_agent, field) == updated_value
+
+    assert_received {:sync_runtime_called, synced_agent}
+    assert synced_agent.id == agent.id
+    assert Map.fetch!(synced_agent, field) == updated_value
+    refute_received {:sync_runtime_called, _}
+    refute_received {:stop_server_called, _}
+
+    server_id = "configured_agent_#{agent.id}"
+
+    assert result.runtime == %{
+             strategy: :stopped_pending_lazy_restart,
+             stopped_server_ids: [server_id],
+             added_mcp_endpoint_ids: [],
+             removed_mcp_endpoint_ids: [],
+             unsync_results: []
+           }
+
+    assert {:ok, %{agent: unchanged_agent, runtime: %{strategy: :no_runtime_change}}} =
+             dispatch_agent_update(agent.id, %{field => updated_value})
+
+    assert unchanged_agent.id == agent.id
+    assert Map.fetch!(unchanged_agent, field) == updated_value
+    unchanged_persisted_agent = Agent.get_agent!(agent.id)
+    assert unchanged_persisted_agent.id == agent.id
+    assert Map.fetch!(unchanged_persisted_agent, field) == updated_value
+    refute_received {:sync_runtime_called, _}
+    refute_received {:stop_server_called, _}
   end
 
   defmodule StubMCP do
@@ -746,6 +848,45 @@ defmodule Zaq.Agent.RuntimeSyncTest do
 
     assert details.endpoint_id == 1
     assert details.reason == :transport_down
+  end
+
+  test "configured agent generation token limit changes refresh runtime only once" do
+    agent =
+      create_runtime_sync_agent!(%{
+        provider: "openai",
+        model: "gpt-4.1-mini",
+        generation_max_tokens: 4_096,
+        reasoning_effort: nil,
+        reasoning_budget_tokens: nil
+      })
+
+    assert_runtime_field_refresh(agent, :generation_max_tokens, 4_096, 5_120)
+  end
+
+  test "configured agent reasoning effort changes refresh runtime only once" do
+    agent =
+      create_runtime_sync_agent!(%{
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        generation_max_tokens: 4_096,
+        reasoning_effort: "low",
+        reasoning_budget_tokens: nil
+      })
+
+    assert_runtime_field_refresh(agent, :reasoning_effort, "low", "medium")
+  end
+
+  test "configured agent reasoning budget changes refresh runtime only once" do
+    agent =
+      create_runtime_sync_agent!(%{
+        provider: "google",
+        model: "gemini-2.5-flash-native-audio-latest",
+        generation_max_tokens: 4_096,
+        reasoning_effort: nil,
+        reasoning_budget_tokens: 1_024
+      })
+
+    assert_runtime_field_refresh(agent, :reasoning_budget_tokens, 1_024, 2_048)
   end
 
   test "configured_agent lifecycle delegates and propagates failures" do

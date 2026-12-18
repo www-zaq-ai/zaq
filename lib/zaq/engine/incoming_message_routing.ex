@@ -14,6 +14,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   alias Ecto.Changeset
   alias Zaq.Agent
+  alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.MapUtils
@@ -38,6 +39,30 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   def list_person_rules(person_id) do
     Repo.all(from(r in IncomingMessageRoutingRule, where: r.person_id == ^person_id))
   end
+
+  @doc "Lists routing rules that prevent deleting a configured agent."
+  def agent_usage(agent_id) do
+    IncomingMessageRoutingRule
+    |> where([rule], rule.configured_agent_id == ^agent_id)
+    |> join(:left, [rule], config in ChannelConfig, on: config.id == rule.channel_config_id)
+    |> preload([rule, config], channel_config: config)
+    |> Repo.all()
+    |> Enum.map(&usage_label/1)
+  end
+
+  defp usage_label(%{retrieval_channel_id: id}) when not is_nil(id),
+    do: "incoming routing channel rule #{id}"
+
+  defp usage_label(%{topic_id: topic_id, channel_config: config}) when not is_nil(topic_id),
+    do: "incoming routing topic #{provider_label(config)}:#{topic_id}"
+
+  defp usage_label(%{channel_config_id: id, channel_config: config}) when not is_nil(id),
+    do: "incoming routing provider #{provider_label(config)}"
+
+  defp usage_label(_rule), do: "incoming routing global default"
+
+  defp provider_label(%ChannelConfig{provider: provider}), do: provider
+  defp provider_label(_config), do: "unknown"
 
   @doc """
   Returns a read-only changeset including current database-backed agent eligibility

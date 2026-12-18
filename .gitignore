@@ -92,6 +92,10 @@ db_snapshots/
 # other files under scripts remain ignored.
 !/scripts/
 /scripts/*
+!/scripts/generate_extension_proto.exs
+!/scripts/lib/
+/scripts/lib/*
+!/scripts/lib/extension_proto.exs
 !/scripts/setup_postgres_extensions.sql
 !/scripts/setup_paradedb_extensions.sql
 !/scripts/setup_development_extensions.sql
@@ -116,4 +120,5 @@ db_snapshots/
 !/.github/scripts/provision-test-database.exs
 !/.github/scripts/extension_installation_test.exs
 !/.github/scripts/prerelease/
+!/.github/scripts/ci-impact/
 /.github/scripts/prerelease/node_modules/

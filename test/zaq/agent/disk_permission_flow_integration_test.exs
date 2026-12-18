@@ -72,7 +72,7 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
 
     context = %{
       id: namespace,
-      path: "#{volume}/#{namespace}",
+      parent_id: parent.id,
       disk_config: disk_config,
       actor: actor,
       reader: reader,
@@ -212,7 +212,7 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
              %{
                provider: "disk",
                config_id: to_string(context.disk_config.id),
-               path: context.path
+               parent_id: context.parent_id
              },
              model: "gpt-4.1-mini"
            )}

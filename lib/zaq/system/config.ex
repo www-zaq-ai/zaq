@@ -12,9 +12,9 @@ defmodule Zaq.System.Config do
     timestamps()
   end
 
-  def changeset(config, attrs) do
+  def changeset(config, attrs, opts \\ []) do
     config
-    |> cast(attrs, [:key, :value])
+    |> cast(attrs, [:key, :value], opts)
     |> validate_required([:key])
     |> unique_constraint(:key)
   end

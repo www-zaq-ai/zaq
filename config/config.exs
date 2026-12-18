@@ -71,6 +71,9 @@ config :zaq,
   generators: [timestamp_type: :utc_datetime]
 
 config :mime, :types, %{
+  "audio/flac" => ["flac"],
+  "audio/mp4" => ["m4a"],
+  "audio/ogg" => ["oga", "ogg"],
   "application/jsonc" => ["jsonc"],
   "application/vnd.zaq-license" => ["zaq-license"]
 }
@@ -80,6 +83,7 @@ config :zaq, Oban,
   queues: [
     ingestion: 3,
     ingestion_chunks: 6,
+    ingestion_reconciliation: 2,
     default: 10,
     conversations: 5,
     connect_maintenance: 1,
@@ -100,6 +104,8 @@ config :zaq, Oban,
        {"*/5 * * * *", Zaq.Engine.Connect.GrantRefreshSchedulerWorker},
        {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
        {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
+       {"*/5 * * * *", Zaq.Ingestion.ReconcileJobsWorker},
+       {"0 4 * * *", Zaq.Oban.PruneTrackedJobs},
        {"0 3 * * *", Zaq.System.UpdateBadgeWorker}
      ]}
   ],
@@ -134,8 +140,6 @@ config :esbuild,
     cd: Path.expand("../assets", __DIR__),
     env: %{"NODE_PATH" => [Path.expand("../deps", __DIR__), Mix.Project.build_path()]}
   ]
-
-config :license_manager, :repo, Zaq.Repo
 
 # Configure tailwind (the version is required)
 config :tailwind,

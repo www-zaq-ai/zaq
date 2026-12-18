@@ -76,6 +76,35 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseModesTest do
     def dispatch(event), do: Router.dispatch(event)
   end
 
+  defmodule FailingKeywordOnlyRouter do
+    def dispatch(%Event{opts: [{:action, :list_chunk_languages} | _]} = event),
+      do: %{event | response: {:ok, ["simple"]}}
+
+    def dispatch(%Event{request: %{access_opts: opts}} = event)
+        when is_list(opts) do
+      mode = Keyword.fetch!(opts, :search_mode)
+      actor = event.actor
+      send(actor.test_pid, {:hybrid_leg, actor.test_ref, mode, actor, opts})
+
+      case mode do
+        :semantic -> %{event | response: {:ok, []}}
+        :keyword -> %{event | response: {:error, :timeout}}
+      end
+    end
+
+    def dispatch(event), do: raise("unexpected ingestion action: #{inspect(event.opts)}")
+  end
+
+  defmodule BlockingDiscoveryRouter do
+    def dispatch(%Event{opts: [{:action, :list_chunk_languages} | _]} = event) do
+      send(event.actor.test_pid, {:discovery_blocked, event.actor.test_ref, self(), event.actor})
+
+      receive do
+        :release_discovery -> %{event | response: {:ok, ["simple"]}}
+      end
+    end
+  end
+
   defp context(extra) do
     Map.merge(
       %{
@@ -203,6 +232,65 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseModesTest do
 
     assert {:ok, %{count: 100}} =
              Jido.Exec.run(SearchKnowledgeBase, %{query: "query", search_mode: "semantic"}, ctx)
+  end
+
+  test "a failed hybrid search leg is classified as a search failure" do
+    test_ref = make_ref()
+    actor = %{person: %{id: 42, team_ids: [1, 2]}, test_pid: self(), test_ref: test_ref}
+    source_filter = ["docs/allowed.md"]
+
+    ctx =
+      context(%{
+        node_router: FailingKeywordOnlyRouter,
+        actor: actor,
+        source_filter: source_filter,
+        skip_permissions: false
+      })
+
+    expected_message =
+      "Knowledge base search failed for all languages: " <>
+        inspect([%{language: "simple", stage: :search, error: :search_failed}])
+
+    assert {:error, ^expected_message} =
+             SearchKnowledgeBase.run(
+               %{query: "query", lexical_terms: ["term"], search_mode: "hybrid"},
+               ctx
+             )
+
+    for mode <- [:semantic, :keyword] do
+      assert_receive {:hybrid_leg, ^test_ref, ^mode, ^actor, access_opts}, 2_000
+      assert Keyword.get(access_opts, :person_id) == 42
+      assert Keyword.get(access_opts, :team_ids) == [1, 2]
+      assert Keyword.get(access_opts, :source_filter) == source_filter
+      assert Keyword.get(access_opts, :skip_permissions) == false
+    end
+
+    refute_receive {:hybrid_leg, ^test_ref, _, _, _}
+  end
+
+  test "the outer deadline times out blocked language discovery and cancels its worker" do
+    test_ref = make_ref()
+    actor = %{person: %{id: 42, team_ids: [1, 2]}, test_pid: self(), test_ref: test_ref}
+
+    ctx =
+      context(%{
+        node_router: BlockingDiscoveryRouter,
+        actor: actor,
+        retrieval_deadline: System.monotonic_time(:millisecond) + 2_000
+      })
+
+    task_supervisor = start_supervised!(Task.Supervisor)
+
+    task =
+      Task.Supervisor.async_nolink(task_supervisor, fn ->
+        SearchKnowledgeBase.run(%{query: "query", search_mode: "semantic"}, ctx)
+      end)
+
+    assert_receive {:discovery_blocked, ^test_ref, worker, ^actor}, 1_500
+    worker_ref = Process.monitor(worker)
+    assert {:error, "Knowledge base search timed out"} = Task.await(task, 5_000)
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, _}, 2_000
+    assert ctx.actor == actor
   end
 
   test "the overall deadline cancels blocked retrieval workers rather than leaving orphan requests" do

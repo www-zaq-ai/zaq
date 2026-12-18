@@ -67,6 +67,20 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Actions.EvaluateDecisions
     },
     %{
+      key: "general.transcribe_audio",
+      label: "Transcribe audio",
+      description:
+        "Transcribe an authorized audio Record using the global transcription model, returning text",
+      module: Zaq.Agent.Actions.TranscribeAudio
+    },
+    %{
+      key: "general.transcribe_image",
+      label: "Transcribe image",
+      description:
+        "Describe an authorized image Record or extract its text using a prompt and the configured image-to-text model",
+      module: Zaq.Agent.Actions.TranscribeImage
+    },
+    %{
       key: "general.decode_base64",
       label: "Decode Base64",
       description:
@@ -120,6 +134,13 @@ defmodule Zaq.Agent.Tools.Registry do
       module: Zaq.Agent.Tools.People.EnsurePerson
     },
     %{
+      key: "people.notify_person",
+      label: "Notify person",
+      description:
+        "Send a person a notification via email or chat; reuse the same person and exact subject to continue an existing email thread",
+      module: Zaq.Agent.Tools.People.NotifyPerson
+    },
+    %{
       key: "people.update_person",
       label: "Update person",
       description:
@@ -142,7 +163,7 @@ defmodule Zaq.Agent.Tools.Registry do
     %{
       key: "data_source.list_documents",
       label: "List documents",
-      description: "List document metadata in a specific path for a specific datasource provider",
+      description: "Browse file and folder metadata by canonical folder ID, one page at a time",
       module: Zaq.Agent.Tools.DataSource.ListDocuments
     },
     %{
@@ -279,6 +300,48 @@ defmodule Zaq.Agent.Tools.Registry do
     #   description: "List entries in a directory path",
     #   module: Jido.Tools.Files.ListDirectory
     # },
+    %{
+      key: "ingestion.convert_document_to_markdown",
+      label: "Convert document to Markdown",
+      description: "Convert a materialized download to Markdown without indexing",
+      module: Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown
+    },
+    %{
+      key: "ingestion.chunk_content",
+      label: "Chunk content",
+      description: "Split Markdown or plain text into ordered searchable chunks",
+      module: Zaq.Agent.Tools.Ingestion.ChunkContent
+    },
+    %{
+      key: "ingestion.generate_embeddings",
+      label: "Generate embeddings",
+      description: "Generate vectors for a bounded, ordered list of texts without indexing",
+      module: Zaq.Agent.Tools.Ingestion.GenerateEmbeddings
+    },
+    %{
+      key: "ingestion.store_embedded_chunks",
+      label: "Store embedded chunks",
+      description: "Index supplied chunks and vectors for a verified source as a super admin",
+      module: Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks
+    },
+    %{
+      key: "ingestion.index_document",
+      label: "Index document",
+      description: "Queue a signed download as a super admin and return its root job ID",
+      module: Zaq.Agent.Tools.Ingestion.IndexDocument
+    },
+    %{
+      key: "ingestion.set_document_watch",
+      label: "Set document watch",
+      description: "Start or stop watching signed file or folder Records for changes",
+      module: Zaq.Agent.Tools.Ingestion.SetDocumentWatch
+    },
+    %{
+      key: "basic.get_job_status",
+      label: "Get background job status",
+      description: "Monitor an authorized background job tree by root job ID",
+      module: Zaq.Agent.Tools.General.GetJobStatus
+    },
     %{
       key: "basic.sleep",
       label: "Sleep",
@@ -467,16 +530,16 @@ defmodule Zaq.Agent.Tools.Registry do
 
   def model_tool_capability(provider_id, model_id)
       when is_binary(provider_id) and is_binary(model_id) do
-    with %{capabilities: capabilities} <- ProviderModels.model(provider_id, model_id),
-         tools when is_map(tools) <- Map.get(capabilities || %{}, :tools),
-         enabled when is_boolean(enabled) <- Map.get(tools, :enabled) do
-      if enabled, do: :supported, else: :unsupported
-    else
-      _ -> :unknown
-    end
+    provider_id |> ProviderModels.model(model_id) |> model_tool_capability()
   end
 
   def model_tool_capability(_provider_id, _model_id), do: :unknown
+
+  @doc "Returns tool support from already-resolved model metadata."
+  @spec model_tool_capability(map() | nil) :: model_tool_capability()
+  def model_tool_capability(%{capabilities: %{tools: %{enabled: true}}}), do: :supported
+  def model_tool_capability(%{capabilities: %{tools: %{enabled: false}}}), do: :unsupported
+  def model_tool_capability(_model), do: :unknown
 
   @doc "Returns true only when provider model metadata confirms tool-calling support."
   @spec model_supports_tools?(String.t() | nil, String.t() | nil) :: boolean()

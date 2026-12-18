@@ -1047,12 +1047,15 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     with module when not is_nil(module) <-
            Zaq.Channels.JidoChatBridge.Incoming.integration(provider),
-         true <-
-           Code.ensure_loaded?(module) and function_exported?(module, callback, length(args)) do
+         true <- supports_callback?(module, callback, length(args)) do
       apply(module, callback, args)
     else
       _ -> {:error, :unsupported}
     end
+  end
+
+  defp supports_callback?(module, callback, arity) do
+    Code.ensure_loaded?(module) and function_exported?(module, callback, arity)
   end
 
   @doc "Converts transport facts to the canonical consumer-neutral Incoming contract."
@@ -1143,7 +1146,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     with :ok <- enforce_media_size(size, max_bytes),
          true <- present_reference?(reference) || {:error, :invalid_media_reference},
          {:ok, adapter} <- resolve_adapter_for_provider(provider, config_opts),
-         true <- function_exported?(adapter, :fetch_media, 2) || {:error, :unsupported},
+         true <- supports_callback?(adapter, :fetch_media, 2) || {:error, :unsupported},
          {:ok, content} when is_binary(content) <-
            adapter.fetch_media(reference, media_opts(details)),
          :ok <- enforce_media_size(byte_size(content), max_bytes) do

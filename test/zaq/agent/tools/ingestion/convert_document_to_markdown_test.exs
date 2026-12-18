@@ -1,26 +1,28 @@
 defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
   use Zaq.DataCase, async: true
+  use ExUnitProperties
 
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, DownloadDocument}
   alias Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdown
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
+  alias Zaq.Embedding.Client
   alias Zaq.Event
   alias Zaq.Ingestion.Api
   alias Zaq.Ingestion.{Document, DocumentConversion, IngestJob}
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.Ingestion.Python.Pipeline
-  alias Zaq.Ingestion.RecordSource
   alias Zaq.Repo
+  alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   @fixtures Path.expand("../../../../fixtures/offline_conversion", __DIR__)
 
   defmodule IngestionRouter do
     import ExUnit.Assertions
 
-    def dispatch(%Event{actor: actor, opts: opts, request: %{source: source}} = event) do
+    def dispatch(%Event{actor: actor, opts: opts, request: %{record: record}} = event) do
       assert opts[:confidential]
-      if source.record_id == "downloaded", do: assert(actor == %{person_id: "actor-1"})
+      if record.id == "downloaded", do: assert(actor == %{person_id: "actor-1"})
       Api.handle_event(event, opts[:action], %{})
     end
   end
@@ -93,24 +95,27 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
           {"report.csv", "ignore"}
         ] do
       record = %Record{id: "file", kind: :file, name: name, content: "not parseable"}
-      assert {:error, :unsupported_image_handling} = DocumentConversion.to_markdown(record, mode)
+
+      assert {:error, :unsupported_image_handling} =
+               DocumentConversion.convert(%{record: record, image_handling: mode}, %{})
     end
   end
 
   test "does not redeem an unmaterialized Record or accept arbitrary input types" do
     lazy = %Record{id: "image", kind: :file, name: "report.pdf", materialization_handle: "unused"}
 
-    assert {:error, :materialized_file_required} = DocumentConversion.to_markdown(lazy)
+    assert {:error, :materialized_file_required} =
+             DocumentConversion.convert(%{record: lazy}, %{})
+
+    image = %{lazy | name: "image.png", content: "not a picture"}
 
     assert {:error, :unsupported_document_format} =
-             DocumentConversion.to_markdown(%{lazy | name: "image.png", content: "not a picture"})
+             DocumentConversion.convert(%{record: image}, %{})
+
+    invalid_encoding = %{lazy | content: "***", attributes: %{"encoding" => "base64"}}
 
     assert {:error, :invalid_document_encoding} =
-             DocumentConversion.to_markdown(%{
-               lazy
-               | content: "***",
-                 attributes: %{"encoding" => "base64"}
-             })
+             DocumentConversion.convert(%{record: invalid_encoding}, %{})
   end
 
   test "explicit PDF description fails before invoking Python when configuration is absent" do
@@ -199,32 +204,17 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
       attributes: %{"encoding" => "base64"}
     }
 
-    assert {:ok, source} =
-             Provenance.seal(%Record{
-               id: "shared",
-               kind: :file,
-               name: "shared.xlsx",
-               attributes: %{
-                 "provider" => "google_drive",
-                 "config_id" => "1",
-                 "provider_record_id" => "shared"
-               }
-             })
-
     assert {:ok, %{content: markdown}} = convert(record)
     refute Repo.exists?(Document)
 
-    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn event ->
-      assert event.opts[:action] == :data_source_download_document
-      %{event | response: {:ok, %{record: record}}}
-    end)
+    SystemConfigFixtures.seed_embedding_config()
+    Req.Test.stub(Client, &Req.Test.json(&1, OpenAIStub.embedding_response(1536)))
+    job = IndexingFixtures.queue_download!(record)
 
-    assert {:ok, staged} = RecordSource.materialize(source, %{node_router: Zaq.NodeRouterMock})
-    on_exit(fn -> Enum.each(staged.cleanup_paths, &File.rm_rf/1) end)
-    assert Path.extname(staged.path) == ".csv"
+    assert {:ok, %Document{content: ^markdown}, %{status: "completed", total_chunks: count}} =
+             IndexingFixtures.complete!(job)
 
-    assert {:ok, %Document{content: ^markdown}, [_ | _]} =
-             DocumentProcessor.prepare_file_chunks(staged.path, staged.processor_opts)
+    assert count > 0
   end
 
   test "passes through a Markdown download without a converter or image mode" do
@@ -242,10 +232,62 @@ defmodule Zaq.Agent.Tools.Ingestion.ConvertDocumentToMarkdownTest do
       content: :binary.copy("a", 20 * 1024 * 1024 + 1)
     }
 
-    assert {:error, :document_too_large} = DocumentConversion.to_markdown(record)
+    assert {:error, :document_too_large} = DocumentConversion.convert(%{record: record}, %{})
 
     smaller = %{record | content: binary_part(record.content, 0, 5 * 1024 * 1024 + 1)}
-    assert {:error, :markdown_too_large} = DocumentConversion.to_markdown(smaller)
+    assert {:error, :markdown_too_large} = DocumentConversion.convert(%{record: smaller}, %{})
+  end
+
+  property "preserves and rejects non-map parameters without routing" do
+    params =
+      StreamData.one_of([
+        StreamData.constant(nil),
+        StreamData.integer(),
+        StreamData.string(:alphanumeric, max_length: 24),
+        StreamData.list_of(StreamData.integer(), max_length: 5)
+      ])
+
+    check all(params <- params, max_runs: 30) do
+      assert {:ok, ^params} = ConvertDocumentToMarkdown.on_before_validate_params(params)
+
+      assert {:error, :materialized_file_required} =
+               ConvertDocumentToMarkdown.run(params, %{node_router: Zaq.NodeRouterMock})
+    end
+  end
+
+  test "requires a Record before dispatching" do
+    assert {:error, :materialized_file_required} =
+             ConvertDocumentToMarkdown.run(%{}, %{node_router: Zaq.NodeRouterMock})
+  end
+
+  test "normalizes non-atom ingestion errors" do
+    record = %Record{
+      id: "notes",
+      kind: :file,
+      name: "notes.md",
+      mime_type: "text/markdown",
+      content: "# Notes"
+    }
+
+    actor = %{person_id: "actor-1"}
+
+    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Event{
+                                                   request: %{record: ^record},
+                                                   actor: ^actor,
+                                                   next_hop: %Zaq.EventHop{
+                                                     destination: :ingestion
+                                                   }
+                                                 } = event ->
+      assert event.opts[:action] == :convert_document_to_markdown
+      assert event.opts[:confidential] == true
+      %{event | response: {:error, {:converter_failed, "internal detail"}}}
+    end)
+
+    assert {:error, :document_conversion_failed} =
+             ConvertDocumentToMarkdown.run(
+               %{record: record},
+               %{node_router: Zaq.NodeRouterMock, actor: actor}
+             )
   end
 
   defp convert(record),

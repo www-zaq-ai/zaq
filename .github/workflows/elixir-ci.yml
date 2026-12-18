@@ -9,15 +9,73 @@ on:
       - main
 
 jobs:
-  format:
-    name: Format
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+  plan:
+    uses: ./.github/workflows/ci-plan.yml
+    permissions:
+      contents: read
+
+  protobuf:
+    name: Protobuf bindings
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.protobuf }}
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28.1"
+          elixir-version: "1.20.4"
+
+      - name: Restore dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-otp-28-1-elixir-1-20-4-test-${{ hashFiles('mix.lock', 'mix.exs', 'config/**') }}
+          restore-keys: ${{ runner.os }}-mix-otp-28-1-elixir-1-20-4-test-
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Install pinned protobuf compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cat priv/proto/protoc.version)
+          archive="$RUNNER_TEMP/extension-protoc.zip"
+          curl --fail --silent --show-error --location \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${version}/protoc-${version}-linux-x86_64.zip" \
+            --output "$archive"
+          printf '%s  %s\n' "$(cat priv/proto/protoc-linux-x86_64.sha256)" "$archive" | sha256sum --check --status
+          unzip -q "$archive" -d "$RUNNER_TEMP/extension-protoc"
+          echo "$RUNNER_TEMP/extension-protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Test protobuf generation and drift detection
+        run: >-
+          mix run --no-start -e 'ExUnit.start(include: [:protobuf]);
+          Code.require_file("test/tooling/extension_proto_test.exs")'
+
+      - name: Check checked-in protobuf bindings
+        run: mix run --no-start scripts/generate_extension_proto.exs --check
+
+  format:
+    name: Formatting and asset checks
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.format }}
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: test
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Keep packaging failures in an existing required PR and merge-queue check.
       - name: Check image bootstrap packaging
@@ -55,11 +113,14 @@ jobs:
         run: mix format --check-formatted
 
       - name: Run UI style guard
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: bash .github/scripts/style-guard.sh
 
   credo:
-    name: Credo
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    name: Run Credo
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.credo }}
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
@@ -88,8 +149,13 @@ jobs:
       - name: Run Credo
         run: mix credo --strict
 
-  test:
-    name: Test (native Postgres)
+      - name: Enforce module boundaries
+        run: mix compile --warnings-as-errors
+
+  native:
+    name: ExUnit (native Postgres)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.native }}
     runs-on: ubuntu-latest
 
     services:
@@ -166,19 +232,11 @@ jobs:
       - name: Verify non-superuser installation
         run: mix run --no-start .github/scripts/extension_installation_test.exs postgres
 
-      - name: Send coverage to Coveralls (internal PRs + main pushes)
-        if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
-        env:
-          COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: mix coveralls.github
-
-      - name: Run tests with coverage (fork PRs + merge groups)
-        if: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
+      - name: Run tests with coverage
         shell: bash
         run: |
           coverage_status=0
-          mix coveralls 2>&1 | tee coverage.txt || coverage_status=$?
+          mix coveralls.cobertura 2>&1 | tee coverage.txt || coverage_status=$?
 
           {
             echo "## Test Coverage"
@@ -199,8 +257,20 @@ jobs:
           mix ecto.migrate
           mix test test/zaq/agent/tools/search_knowledge_base_retrieval_evaluation_test.exs --include integration
 
-  test-paradedb:
-    name: Test (ParadeDB)
+      - name: Store coverage report (internal PRs + main pushes)
+        if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: actions/upload-artifact@v4
+        with:
+          # Keep the name stable across attempts so an upload-only retry can reuse the report.
+          name: native-postgres-coverage-${{ github.sha }}
+          path: cover/cobertura.xml
+          if-no-files-found: error
+          overwrite: true
+
+  paradedb:
+    name: ExUnit (ParadeDB)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.paradedb }}
     runs-on: ubuntu-latest
 
     services:
@@ -288,10 +358,42 @@ jobs:
           mix ecto.migrate
           mix test test/zaq/agent/tools/search_knowledge_base_retrieval_evaluation_test.exs --include integration
 
-  # Early-warning signal for the next Elixir version — failures never block the PR.
+  coverage-upload:
+    name: Coverage upload
+    needs: [native, paradedb]
+    if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download coverage report
+        uses: actions/download-artifact@v4
+        with:
+          name: native-postgres-coverage-${{ github.sha }}
+          path: cover
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+
+      - name: Publish coverage to Coveralls
+        uses: coverallsapp/github-action@8d6379e14d29928660c4ba802d8e85393440b329 # v2.3.8
+        with:
+          file: cover/cobertura.xml
+          format: cobertura
+          # ExCoveralls writes source filenames relative to lib/.
+          base-path: lib
+          git-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+          build-number: ${{ github.run_id }}-${{ github.run_attempt }}
+
   docs:
-    name: Build docs
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    name: Compile documentation
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.docs }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -321,3 +423,70 @@ jobs:
 
       - name: Build docs
         run: mix docs --warnings-as-errors
+
+  format-result:
+    name: Format
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, format]
+    runs-on: ubuntu-latest
+    permissions: &result-permissions
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with: &result-checkout
+          persist-credentials: false
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs format
+
+  credo-result:
+    name: Credo
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, credo]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs credo
+
+  native-result:
+    name: Test (native Postgres)
+    if: always()
+    needs: [plan, native]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs native
+
+  paradedb-result:
+    name: Test (ParadeDB)
+    if: always()
+    needs: [plan, paradedb]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs paradedb
+
+  docs-result:
+    name: Build docs
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, docs]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs docs

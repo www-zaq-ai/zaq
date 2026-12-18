@@ -26,6 +26,8 @@ defmodule Zaq.System.SecretConfig do
   before reaching crypto.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq]
+
   @algo :aes_256_gcm
   @aad "zaq.system.secret_config"
   @default_key_id "v1"
@@ -86,7 +88,7 @@ defmodule Zaq.System.SecretConfig do
 
   def decrypt(value) when is_binary(value) do
     if encrypted?(value) do
-      decrypt_encrypted(value)
+      decrypt_strict(value)
     else
       {:ok, value}
     end
@@ -96,7 +98,9 @@ defmodule Zaq.System.SecretConfig do
   @spec encrypted?(String.t()) :: boolean()
   def encrypted?(value) when is_binary(value), do: String.starts_with?(value, "#{@prefix}:")
 
-  defp decrypt_encrypted(value) do
+  @doc "Decrypts a value known to be encrypted, rejecting plaintext and malformed ciphertext."
+  @spec decrypt_strict(binary()) :: {:ok, binary()} | {:error, atom() | tuple()}
+  def decrypt_strict(value) when is_binary(value) do
     with [@prefix, key_id, nonce_b64, tag_b64, ciphertext_b64] <- String.split(value, ":"),
          {:ok, key, configured_key_id} <- fetch_key_material([]),
          :ok <- ensure_key_id(key_id, configured_key_id),

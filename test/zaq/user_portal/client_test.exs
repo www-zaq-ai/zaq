@@ -109,6 +109,78 @@ defmodule Zaq.UserPortal.ClientTest do
     Req.Test.verify!(Client)
   end
 
+  test "Connect opt-in asks for a binding bearer without sending a fingerprint" do
+    Req.Test.expect(Client, fn conn ->
+      assert conn.request_path == "/connect"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer one-use"]
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      assert %{"request_bind_token" => true} = params = Jason.decode!(body)
+      assert Enum.sort(Map.keys(params)) == ~w(machine_signals network request_bind_token)
+      Req.Test.json(conn, connect_response("binding-bearer"))
+    end)
+
+    assert {:ok, %{bind_token: "binding-bearer"}} = Client.connect("one-use", true)
+  end
+
+  test "Connect accepts setup details but ignores an unsolicited or malformed bind bearer" do
+    Req.Test.expect(Client, fn conn -> Req.Test.json(conn, connect_response("binding-bearer")) end)
+
+    Req.Test.expect(Client, fn conn ->
+      Req.Test.json(conn, connect_response("invalid header\r\n"))
+    end)
+
+    assert {:ok, unsolicited} = Client.connect("one-use")
+    assert {:ok, malformed} = Client.connect("one-use", true)
+    refute Map.has_key?(unsolicited, :bind_token)
+    refute Map.has_key?(malformed, :bind_token)
+  end
+
+  test "bind sends the fingerprint with the separate bearer and returns Gateway setup credentials" do
+    id = Ecto.UUID.generate()
+    fingerprint = String.duplicate("ab", 48)
+    token = String.duplicate("A", 43)
+
+    Req.Test.expect(Client, fn conn ->
+      assert conn.method == "POST"
+      assert conn.request_path == "/bind"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer binding-bearer"]
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      assert Jason.decode!(body) == %{"fingerprint" => fingerprint}
+
+      Req.Test.json(conn, %{
+        installation_id: id,
+        enrollment_token: token,
+        mode: "automatic",
+        expires_at: DateTime.utc_now() |> DateTime.add(900, :second) |> DateTime.to_iso8601()
+      })
+    end)
+
+    assert {:ok, %{installation_id: ^id, token: ^token}} =
+             Client.bind("binding-bearer", fingerprint)
+  end
+
+  test "bind does not follow a redirect or expose its response body" do
+    Req.Test.expect(Client, fn conn ->
+      conn
+      |> Plug.Conn.put_resp_header("location", "https://other.example.test/bind")
+      |> Plug.Conn.put_status(307)
+      |> Req.Test.json(%{detail: "Portal-only detail"})
+    end)
+
+    assert {:error, {:portal_status, 307}} =
+             Client.bind("binding-bearer", String.duplicate("ab", 48))
+  end
+
+  defp connect_response(bind_token) do
+    %{
+      user: %{email: "admin@example.com", litellm_api_key: "router-key"},
+      confirmation_token: "ack",
+      installation_url: "https://instance.example.com",
+      deploy_on_own_cluster: true,
+      bind_token: bind_token
+    }
+  end
+
   test "connect normalizes a transport failure" do
     Req.Test.expect(Client, fn conn ->
       assert conn.method == "POST"

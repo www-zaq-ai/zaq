@@ -906,7 +906,9 @@ defmodule ZaqWeb.Components.BOLayout do
             href: ~p"/bo/ingestion",
             icon: "ingestion",
             label: "Ingestion",
-            active: current_path == "/bo/ingestion"
+            active:
+              current_path == "/bo/ingestion" or
+                String.starts_with?(current_path, "/bo/ingestion/")
           },
           %{
             href: ~p"/bo/people",

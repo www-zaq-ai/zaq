@@ -1,0 +1,148 @@
+defmodule Zaq.Engine.Extension.Protocol do
+  @moduledoc false
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    GatewayEnvelope,
+    GatewayHello,
+    HealthRequest,
+    ProtocolError,
+    ZaqEnvelope,
+    ZaqHello
+  }
+
+  alias Zaq.Engine.Extension.{ActionProtocol, Credentials}
+  alias Zaq.System.GrpcConfig
+
+  @version 1
+  @max_request_id_bytes 128
+  @handover "tls-handover.v1"
+  @execution_timeout "actions.execution-timeout.v1"
+  @enrollment "enrollment.v1"
+  @manual "enrollment.manual.v1"
+  @closure_auto "enrollment.closure.auto.v1"
+  @enrollment_envelope_floor 65_536
+  @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover, @enrollment]
+
+  @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
+  @spec max_envelope_bytes() :: pos_integer()
+  def max_envelope_bytes,
+    do: Application.get_env(:grpc, :max_message_length, GrpcConfig.default_max_message_bytes())
+
+  @doc "Offers supported versions and capabilities; no operation is enabled before negotiation."
+  @spec hello(String.t(), struct() | nil) :: ZaqEnvelope.t()
+  def hello(id, replacement \\ nil) do
+    envelope(
+      id,
+      {:hello,
+       %ZaqHello{
+         supported_versions: [@version],
+         capabilities: offered_capabilities(),
+         max_envelope_bytes: max_envelope_bytes(),
+         action_limits: ActionProtocol.offer(max_envelope_bytes()),
+         replacement: replacement
+       }}
+    )
+  end
+
+  @doc "Validates the gateway's correlated negotiation response and selects the smaller byte limit."
+  @spec negotiate(GatewayEnvelope.t(), String.t()) :: {:ok, pos_integer()} | {:error, atom()}
+  def negotiate(
+        %GatewayEnvelope{
+          request_id: id,
+          protocol_version: @version,
+          payload: {:hello, %GatewayHello{selected_version: @version} = hello}
+        },
+        id
+      ) do
+    if "health.v1" in hello.capabilities and hello.max_envelope_bytes >= 1_024 do
+      {:ok, min(hello.max_envelope_bytes, max_envelope_bytes())}
+    else
+      {:error, :incompatible_protocol}
+    end
+  end
+
+  def negotiate(_frame, _id), do: {:error, :incompatible_protocol}
+
+  @doc "Checks whether the peer selected best-effort Action interruption."
+  def execution_timeout?(%GatewayHello{capabilities: capabilities}) do
+    "actions.v1" in capabilities and @execution_timeout in capabilities
+  end
+
+  @doc "Enrollment needs both Actions and opted-in execution interruption."
+  def enrollment?(%GatewayHello{capabilities: capabilities} = hello),
+    do: @enrollment in capabilities and execution_timeout?(hello)
+
+  @doc "Selects manual enrollment features within the negotiated transport limits."
+  def enrollment_features(hello, %{max_reply_envelope_bytes: reply_limit}, limit)
+      when reply_limit >= @enrollment_envelope_floor and limit >= @enrollment_envelope_floor do
+    caps = hello.capabilities
+
+    if enrollment?(hello) do
+      if(@manual in caps, do: [:manual], else: []) ++
+        if(@manual in caps and @closure_auto in caps, do: [:closure_auto], else: [])
+    else
+      []
+    end
+  end
+
+  def enrollment_features(_, _, _), do: []
+
+  defp offered_capabilities do
+    if max_envelope_bytes() >= @enrollment_envelope_floor,
+      do: @capabilities ++ [@manual, @closure_auto],
+      else: @capabilities
+  end
+
+  @doc "Wraps a typed enrollment request on the current negotiated stream."
+  def enrollment_request(id, request), do: envelope(id, {:enrollment_request, request})
+
+  @doc "Validates the managed identity from the negotiated authenticated stream."
+  def managed(%GatewayHello{managed_tls: managed, capabilities: capabilities}, replacement) do
+    with true <- @handover in capabilities,
+         %{stream_id: id, credential_generation: generation} <- managed,
+         true <- Credentials.valid_id?(id) and Credentials.valid_id?(generation),
+         true <-
+           is_nil(replacement) or
+             (replacement.credential_generation == generation and
+                replacement.predecessor_stream_id != id) do
+      {:ok, managed}
+    else
+      _ -> {:error, :incompatible_protocol}
+    end
+  end
+
+  @doc "Builds a handover control envelope."
+  def handover(kind, pair), do: envelope(Ecto.UUID.generate(), {kind, pair})
+
+  @doc "Builds an in-stream liveness probe. Its identifier must be echoed by the gateway."
+  @spec health_request(String.t()) :: ZaqEnvelope.t()
+  def health_request(id), do: envelope(id, {:health_request, %HealthRequest{}})
+
+  @doc "Checks decoded envelope metadata without interpreting future operation variants."
+  @spec validate(GatewayEnvelope.t()) :: :ok | {:error, atom()}
+  def validate(%GatewayEnvelope{request_id: id, protocol_version: @version}) do
+    if bounded_id?(id), do: :ok, else: {:error, :invalid_envelope}
+  end
+
+  def validate(_frame), do: {:error, :incompatible_protocol}
+
+  @doc "Rejects a control or operation envelope explicitly, without acknowledging execution."
+  @spec reject(String.t(), atom()) :: ZaqEnvelope.t()
+  def reject(id, reason) do
+    code =
+      case reason do
+        :unsupported_operation -> :UNSUPPORTED_OPERATION
+        :incompatible_protocol -> :INCOMPATIBLE_PROTOCOL
+        :resource_exhausted -> :RESOURCE_EXHAUSTED
+        _ -> :INVALID_ENVELOPE
+      end
+
+    envelope(if(bounded_id?(id), do: id, else: ""), {:error, %ProtocolError{code: code}})
+  end
+
+  defp bounded_id?(id),
+    do: byte_size(id) in 1..@max_request_id_bytes and String.valid?(id)
+
+  defp envelope(id, payload),
+    do: %ZaqEnvelope{request_id: id, protocol_version: @version, payload: payload}
+end

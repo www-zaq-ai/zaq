@@ -10,6 +10,8 @@ defmodule Zaq.Accounts.People do
   Phone and email participate in discovery and native identity conflict checks.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   import Ecto.Query
 
   alias Zaq.Accounts.Person

@@ -78,6 +78,224 @@ for request/actor preservation and the distinction from legacy generic invoke ca
 
 ## Startup
 
+### Optional Extension gateway Health
+
+`Zaq.Engine.Extension` owns the active bidirectional `Gateway.Connect` stream
+to the local gateway. During credential renewal it opens one replacement
+connection and drains the old stream after cutover. Health probes use the
+existing streams.
+Health is connectivity only: it does not enable features, validate a license, or
+change `Zaq.Addons.FeatureStore`. Gateway failures do not block ZAQ startup or
+ordinary open-source operation.
+
+Set `ZAQ_EXTENSION_SHARED_ROOT` to the absolute path to the Gateway publication
+directory on each participating Engine node. ZAQ reads `current/manifest`
+before each connection attempt. The manifest supplies the relative socket and
+certificate paths, credential generation and expected server DNS name. Gateway
+creates and renews the credentials; no certificate files need to be provisioned
+by the operator. Mount the shared directory read-only in ZAQ. Mount points may
+differ between containers.
+
+#### Back Office Gateway enrollment
+
+In **System Configuration → Gateway enrollment**, a super admin can prepare the
+installation fingerprint, submit the installation ID and token from authenticated
+Portal setup, and check or resume a saved attempt. The page reads status on
+opening; use **Check status** for subsequent results and **Resume enrollment**
+to retry the original request. After a definitive rejection and credential
+cleanup, enter a fresh token and correct the installation ID if needed. The
+prepared fingerprint is retained. Engine checks the current operator on each
+confidential request and sends it on the existing authenticated Extension
+stream. A transport timeout does not determine the Portal result; read status
+again before retrying. The Gateway persists signed binding state through
+ZAQ's encrypted settings Actions. See the [Gateway enrollment runbook](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/blob/commercial-gw-022/portal-enrollment/docs/portal-enrollment.md#operator-runbook)
+for trust, deployment, recovery and backup instructions.
+
+With a Gateway selecting `enrollment.manual.v1`, the same page supports a
+two-file transfer. Choose the method selected in
+Portal, submit the existing installation ID and token, download the encrypted
+request, and choose one signed `.zaq` response file to import. The Back Office
+accepts uploads up to 16 KiB; the compact JWS inside must not exceed 12 KiB.
+The Gateway verifies and stores the binding or permanent closure. ZAQ does
+not contact Portal for these operations. **Check status** recovers the
+durable result after a lost reply. Retries and replacements use the method
+reported for the previous attempt. If the Gateway cannot guard an Automatic
+replacement, reconnect with a Gateway that supports guarded retries and
+check status before continuing.
+Both enrollment methods use the existing encrypted
+[settings Actions](extension-actions.md#gateway-configuration-and-settings).
+Gateway owns the state format and transitions; ZAQ stores the value opaquely.
+Manual transfer requires negotiated Action reply and Extension envelope limits
+of at least 65,536 bytes. Guarded automatic restart additionally requires
+`enrollment.closure.auto.v1`.
+
+To prepare a local three-peer run:
+
+1. Use an isolated ZAQ database and apply its migrations.
+2. Configure the same HTTPS Portal origin at both peers. Start Gateway with
+   `GATEWAY_CONFIG=/absolute/gateway.toml cargo run --locked --bin commercial-gateway`.
+   Set `[portal_enrollment].binding_keys` and `[portal_enrollment.closure]`
+   `origin` and `keys` to the authorized Portal origin and public
+   verification keys. Start ZAQ with `ZAQ_EXTENSION_SHARED_ROOT`, the matching
+   Portal URL.
+3. Start Portal with `GATEWAY_BINDING_PORTAL_ID`, `GATEWAY_BINDING_SIGNING_KID`,
+   `GATEWAY_BINDING_MLDSA65_SIGNING_KEY`, `GATEWAY_ENROLLMENT_ENCRYPTION_ACTIVE_KEY_ID`,
+   and `GATEWAY_ENROLLMENT_ENCRYPTION_KEYS`. Enable automatic closure only if
+   both Gateway and Portal are configured for that opt-in.
+4. Block ZAQ and Gateway access to Portal while leaving it available to the
+   operator. Complete the BO file transfer, restart Gateway before
+   re-downloading or importing, and check that the cached request remains
+   byte-identical. Exercise closure and a guarded new attempt separately.
+
+No setting means **unconfigured**, with no probes. An invalid setting reports
+**error** without aborting startup. A configured root without a live publication
+is **unreachable** and retried automatically. Gateway restart publishes a new
+CA; ZAQ rereads the manifest on reconnect.
+
+The client requires TLS 1.3, mutual TLS, server-name verification and negotiated
+`h2` ALPN over the Unix socket, with no TCP/plaintext fallback. Keep the socket
+parent private (`0700`) and socket and credential files owner-only (`0600`).
+Both Gateway and ZAQ images use UID `1000`; configure the volume so that UID is
+the effective owner in each container. A shared GID alone cannot grant access.
+Mount the shared directory rather than a single socket inode so restarts remain
+visible.
+For multiple routable Engine nodes, each needs equivalent local gateway access;
+this status is not an aggregate cluster-health report.
+
+One probe per stream runs at a time, with a five-second deadline and a 30-second delay after
+each response. The first deadline covers connection, TLS, version negotiation and
+the first Health response. Subsequent probes measure the in-stream round trip.
+An open socket alone is not healthy: the gateway must echo the probe's unique
+request identifier with status `ok`. Disconnects invalidate health immediately;
+unanswered probes close the connection. Reconnection uses exponential backoff
+from one second to 30 seconds. Cached results older than 45 seconds are
+unreachable, with no response time. The authenticated, confidential `:extension_health`
+Engine Event returns `%Zaq.Engine.Extension.Health{}` only, without configuration
+or raw transport errors. Dashboard reads run asynchronously, have a two-second
+UI deadline, and refresh after completion. The existing add-on card distinguishes
+unconfigured, checking, healthy, unreachable and error independently of entitlement.
+The dashboard shows the gateway status and response time when available.
+The Add-ons page also shows the RPC status and last check time.
+Both displays show microseconds below 1 ms and milliseconds otherwise.
+The first value includes connection and negotiation; later values are round trips
+over the existing stream, without connection teardown.
+Checks without a successful response have no response time.
+
+A supervised reader handles the gRPC client's blocking reply enumerable, handing
+off one decoded envelope at a time. A supervised writer handles connection setup
+and blocking sends, keeping transport stalls out of snapshot calls. Gun owns the
+TLS connection under its own supervisor; the writer monitors the Extension runtime
+and releases the named connection even if that runtime is killed without a
+termination callback. The runtime closes the connection on timeout, shutdown or
+rejected negotiation.
+The client limits read-ahead with a 64 KiB response window. Encoded messages use
+the Global tab's **gRPC maximum message size**, defaulting to 64 MiB. Before Engine
+services start, `Zaq.Engine.GrpcSettings` applies the persisted value to the
+node-wide `:grpc, :max_message_length` setting. This bounds send size and rejects
+oversized incoming frame prefixes before buffering their complete bodies.
+Extension advertises that same value. After negotiation, the reader checks the
+original message bytes against the smaller ceiling before protobuf decoding.
+This check runs after body buffering; the node-wide limit still bounds buffering.
+Saving does not alter running streams: restart each Engine node to apply a change.
+The read-ahead window remains independent of this per-message limit. One Health
+probe is outstanding at a time. The optional [Action exchange](extension-actions.md)
+uses separate bounded worker and reply-credit accounting; receipts and Health
+remain independent of Action admission.
+
+#### Wire contract and generated bindings
+
+`priv/proto/gateway.proto` owns the wire contract. Generated Protobuf messages,
+service and client stub live under `lib/zaq/engine/extension/rpc/`, one module per
+file. Public module names retain the `Zaq.Engine.Extension.Rpc` prefix.
+
+ZAQ opens `Connect(stream ZaqEnvelope) returns (stream GatewayEnvelope)` and keeps
+both directions open. Its correlated `ZaqHello` offers protocol versions,
+capabilities and an encoded-envelope limit. `GatewayHello` selects a supported
+version and advertises its capabilities and limit; version 1 requires `health.v1`.
+Every envelope carries a protocol version. Each request has a globally unique
+identifier, which its response echoes.
+ZAQ sends Health requests; the gateway replies on the response direction of the
+same RPC. Gateway operations use typed envelope variants, not bespoke RPCs per
+Action. Selecting `actions.v1` enables metadata listing, schema description and
+Registry/Jido execution with negotiated limits and reply receipts. See the
+[Action wire and execution contract](extension-actions.md) for its authority,
+deadline and credit semantics.
+Unknown variants receive `UNSUPPORTED_OPERATION`, never an execution acknowledgment.
+Invalid negotiation and envelopes receive bounded protocol errors before closing.
+
+The unary Health RPC and `Client.health/1` remain for legacy interoperability tests,
+but the Engine runtime never calls them and has no unary fallback. A unary-only
+gateway cannot satisfy stream health. A streaming peer selecting only `health.v1`
+can satisfy Health without enabling Actions. The matching Rust gateway uses the
+same protobuf and permits long-lived Connect streams.
+
+Correlation and stream state are transient. Reconnection negotiates afresh and
+does not replay operations or deliver late frames to a replacement stream.
+[Action deadlines](extension-actions.md#deadlines-and-disconnection) can opt into
+best-effort interruption; side effects may remain unknown. Commercial authorization
+and result interpretation remain gateway responsibilities.
+
+After editing a schema, install the compiler version in `priv/proto/protoc.version`
+and regenerate using the locked Elixir protobuf dependency; no global generator
+escript is needed:
+
+```bash
+mix run --no-start scripts/generate_extension_proto.exs
+mix run --no-start scripts/generate_extension_proto.exs --check
+```
+
+The check detects edited, missing and obsolete bindings without writing files.
+The dedicated protobuf CI job verifies the pinned compiler archive checksum,
+tests the generator and checks for schema drift. Ordinary tests use the checked-in
+bindings and do not need `protoc`.
+
+Compiler-dependent generator tests live under `test/tooling/` and are excluded
+from ordinary tests. With the pinned compiler installed, run them explicitly:
+
+```bash
+mix test test/tooling/extension_proto_test.exs --include protobuf
+```
+
+#### Self-contained gateway tests
+
+The commercial gateway is external to this repository and is deployed only on
+installations with at least one enabled add-on. It is not a developer or normal
+CI prerequisite. Default tests use `Zaq.ExtensionGateway`, an Elixir gRPC server
+derived from the generated service. They call the production client over private
+temporary Unix sockets with ephemeral certificates, TLS 1.3, mandatory mTLS and
+`h2` ALPN. OpenSSL generates the test identities; no production credentials,
+Rust tooling, external checkout or running gateway are required.
+
+```bash
+mix test test/zaq/engine/extension test/zaq/engine/extension_test.exs
+```
+
+The test server supports Connect negotiation, unsolicited gateway envelopes,
+controlled Health status/error responses and a bounded reply barrier for timing
+and deadline scenarios. Tests cover transport rejection, same-stream reuse,
+negotiation and operation rejection, malformed/oversized frames, probe duration
+and failure clearing, stale cache detection and outage/recovery.
+Raw peers exercise stalled handshakes and missing ALPN before protobuf dispatch.
+
+Regeneration updates wire types and RPC routing, not simulated business behavior.
+For each newly exercised RPC, add an explicit handler to
+`test/support/extension_gateway/server.ex` and corresponding response/error tests.
+Unimplemented RPCs return gRPC `UNIMPLEMENTED`; do not silently default them to
+success. Never edit the generated bindings to implement fixture behavior.
+
+An optional Rust interoperability smoke test is excluded even when ordinary
+integration tests are included. Run it explicitly with a built gateway binary:
+
+```bash
+GATEWAY_BINARY=/absolute/path/to/commercial-gateway mix test test/zaq/engine/extension/rust_interoperability_test.exs --include commercial_gateway
+```
+
+Selecting that test without a binary fails with setup instructions. The test-only
+launcher removes unrelated inherited `GATEWAY_*` overrides from its child process;
+it does not alter the developer's environment files.
+
+### Role configuration
+
 The `:engine` role must be included in `:roles` config or the `ROLES` env var:
 
 ```elixir
@@ -572,6 +790,25 @@ Adapter inbound path:
 ```
 
 ---
+
+## Background job status
+
+`GetJobStatus` monitors a tracked Oban tree by `root_job_id`. The original
+Back Office requester or a current super admin can read the entire tree.
+Root metadata, counts and details come from one database snapshot. Counts cover
+the root and all descendants. Details show executing jobs first, then ready,
+retrying or scheduled jobs, and terminal failures.
+Completed successes are omitted unless `include_completed` is set.
+Use `next_offset` to see additional details as the live tree changes.
+
+Set `wait_ms` to at most 3,000, within the calling step's timeout. The
+Action returns as soon as the tree is terminal or returns the latest snapshot
+when the wait expires. `terminal` means every job has finished and no more
+children can be added; `successful` also requires every job to have completed.
+Terminal trees become eligible for pruning 30 days after the last job finishes.
+Ingestion retains execution rows until the durable summary has been reconciled.
+Pruning processes whole trees in bounded batches; historical ingestion results
+remain available after Oban status expires.
 
 ## Modules
 

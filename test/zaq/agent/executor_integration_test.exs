@@ -39,6 +39,7 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
     ConnectOAuthAttemptHTTP,
     CredentialMutationJob,
     IntegrationAgent,
+    MultiAgentOpenAIStub,
     OpenAIStub
   }
 
@@ -2258,6 +2259,151 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
     assert outgoing.metadata.error == false
   end
 
+  test "sends the persisted generation limit on each tool round and ignores advanced JSON aliases" do
+    handler = fn conn, body ->
+      if MultiAgentOpenAIStub.tool_result?(body) do
+        {200, streamed_reply(conn.request_path, "Budget applied", "gpt-4.1-mini")}
+      else
+        {200,
+         MultiAgentOpenAIStub.tool_call_sse("encode_json", %{"data" => "example"},
+           model: "gpt-4.1-mini"
+         )}
+      end
+    end
+
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "generation-budget-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", ["general.encode_json"])
+
+    assert {:ok, agent} =
+             Agent.update_agent(agent, %{
+               generation_max_tokens: 6_000,
+               advanced_options: %{
+                 "max_tokens" => 1,
+                 "max_completion_tokens" => 2,
+                 "max_output_tokens" => 3,
+                 "provider_options" => %{"max_output_tokens" => 4}
+               }
+             })
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+
+    assert %{body: "Budget applied", metadata: %{error: false}} =
+             run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert_receive {:openai_request, "POST", "/v1/responses", _, body}, 1_000
+    assert %{"max_output_tokens" => 6_000} = Jason.decode!(body)
+    assert_receive {:openai_request, "POST", "/v1/responses", _, next_body}, 1_000
+    assert MultiAgentOpenAIStub.tool_result?(next_body)
+    assert %{"max_output_tokens" => 6_000} = Jason.decode!(next_body)
+  end
+
+  test "explains a reasoning-only output limit from a custom Chat Completions endpoint" do
+    usage = %{
+      "prompt_tokens" => 79_420,
+      "completion_tokens" => 6_000,
+      "completion_tokens_details" => %{"reasoning_tokens" => 6_000}
+    }
+
+    handler = fn _conn, _body ->
+      chunk =
+        Jason.encode!(%{
+          "id" => "chatcmpl-budget",
+          "object" => "chat.completion.chunk",
+          "model" => "custom-reasoning-alias",
+          "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "length"}],
+          "usage" => usage
+        })
+
+      {200, "data: #{chunk}\n\ndata: [DONE]\n\n"}
+    end
+
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "truncated-budget-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+
+    assert {:ok, agent} =
+             Agent.update_agent(agent, %{
+               model: "custom-reasoning-alias",
+               generation_max_tokens: 6_000
+             })
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+
+    outgoing =
+      run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert outgoing.metadata.error_type == :output_limit_reached
+    assert outgoing.body =~ "reached its output limit before producing an answer"
+    assert_receive {:openai_request, "POST", "/v1/chat/completions", _, body}, 1_000
+    assert %{"max_tokens" => 6_000} = Jason.decode!(body)
+  end
+
+  test "preserves visible text and reports a terminal output limit" do
+    model = "custom-partial-output"
+    text = "The first part of the answer"
+    handler = fn _conn, _body -> {200, streamed_chat_reply(text, model, "length")} end
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "partial-output-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+    assert {:ok, agent} = Agent.update_agent(agent, %{model: model})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+
+    outgoing =
+      run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert outgoing.body ==
+             text <> "\n\nThe model reached its output limit before finishing its answer."
+
+    assert %{error: true, error_type: :output_limit_reached, error_retryable: false} =
+             outgoing.metadata
+  end
+
+  test "saves unverified generation limits and surfaces provider rejection safely" do
+    handler = fn _conn, _body ->
+      {400, %{error: %{message: "private provider data", param: "max_output_tokens"}}}
+    end
+
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "unverified-generation-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+
+    assert {:ok, agent} = Agent.update_agent(agent, %{generation_max_tokens: 15})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+    outgoing = run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert_receive {:openai_request, "POST", "/v1/responses", _, body}, 1_000
+    assert %{"max_output_tokens" => 15} = Jason.decode!(body)
+    assert outgoing.metadata.error
+    assert outgoing.body =~ "The AI provider rejected the request"
+    refute outgoing.body =~ "private provider data"
+  end
+
+  test "saves an effort with unknown capability and reports adapter rejection at runtime" do
+    handler = fn _conn, _body -> flunk("invalid reasoning effort reached the provider") end
+    {child_spec, endpoint} = OpenAIStub.server(handler, self())
+    start_supervised!(child_spec)
+    scope = "unverified-effort-#{System.unique_integer([:positive])}"
+    agent = IntegrationAgent.create!(endpoint, scope, "Answer briefly.", [])
+
+    assert {:ok, agent} =
+             Agent.update_agent(agent, %{model: "unknown-model", reasoning_effort: "future"})
+
+    incoming = %Incoming{content: "hello", channel_id: "bo-test", provider: :web}
+    outgoing = run_executor(incoming, agent_id: agent.id, scope: scope, event: execution_event())
+
+    assert outgoing.metadata.error_type == :invalid_reasoning_setting
+    assert outgoing.body =~ "could not apply the agent’s reasoning setting"
+    refute outgoing.body =~ "future"
+    refute_received {:openai_request, _, _, _, _}
+  end
+
   test "returns graceful error when provider call fails" do
     handler = fn _conn, _body ->
       {500, %{error: %{message: "upstream failure"}}}
@@ -2940,7 +3086,7 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
     Event.new(nil, :agent, actor: actor)
   end
 
-  defp streamed_reply("/v1/chat/completions", text, model) do
+  defp streamed_chat_reply(text, model, finish_reason) do
     chunk =
       Jason.encode!(%{
         "id" => "chatcmpl-test",
@@ -2954,12 +3100,15 @@ defmodule Zaq.Agent.ExecutorIntegrationTest do
         "id" => "chatcmpl-test",
         "object" => "chat.completion.chunk",
         "model" => model,
-        "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => "stop"}],
+        "choices" => [%{"index" => 0, "delta" => %{}, "finish_reason" => finish_reason}],
         "usage" => %{"prompt_tokens" => 5, "completion_tokens" => 1, "total_tokens" => 6}
       })
 
     "data: #{chunk}\n\ndata: #{done_chunk}\n\ndata: [DONE]\n\n"
   end
+
+  defp streamed_reply("/v1/chat/completions", text, model),
+    do: streamed_chat_reply(text, model, "stop")
 
   defp streamed_reply(_path, text, model) do
     delta_event = Jason.encode!(%{"delta" => text})

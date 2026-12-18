@@ -19,11 +19,13 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
+  alias ZaqWeb.Live.BO.DataSourceBrowser
   alias ZaqWeb.Live.BO.DataSourceEvents
   alias ZaqWeb.Live.BO.EngineDispatch
   require Logger
 
   @max_pages_default 5
+  @unset_export_mime "__unset__"
 
   @impl true
   def mount(%{"provider" => provider}, _session, socket) do
@@ -230,7 +232,10 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   end
 
   def handle_event("validate", %{"form" => params}, socket) do
-    params = normalize_disk_form_params(params, socket.assigns.provider)
+    params =
+      params
+      |> normalize_disk_form_params(socket.assigns.provider)
+      |> omit_unset_export_defaults()
 
     changeset =
       socket.assigns.changeset.data
@@ -247,7 +252,10 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   end
 
   def handle_event("save", %{"form" => params}, socket) do
-    params = normalize_disk_form_params(params, socket.assigns.provider)
+    params =
+      params
+      |> normalize_disk_form_params(socket.assigns.provider)
+      |> omit_unset_export_defaults()
 
     previous_config =
       if socket.assigns.modal == :edit, do: socket.assigns.changeset.data, else: nil
@@ -670,15 +678,74 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     end
   end
 
-  def selected_export_mime_from_changeset(%Ecto.Changeset{} = changeset, native_mime_type) do
+  def selected_export_mime_from_changeset(
+        %Ecto.Changeset{} = changeset,
+        native_mime_type,
+        fallback \\ ""
+      ) do
+    case Map.fetch(configured_export_defaults(changeset), native_mime_type) do
+      {:ok, value} when is_binary(value) -> value
+      {:ok, _value} -> ""
+      :error -> fallback
+    end
+  end
+
+  defp configured_export_defaults(changeset) do
     changeset
     |> Ecto.Changeset.get_field(:settings, %{})
     |> Map.get("connect", %{})
     |> Map.get("export_defaults_by_native_mime", %{})
-    |> Map.get(native_mime_type)
-    |> case do
-      value when is_binary(value) -> value
-      _ -> ""
+  end
+
+  defp native_export_rows(changeset, export_options, modal) do
+    configured = configured_export_defaults(changeset)
+
+    available_formats =
+      Map.get(
+        export_options,
+        :export_formats_by_native_type,
+        Map.get(export_options, "export_formats_by_native_type", %{})
+      )
+
+    suggested_defaults =
+      if modal == :new, do: Map.get(export_options, :suggested_export_defaults, %{}), else: %{}
+
+    labels = Map.get(export_options, :export_format_labels, %{})
+
+    native_types =
+      (Map.keys(available_formats) ++ Map.keys(configured)) |> Enum.uniq() |> Enum.sort()
+
+    for native_mime <- native_types do
+      formats = Map.get(available_formats, native_mime, [])
+
+      selected =
+        selected_export_mime_from_changeset(
+          changeset,
+          native_mime,
+          suggested_defaults[native_mime]
+        )
+
+      formats = Enum.uniq(formats ++ List.wrap(selected)) -- [""]
+      options = Enum.map(formats, fn mime -> {mime, Map.get(labels, mime, mime)} end)
+      {native_mime, options, selected}
+    end
+  end
+
+  defp unset_export_mime, do: @unset_export_mime
+
+  defp omit_unset_export_defaults(params) do
+    path = ["settings", "connect", "export_defaults_by_native_mime"]
+
+    case get_in(params, path) do
+      defaults when is_map(defaults) ->
+        put_in(
+          params,
+          path,
+          Map.reject(defaults, fn {_native_mime, mime} -> mime == @unset_export_mime end)
+        )
+
+      _ ->
+        params
     end
   end
 
@@ -735,12 +802,9 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     start_page_token = Keyword.get(opts, :page_token)
     current_user = Keyword.get(opts, :current_user)
 
-    filters = datasource_list_filters(root_selector)
-
     do_list_root_folders(
       provider,
       config_id,
-      filters,
       root_selector,
       max_pages,
       start_page_token,
@@ -751,33 +815,36 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   defp do_list_root_folders(
          provider,
          config_id,
-         filters,
          root_selector,
          max_pages,
          start_page_token,
          current_user
        ) do
-    base_params = %{
-      "config_id" => config_id,
-      "root_selector" => root_selector,
-      "filters" => filters,
-      "include_permissions" => true
-    }
-
-    Enum.reduce_while(1..max_pages, {[], start_page_token, 0, 0}, fn _page_index, state ->
-      {acc_folders, token, pages_loaded, scanned_entries} = state
-
-      params = with_page_token(base_params, token)
-
-      handle_root_folder_page_response(
-        dispatch_list_files(provider, params, current_user),
-        provider,
-        config_id,
+    base_params =
+      DataSourceBrowser.listing_params(
+        %{provider: provider, config_id: config_id},
         root_selector,
-        acc_folders,
-        pages_loaded,
-        scanned_entries
+        %{include_permissions: true, include_shared: true}
       )
+
+    Enum.reduce_while(1..max_pages, {[], start_page_token, 0, 0, MapSet.new()}, fn _page_index,
+                                                                                   state ->
+      {records, token, pages_loaded, scanned_entries, _used_tokens} = state
+      params = if token, do: Map.put(base_params, :page_token, token), else: base_params
+
+      case DataSourceEvents.list_documents(params, current_user,
+             event_opts: [data_source_bridge_module: data_source_bridge_module()]
+           ) do
+        {:ok, page} ->
+          continue_root_listing(page, state)
+
+        {:error, reason} ->
+          Logger.warning(
+            "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: #{inspect(reason)}"
+          )
+
+          {:halt, {:error, reason, records, pages_loaded, scanned_entries}}
+      end
     end)
     |> case do
       {:error, reason, acc_folders, pages_loaded, scanned_entries} ->
@@ -785,13 +852,7 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
 
         {dedupe_and_sort_records(acc_folders), format_stats_error(reason), meta}
 
-      {:unknown_error, acc_folders, pages_loaded, scanned_entries} ->
-        meta = errored_root_folder_meta(acc_folders, pages_loaded, scanned_entries, max_pages)
-
-        {dedupe_and_sort_records(acc_folders),
-         %{message: "Unknown provider error while fetching root folders."}, meta}
-
-      {acc_folders, next_token, pages_loaded, scanned_entries} ->
+      {acc_folders, next_token, pages_loaded, scanned_entries, _used_tokens} ->
         folders = dedupe_and_sort_records(acc_folders)
 
         meta = %{
@@ -808,74 +869,22 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     end
   end
 
-  defp with_page_token(base_params, token) when is_binary(token) and token != "",
-    do: Map.put(base_params, "page_token", token)
-
-  defp with_page_token(base_params, _token), do: Map.delete(base_params, "page_token")
-
-  defp maybe_continue_root_folder_listing(state, next_token)
-       when is_binary(next_token) and next_token != "",
-       do: {:cont, state}
-
-  defp maybe_continue_root_folder_listing(state, _next_token), do: {:halt, state}
-
-  defp handle_root_folder_page_response(
-         {:ok, %Zaq.Contracts.RecordPage{} = page},
-         _provider,
-         _config_id,
-         root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    records = page.records || []
-    folders = normalize_root_folders_from_records(records, root_selector)
-    next_token = get_in(page.pagination, [:cursor])
-    scanned_count = if is_list(records), do: length(records), else: 0
+  defp continue_root_listing(page, {records, token, pages_loaded, scanned_entries, used_tokens}) do
+    used_tokens = if token, do: MapSet.put(used_tokens, token), else: used_tokens
+    next_token = DataSourceBrowser.next_page_token(page, used_tokens)
 
     next_state =
-      {acc_folders ++ folders, next_token, pages_loaded + 1, scanned_entries + scanned_count}
+      {records ++ page.records, next_token, pages_loaded + 1, scanned_entries + page.count,
+       used_tokens}
 
-    maybe_continue_root_folder_listing(next_state, next_token)
-  end
-
-  defp handle_root_folder_page_response(
-         {:error, reason},
-         provider,
-         config_id,
-         _root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    Logger.warning(
-      "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: #{inspect(reason)}"
-    )
-
-    {:halt, {:error, reason, acc_folders, pages_loaded, scanned_entries}}
-  end
-
-  defp handle_root_folder_page_response(
-         _unknown,
-         provider,
-         config_id,
-         _root_selector,
-         acc_folders,
-         pages_loaded,
-         scanned_entries
-       ) do
-    Logger.warning(
-      "datasource root_folder fetch failed provider=#{provider} config_id=#{config_id}: unknown response"
-    )
-
-    {:halt, {:unknown_error, acc_folders, pages_loaded, scanned_entries}}
+    if next_token, do: {:cont, next_state}, else: {:halt, next_state}
   end
 
   defp errored_root_folder_meta(acc_folders, pages_loaded, scanned_entries, max_pages) do
     %{
       pages_loaded: pages_loaded,
       scanned_entries: scanned_entries,
-      matched_folders: length(Enum.uniq_by(acc_folders, &record_key/1)),
+      matched_folders: length(Enum.uniq_by(acc_folders, & &1.id)),
       has_more?: false,
       next_page_token: nil,
       truncated: false,
@@ -883,23 +892,13 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     }
   end
 
-  defp normalize_root_folders_from_records(records, _root_selector) when is_list(records) do
-    records
-    |> Enum.filter(&match?(%Zaq.Contracts.Record{}, &1))
-  end
-
-  defp normalize_root_folders_from_records(_, _), do: []
-
   defp merge_records(left, right), do: dedupe_and_sort_records(left ++ right)
 
   defp dedupe_and_sort_records(records) do
     records
-    |> Enum.uniq_by(&record_key/1)
+    |> Enum.uniq_by(& &1.id)
     |> Enum.sort_by(&String.downcase(folder_name(&1)))
   end
-
-  defp record_key(%{id: id}) when is_binary(id), do: id
-  defp record_key(record), do: inspect(record)
 
   defp parse_int(value) when is_integer(value), do: value
 
@@ -913,18 +912,15 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
   defp parse_int(_), do: -1
 
   defp format_stats_error(%{message: message} = err) when is_binary(message) do
+    details = Map.get(err, :details) || %{}
+
     %{
-      message: Map.get(err, :display_message) || Map.get(err, "display_message") || message,
-      code: Map.get(err, :code),
-      provider: Map.get(err, :provider),
-      status: Map.get(err, :status)
+      message: message,
+      code: Map.get(details, :code),
+      provider: Map.get(details, :provider),
+      status: Map.get(details, :status)
     }
   end
-
-  defp format_stats_error(nil), do: nil
-
-  defp format_stats_error(reason),
-    do: %{message: inspect(reason), code: nil, provider: nil, status: nil}
 
   defp load_capabilities(socket) do
     case dispatch_channel_capability_snapshot(socket.assigns.provider) do
@@ -938,15 +934,6 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     _error -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
   catch
     _kind, _reason -> assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
-  end
-
-  defp dispatch_list_files(provider, params, current_user) do
-    DataSourceEvents.build_and_dispatch(
-      :data_source_list_files,
-      %{provider: provider, params: params},
-      current_user,
-      event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    ).response
   end
 
   defp data_source_bridge_module do
@@ -968,16 +955,8 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
     params = if is_nil(config_id), do: %{}, else: %{"config_id" => config_id}
 
     case dispatch_export_options(provider, params) do
-      {:ok, %{} = payload} ->
-        payload
-        |> Map.get(
-          :export_formats_by_native_type,
-          Map.get(payload, "export_formats_by_native_type", %{})
-        )
-        |> DataSourceBridge.normalize_export_formats_map()
-
-      _ ->
-        %{}
+      {:ok, %{} = payload} -> payload
+      _ -> %{}
     end
   end
 
@@ -1009,15 +988,6 @@ defmodule ZaqWeb.Live.BO.DataSources.ProviderLive do
       |> Map.put("credential_id", to_string(credential_id))
 
     Map.put(settings, "connect", connect)
-  end
-
-  defp datasource_list_filters(root_selector) do
-    %{
-      "parent" => root_selector,
-      "trashed" => false,
-      "include_shared" => true,
-      "all_drives" => true
-    }
   end
 
   defp root_folder_default(provider), do: ProviderCatalog.root_folder_default(to_string(provider))

@@ -29,8 +29,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.SkillsTab do
     ~H"""
     <div class="space-y-6">
       <div>
-        <h2 class="font-mono text-lg font-semibold text-black">Agent Skills Resources</h2>
-        <p class="font-mono text-[0.78rem] text-black/50 mt-1">
+        <h2 class="font-mono text-lg font-semibold" style="color: var(--zaq-text-color-body-default);">
+          Agent Skills Resources
+        </h2>
+        <p class="font-mono text-[0.78rem] mt-1" style="color: var(--zaq-text-color-body-secondary);">
           Choose where newly created skill resource files are stored. Existing skills keep their
           pinned resource location and are not moved when this setting changes.
         </p>
@@ -49,10 +51,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.SkillsTab do
 
         <div class="zaq-field-row-block">
           <span class="zaq-field-label-uppercase zaq-text-caption">Folder</span>
-          <div class="rounded-xl border border-black/[0.08] bg-white px-4 py-3 flex items-center justify-between gap-4">
+          <div
+            class="rounded-xl border px-4 py-3 flex items-center justify-between gap-4"
+            style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
+          >
             <div class="min-w-0">
-              <p class="font-mono text-[0.8rem] text-black truncate">{@folder_label}</p>
-              <p class="font-mono text-[0.7rem] text-black/40 mt-1">
+              <p
+                class="font-mono text-[0.8rem] truncate"
+                style="color: var(--zaq-text-color-body-default);"
+              >
+                {@folder_label}
+              </p>
+              <p
+                class="font-mono text-[0.7rem] mt-1"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 Open the data-source browser to choose or create the destination folder.
               </p>
             </div>
@@ -67,7 +80,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.SkillsTab do
           </div>
         </div>
 
-        <div class="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 font-mono text-[0.75rem] text-amber-900">
+        <div
+          class="rounded-xl border px-4 py-3 font-mono text-[0.75rem]"
+          style="border-color: var(--zaq-border-color-warning); background-color: var(--zaq-surface-color-warning); color: var(--zaq-text-color-body-warning);"
+        >
           Changing this default affects only skills that have not stored resources yet. ZAQ never
           relocates existing skill resource files automatically.
         </div>

@@ -58,9 +58,15 @@ defmodule Zaq.UserPortal.Client do
   end
 
   @impl Zaq.UserPortal.ClientBehaviour
-  def connect(portal_token) when is_binary(portal_token) do
-    case post_connect(installation_signals(), [{"authorization", "Bearer " <> portal_token}]) do
-      {:ok, %{status: 200, body: body}} -> parse_connection(body)
+  def connect(portal_token, request_bind_token? \\ false)
+      when is_binary(portal_token) and is_boolean(request_bind_token?) do
+    payload = installation_signals()
+
+    payload =
+      if request_bind_token?, do: Map.put(payload, :request_bind_token, true), else: payload
+
+    case post_setup("/connect", payload, bearer(portal_token)) do
+      {:ok, %{status: 200, body: body}} -> parse_connection(body, request_bind_token?)
       {:ok, %{status: status}} -> {:error, {:portal_status, status}}
       {:error, _reason} -> {:error, :portal_unavailable}
     end
@@ -68,7 +74,7 @@ defmodule Zaq.UserPortal.Client do
 
   @impl Zaq.UserPortal.ClientBehaviour
   def confirm_connection(token) when is_binary(token) do
-    case post_connect(%{confirmation_token: token}, []) do
+    case post_setup("/connect", %{confirmation_token: token}, []) do
       {:ok, %{status: 200, body: %{"status" => "connected"}}} -> :ok
       {:ok, %{status: 200}} -> {:error, :invalid_portal_response}
       {:ok, %{status: status}} -> {:error, {:portal_status, status}}
@@ -76,12 +82,25 @@ defmodule Zaq.UserPortal.Client do
     end
   end
 
-  defp post_connect(payload, headers) do
-    base_url = Application.fetch_env!(:zaq, :user_portal_base_url)
+  @impl Zaq.UserPortal.ClientBehaviour
+  def bind(bind_token, fingerprint) do
+    if valid_bind_token?(bind_token) do
+      case post_setup("/bind", %{fingerprint: fingerprint}, bearer(bind_token)) do
+        {:ok, %{status: 200, body: body}} -> parse_binding(body)
+        {:ok, %{status: status}} -> {:error, {:portal_status, status}}
+        {:error, _reason} -> {:error, :portal_unavailable}
+      end
+    else
+      {:error, :invalid_portal_response}
+    end
+  end
 
+  defp bearer(token), do: [{"authorization", "Bearer " <> token}]
+
+  defp post_setup(path, payload, headers) do
     req_options()
     |> Keyword.merge(
-      url: base_url <> "/connect",
+      url: Zaq.UserPortal.base_url() <> path,
       json: payload,
       headers: headers,
       retry: false,
@@ -90,29 +109,60 @@ defmodule Zaq.UserPortal.Client do
     |> Req.post()
   end
 
-  defp parse_connection(%{
-         "user" => %{"email" => email, "litellm_api_key" => key},
-         "confirmation_token" => token,
-         "installation_url" => url,
-         "deploy_on_own_cluster" => own_cluster?
-       })
+  defp parse_connection(
+         %{
+           "user" => %{"email" => email, "litellm_api_key" => key},
+           "confirmation_token" => token,
+           "installation_url" => url,
+           "deploy_on_own_cluster" => own_cluster?
+         } = body,
+         request_bind_token?
+       )
        when is_binary(email) and is_binary(key) and is_binary(token) and is_binary(url) and
               is_boolean(own_cluster?) do
     if Enum.all?([email, key, token, url], &(String.trim(&1) != "")) do
-      {:ok,
-       %{
-         email: email,
-         litellm_api_key: key,
-         confirmation_token: token,
-         installation_url: url,
-         deploy_on_own_cluster: own_cluster?
-       }}
+      connection = %{
+        email: email,
+        litellm_api_key: key,
+        confirmation_token: token,
+        installation_url: url,
+        deploy_on_own_cluster: own_cluster?
+      }
+
+      bind_token = body["bind_token"]
+
+      if request_bind_token? and valid_bind_token?(bind_token),
+        do: {:ok, Map.put(connection, :bind_token, bind_token)},
+        else: {:ok, connection}
     else
       {:error, :invalid_portal_response}
     end
   end
 
-  defp parse_connection(_), do: {:error, :invalid_portal_response}
+  defp parse_connection(_, _), do: {:error, :invalid_portal_response}
+
+  defp valid_bind_token?(token) when is_binary(token) and byte_size(token) in 1..256,
+    do: Regex.match?(~r/\A[A-Za-z0-9._~-]+\z/, token)
+
+  defp valid_bind_token?(_), do: false
+
+  defp parse_binding(%{
+         "installation_id" => id,
+         "enrollment_token" => token,
+         "mode" => "automatic",
+         "expires_at" => expires_at
+       })
+       when is_binary(id) and is_binary(token) and is_binary(expires_at) do
+    with {:ok, id} <- Ecto.UUID.cast(id),
+         {:ok, expires_at, 0} <- DateTime.from_iso8601(expires_at),
+         true <- DateTime.after?(expires_at, DateTime.utc_now()) do
+      {:ok, %{installation_id: id, token: token}}
+    else
+      _ -> {:error, :invalid_portal_response}
+    end
+  end
+
+  defp parse_binding(_), do: {:error, :invalid_portal_response}
 
   defp installation_signals,
     do: %{machine_signals: MachineSignals.collect(), network: build_network_payload()}

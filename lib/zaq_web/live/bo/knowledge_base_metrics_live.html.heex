@@ -5,42 +5,52 @@
   features_version={@features_version}
 >
   <div id="knowledge-base-metrics-page" class="space-y-6">
-    <section class="rounded-xl border border-black/10 bg-white p-4">
+    <section
+      class="rounded-xl border p-4"
+      style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-raised);"
+    >
       <div class="mb-3 flex items-center justify-between gap-3">
         <div>
-          <p class="font-mono text-[0.72rem] uppercase tracking-wider text-black/45">
+          <p
+            class="font-mono text-[0.72rem] uppercase tracking-wider"
+            style="color: var(--zaq-text-color-body-tertiary);"
+          >
             Knowledge base telemetry
           </p>
-          <p class="font-mono text-[0.68rem] text-black/40">
+          <p class="font-mono text-[0.68rem]" style="color: var(--zaq-text-color-body-tertiary);">
             Ingestion throughput, chunk creation trends, and terminal success health
           </p>
         </div>
-        <.link
+        <ZaqWeb.Components.DesignSystem.Button.button
           id="knowledge-base-metrics-back-to-dashboard"
           navigate={~p"/bo/dashboard"}
-          class="font-mono text-[0.72rem] text-[#03b6d4] hover:underline"
+          variant={:ghost}
+          class="zaq-focus-visible"
         >
           Back to dashboard
-        </.link>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
 
       <div class="flex flex-wrap gap-2">
-        <button
+        <ZaqWeb.Components.DesignSystem.Button.button
           :for={range <- @ranges}
           id={"knowledge-base-metrics-range-#{range}"}
           phx-click="set_range"
           phx-value-range={range}
           data-active={to_string(@range == range)}
-          class={[
-            "font-mono text-[0.7rem] px-2.5 py-1.5 rounded border transition-colors",
-            if(@range == range,
-              do: "bg-[#03b6d4] text-white border-[#03b6d4]",
-              else: "bg-white text-black/55 border-black/15 hover:bg-black/[0.03]"
-            )
-          ]}
+          type="submit"
+          variant={:tertiary}
+          active={@range == range}
+          class="zaq-focus-visible"
+          style={
+            if @range == range,
+              do:
+                "background-color: var(--zaq-surface-color-accent); color: var(--zaq-text-color-body-accent); border-color: var(--zaq-border-color-accent);",
+              else: nil
+          }
         >
           {range}
-        </button>
+        </ZaqWeb.Components.DesignSystem.Button.button>
       </div>
 
       <div class="hidden">

@@ -1,292 +1,249 @@
 defmodule Zaq.Ingestion.IngestWorker do
   @moduledoc """
-  Oban worker for processing document ingestion jobs.
-  Retries up to 3 times with 5s backoff, then marks the job as failed.
+  Acquires and prepares a Channels document, then publishes its chunk jobs.
   """
+
   use Oban.Worker,
     queue: :ingestion,
     max_attempts: 3,
-    unique: [period: 120, fields: [:args]]
+    unique: [period: :infinity, fields: [:worker, :args], keys: [:job_id], states: :all]
 
   import Ecto.Query
-  require Logger
 
   alias Zaq.Engine.Telemetry
 
   alias Zaq.Ingestion.{
-    Chunk,
-    DocumentIngestionSummary,
-    ExternalPermissions,
+    ChunkPreparation,
+    ChunkRefresh,
+    DocumentConversion,
+    IndexRequest,
     IngestChunkJob,
     IngestChunkWorker,
     IngestJob,
     JobLifecycle,
-    RecordSource
+    JobReconciliation
   }
 
+  alias Zaq.Oban.JobTracking
   alias Zaq.Repo
 
+  @queue_version JobLifecycle.queue_version()
+
+  @doc "Arguments for the current queue contract."
+  def args(job_id), do: %{"job_id" => job_id, "version" => @queue_version}
+
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"job_id" => job_id} = args, attempt: attempt, max_attempts: max}) do
-    job = Repo.get!(IngestJob, job_id)
-
-    updated_job = JobLifecycle.mark_processing!(job)
-
-    materialized = materialize_job(updated_job)
-    telemetry_dimensions = %{mode: updated_job.mode, volume: updated_job.volume_name || "default"}
-
-    if Map.get(args, "retry_failed_chunks", false) do
-      requeue_failed_chunk_jobs(updated_job, telemetry_dimensions)
-    else
-      try do
-        case materialized do
-          {:ok, input} ->
-            process_materialized_input(input, updated_job, telemetry_dimensions, attempt, max)
-
-          {:error, reason} ->
-            handle_error(updated_job, reason, attempt, max, telemetry_dimensions)
-        end
-      after
-        cleanup_materialized(materialized)
-      end
+  def perform(
+        %Oban.Job{args: %{"job_id" => job_id, "version" => @queue_version}, id: oban_id} =
+          oban_job
+      ) do
+    case Repo.get(IngestJob, job_id) do
+      %IngestJob{root_job_id: ^oban_id} = job -> process(job, oban_job)
+      _ -> {:cancel, :job_not_found}
     end
   end
 
-  defp process_materialized_input(input, job, telemetry_dimensions, attempt, max) do
-    case prepare_chunks(input.path, job, input.processor_opts || []) do
-      {:ok, document, :legacy_completed} ->
-        import_external_permissions(input, document)
-        finalize_legacy_job(job, document, telemetry_dimensions)
+  def perform(%Oban.Job{args: %{"job_id" => id}}), do: JobLifecycle.reject_obsolete_job(id)
+  def perform(%Oban.Job{}), do: {:cancel, :unsupported_job_version}
 
-      {:ok, _document, []} ->
-        handle_error(job, :no_searchable_content, attempt, max, telemetry_dimensions)
+  defp process(job, %Oban.Job{attempt: attempt, max_attempts: max}) do
+    dimensions = %{mode: job.mode, volume: job.volume_name || "default"}
 
-      {:ok, document, indexed_payloads} ->
-        import_external_permissions(input, document)
-        schedule_chunk_jobs(job, document, indexed_payloads, telemetry_dimensions)
+    case start_preparation(job) do
+      {:ok, %IngestJob{} = processing} ->
+        case prepare(processing, dimensions) do
+          :ok -> :ok
+          {:error, reason} -> handle_error(processing, reason, attempt, max, dimensions)
+        end
+
+      {:ok, :sealed} ->
+        :ok
 
       {:error, reason} ->
-        handle_error(job, reason, attempt, max, telemetry_dimensions)
+        handle_error(job, reason, attempt, max, dimensions)
     end
   end
 
-  defp handle_error(job, reason, attempt, max, telemetry_dimensions) do
-    error_msg = format_error(reason)
+  defp start_preparation(job) do
+    Repo.transaction(fn ->
+      locked_job = JobReconciliation.lock_run(job.id)
 
-    if attempt >= max or structural_error?(reason) do
-      label =
-        if structural_error?(reason),
-          do: "Structural error (not retriable): #{error_msg}",
-          else: "Failed after #{max} attempts: #{error_msg}"
-
-      Telemetry.record("ingestion.document.failed.final.count", 1, telemetry_dimensions)
-
-      JobLifecycle.mark_failed!(job, label, completed: true)
-
-      {:cancel, reason}
-    else
-      JobLifecycle.mark_pending_retry!(job, "Attempt #{attempt} failed: #{error_msg}")
-      Telemetry.record("ingestion.retry.count", 1, telemetry_dimensions)
-
-      {:error, reason}
-    end
-  end
-
-  @impl Oban.Worker
-  def backoff(%Oban.Job{attempt: attempt}) do
-    attempt * 5
-  end
-
-  # Builds the callback handed to the Python runner. Each decoded progress
-  # payload is saved and fanned out over PubSub so preparation progress can be
-  # restored after a refresh. Failures here must never break ingestion.
-  defp progress_reporter(job) do
-    fn payload ->
-      _ = JobLifecycle.report_preparation_progress(job.id, payload)
-      :ok
-    end
-  end
-
-  defp prepare_chunks(file_path, job, opts) do
-    proc = processor()
-    opts = Keyword.merge(opts, on_progress: progress_reporter(job))
-
-    if Code.ensure_loaded?(proc) and function_exported?(proc, :prepare_file_chunks, 2) do
-      proc.prepare_file_chunks(file_path, opts)
-    else
-      case proc.process_single_file(file_path, opts) do
-        {:ok, document} ->
-          {:ok, document, :legacy_completed}
-
-        {:error, reason} ->
-          {:error, reason}
+      cond do
+        JobTracking.sealed?(locked_job.root_job_id) -> :sealed
+        locked_job.status == "pending" -> JobLifecycle.mark_processing!(locked_job)
+        locked_job.status == "processing" -> locked_job
+        true -> Repo.rollback(:job_terminal)
       end
+    end)
+  end
+
+  defp prepare(job, dimensions) do
+    with {:ok, context} <- IndexRequest.worker_context(job),
+         input = IndexRequest.read_input(job.root_job_id),
+         {:ok, record, context} <- worker_record(job, input, context),
+         mode = input["image_handling"],
+         context = conversion_context(job, context, mode),
+         {:ok, %{content: markdown}} <-
+           DocumentConversion.convert(%{record: record, image_handling: mode}, context),
+         {:ok, %{chunks: [_ | _] = chunks}} <-
+           ChunkPreparation.prepare(%{content: markdown}, context) do
+      staged = %{"record" => IndexRequest.input_metadata(record), "markdown" => markdown}
+      persist_preparation(job, chunks, staged, dimensions)
+    else
+      {:ok, %{chunks: []}} -> {:error, :no_searchable_content}
+      {:error, _reason} = error -> error
     end
-  rescue
-    e ->
-      Logger.error(
-        "Ingestion crashed: #{Exception.message(e)}\n#{Exception.format_stacktrace(__STACKTRACE__)}"
-      )
-
-      {:error, Exception.message(e)}
-  catch
-    kind, reason ->
-      Logger.error("Ingestion caught #{kind}: #{inspect(reason)}")
-      {:error, inspect(reason)}
   end
 
-  defp materialize_job(%IngestJob{source_record: source_record}) when is_map(source_record) do
-    with {:ok, record} <- RecordSource.from_storage_map(source_record) do
-      RecordSource.materialize(record, Map.get(source_record, "materialization_context", %{}))
+  defp worker_record(job, %{"content" => nil}, context) do
+    with {:ok, fresh, context} <- IndexRequest.fetch_lazy(job.file_path, context),
+         {:ok, _id} <- ChunkRefresh.reserve(job.id, fresh, context),
+         {:ok, record} <- IndexRequest.download(fresh, context) do
+      {:ok, record, context}
     end
   end
 
-  defp materialize_job(%IngestJob{} = job) do
-    path = resolve_file_path(job)
-    {:ok, %{path: path, processor_opts: [], cleanup_paths: []}}
+  defp worker_record(job, input, context) do
+    with {:ok, record} <- IndexRequest.record(input),
+         {:ok, _id} <- ChunkRefresh.reserve(job.id, record, context) do
+      {:ok, record, context}
+    end
   end
 
-  defp cleanup_materialized({:ok, %{cleanup_paths: paths}}) when is_list(paths) do
-    Enum.each(paths, &cleanup_materialized_path/1)
+  defp conversion_context(job, context, mode) do
+    Map.merge(context, %{
+      on_progress: progress_reporter(job),
+      require_image_descriptions: mode == "describe"
+    })
   end
 
-  defp cleanup_materialized(_), do: :ok
+  defp persist_preparation(job, chunks, staged, dimensions) do
+    Repo.transaction(fn ->
+      locked_job = JobReconciliation.lock_run(job.id)
 
-  defp cleanup_materialized_path(path) do
-    case File.rm_rf(path) do
-      {:ok, _removed} ->
+      if JobTracking.sealed?(locked_job.root_job_id) do
         :ok
-
-      {:error, reason, _path} ->
-        Logger.warning("Failed to remove materialized ingestion file #{path}: #{inspect(reason)}")
-        :ok
+      else
+        publish_preparation(locked_job, chunks, staged, dimensions)
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  defp import_external_permissions(%{record: record}, document) do
-    if document && record do
-      ExternalPermissions.apply(record, [document])
+  defp publish_preparation(job, chunks, staged, dimensions) do
+    with "processing" <- job.status,
+         :ok <- IndexRequest.replace_input(job.root_job_id, staged),
+         :ok <- schedule_chunk_jobs(job, chunks, staged, dimensions) do
+      :ok
+    else
+      {:error, reason} -> Repo.rollback(reason)
+      _ -> Repo.rollback(:job_terminal)
     end
   end
 
-  defp import_external_permissions(_input, _document), do: :ok
+  defp schedule_chunk_jobs(job, chunks, staged, dimensions) do
+    indexed = Enum.map(chunks, &{&1, &1.chunk_index})
+    IngestChunkJob.upsert_many(job.id, nil, indexed)
 
-  defp schedule_chunk_jobs(job, document, indexed_payloads, telemetry_dimensions) do
-    Chunk.delete_by_document(document.id)
-    IngestChunkJob.upsert_many(job.id, document.id, indexed_payloads)
-
-    attrs = %{
-      document_id: document.id,
-      total_chunks: length(indexed_payloads),
+    JobLifecycle.transition!(job, %{
+      source_record: staged["record"],
+      total_chunks: length(indexed),
       ingested_chunks: 0,
       failed_chunks: 0,
       failed_chunk_indices: [],
-      chunks_count: 0,
       error: nil
-    }
-
-    updated_job = JobLifecycle.transition!(job, attrs)
-    DocumentIngestionSummary.refresh(updated_job, new_run: true)
-    JobLifecycle.notify(updated_job)
-
-    Enum.each(indexed_payloads, fn {_payload, index} ->
-      %{"job_id" => job.id, "chunk_index" => index}
-      |> chunk_job_args(job.id)
-      |> IngestChunkWorker.new()
-      |> Oban.insert()
-    end)
-
-    Telemetry.record(
-      "ingestion.chunk.scheduled.count",
-      length(indexed_payloads),
-      telemetry_dimensions
-    )
-
-    :ok
-  end
-
-  defp finalize_legacy_job(job, document, telemetry_dimensions) do
-    chunks_count = if is_nil(document.id), do: 0, else: Chunk.count_by_document(document.id)
-
-    JobLifecycle.mark_completed!(job, %{
-      document_id: document.id,
-      chunks_count: chunks_count,
-      total_chunks: chunks_count,
-      ingested_chunks: chunks_count,
-      failed_chunks: 0,
-      failed_chunk_indices: []
     })
 
-    Telemetry.record("ingestion.completed.count", 1, telemetry_dimensions)
-    Telemetry.record("ingestion.chunks.created", chunks_count, telemetry_dimensions)
-    :ok
-  end
-
-  defp requeue_failed_chunk_jobs(job, telemetry_dimensions) do
-    failed_chunks = IngestChunkJob.list_failed_final(job.id)
-
-    if failed_chunks == [] do
-      JobLifecycle.transition!(job, %{
-        status: "completed_with_errors",
-        completed_at: DateTime.utc_now()
-      })
-
-      :ok
-    else
-      {_count, _} = IngestChunkJob.requeue_failed_final(job.id)
-
-      JobLifecycle.transition!(job, %{
-        status: "processing",
-        completed_at: nil,
-        error: nil
-      })
-
-      Enum.each(failed_chunks, fn chunk_job ->
-        %{"job_id" => job.id, "chunk_job_id" => chunk_job.id}
-        |> IngestChunkWorker.new()
-        |> Oban.insert()
+    children =
+      from(chunk in IngestChunkJob,
+        where: chunk.ingest_job_id == ^job.id,
+        order_by: chunk.chunk_index
+      )
+      |> Repo.all()
+      |> Enum.map(fn chunk ->
+        {"index_chunk", IngestChunkWorker.new(IngestChunkWorker.args(chunk)),
+         &IngestChunkJob.link_worker(chunk, &1)}
       end)
 
-      Telemetry.record(
-        "ingestion.chunk.requeued.count",
-        length(failed_chunks),
-        telemetry_dimensions
-      )
-
+    with :ok <- JobTracking.expand(job.root_job_id, children) do
+      Telemetry.record("ingestion.chunk.scheduled.count", length(children), dimensions)
       :ok
     end
   end
 
-  defp chunk_job_args(%{"job_id" => job_id, "chunk_index" => chunk_index}, ingest_job_id) do
-    chunk_job =
-      IngestChunkJob
-      |> where([c], c.ingest_job_id == ^ingest_job_id and c.chunk_index == ^chunk_index)
-      |> Repo.one!()
+  defp handle_error(_job, :job_terminal, _attempt, _max, _dimensions),
+    do: {:cancel, :job_terminal}
 
-    %{"job_id" => job_id, "chunk_job_id" => chunk_job.id}
+  defp handle_error(job, reason, attempt, max, dimensions) do
+    error_msg = format_error(reason)
+    structural? = structural_error?(reason)
+    {attrs, metric, result} = preparation_failure(reason, error_msg, attempt, max, structural?)
+
+    case Repo.transact(fn -> save_preparation_failure(job.id, attrs) end) do
+      {:ok, :ignored} ->
+        {:cancel, :job_terminal}
+
+      {:ok, updated} ->
+        JobLifecycle.notify(updated)
+        Telemetry.record(metric, 1, dimensions)
+        result
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
-  defp resolve_file_path(%IngestJob{file_path: path}), do: path
+  defp preparation_failure(reason, message, attempt, max, structural?)
+       when attempt >= max or structural? do
+    label =
+      if structural?,
+        do: "Structural error (not retriable): #{message}",
+        else: "Failed after #{max} attempts: #{message}"
 
-  defp structural_error?(reason) when is_binary(reason) do
-    String.contains?(reason, "Structural error")
+    {%{status: "failed", error: label, completed_at: DateTime.utc_now()},
+     "ingestion.document.failed.final.count", {:cancel, reason}}
   end
 
-  defp structural_error?(:dimension_mismatch), do: true
-  defp structural_error?(:no_searchable_content), do: true
-  defp structural_error?(_), do: false
+  defp preparation_failure(reason, message, attempt, _max, _structural?) do
+    {%{status: "pending", error: "Attempt #{attempt} failed: #{message}"},
+     "ingestion.retry.count", {:error, reason}}
+  end
 
-  defp format_error(reason) when is_binary(reason), do: reason
+  defp save_preparation_failure(id, attrs) do
+    case JobReconciliation.lock_run(id) do
+      %IngestJob{status: status} = job when status in ["pending", "processing"] ->
+        JobLifecycle.save(job, attrs)
+
+      _ ->
+        {:ok, :ignored}
+    end
+  end
+
+  @impl Oban.Worker
+  def backoff(%Oban.Job{attempt: attempt}), do: attempt * 5
+
+  defp progress_reporter(job) do
+    fn payload -> JobLifecycle.report_preparation_progress(job.id, payload) end
+  end
+
+  defp structural_error?(reason) do
+    reason in [
+      :stale_refresh,
+      :watch_no_longer_active,
+      :dimension_mismatch,
+      :no_searchable_content,
+      :unauthorized
+    ]
+  end
 
   defp format_error(:no_searchable_content) do
     "No searchable text was extracted. For scanned PDFs, check the image-to-text provider credentials and retry ingestion."
   end
 
+  defp format_error(reason) when is_binary(reason), do: reason
   defp format_error(reason) when is_atom(reason), do: Atom.to_string(reason)
-  defp format_error(%{errors: _} = changeset), do: inspect(changeset.errors)
-  defp format_error(reason), do: inspect(reason)
-
-  defp processor do
-    Application.get_env(:zaq, :document_processor, Zaq.Ingestion.DocumentProcessor)
-  end
+  defp format_error(_reason), do: "Document preparation failed"
 end

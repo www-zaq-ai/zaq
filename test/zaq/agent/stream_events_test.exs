@@ -36,7 +36,12 @@ defmodule Zaq.Agent.StreamEventsTest do
   end
 
   test "nested diagnostics retain hierarchy but cannot publish labels, sources or root counts" do
-    hierarchy = %{origin: "zaq_action", invocation_path: ["root", "child"], parent_id: "root"}
+    hierarchy = %{
+      origin: "zaq_action",
+      invocation_path: ["root", "child"],
+      parent_id: "root",
+      tool_name: "lookup"
+    }
 
     start =
       event(:tool_started, 1, Map.put(hierarchy, :arguments, %{value: 42}), tool_call_id: "child")
@@ -65,7 +70,7 @@ defmodule Zaq.Agent.StreamEventsTest do
     assert child["outcome"] == "failed"
     assert result.sources == ["public.md"]
     assert result.measurements["tool_call_count"] == 1
-    refute_received {:snapshot, :tool_call, "Using tool", _}
+    refute_received {:snapshot, :tool_call, "Using lookup", _}
   end
 
   test "nested document results use existing artifact storage without inline trace bytes" do
@@ -103,6 +108,7 @@ defmodule Zaq.Agent.StreamEventsTest do
       origin: "zaq_action",
       invocation_path: ["absent-root", "parent"],
       parent_id: "absent-root",
+      tool_name: "parent",
       arguments: %{}
     }
 
@@ -110,6 +116,7 @@ defmodule Zaq.Agent.StreamEventsTest do
       origin: "zaq_action",
       invocation_path: ["absent-root", "parent", "child"],
       parent_id: "parent",
+      tool_name: "child",
       arguments: %{}
     }
 
@@ -126,13 +133,22 @@ defmodule Zaq.Agent.StreamEventsTest do
 
   property "final native-root turn attribution is independent of descendant arrival order" do
     check all(turn <- integer(1..100), order <- member_of([:root_first, :child_first])) do
-      root = event(:tool_started, 1, %{arguments: %{}}, tool_call_id: "root", iteration: turn)
+      root =
+        event(:tool_started, 1, %{tool_name: "root", arguments: %{}},
+          tool_call_id: "root",
+          iteration: turn
+        )
 
       child =
         event(
           :tool_started,
           2,
-          %{origin: "zaq_action", invocation_path: ["root", "child"], parent_id: "root"},
+          %{
+            origin: "zaq_action",
+            invocation_path: ["root", "child"],
+            parent_id: "root",
+            tool_name: "child"
+          },
           tool_call_id: "child",
           iteration: 0
         )
@@ -140,8 +156,11 @@ defmodule Zaq.Agent.StreamEventsTest do
       calls = if order == :root_first, do: [root, child], else: [child, root]
       events = calls ++ [event(:request_completed, 3, %{result: "done"})]
       assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
-      assert Enum.all?(result.tool_calls, &(&1["turn_id"] == to_string(turn)))
-      assert Enum.all?(result.trace, &(&1["turn_id"] == to_string(turn)))
+
+      for calls <- [result.tool_calls, result.trace] do
+        assert Enum.sort(Enum.map(calls, & &1["id"])) == ["child", "root"]
+        assert Enum.all?(calls, &(&1["turn_id"] == to_string(turn)))
+      end
     end
   end
 
@@ -234,7 +253,7 @@ defmodule Zaq.Agent.StreamEventsTest do
            ] = public_steps(result)
 
     refute Jason.encode!(public_steps(result)) =~ "private"
-    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "private"}))
+    assert Enum.any?(result.tool_calls, &(&1["arguments"] == %{"secret" => "[REDACTED]"}))
 
     assert ToolStep.project(result.trace) == public_steps(result)
     assert ToolStep.project(Jason.decode!(Jason.encode!(result.trace))) == public_steps(result)
@@ -393,6 +412,40 @@ defmodule Zaq.Agent.StreamEventsTest do
              )
 
     refute_received {:broadcast, :execution_started, _, _}
+  end
+
+  test "keeps token usage from an empty response that reached the output limit" do
+    reason = {:incomplete_response, :length}
+
+    events = [
+      event(:request_failed, 1, %{
+        error: reason,
+        usage: %{
+          "prompt_tokens" => 79_420,
+          "completion_tokens" => 4_096,
+          "completion_tokens_details" => %{"reasoning_tokens" => 4_096}
+        }
+      })
+    ]
+
+    assert {:error, ^reason, result} =
+             StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+    assert %{
+             input_tokens: 79_420,
+             output_tokens: 4_096,
+             reasoning_tokens: 4_096
+           } = result.usage
+  end
+
+  test "a length stop on a tool-call turn does not mark the answer as truncated" do
+    events = [
+      event(:llm_completed, 1, %{turn_type: :tool_calls, finish_reason: :length}),
+      event(:request_completed, 2, %{result: "Finished"})
+    ]
+
+    assert {:ok, %{answer: "Finished", truncated_answer: nil}} =
+             StreamEvents.consume(events, incoming(), status_module: FakeStatus)
   end
 
   test "coalesces small deltas into the final result without a forced terminal update" do
@@ -760,6 +813,148 @@ defmodule Zaq.Agent.StreamEventsTest do
         assert trace["response"] == %{"result" => 2 + amount}
         assert result.measurements["tool_call_count"] == 1
       end
+    end
+  end
+
+  property "native tool traces redact signed capabilities even when start events repeat or arrive late" do
+    check all(handle <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      args = %{
+        "materialization_handle" => handle,
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "signed-provenance", "id" => "one"},
+          %{materialization_handle: handle, provenance_ref: "signed-provenance", id: "two"}
+        ]
+      }
+
+      started =
+        event(:tool_started, 10, %{tool_name: "download_document", arguments: args},
+          tool_call_id: "download"
+        )
+
+      completed = event(:tool_completed, 20, %{result: "done"}, tool_call_id: "download")
+      events = [completed, started, started, event(:request_completed, 30, %{result: "done"})]
+
+      assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+      expected = %{
+        "materialization_handle" => "[REDACTED]",
+        "provider" => "disk",
+        "records" => [
+          %{"provenance_ref" => "[REDACTED]", "id" => "one"},
+          %{
+            "materialization_handle" => "[REDACTED]",
+            "provenance_ref" => "[REDACTED]",
+            "id" => "two"
+          }
+        ]
+      }
+
+      assert [%{"arguments" => ^expected, "status" => "completed"}] = result.tool_calls
+      assert Enum.any?(result.trace, &match?(%{"arguments" => ^expected}, &1))
+    end
+  end
+
+  property "run_agent traces keep attachment metadata without recording the attachment body" do
+    check all(body <- string(:alphanumeric, min_length: 1), max_runs: 25) do
+      first = %{
+        "id" => "report",
+        "content" => "attachment-body-#{body}",
+        "attributes" => %{"materialization_source" => %{"reference" => "private-source"}},
+        "raw" => %{"private" => "provider-payload"},
+        "materialization_handle" => "signed-handle",
+        "provenance_ref" => "signed-provenance"
+      }
+
+      second = %{id: "appendix", content: "attachment-body-#{body}"}
+
+      for {attachments, expected} <- [
+            {first,
+             %{
+               "id" => "report",
+               "materialization_handle" => "[REDACTED]",
+               "provenance_ref" => "[REDACTED]"
+             }},
+            {[second, first],
+             [
+               %{"id" => "appendix"},
+               %{
+                 "id" => "report",
+                 "materialization_handle" => "[REDACTED]",
+                 "provenance_ref" => "[REDACTED]"
+               }
+             ]}
+          ] do
+        args = %{"attachments" => attachments, "input" => "review files"}
+
+        start =
+          event(:tool_started, 10, %{tool_name: "run_agent", arguments: args},
+            tool_call_id: "delegate"
+          )
+
+        complete =
+          event(:tool_completed, 20, %{tool_name: "run_agent", result: "done"},
+            tool_call_id: "delegate"
+          )
+
+        unrelated =
+          event(:tool_started, 40, %{tool_name: "write", arguments: %{content: "keep me"}},
+            tool_call_id: "write"
+          )
+
+        events = [
+          complete,
+          start,
+          start,
+          unrelated,
+          event(:request_completed, 50, %{result: "done"})
+        ]
+
+        assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+        for entries <- [result.tool_calls, result.trace] do
+          assert %{"arguments" => %{"attachments" => ^expected, "input" => "review files"}} =
+                   Enum.find(entries, &(&1["id"] == "delegate"))
+
+          assert %{"arguments" => %{"content" => "keep me"}} =
+                   Enum.find(entries, &(&1["id"] == "write"))
+        end
+      end
+    end
+  end
+
+  for name <- [nil, "", " \t\n"] do
+    @tag invalid_tool_name: name
+    test "ignores tool starts with name #{inspect(name)}", %{invalid_tool_name: name} do
+      data = %{arguments: %{texts: ["Private source text."]}}
+      data = if is_nil(name), do: data, else: Map.put(data, :tool_name, name)
+      started = event(:tool_started, 10, data, tool_call_id: "embed")
+
+      completed =
+        event(:tool_completed, 20, %{tool_name: "generate_embeddings", result: {:ok, %{}}},
+          tool_call_id: "embed"
+        )
+
+      finished = event(:request_completed, 30, %{result: "done"})
+      opts = [status_module: FakeStatus]
+
+      assert {:ok, %{tool_calls: [], trace: []}} =
+               StreamEvents.consume([started, finished], incoming(), opts)
+
+      for events <- [[started, completed, finished], [completed, started, finished]] do
+        assert {:ok, result} = StreamEvents.consume(events, incoming(), opts)
+
+        for entries <- [result.tool_calls, result.trace] do
+          assert [
+                   %{"id" => "embed", "name" => "generate_embeddings", "outcome" => "succeeded"} =
+                     call
+                 ] = entries
+
+          refute Map.has_key?(call, "arguments")
+        end
+      end
+
+      refute_received {:broadcast, :tool_call, "Using " <> _, :tool_call}
     end
   end
 

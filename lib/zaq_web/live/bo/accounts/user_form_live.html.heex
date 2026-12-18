@@ -6,23 +6,36 @@
   page_title={@page_title}
 >
   <div class="max-w-xl">
-    <a
+    <ZaqWeb.Components.DesignSystem.Button.button
       href={~p"/bo/users"}
-      class="inline-flex items-center gap-1.5 font-mono text-[0.78rem] text-[#03b6d4] hover:text-[#03b6d4]/70 transition-colors mb-8"
+      variant={:ghost}
+      class="zaq-focus-visible mb-8"
     >
       <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
         <path d="M19 12H5m0 0l7 7m-7-7l7-7" />
       </svg>
       Back to Users
-    </a>
+    </ZaqWeb.Components.DesignSystem.Button.button>
 
-    <div class="bg-white rounded-2xl border border-black/[0.06] shadow-sm overflow-hidden">
+    <div
+      class="rounded-2xl border shadow-sm overflow-hidden"
+      style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    >
       <!-- Card Header -->
-      <div class="px-8 py-5 border-b border-black/[0.06] bg-[#fafafa]">
-        <h2 class="font-mono text-[0.95rem] font-bold text-black">
+      <div
+        class="px-8 py-5 border-b"
+        style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
+      >
+        <h2
+          class="font-mono text-[0.95rem] font-bold"
+          style="color: var(--zaq-text-color-body-default);"
+        >
           {if @live_action == :new, do: "Create a new user", else: "Edit user"}
         </h2>
-        <p class="font-mono text-[0.75rem] text-black/40 mt-1">
+        <p
+          class="font-mono text-[0.75rem] mt-1"
+          style="color: var(--zaq-text-color-body-tertiary);"
+        >
           {if @live_action == :new,
             do: "Set up credentials and assign a role.",
             else: "Update user details and role assignment."}
@@ -40,7 +53,10 @@
         >
           <!-- Username -->
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Username
             </label>
             <input
@@ -50,11 +66,12 @@
               phx-debounce="300"
               required
               placeholder="e.g. john.doe"
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+              class="w-full zaq-control-text"
             />
             <p
               :if={@form[:username].errors != []}
-              class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+              class="font-mono text-[0.72rem] mt-1.5"
+              style="color: var(--zaq-text-color-body-danger);"
             >
               {elem(hd(@form[:username].errors), 0)}
             </p>
@@ -62,7 +79,10 @@
 
           <!-- Password (only on create) -->
           <div :if={@live_action == :new}>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Password
             </label>
             <.secret_input
@@ -72,8 +92,8 @@
               phx-debounce="300"
               required
               placeholder="Min 8 chars with upper/lower/number/symbol"
-              input_class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 pr-12 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
-              button_class="absolute right-3 top-1/2 -translate-y-1/2 text-black/30 hover:text-black/60 transition-colors focus:outline-none"
+              input_class="w-full zaq-control-text zaq-control-secret"
+              button_class="zaq-control-secret-toggle"
             />
 
             <ZaqWeb.Components.PasswordPolicyComponents.password_requirements
@@ -83,7 +103,8 @@
 
             <p
               :if={@form[:password].errors != []}
-              class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+              class="font-mono text-[0.72rem] mt-1.5"
+              style="color: var(--zaq-text-color-body-danger);"
             >
               {elem(hd(@form[:password].errors), 0)}
             </p>
@@ -91,7 +112,10 @@
 
           <!-- Email -->
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Email
             </label>
             <input
@@ -101,11 +125,12 @@
               phx-debounce="300"
               required
               placeholder="e.g. john.doe@company.com"
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-[#fafafa] placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+              class="w-full zaq-control-text"
             />
             <p
               :if={@form[:email].errors != []}
-              class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+              class="font-mono text-[0.72rem] mt-1.5"
+              style="color: var(--zaq-text-color-body-danger);"
             >
               {elem(hd(@form[:email].errors), 0)}
             </p>
@@ -113,33 +138,56 @@
 
           <!-- Role -->
           <div>
-            <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+            <label
+              class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+              style="color: var(--zaq-text-color-body-secondary);"
+            >
               Role
             </label>
-            <select
-              name="user[role_id]"
-              class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-[#fafafa] focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all appearance-none"
-            >
-              <option value="" class="text-black/25">Select a role</option>
-              <option
-                :for={role <- @roles}
-                value={role.id}
-                selected={
-                  @form[:role_id].value == role.id or
-                    to_string(@form[:role_id].value) == to_string(role.id)
-                }
+            <div class="relative">
+              <select
+                name="user[role_id]"
+                class="w-full zaq-control-select"
               >
-                {role.name}
-              </option>
-            </select>
+                <option value="" class="" style="color: var(--zaq-text-color-body-tertiary);">
+                  Select a role
+                </option>
+                <option
+                  :for={role <- @roles}
+                  value={role.id}
+                  selected={
+                    @form[:role_id].value == role.id or
+                      to_string(@form[:role_id].value) == to_string(role.id)
+                  }
+                >
+                  {role.name}
+                </option>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+                style="color: var(--zaq-text-color-body-tertiary); background-color: var(--zaq-surface-color-raised);"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </div>
 
           <!-- Actions -->
           <div class="flex items-center gap-3 pt-3">
-            <button
+            <ZaqWeb.Components.DesignSystem.Button.button
               type="submit"
-              class="inline-flex items-center gap-2 font-mono text-[0.82rem] font-bold px-6 py-3 rounded-xl bg-[#03b6d4] text-white hover:bg-[#029ab3] shadow-sm shadow-[#03b6d4]/20 transition-all group-[.phx-submit-loading]:opacity-75 group-[.phx-submit-loading]:cursor-wait"
-            >
+              variant={:primary}
+              class="zaq-focus-visible group-[.phx-submit-loading]:opacity-75 group-[.phx-submit-loading]:cursor-wait"
+            ><span class="inline-flex items-center gap-2">
               <svg
                 class="hidden h-3.5 w-3.5 animate-spin group-[.phx-submit-loading]:block"
                 fill="none"
@@ -160,34 +208,45 @@
                 />
               </svg>
               {if @live_action == :new, do: "Create User", else: "Save Changes"}
-            </button>
-            <button
+            </span></ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               :if={@live_action == :edit}
               id="toggle-password-edit"
               type="button"
               phx-click="toggle_password_form"
-              class="font-mono text-[0.82rem] text-[#03b6d4] hover:text-[#029ab3] px-2 py-3 transition-colors"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Edit Password
-            </button>
-            <a
+            </ZaqWeb.Components.DesignSystem.Button.button>
+            <ZaqWeb.Components.DesignSystem.Button.button
               href={~p"/bo/users"}
-              class="font-mono text-[0.82rem] text-black/40 hover:text-black/60 px-4 py-3 transition-colors"
+              variant={:secondary}
+              class="zaq-focus-visible"
             >
               Cancel
-            </a>
+            </ZaqWeb.Components.DesignSystem.Button.button>
           </div>
         </.form>
 
         <div
           :if={@live_action == :edit and @password_change_open?}
           id="password-change-fieldset"
-          class="mt-8 border border-black/[0.08] rounded-xl p-5 bg-[#fafafa]"
+          class="mt-8 border rounded-xl p-5"
+          style="border-color: var(--zaq-border-color-default); background-color: var(--zaq-surface-color-base);"
         >
           <div class="flex items-center justify-between gap-3 mb-4">
             <div>
-              <h3 class="font-mono text-[0.82rem] font-bold text-black">Change Password</h3>
-              <p class="font-mono text-[0.7rem] text-black/45 mt-0.5">
+              <h3
+                class="font-mono text-[0.82rem] font-bold"
+                style="color: var(--zaq-text-color-body-default);"
+              >
+                Change Password
+              </h3>
+              <p
+                class="font-mono text-[0.7rem] mt-0.5"
+                style="color: var(--zaq-text-color-body-tertiary);"
+              >
                 Enter current password, then choose a new one.
               </p>
             </div>
@@ -196,7 +255,8 @@
           <p
             :if={@password_change_error}
             id="password-change-error"
-            class="font-mono text-[0.72rem] text-red-500 mb-3"
+            class="font-mono text-[0.72rem] mb-3"
+            style="color: var(--zaq-text-color-body-danger);"
           >
             {@password_change_error}
           </p>
@@ -210,7 +270,10 @@
             class="space-y-5"
           >
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 Current Password
               </label>
               <input
@@ -219,18 +282,22 @@
                 name="password_change[current_password]"
                 value={@password_change_form[:current_password].value}
                 required
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-white placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :if={@password_change_form[:current_password].errors != []}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {elem(hd(@password_change_form[:current_password].errors), 0)}
               </p>
             </div>
 
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 New Password
               </label>
               <input
@@ -240,11 +307,12 @@
                 value={@password_change_form[:new_password].value}
                 phx-debounce="300"
                 required
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-white placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :if={@password_change_form[:new_password].errors != []}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {elem(hd(@password_change_form[:new_password].errors), 0)}
               </p>
@@ -255,7 +323,10 @@
             </div>
 
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
+              <label
+                class="font-mono text-[0.7rem] font-semibold uppercase tracking-wider block mb-2"
+                style="color: var(--zaq-text-color-body-secondary);"
+              >
                 Confirm New Password
               </label>
               <input
@@ -265,11 +336,12 @@
                 value={@password_change_form[:new_password_confirmation].value}
                 phx-debounce="300"
                 required
-                class="w-full font-mono text-[0.88rem] text-black border border-black/10 rounded-xl h-12 px-4 bg-white placeholder:text-black/25 focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20 focus:border-[#03b6d4] transition-all"
+                class="w-full zaq-control-text"
               />
               <p
                 :if={@password_change_form[:new_password_confirmation].errors != []}
-                class="font-mono text-[0.72rem] text-red-500 mt-1.5"
+                class="font-mono text-[0.72rem] mt-1.5"
+                style="color: var(--zaq-text-color-body-danger);"
               >
                 {elem(hd(@password_change_form[:new_password_confirmation].errors), 0)}
               </p>
@@ -278,8 +350,8 @@
                 id="password-change-confirmation-status"
                 class={[
                   "mt-2 font-mono text-[0.72rem]",
-                  @password_change_match? && "text-emerald-600",
-                  !@password_change_match? && "text-red-500"
+                  @password_change_match? && "text-[var(--zaq-text-color-body-success)]",
+                  !@password_change_match? && "text-[var(--zaq-text-color-body-danger)]"
                 ]}
               >
                 {if(@password_change_match?,
@@ -290,26 +362,24 @@
             </div>
 
             <div class="flex items-center gap-3 pt-2">
-              <button
+              <ZaqWeb.Components.DesignSystem.Button.button
                 id="save-password-change"
                 type="submit"
                 disabled={!@password_change_requirements_met? or !@password_change_match?}
-                class={[
-                  "font-mono text-[0.82rem] font-bold px-5 py-2.5 rounded-xl bg-[#2c3a50] text-white transition-all",
-                  (!@password_change_requirements_met? or !@password_change_match?) &&
-                    "opacity-45 cursor-not-allowed"
-                ]}
+                variant={:secondary}
+                class="zaq-focus-visible"
               >
                 Save Password
-              </button>
-              <button
+              </ZaqWeb.Components.DesignSystem.Button.button>
+              <ZaqWeb.Components.DesignSystem.Button.button
                 id="cancel-password-change"
                 type="button"
                 phx-click="cancel_password_change"
-                class="font-mono text-[0.82rem] text-black/50 hover:text-black/70 px-3 py-2.5 transition-colors"
+                variant={:secondary}
+                class="zaq-focus-visible"
               >
                 Cancel
-              </button>
+              </ZaqWeb.Components.DesignSystem.Button.button>
             </div>
           </.form>
         </div>

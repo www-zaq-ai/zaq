@@ -99,7 +99,7 @@ test.describe("System Config", () => {
 
   // ── Tab navigation ─────────────────────────────────────────────────────
 
-  test.describe("tab navigation", () => {
+  test.describe("tab navigation", { tag: "@ui-parity" }, () => {
     test("default tab is AI Credentials", async ({ page }) => {
       await expect(page.getByRole("heading", { name: "AI Credentials" })).toBeVisible()
       await expect(page.locator('#llm-config-form')).toHaveCount(0)
@@ -178,6 +178,58 @@ test.describe("System Config", () => {
     })
   })
 
+  test("custom Authorization schemes and provider selection persist across reloads", async ({ page }) => {
+    const path = `${CONFIG_PATH}?tab=outbound_http`
+    const scheme = "GatewayEnrollment"
+    const providerName = `E2E enrollment provider ${Date.now()}`
+    await gotoBackOfficeLive(page, path)
+
+    const schemes = page.getByRole("textbox", { name: "Permitted custom Authorization schemes" })
+    const savePolicy = page.getByRole("button", { name: "Save policy" })
+    const originalSchemes = await schemes.inputValue()
+    const provider = page.getByRole("row").filter({ hasText: providerName })
+
+    try {
+      await schemes.fill(`${scheme}\n${scheme.toLowerCase()}`)
+      await savePolicy.click()
+      await expect(page.getByText("must contain up to 32 unique custom HTTP scheme names")).toBeVisible()
+
+      await schemes.fill(scheme)
+      await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      await gotoBackOfficeLive(page, path)
+      await expect(schemes).toHaveValue(scheme)
+
+      await page.getByRole("button", { name: "New provider" }).click()
+      const dialog = page.getByRole("dialog", { name: "New HTTP Provider" })
+      await dialog.getByRole("textbox", { name: "Name", exact: true }).fill(providerName)
+      await dialog.locator('select[name="http_credential_provider[auth_kind]"]').selectOption("custom")
+      await dialog.getByRole("textbox", { name: "Custom Authorization scheme" }).fill(scheme)
+      await dialog.getByRole("textbox", { name: "Host patterns" }).fill("portal.example.com")
+      await expectFlashDuringAction(page, "HTTP credential provider saved.", () =>
+        dialog.getByRole("button", { name: "Save provider" }).click()
+      )
+      await gotoBackOfficeLive(page, path)
+      await expect(provider).toContainText(`custom · authorization · ${scheme}`)
+
+      await schemes.fill("")
+      await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      await gotoBackOfficeLive(page, path)
+      await expect(schemes).toHaveValue("")
+      await expect(provider).toContainText(`custom · authorization · ${scheme}`)
+    } finally {
+      await gotoBackOfficeLive(page, path)
+      if (await provider.count()) {
+        await expectFlashDuringAction(page, "HTTP credential provider deleted.", () =>
+          provider.getByRole("button", { name: "Delete" }).click()
+        )
+      }
+      if ((await schemes.inputValue()) !== originalSchemes) {
+        await schemes.fill(originalSchemes)
+        await expectFlashDuringAction(page, "Outbound HTTP policy saved.", () => savePolicy.click())
+      }
+    }
+  })
+
   test.describe("RAG configuration", () => {
     test("specialized models filter by purpose, persist independently, reset and clear", async ({ page }) => {
       const credential = await createE2EAiCredential(page, {
@@ -189,7 +241,7 @@ test.describe("System Config", () => {
       await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=rag`)
 
       const selections = [
-        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1" },
+        { kind: "reranking", title: "Re-ranking", model: "cohere/rerank-v3.5", label: "Cohere: Rerank v3.5", excluded: "liquid/d1.2" },
       ]
       for (const selection of selections) {
         const prefix = `#rag-${selection.kind}`
@@ -214,7 +266,7 @@ test.describe("System Config", () => {
 
       // A forged selection must be rejected by the server, not merely hidden by the dropdown.
       await page.locator('#rag-reranking-model-select input[data-select-value]').evaluate(input => {
-        input.value = "liquid/d1"
+        input.value = "liquid/d1.2"
       })
       await page.locator("#rag-reranking-form").getByRole("button", { name: "Save Re-ranking Settings" }).click()
       await expect(page.locator("#rag-reranking-section .zaq-field-error")).toContainText("is not a compatible model")
@@ -262,7 +314,7 @@ test.describe("System Config", () => {
     })
 
     for (const theme of ["light", "dark"]) {
-      test(`${theme} theme keeps RAG controls readable at desktop and mobile widths`, async ({ page }, testInfo) => {
+      test(`${theme} theme keeps RAG controls readable at desktop and mobile widths`, { tag: "@ui-parity" }, async ({ page }, testInfo) => {
         await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=rag`)
         await page.getByRole("button", { name: `Use ${theme} theme`, exact: true }).click()
         await expect(page.locator("html")).toHaveAttribute("data-theme", theme)
@@ -345,20 +397,20 @@ test.describe("System Config", () => {
     const section = page.locator("#decision-model-section")
     await expect(section).toContainText("Used by workflows and enabled agent tools")
     await pickSearchableSelect(page, "#decision-credential-select", credential.name)
-    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1"]')).toHaveCount(1)
+    await expect(page.locator('#decision-model-select li[data-select-value="liquid/d1.2"]')).toHaveCount(1)
     await expect(page.locator('#decision-model-select li[data-select-value="cohere/rerank-v3.5"]')).toHaveCount(0)
     await expect(page.locator('#decision-model-select li[data-select-value="openai/gpt-4o"]')).toHaveCount(0)
-    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1")
+    await pickSearchableSelect(page, "#decision-model-select", "LiquidAI: d1.2")
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(page.getByText("Decision model settings saved.")).toBeVisible()
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
     await expect(page.locator("#decision-credential-select input[data-select-value]")).toHaveValue(String(credential.id))
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
     await page.locator("#decision-model-select input[data-select-value]").evaluate(input => { input.value = "cohere/rerank-v3.5" })
     await section.getByRole("button", { name: "Save Decision Model Settings" }).click()
     await expect(section.locator(".zaq-field-error")).toContainText("is not a compatible model")
     await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
-    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1")
+    await expect(page.locator("#decision-model-select input[data-select-value]")).toHaveValue("liquid/d1.2")
 
     const smallModel = await page.locator('#small-model-section input[name="operation_model_config[model]"]').inputValue()
     await pickSearchableSelect(page, "#decision-credential-select", seededCredential.name)
@@ -459,7 +511,7 @@ test.describe("System Config", () => {
       await expectFlashDuringAction(page, "Retrieval settings saved.", () => page.getByRole("button", { name: "Save Retrieval Settings" }).click())
     })
 
-    test("flash auto-dismisses without user interaction", async ({ page }) => {
+    test("flash auto-dismisses without user interaction", { tag: "@ui-parity" }, async ({ page }) => {
       await page.clock.install()
       await page.clock.pauseAt(new Date(Date.now() + 1_000))
       await page.getByRole("button", { name: "Save Retrieval Settings" }).click()
@@ -540,7 +592,7 @@ test.describe("System Config", () => {
       await expect(page.getByText("permanently delete all existing embeddings")).toBeVisible()
     })
 
-    test("cancel unlock: modal closes and model stays locked", async ({ page }) => {
+    test("cancel unlock: modal closes and model stays locked", { tag: "@ui-parity" }, async ({ page }) => {
       await page.locator(SEL.unlockTrigger).click()
       await expect(page.getByRole("heading", { name: "Unlock Model Selection" })).toBeVisible()
 
@@ -977,6 +1029,31 @@ test.describe("System Config", () => {
       await page.locator(SEL.tabGlobal).click()
       await expect(page).toHaveURL(/tab=global/)
       await expect(page.getByRole("heading", { name: "Global" })).toBeVisible()
+    })
+
+    test("gRPC limit defaults to 64 MiB, rejects invalid values, and persists with a restart hint", async ({ page }) => {
+      const input = page.locator("#global-grpc-limit-input")
+      const save = page.locator("#global-grpc-limit-form button[type='submit']")
+
+      await expect(input).toHaveValue("64")
+      await expect(page.locator("#global-grpc-limit-hint")).toContainText("Engine restart required")
+
+      await input.fill("0")
+      await save.click()
+      await expect.poll(() => input.evaluate(element => element.validity.rangeUnderflow)).toBe(true)
+      await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
+      await expect(input).toHaveValue("64")
+
+      await input.fill("32")
+      await expectFlashDuringAction(
+        page,
+        "gRPC message size saved. Restart each Engine node to apply it.",
+        () => save.click()
+      )
+
+      await gotoBackOfficeLive(page, `${CONFIG_PATH}?tab=global`)
+      await expect(input).toHaveValue("32")
+      await expect(page.locator("#global-grpc-limit-hint")).toContainText("Engine restart required")
     })
 
     test("renders Language and TimeZone fields", async ({ page }) => {

@@ -10,19 +10,23 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
   alias Zaq.Accounts
   alias Zaq.Agent
+  alias Zaq.Agent.Api, as: AgentApi
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.DiskBridge
-  alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Extension.HttpCredentials.{SaveCredential, SaveProvider}
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
   alias Zaq.System
   alias Zaq.System.EmbeddingConfig
+  alias Zaq.TestSupport.ModelCatalogFixture
   alias Zaq.UserPortal.{ClientMock, Onboarding}
 
   # Explicit non-mutating mount reads and the credential changeset builder; all other actions fail.
@@ -67,6 +71,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     :system_config_get_image_to_text_config,
     :system_config_embedding_ready
   ]
+
+  import Zaq.Test.DocumentListingFixtures
 
   defmodule MCPTestStub do
     def test_list_tools(_endpoint_id, _opts), do: {:ok, %{status: :ok}}
@@ -219,6 +225,53 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   end
 
   describe "outbound HTTP configuration" do
+    test "admins edit the custom Authorization allowlist and select a provider scheme", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
+
+      params = %{
+        "allowed_methods_text" => "GET",
+        "custom_authorization_schemes_text" => "GatewayEnrollment\ngatewayenrollment"
+      }
+
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "must contain up to 32 unique custom HTTP scheme names"
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+
+      params = Map.put(params, "custom_authorization_schemes_text", "GatewayEnrollment")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+
+      assert System.get_outbound_http_policy().custom_authorization_schemes == [
+               "GatewayEnrollment"
+             ]
+
+      assert render_click(view, "new_http_credential_provider") =~ "Custom Authorization scheme"
+
+      html =
+        render_submit(view, "save_http_credential_provider", %{
+          "http_credential_provider" => %{
+            "name" => "Enrollment provider",
+            "auth_kind" => "custom",
+            "placement" => "authorization",
+            "authorization_scheme" => "GatewayEnrollment",
+            "host_patterns_text" => "portal.example.com",
+            "enabled" => "true"
+          }
+        })
+
+      assert html =~ "HTTP credential provider saved."
+
+      assert [%{authorization_scheme: "GatewayEnrollment"}] =
+               System.list_http_credential_providers()
+
+      params = Map.put(params, "custom_authorization_schemes_text", "")
+      html = render_submit(view, "save_outbound_http_policy", %{"outbound_http_policy" => params})
+      assert html =~ "Outbound HTTP policy saved."
+      assert System.get_outbound_http_policy().custom_authorization_schemes == []
+    end
+
     test "saves global outbound HTTP policy", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
 
@@ -405,7 +458,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       source = channel_config_fixture(%{name: "Screenshot Drive", provider: "google_drive"})
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -439,7 +492,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 ],
                 else: []
 
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :system_config_save_web_browsing_config ->
             %{event | response: System.save_web_browsing_config(event.request.attrs)}
@@ -637,7 +690,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       parent = self()
       expected_user_id = user.id
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -692,7 +745,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %{records: [%Record{id: "#{name}-id", name: name, path: name, kind: :folder}]}}
+                   signed_listing_page([
+                     %Record{id: "#{name}-id", name: name, path: name, kind: :folder}
+                   ])}
             }
 
           action
@@ -796,7 +851,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       source = channel_config_fixture(%{name: "Modal Web Drive", provider: "google_drive"})
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -831,7 +886,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
             assert event.request.params["config_id"] == source.id
             assert event.request.params["filters"]["parent"] == "root"
             assert event.actor.user_id == user.id
-            %{event | response: {:ok, %{records: []}}}
+            %{event | response: {:ok, signed_listing_page([])}}
 
           action
           when action in [:data_source_create_file, :system_config_save_web_browsing_config] ->
@@ -869,7 +924,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       calls = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -913,16 +968,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 event
                 | response:
                     {:ok,
-                     %{
-                       records: [
-                         %Record{
-                           id: "evidence",
-                           name: "Evidence",
-                           path: "Evidence",
-                           kind: :folder
-                         }
-                       ]
-                     }}
+                     signed_listing_page([
+                       %Record{
+                         id: "evidence",
+                         name: "Evidence",
+                         path: "Evidence",
+                         kind: :folder
+                       }
+                     ])}
               }
             end
 
@@ -963,7 +1016,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
           kind: :folder
         })
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: System.get_web_browsing_config()}
@@ -1017,7 +1070,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               end
 
             send(caller, {:screenshot_folder_list, parent})
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :data_source_create_file ->
             assert event.next_hop.destination == :channels
@@ -1074,7 +1127,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       before = System.get_web_browsing_config()
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_get_web_browsing_config ->
             %{event | response: before}
@@ -1097,7 +1150,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
           :data_source_list_files ->
             records = [%Record{id: "parent", name: "Parent", path: "Parent", kind: :folder}]
-            %{event | response: {:ok, %{records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :data_source_create_file ->
             assert event.next_hop.destination == :channels
@@ -1203,7 +1256,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       config = channel_config_fixture(%{name: "Skills Disk", provider: "disk"})
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
@@ -1242,16 +1295,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             %Zaq.Event{
               event
-              | response:
-                  {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: records,
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+              | response: {:ok, signed_listing_page(records)}
             }
 
           :system_config_save_skill_resource_config ->
@@ -1313,7 +1357,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       config = channel_config_fixture(%{name: "Skills Drive", provider: "google_drive"})
       test_pid = self()
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %{event | response: {:ok, [config]}}
@@ -1338,7 +1382,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 "opaque-folder" -> []
               end
 
-            %{event | response: {:ok, %RecordPage{resource_type: :item, records: records}}}
+            %{event | response: {:ok, signed_listing_page(records)}}
 
           :system_config_save_skill_resource_config ->
             %{event | response: System.save_skill_resource_config(event.request.attrs)}
@@ -1389,7 +1433,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       test_pid = self()
       created? = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
@@ -1436,16 +1480,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             %Zaq.Event{
               event
-              | response:
-                  {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: records,
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+              | response: {:ok, signed_listing_page(records)}
             }
 
           :data_source_create_file ->
@@ -1462,13 +1497,16 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 skip_permissions: true
               })
 
+            [record] =
+              signed_listing_page([%{record | id: "new-folder", path: "Parent/References"}]).records
+
             %Zaq.Event{
               event
               | response:
                   {:ok,
                    %{
                      status: "created",
-                     record: %{record | id: "new-folder", path: "Parent/References"}
+                     record: record
                    }}
             }
 
@@ -1783,6 +1821,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       view |> element("button[phx-click='show_new_folder_modal']") |> render_click()
 
+      expect_agent_create()
+
       Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
         assert event.opts[:action] == :data_source_create_file
         assert event.next_hop.destination == :channels
@@ -1835,6 +1875,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       view |> element("button[phx-click='show_new_folder_modal']") |> render_click()
 
+      expect_agent_create()
+
       Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
         assert event.next_hop.destination == :channels
         assert event.opts[:action] == :data_source_create_file
@@ -1866,13 +1908,16 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
       calls = :atomics.new(1, [])
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [config]}}
 
           :data_source_list_source_scopes ->
-            %Zaq.Event{event | response: {:ok, [%{"parent" => "main", "scope_id" => "main"}]}}
+            %Zaq.Event{
+              event
+              | response: {:ok, [%{scope_id: "main", filters: %{"parent" => "main"}}]}
+            }
 
           :data_source_list_files ->
             if :atomics.get(calls, 1) == 0 do
@@ -1888,16 +1933,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
                 event
                 | response:
                     {:ok,
-                     %RecordPage{
-                       resource_type: :item,
-                       records: [
-                         %Record{id: "parent", kind: :folder, name: "Parent", path: "Parent"}
-                       ],
-                       pagination: %{cursor: nil, has_more?: false},
-                       stats: %{},
-                       filters: %{},
-                       metadata: %{}
-                     }}
+                     signed_listing_page([
+                       %Record{id: "parent", kind: :folder, name: "Parent", path: "Parent"}
+                     ])}
               }
             end
 
@@ -1919,7 +1957,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       healthy = channel_config_fixture(%{name: "Healthy Skills", provider: "google_drive"})
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [broken, healthy]}}
@@ -1932,7 +1970,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               if event.request.params["config_id"] == broken.id do
                 {:error, :unavailable}
               else
-                {:ok, [%{"scope_id" => "main", "parent" => "main"}]}
+                {:ok, [%{scope_id: "main", filters: %{"parent" => "main"}}]}
               end
 
             %Zaq.Event{event | response: response}
@@ -1946,21 +1984,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: [
-                       %Record{
-                         id: "healthy-parent",
-                         kind: :folder,
-                         name: "Healthy Parent",
-                         path: "Healthy Parent"
-                       }
-                     ],
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+                   signed_listing_page([
+                     %Record{
+                       id: "healthy-parent",
+                       kind: :folder,
+                       name: "Healthy Parent",
+                       path: "Healthy Parent"
+                     }
+                   ])}
             }
 
           _ ->
@@ -1991,7 +2022,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
 
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      stub_document_router(fn %Zaq.Event{} = event ->
         case event.opts[:action] do
           :system_config_list_skill_resource_data_sources ->
             %Zaq.Event{event | response: {:ok, [first, archive]}}
@@ -2001,8 +2032,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
             scopes =
               if config_id == archive.id,
-                do: [%{"scope_id" => "archive", "parent" => "archive"}],
-                else: [%{"scope_id" => "main", "parent" => "main"}]
+                do: [%{scope_id: "archive", filters: %{"parent" => "archive"}}],
+                else: [%{scope_id: "main", filters: %{"parent" => "main"}}]
 
             %Zaq.Event{event | response: {:ok, scopes}}
 
@@ -2014,21 +2045,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
               event
               | response:
                   {:ok,
-                   %RecordPage{
-                     resource_type: :item,
-                     records: [
-                       %Record{
-                         id: "archive-folder",
-                         kind: :folder,
-                         name: "Archive Only",
-                         path: "Archive Only"
-                       }
-                     ],
-                     pagination: %{cursor: nil, has_more?: false},
-                     stats: %{},
-                     filters: %{},
-                     metadata: %{}
-                   }}
+                   signed_listing_page([
+                     %Record{
+                       id: "archive-folder",
+                       kind: :folder,
+                       name: "Archive Only",
+                       path: "Archive Only"
+                     }
+                   ])}
             }
 
           _ ->
@@ -2127,7 +2151,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='args'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='args'][class*='zaq-btn-danger']"
              )
 
       render_change(view, "validate_mcp_endpoint", %{
@@ -2156,7 +2180,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       assert has_element?(
                view,
-               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='text-red-500']"
+               "button[aria-label='Remove row'][phx-value-collection='headers'][class*='zaq-btn-danger']"
              )
     end
 
@@ -4129,6 +4153,21 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     end
 
     test "validate_image_to_text lists image-capable Codex models", %{conn: conn} do
+      ModelCatalogFixture.add_models!([
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-vision",
+          name: "Fixture Codex Vision Model",
+          modalities: %{input: [:text, :image], output: [:text]}
+        },
+        %LLMDB.Model{
+          provider: :openai,
+          id: "fixture-codex-text-only",
+          modalities: %{input: [:text], output: [:text]}
+        },
+        %LLMDB.Model{provider: :openai, id: "fixture-codex-sparse", modalities: nil}
+      ])
+
       credential =
         ai_credential_fixture(%{
           name: "Codex Vision",
@@ -4147,8 +4186,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         })
 
       assert html =~ "image-to-text-config-form"
-      assert html =~ "GPT-5.3 Codex Spark"
-      assert html =~ ~s(data-select-value="gpt-5.3-codex-spark")
+      assert html =~ "Fixture Codex Vision Model"
+      assert html =~ ~s(data-select-value="fixture-codex-vision")
+      refute html =~ ~s(data-select-value="fixture-codex-text-only")
+      refute html =~ ~s(data-select-value="fixture-codex-sparse")
       assert html =~ ~s(id="image-to-text-model-select")
     end
 
@@ -5476,6 +5517,58 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       assert updated.metadata["auth_profile"] == "openai_chatgpt_codex"
     end
 
+    test "keeps Gateway credentials out of the editor and shared credential events confidential",
+         %{conn: conn} do
+      {:ok, _} = System.replace_http_authorization_schemes(["GatewayEnrollment"])
+      context = %{extension: true, event_opts: [confidential: true]}
+
+      {:ok, %{id: provider_id}} =
+        ActionContract.execute(
+          SaveProvider,
+          %{
+            name: "Gateway enrollment provider",
+            authorization_scheme: "GatewayEnrollment",
+            host_patterns: ["portal.example.test"],
+            enabled: true
+          },
+          context
+        )
+
+      {:ok, %{id: gateway_id}} =
+        ActionContract.execute(
+          SaveCredential,
+          %{
+            provider_id: provider_id,
+            name: "Private Gateway credential",
+            token: "gateway-secret"
+          },
+          context
+        )
+
+      {:ok, %{id: shared_id}} =
+        Connect.create_credential(%{
+          name: "Shared Google credential",
+          provider: "google_drive",
+          auth_kind: "oauth2",
+          request_format: "bearer",
+          client_id: "google-client",
+          client_secret: "shared-client-secret"
+        })
+
+      {:ok, view, html} = live(conn, ~p"/bo/system-config?tab=auth_credentials")
+      refute html =~ "Private Gateway credential"
+      assert :ok = Phoenix.PubSub.subscribe(Zaq.PubSub, "node_router:events")
+
+      denied = render_click(view, "edit_connect_credential", %{"id" => to_string(gateway_id)})
+      assert denied =~ "Credential not found."
+      refute denied =~ "gateway-secret"
+
+      render_click(view, "edit_connect_credential", %{"id" => to_string(shared_id)})
+      assert has_element?(view, "#edit-connect-credential-modal")
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^gateway_id}}}}
+      refute_received {:node_router_event, %Zaq.Event{request: %{credential: %{id: ^shared_id}}}}
+    end
+
     test "shows expired status, allows erase, and queues manual refresh", %{conn: conn} do
       {:ok, credential} =
         Connect.create_credential(%{
@@ -5526,7 +5619,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
         |> render_click()
 
       assert html =~ "Grants — #{credential.name}"
-      assert html =~ "bg-red-500"
+      assert html =~ "zaq-status-dot--inactive"
       assert html =~ "scopes: scope.read"
 
       html =
@@ -7158,6 +7251,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp stub_response_for_action(:system_config_get_decision_model_config),
     do: %Zaq.System.OperationModelConfig{}
 
+  defp stub_response_for_action(:system_config_get_transcription_model_config),
+    do: %Zaq.System.OperationModelConfig{}
+
   defp stub_response_for_action(:system_config_embedding_ready), do: false
   defp stub_response_for_action(:system_config_get_global_default_agent_id), do: nil
   defp stub_response_for_action(:system_config_get_global_base_url), do: nil
@@ -7241,7 +7337,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp stub_skill_router(config, scopes, records_fun) do
     conn_config = config
 
-    Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+    stub_document_router(fn %Zaq.Event{} = event ->
       case event.opts[:action] do
         :system_config_list_skill_resource_data_sources ->
           %Zaq.Event{event | response: {:ok, [conn_config]}}
@@ -7251,10 +7347,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
             event
             | response:
                 {:ok,
-                 Enum.map(scopes, fn scope ->
-                   scope
-                   |> Map.put("config_id", config.id)
-                   |> Map.put_new("scope_id", "main")
+                 Enum.map(scopes, fn %{"parent" => parent} = filters ->
+                   %{config_id: config.id, scope_id: parent, filters: filters}
                  end)}
           }
 
@@ -7262,23 +7356,33 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
           parent = get_in(event.request, [:params, "filters", "parent"])
           records = records_fun.(parent)
 
-          %Zaq.Event{
-            event
-            | response:
-                {:ok,
-                 %RecordPage{
-                   resource_type: :item,
-                   records: records,
-                   pagination: %{cursor: nil, has_more?: false},
-                   stats: %{},
-                   filters: %{},
-                   metadata: %{}
-                 }}
-          }
+          %Zaq.Event{event | response: {:ok, signed_listing_page(records)}}
 
         _ ->
           unexpected_skill_router_action(event)
       end
+    end)
+  end
+
+  defp stub_document_router(dispatch) do
+    Mox.stub(Zaq.NodeRouterMock, :dispatch, fn
+      %Zaq.Event{next_hop: %{destination: :agent}, opts: opts} = event ->
+        if opts[:action] in [:list_documents, :create_document] do
+          AgentApi.handle_event(event, opts[:action], %{node_router: Zaq.NodeRouterMock})
+        else
+          dispatch.(event)
+        end
+
+      event ->
+        dispatch.(event)
+    end)
+  end
+
+  defp expect_agent_create do
+    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      assert event.next_hop.destination == :agent
+      assert event.opts[:action] == :create_document
+      AgentApi.handle_event(event, :create_document, %{node_router: Zaq.NodeRouterMock})
     end)
   end
 
@@ -8174,6 +8278,25 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       refute has_element?(
                view,
                "#ai-credential-provider-select [data-select-value='albert'][data-select-disabled='true']"
+             )
+    end
+
+    test "a provider offering only catalog transcription is selectable", %{conn: conn} do
+      with_catalog(fn providers, models ->
+        models =
+          Enum.reject(models, fn model ->
+            model.provider == :albert and model.id != "whisper-large-v3"
+          end)
+
+        {providers, models}
+      end)
+
+      {:ok, view, _} = live(conn, ~p"/bo/system-config?tab=ai_credentials")
+      view |> element("button[phx-click='new_ai_credential']") |> render_click()
+
+      assert has_element?(
+               view,
+               "#ai-credential-provider-select [data-select-value='albert'][data-select-disabled='false']"
              )
     end
 

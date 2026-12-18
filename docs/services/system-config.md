@@ -3,6 +3,30 @@
 This document covers runtime requirements for Back Office system settings,
 including AI model configuration and SMTP secret encryption.
 
+## Global gRPC message limit
+
+The Global tab exposes **gRPC maximum message size (MiB)**, defaulting to
+**64 MiB (67,108,864 bytes)**. It accepts whole numbers from 1 to 4095 MiB;
+the upper bound keeps the byte size within the Extension protocol's unsigned
+32-bit field. `Zaq.System.GrpcConfig` owns the units, default and validation.
+`Zaq.System` persists bytes as a numeric string under
+`system.global.grpc_max_message_bytes`, using the existing `system_configs` table.
+Only a missing row means default; malformed, null and non-whole-MiB stored values
+return an explicit read error. Invalid saves leave the stored value unchanged.
+
+BO reads and saves through Engine events, never by accessing the database directly.
+Saving requires **restarting each Engine node**; it does not mutate running gRPC
+limits or interrupt streams. At startup, before Engine services open connections,
+`Zaq.Engine.GrpcSettings` applies the saved value to the VM-wide gRPC send/receive
+limit. If startup cannot read a valid value, it logs a safe diagnostic and uses
+the bounded 64 MiB default, rather than the library's much larger fallback.
+
+Extension negotiation advertises the applied limit and selects the smaller peer
+limit. It does not override destination policy or HTTP response limits. The limit
+counts encoded protobuf bytes, including any Base64 expansion in future Action
+results, and is separate from the transport read-ahead window. See
+[Extension transport](engine.md#optional-extension-gateway-health) for stream details.
+
 ## Global Runtime Keys
 
 - `system.global.base_url`
@@ -97,6 +121,18 @@ must serve the declared decision route; catalog compatibility is not evidence of
 endpoint availability.
 
 `OperationModelConfig` validates all dedicated credential/model selections.
+The global transcription pair uses `global.transcription.credential_id` and
+`global.transcription.model`, exposed by `get_transcription_model_config/0` and
+`save_transcription_model_config/1`. Catalog selections require explicit
+`execution.transcription.supported: true`, even when modalities are absent.
+Persistence, runtime and the selector share ProviderSpec's installed-adapter
+compatibility check. Catalog-free custom/manual transcription models are rejected;
+custom endpoints can still use supported catalog provider/model selections.
+Transcription stores no generation sampling parameters, and referenced credentials
+cannot be deleted until the pair is cleared.
+System Config's **Global → Transcription model** panel reuses the shared AI model
+selector. Changing credentials clears the selected model. Saves cross the
+confidential Engine boundary with a current admin or super-admin BO actor.
 Decision and reranking changesets accept only the pair; sampling parameters are
 accepted and persisted only for generation selections. Provider availability in
 the credential selector includes executable catalog contracts, not just native
@@ -311,8 +347,19 @@ Outbound HTTP for agents/workflows is controlled from `/bo/system-config?tab=out
 - Global policy is persisted under `outbound_http.*` system config keys and read through `Zaq.System.get_outbound_http_policy/0`.
 - The default posture is fail-closed: disabled, redirects off, safe methods only, and private/special-use networks blocked.
 - Dynamic HTTP credential providers live in `http_credential_providers` and define auth kind, placement, parameter name, enabled state, and destination host patterns.
+- In the Outbound HTTP tab, administrators can enter up to 32 custom
+  Authorization scheme names, one per line. Names are HTTP tokens of at most
+  64 ASCII characters. Case-insensitive duplicates and the built-in `Basic`
+  and `Bearer` names are rejected. The default empty list disables custom schemes.
+- A provider with `custom` authentication and `Authorization` placement selects
+  one approved scheme. ZAQ matches the name case-insensitively and uses the
+  spelling from the global list in the header. Each request checks current policy,
+  provider status, and allowed hosts, so removing a name stops later dispatches.
 - Auth Credentials store encrypted secret material in `connect_credentials`; HTTP credentials reference providers with `provider: "http:<provider_id>"`.
 - Agents pass only `credential_id` to `http_request`; plaintext secrets are resolved and rendered by Engine, then consumed only by Channels for the immediate transport call.
+- [Gateway HTTP management Actions](extension-actions.md#outbound-http-management)
+  use this same storage and policy. Gateway-managed credential references require
+  an authenticated Extension HTTP Action.
 
 ## MCP Endpoint Runtime Configuration
 
@@ -413,6 +460,28 @@ These checks exist to prevent atom-table exhaustion and uncontrolled runtime
 growth in long-lived nodes.
 
 ## Secret Persistence Standard (Strict, Global)
+
+### Gateway settings custody
+
+The [gateway settings Actions](extension-actions.md#gateway-configuration-and-settings)
+store state in ordinary `system_configs` rows under a prefix selected by
+Extension. Trusted server code can read or write these rows using the same
+configuration functions as other settings. Keep the values out of logs, traces,
+settings displays and ordinary configuration exports. Use encrypted writes for
+sensitive data, including installation private keys and outstanding enrollment
+proofs. ZAQ rejects encrypted writes without a valid encryption key. When the
+caller requests decryption, invalid or undecryptable ciphertext fails the read.
+
+Encryption protects storage at rest. ZAQ can return the original value over the
+authenticated local stream, and administrators with the database and encryption
+key can recover it. The gateway generates and uses its installation signing key;
+ZAQ persists it as opaque state.
+
+To restore encrypted gateway state, restore the ZAQ PostgreSQL backup and retain
+the matching `SYSTEM_CONFIG_ENCRYPTION_KEY` and `SYSTEM_CONFIG_ENCRYPTION_KEY_ID`
+from secret storage. A normal configuration export is not a state backup. Losing
+the matching key can make the saved gateway identity unrecoverable. Do not treat
+decryption failure as a missing identity.
 
 ### Connect configuration versus grant secrets
 

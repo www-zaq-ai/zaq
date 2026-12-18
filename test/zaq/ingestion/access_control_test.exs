@@ -41,7 +41,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   defp unique_source, do: "file_#{System.unique_integer([:positive])}.md"
 
   test "document manual upsert leaves a provider-sourced grant intact" do
-    {:ok, doc} = Document.upsert(%{source: unique_source()})
+    {:ok, doc} = Document.create(%{source: unique_source()})
     person = create_person()
 
     assert {:ok, _} =
@@ -97,7 +97,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   describe "can_access_file?/2 — no permissions (private)" do
     test "non-admin cannot access document with no permissions", %{admin: admin, staff: staff} do
       source = unique_source()
-      {:ok, _} = Document.upsert(%{source: source})
+      {:ok, _} = Document.create(%{source: source})
 
       refute Ingestion.can_access_file?(source, admin)
       refute Ingestion.can_access_file?(source, staff)
@@ -105,7 +105,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "super admin can access document with no permissions", %{super_admin: super_admin} do
       source = unique_source()
-      {:ok, _} = Document.upsert(%{source: source})
+      {:ok, _} = Document.create(%{source: source})
 
       assert Ingestion.can_access_file?(source, super_admin)
     end
@@ -118,7 +118,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       super_admin: super_admin
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       {:ok, _} = Permissions.grant_public(doc)
 
       assert Ingestion.can_access_file?(source, admin)
@@ -130,7 +130,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       staff: staff
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       {:ok, _} = Permissions.grant_public(doc)
 
       assert Ingestion.can_access_file?(source, staff)
@@ -143,7 +143,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       admin_person: admin_person
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
 
       {:ok, _} =
         Ingestion.set_document_permission(doc.id, :person, admin_person.id, ["read"])
@@ -153,7 +153,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "super admin can access files with no permissions", %{super_admin: super_admin} do
       source = unique_source()
-      {:ok, _} = Document.upsert(%{source: source})
+      {:ok, _} = Document.create(%{source: source})
 
       assert Ingestion.can_access_file?(source, super_admin)
     end
@@ -165,7 +165,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       admin_person: admin_person
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
 
       {:ok, _} =
         Ingestion.set_document_permission(doc.id, :person, admin_person.id, ["read"])
@@ -178,7 +178,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       staff: staff
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
 
       {:ok, _} =
         Ingestion.set_document_permission(doc.id, :person, admin_person.id, ["read"])
@@ -192,7 +192,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
            admin_person: admin_person
          } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       other_person = create_person()
 
       {:ok, perm} =
@@ -214,7 +214,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   describe "can_access_file?/2 — team permission" do
     test "person in permitted team can access file", %{staff_person: staff_person} do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
 
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
@@ -227,7 +227,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "person not in permitted team cannot access file", %{staff: staff} do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
 
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
@@ -237,7 +237,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "caller-supplied team membership cannot grant access", %{staff_person: staff_person} do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
 
@@ -250,7 +250,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       staff_person: staff_person
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
       {:ok, staff_person} = People.assign_team(staff_person, team.id)
@@ -268,7 +268,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
       staff_person: staff_person
     } do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
       {:ok, _} = People.assign_team(staff_person, team.id)
@@ -279,7 +279,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "nonexistent person cannot access private file using supplied permitted teams" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       team = create_team()
       {:ok, _} = Ingestion.set_document_permission(doc.id, :team, team.id, ["read"])
       missing_person = make_current_user("staff", -1, [team.id])
@@ -291,7 +291,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   describe "list_document_permissions/1" do
     test "returns permissions for a document" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       person = create_person()
 
       {:ok, _} = Ingestion.set_document_permission(doc.id, :person, person.id, ["read"])
@@ -303,7 +303,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "returns empty list when no permissions exist" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
 
       assert Ingestion.list_document_permissions(doc.id) == []
     end
@@ -312,7 +312,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   describe "set_document_permission/4" do
     test "creates a person permission" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       person = create_person()
 
       assert {:ok, perm} =
@@ -325,7 +325,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
 
     test "updates existing permission access_rights" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       person = create_person()
 
       {:ok, _} = Ingestion.set_document_permission(doc.id, :person, person.id, ["read"])
@@ -341,7 +341,7 @@ defmodule Zaq.Ingestion.AccessControlTest do
   describe "delete_document_permission/1" do
     test "deletes a permission by id" do
       source = unique_source()
-      {:ok, doc} = Document.upsert(%{source: source})
+      {:ok, doc} = Document.create(%{source: source})
       person = create_person()
 
       {:ok, perm} = Ingestion.set_document_permission(doc.id, :person, person.id, ["read"])

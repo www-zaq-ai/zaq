@@ -16,15 +16,118 @@ defmodule Zaq.Agent.TraceEvidence do
   nor persists artifacts. The stream reducer owns collection; Engine owns storage.
   """
 
+  alias Jido.Action.Error.{InvalidInputError, TimeoutError}
   alias Jido.AI.Observe
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
   alias Zaq.Agent.Tools.Error, as: ToolError
   alias Zaq.Contracts.Record
+  alias Zaq.MapUtils
+
+  @max_entries 100
+  @capability_keys [
+    :materialization_handle,
+    "materialization_handle",
+    :provenance_ref,
+    "provenance_ref"
+  ]
+  @document_processing_payload_tools ~w(
+    convert_document_to_markdown chunk_content generate_embeddings store_embedded_chunks
+    ingestion.convert_document_to_markdown ingestion.chunk_content
+    ingestion.generate_embeddings ingestion.store_embedded_chunks
+  )
+  @document_processing_argument_tools @document_processing_payload_tools ++
+                                        ~w(index_document ingestion.index_document)
+  @document_input_fields [:record, :content, :markdown, :texts, :items]
+  @document_failure_messages %{
+    "materialized_file_required" => "A file Record with downloaded content is required.",
+    "invalid_document_encoding" => "The downloaded content does not match its encoding.",
+    "unsupported_document_format" => "The downloaded file format is not supported.",
+    "unsupported_image_handling" => "The image handling mode is not supported for this file.",
+    "document_conversion_failed" => "The document converter failed.",
+    "image_description_unavailable" => "The converter could not describe the images.",
+    "markdown_too_large" => "The converted Markdown exceeds the size limit.",
+    "file_too_large" => "The file exceeds the size limit.",
+    "content_too_large" => "The content exceeds the size limit.",
+    "invalid_content" => "The content is invalid.",
+    "invalid_embedding_text" => "An embedding input is invalid.",
+    "unauthorized" => "The caller is not authorized.",
+    "stale_refresh" => "A newer indexing attempt superseded this one.",
+    "invalid_chunk_storage_input" => "The chunk storage input is invalid.",
+    "chunk_storage_failed" => "Chunk storage failed.",
+    "timeout" => "The Action timed out."
+  }
 
   @doc "Prepares bounded metadata without inline artifact bytes or capabilities."
   @spec metadata(term()) :: term()
   def metadata(value), do: trace_value(value, false, 0)
+
+  @doc "Prepares bounded tool arguments, showing only input presence and safe options for document processing."
+  @spec arguments(String.t() | nil, term()) :: term()
+  def arguments(tool_name, args)
+      when tool_name in ["run_agent", "workflow.run_agent"] and is_map(args) do
+    args
+    |> Map.replace_lazy(:attachments, &trace_attachments/1)
+    |> Map.replace_lazy("attachments", &trace_attachments/1)
+    |> metadata()
+  end
+
+  def arguments(tool_name, args)
+      when tool_name in @document_processing_argument_tools and is_map(args) do
+    args
+    |> document_options()
+    |> Map.put(:input_presence, document_input_presence(args))
+  end
+
+  def arguments(tool_name, args)
+      when tool_name in ["create_document", "data_source.create_document"] and is_map(args) do
+    args
+    |> Map.drop([:content, "content"])
+    |> metadata()
+  end
+
+  def arguments(_tool_name, args), do: metadata(args)
+
+  defp document_options(args) do
+    for {key, value} <- args,
+        key in [:attempt_id, "attempt_id", :image_handling, "image_handling"],
+        safe_document_option?(key, value),
+        into: %{},
+        do: {key, value}
+  end
+
+  defp safe_document_option?(key, value) when key in [:attempt_id, "attempt_id"],
+    do: is_binary(value) and byte_size(value) == 36 and match?({:ok, _}, Ecto.UUID.cast(value))
+
+  defp safe_document_option?(_key, value), do: value in ["describe", "ignore"]
+
+  defp document_input_presence(args) do
+    inputs = Map.new(@document_input_fields, &{&1, supplied?(MapUtils.fetch(args, &1))})
+    record = MapUtils.fetch(args, :record)
+
+    if is_map(record) do
+      Map.put(inputs, :record_content, supplied?(MapUtils.fetch(record, :content)))
+    else
+      inputs
+    end
+  end
+
+  defp supplied?(value), do: value not in [nil, "", []]
+
+  defp trace_attachments(attachments) when is_list(attachments),
+    do: attachments |> Enum.take(@max_entries) |> Enum.map(&trace_attachment/1)
+
+  defp trace_attachments(attachment), do: trace_attachment(attachment)
+
+  defp trace_attachment(attachment) when is_map(attachment) do
+    descriptor =
+      attachment |> Map.drop([:attributes, "attributes"]) |> Record.attachment_metadata()
+
+    Map.merge(descriptor, Map.take(attachment, @capability_keys))
+  end
+
+  defp trace_attachment(nil), do: nil
+  defp trace_attachment(_attachment), do: "[omitted]"
 
   @doc "Prepares native-stream result evidence, retaining supported typed artifact bytes."
   @spec result(term()) :: term()
@@ -35,8 +138,21 @@ defmodule Zaq.Agent.TraceEvidence do
 
   Nested diagnostic artifacts are optional evidence; root artifacts retain their
   existing required-storage behavior. Unsupported result shapes pass through.
+  Document-processing failures retain only known codes and fixed messages.
   """
   @spec externalize(term(), binary(), binary() | nil, boolean()) :: {term(), [map()]}
+  def externalize({:error, reason}, _tool_call_id, tool_name, _nested?)
+      when tool_name in @document_processing_argument_tools,
+      do: {document_failure(reason), []}
+
+  def externalize({:error, reason, _effects}, _tool_call_id, tool_name, _nested?)
+      when tool_name in @document_processing_argument_tools,
+      do: {document_failure(reason), []}
+
+  def externalize(_result, _tool_call_id, tool_name, _nested?)
+      when tool_name in @document_processing_payload_tools,
+      do: {nil, []}
+
   def externalize(result, tool_call_id, tool_name, nested?) do
     {evidence, artifacts} = externalize_trace_artifacts(result, tool_call_id, tool_name, nested?)
 
@@ -45,6 +161,61 @@ defmodule Zaq.Agent.TraceEvidence do
 
     {evidence, artifacts}
   end
+
+  defp document_failure(reason) do
+    code = document_failure_code(reason)
+
+    case @document_failure_messages do
+      %{^code => message} -> %{stage: "execution", code: code, message: message}
+      _ -> document_failure_stage(reason)
+    end
+  end
+
+  defp document_failure_code(%TimeoutError{}), do: "timeout"
+
+  defp document_failure_code(reason) when is_map(reason) do
+    details = MapUtils.fetch(reason, :details)
+    inner = if is_map(details), do: MapUtils.fetch(details, :reason)
+
+    Enum.find_value([inner, MapUtils.fetch(reason, :type), MapUtils.fetch(reason, :message)], fn
+      TimeoutError -> "timeout"
+      "Elixir.Jido.Action.Error.TimeoutError" -> "timeout"
+      value when is_atom(value) -> known_document_code(Atom.to_string(value))
+      value when is_binary(value) -> known_document_code(value)
+      _ -> nil
+    end)
+  end
+
+  defp document_failure_code(code) when is_binary(code), do: code
+  defp document_failure_code(code) when is_atom(code), do: Atom.to_string(code)
+  defp document_failure_code(_reason), do: nil
+
+  defp known_document_code(code), do: if(Map.has_key?(@document_failure_messages, code), do: code)
+
+  defp document_failure_stage(%InvalidInputError{}), do: invalid_document_input()
+
+  defp document_failure_stage(reason) when is_map(reason) do
+    if MapUtils.fetch(reason, :type) in [
+         :validation,
+         "validation",
+         :validation_error,
+         "validation_error",
+         :invalid_input,
+         "invalid_input",
+         InvalidInputError,
+         "Elixir.Jido.Action.Error.InvalidInputError"
+       ] do
+      invalid_document_input()
+    else
+      document_failure_stage(nil)
+    end
+  end
+
+  defp document_failure_stage(_reason),
+    do: %{stage: "execution", code: "action_failed", message: "The Action failed."}
+
+  defp invalid_document_input,
+    do: %{stage: "validation", code: "invalid_input", message: "The Action rejected its input."}
 
   @doc "Converts legacy persistence values, preserving struct tags and inspection fallbacks."
   @spec json_safe(term()) :: term()
@@ -98,7 +269,7 @@ defmodule Zaq.Agent.TraceEvidence do
       |> List.to_tuple()
 
   defp trace_value(value, artifacts?, depth) when is_list(value),
-    do: value |> Enum.take(100) |> Enum.map(&trace_value(&1, artifacts?, depth + 1))
+    do: value |> Enum.take(@max_entries) |> Enum.map(&trace_value(&1, artifacts?, depth + 1))
 
   defp trace_value(value, _artifacts?, _depth)
        when is_nil(value) or is_boolean(value) or is_number(value) or is_atom(value), do: value
@@ -113,17 +284,9 @@ defmodule Zaq.Agent.TraceEvidence do
 
   defp trace_map(map, artifacts?, depth) do
     map
-    |> Enum.take(100)
+    |> Enum.take(@max_entries)
     |> Map.new(fn {key, _value} ->
-      capability? =
-        key in [
-          :materialization_handle,
-          "materialization_handle",
-          :provenance_ref,
-          "provenance_ref"
-        ]
-
-      {key, if(capability?, do: "[REDACTED]", else: nil)}
+      {key, if(key in @capability_keys, do: "[REDACTED]", else: nil)}
     end)
     |> Observe.sanitize_sensitive()
     |> Map.new(fn {key, redaction} ->

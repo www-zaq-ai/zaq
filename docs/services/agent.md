@@ -57,7 +57,11 @@ Channels before reaching Agent. `InputPrompt` formats both current Records and
 history metadata, omitting the internal source payload. History aliases use the
 same logical agent-server scope as tool callbacks, including incremental refresh
 and completion synchronization. Tool calls expand aliases only on schema-declared
-paths before validation. Legacy descriptors without trusted source facts remain
+paths before validation. An unknown alias skips the Action and returns a tool
+error so the model can copy the exact reference or repeat the lookup in the same
+turn. To count these rejections, filter Jido's `[:jido, :ai, :tool, :rejected]`
+telemetry event by `error_type: :unknown_opaque_alias`. The event does not include
+the reference. Legacy descriptors without trusted source facts remain
 display-only; Agent never constructs provider locators from prompt text.
 
 ---
@@ -480,6 +484,28 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   confirmed support, confirmed lack of support, or unknown metadata. Unknown capability
   does not block tool/MCP selection; the BO warns about possible runtime failures.
 
+Document processing keys sit under `ingestion.*`. Select individual tools
+(`convert_document_to_markdown`, `chunk_content`, `generate_embeddings`,
+`store_embedded_chunks`) or `index_document` on the configured Agent. Storage
+and indexing both require a current Back Office super admin. Pass the whole
+Record from `GetDocument` to `DownloadDocument` to retain format metadata
+and signed ancestry. The Agent relays embedding vectors as scoped `vec_`
+aliases; pass the returned value unchanged to `StoreEmbeddedChunks`.
+Workflow and direct Action calls continue to use numeric lists.
+When composing conversion and storage, pass converted `content` unchanged as
+`StoreEmbeddedChunks.markdown`, including when the value is a scoped `doc_`
+reference. `IndexDocument` instead returns a `root_job_id`; enable
+`basic.get_job_status` to monitor indexing from the Agent.
+See the [ingestion contracts](ingestion.md)
+for the supported formats, bounds, and resume behavior.
+
+Enable `ingestion.set_document_watch` on an Agent to start or stop watching
+one signed file or folder Record or a nonempty batch. Pass the Records from
+Channels unchanged and set `watching` to `true` or `false`. The call requires a
+current Back Office actor with access to the selected Records. See
+[watch state and provider deltas](ingestion.md#public-api-zaqingestion) for eligibility
+and provider behavior.
+
 ### DataSource Success Payload Contract
 - Any successful DataSource bridge callback must return one of these shapes only:
   - `{:ok, %Zaq.Contracts.RecordPage{...}}`
@@ -487,6 +513,17 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   - `{:ok, map}` where the map wraps at least one `%Zaq.Contracts.Record{}` or `%Zaq.Contracts.RecordPage{}` value (for example `%{record: %Record{...}}`, `%{result: %RecordPage{...}}`, `%{status: "updated", record: %Record{...}}`).
 - Returning raw provider payload maps as success responses is not allowed.
 - This contract applies to new operations added in any module implementing `@behaviour Zaq.Channels.DataSourceBridge`.
+
+The `data_source.list_documents` Action lists one page of file and folder metadata.
+Use `config_id` and `scope_id` to select a source and `parent_id` to open a folder
+using its returned record ID. Omit `parent_id` for the source root. Replace old
+`path` inputs with the folder's canonical ID when updating a workflow.
+When `pagination.has_more?` is true, pass `pagination.cursor` as `page_token`
+with the same listing arguments. A page can contain zero visible records and still
+have a continuation. `count` is the number of records in the current page.
+For `GetDocument`, pass the record's `id` as `document_id` with the same provider
+and configuration. Pass its `materialization_handle` to `DownloadDocument` or the
+complete signed record to update, permission, and delete Actions.
 
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through
@@ -597,6 +634,10 @@ without safe permission mutation support return `:unsupported`.
   exception module and source module/function/arity; raw reasons and arguments are omitted.
   They return safe, non-retryable structured execution errors. Ordinary error strings remain compatible.
 
+### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
+- `Zaq.Engine.Resources.Fields` supplies the output, filter, search and sort field lists for the tool definition and validation. Agent dispatches both `describe` and `query` to Engine, which owns schema bindings, authorization and database access.
+- Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
+
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
 - Sends one subject/body to BO users selected with `resources.query` by dispatching a `:notify_users` event to the Engine node.
 - The tool accepts the `resources` list from `resources.query` with `resource_type: "user"`; only each user's `id` is trusted, and Engine resolves canonical account emails before Channels delivery.
@@ -650,6 +691,24 @@ provider `raw` payloads even when they contain a second copy of resource content
 Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
+
+`IndexDocument` accepts signed Channels files or folders, singly or in a
+batch, and returns a root job ID once enqueue succeeds. Enable
+`basic.get_job_status` to monitor that ID; see [background job status](engine.md#background-job-status).
+Indexing executes outside the Agent turn. The tool trace retains the attempt
+ID and enqueue result without copying the downloaded Record.
+
+Document processing traces show which inputs were supplied and distinguish
+input validation from execution failures. Known failures have a stable code
+and message. Traces omit document bytes, vectors, capability values and raw
+error details. A presence flag describes the tool arguments captured in the
+event; it does not mean the input passed validation.
+
+Agent tool results replace large downloaded strings and converted Markdown
+with scoped `doc_` references before model transport. Pass these references
+unchanged in the documented content fields. The Agent restores the original
+values before Action validation and rejects references outside their runtime
+scope. Direct Action and workflow calls continue to use full content values.
 
 ### Runtime Factory (`Zaq.Agent.Factory`)
 - Standard runtime agent for all configured agents
@@ -857,6 +916,10 @@ hierarchy/origin metadata, never a native ID prefix or a tool-name guess.
   ReqLLM evaluation adapter; it never uses generation-provider fallback. Generation-only
   sampling options are omitted. ZAQRouter declares runtime and operation metadata and
   delegates decision and reranking execution to ReqLLM's shared catalog gateway.
+- Dedicated transcription uses the global transcription pair and requires a catalog
+  execution contract plus a ReqLLM transcription adapter. It retains the configured
+  provider and endpoint and omits generation sampling. Unknown models fail without
+  falling back to a chat model or another provider.
 - Dedicated reranking resolves catalog models before generation-provider fallback,
   retaining provider identity, aliases and execution contracts for ReqLLM's shared
   adapters. Generation rejects catalog models explicitly marked non-chat; native
@@ -908,6 +971,51 @@ HTTP execution with a monotonic `decision_deadline`; normal Jido execution owns
 the outer timeout and cancellation. See [system configuration](system-config.md)
 for model ownership and migration.
 
+### Audio transcription (`Zaq.Agent.Actions.TranscribeAudio`)
+
+Accepts `record: {materialization_handle: ...}` or a lazy file Record. Agent use
+requires explicit enablement of `general.transcribe_audio`; the semantic Record
+pipeline resolves opaque aliases. The Action invokes `DownloadDocument` as a
+nested Action for lazy inputs. Source handlers apply their normal authorization
+using trusted caller context. Nested traces record the lifecycle without the
+handle or audio bytes.
+
+A trusted, in-memory file Record from an earlier workflow step can supply its
+materialized bytes directly. This includes Records restored from a completed
+step's [workflow checkpoint](workflows.md#completed-step-replay).
+JSON-supplied content is rejected because Record
+provenance does not sign the bytes. Both paths decode declared base64 and check
+filename, audio MIME type, container signature, nonempty bytes and a 25 MiB limit
+(or a smaller artifact or catalog-declared model upload limit).
+
+The global transcription pair and ProviderSpec resolve the runtime. ReqLLM owns
+transcription requests, with no automatic retries and a 30-second deadline that
+trusted callers can shorten. Jido and StepRunner retain execution ownership.
+The Action declares a 60-second agent-tool budget for source materialization and
+inference; Factory discovers it through the shared per-tool timeout contract.
+Success returns only `%{text: transcript}`; empty transcripts and failures return
+bounded `transcription_*` codes without provider payloads or audio.
+
+### Image transcription (`Zaq.Agent.Actions.TranscribeImage`)
+
+Use the `general.transcribe_image` agent tool or a workflow Action node with a
+`record` and a non-blank `prompt`. The prompt can ask for visible text, an image
+description, or other text grounded in the image. The Action sends the prompt
+and image to the model configured in **System Config → RAG → Image to text**.
+The model must support multimodal text generation through ReqLLM.
+
+The Action accepts a lazy file Record or a signed handle (including an agent's
+opaque alias). Lazy inputs use `DownloadDocument` under the caller's access
+rules. A workflow can also pass a trusted materialized file Record, including
+one restored from a completed step. Serialized inline bytes are rejected.
+
+The Action accepts PNG, JPEG, GIF, and WebP up to 25 MiB, subject to lower source
+and provider limits. Inference has a 30-second deadline and is not retried.
+Success returns `%{text: text}`. The Action rejects responses marked as incomplete
+or refused, even if they contain text. Invalid Action parameters return Jido
+input validation errors. Execution failures return `image_transcription_*`
+codes without image bytes, credentials, or provider payloads.
+
 ### Query Filters (`Zaq.Agent.QueryFilters`)
 - Canonical helper module for retrieval filter normalization and composition
 - Prevents ad-hoc filter shaping across retrieval callers
@@ -935,6 +1043,9 @@ for model ownership and migration.
 - Assistant messages use their original response body without added attribution.
   Legitimate body text and attachment functionality are preserved. Attachment
   formatting continues to use the exact runtime's opaque aliases for both roles.
+- `workflow.run_agent` forwards ordered Records as incoming attachments. It leaves
+  their handles unresolved. The receiving agent sees them through the ordinary
+  attachment presentation path and can request content with its enabled tools.
 - Persisted input uses the authorized stored-message projection, never a fresh
   clock or later incoming timestamp hint. For non-persisted Engine-resolved input,
   only an existing trusted source time is shown; otherwise the time annotation is
@@ -1036,6 +1147,8 @@ for model ownership and migration.
 - `RequestEstimator` estimates a full outbound request from messages, tools, schemas, options, model metadata, and structured-output config using the runtime fixed character/token coefficient.
 - Binary content-part data (including skill PDFs and images) is counted using its base64 representation, matching ReqLLM's JSON encoding without modifying model-bound bytes. This is a textual size heuristic, not a provider-specific media token count.
 - `RequestTransformer` is registered as the Jido ReAct `request_transformer` and runs before every model turn.
+- Configured agents request a generation limit per model call. Existing and new agents start at 4,096 tokens; reasoning uses the provider default unless explicitly configured. Dedicated fields override equivalent advanced JSON options. The transformer reserves the requested generation limit, then applies the 5% safety margin and any known separate input limit. Provider enforcement varies.
+- Save validates limits and reasoning controls advertised by the model catalog. Missing metadata permits saving an unverified setting. ReqLLM translates it at runtime; ZAQ surfaces a safe error if translation rejects the setting, reports ignoring it, or would raise the generation limit above the reservation.
 - Enforcement is non-destructive: it may omit older history from a provider request, but it does not truncate Jido's retained context/state.
 - Eviction removes oldest eligible logical history units without reordering retained
   messages. A leading system prompt stays leading; multiple or interleaved system
@@ -1043,6 +1156,7 @@ for model ownership and migration.
   kept or removed together, including when a unit intersects the active boundary.
 - Mandatory request material is preserved: system messages, the latest user turn, active ReAct/tool interaction, tools, and output schema. If mandatory material cannot fit after reserving output tokens and safety margin, the transformer returns `context_window_exceeded` instead of sending an invalid provider request.
 - `Zaq.Agent.ErrorMessage` maps `context_window_exceeded` failures to safe, actionable user-facing messages and metadata `error_type: :context_window_exceeded`.
+- A final answer that hits the provider's output limit is surfaced as `error_type: :output_limit_reached`. Visible partial text is returned with the notice; a completed tool call can still proceed to the next model turn.
 
 ### Prompt Security (`Zaq.Agent.PromptGuard`)
 - `validate/1` — blocks prompt injection and persona hijacking at entry point
@@ -1229,6 +1343,9 @@ authentication rejection; Channels owns appending the People credentials URL. Lo
 and post-login continuation remain People portal concerns.
 
 ### Harness-Critical Checks for Coding Agents
+- **Role boundary**: Agent Actions dispatch explicit events for foreign role
+  operations. Use the [Agent Boundary exports](../architecture.md#noderouter--critical)
+  for shared contracts and event builders.
 - **Doc ↔ code parity**: service docs must only reference real modules.
 - **Single execution path**: before implementing LLM calls, agent lifecycle or response builders, check `Factory`, `Executor`, `Outgoing` and `History`. Use/extend existing infrastructure, never create a parallel path; follow the Entry Point Decision Tree above.
 - **Provider ownership**: ProviderSpec orchestrates normalized runtime context; its

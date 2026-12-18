@@ -12,7 +12,7 @@ test.describe("Multilingual ingestion details", () => {
     await loginToBackOffice(page)
   })
 
-  test("shows detected languages, ParadeDB default indexing, extracted Markdown and a repaired summary", async ({ page }) => {
+  test("shows detected languages, language-neutral indexing, extracted Markdown and repaired progress", async ({ page }) => {
     const name = `multilingual-${Date.now()}.md`
     const content = "# Maintenance instructions\n\n" +
       "The engineering team inspects the equipment.\n\n" +
@@ -41,8 +41,10 @@ test.describe("Multilingual ingestion details", () => {
         data: { content, phase },
       })
       expect(response.ok()).toBeTruthy()
+      const { analyzer } = await response.json()
       await gotoBackOfficeLive(page, "/bo/ingestion")
       await waitForLiveViewSettled(page)
+      return analyzer
     }
 
     async function openDetails() {
@@ -55,16 +57,21 @@ test.describe("Multilingual ingestion details", () => {
       return modal
     }
 
-    await setSummary("partial")
+    const analyzer = await setSummary("partial")
     const rowAfterPartial = page.locator("#ingestion-file-list tr").filter({
       has: page.locator(`button[phx-click="open_preview"][title="${name}"]`),
     })
-    await expect(rowAfterPartial).not.toContainText("default analyzer")
+    await expect(rowAfterPartial).not.toContainText(analyzer)
+
+    await page.getByTitle("Grid view", { exact: true }).click()
+    const gridLanguages = page.locator("#ingestion-file-grid .zaq-ingestion-progress__language")
+    await expect(gridLanguages).toHaveText(["Arabic", "English", "French"])
+    await page.getByTitle("List view", { exact: true }).click()
 
     let modal = await openDetails()
     await expect(modal.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "2")
     await expect(modal).toContainText("0 language-specific")
-    await expect(modal).toContainText("2 default analyzer")
+    await expect(modal).toContainText(`2 ${analyzer}`)
     await expect(modal).toContainText("1 unindexed")
     await expect(modal.locator(".zaq-ingestion-progress__language")).toHaveText([
       "Arabic", "English", "French",
@@ -81,7 +88,7 @@ test.describe("Multilingual ingestion details", () => {
     await setSummary("recovered")
     modal = await openDetails()
     await expect(modal.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "3")
-    await expect(modal).toContainText("3 default analyzer")
+    await expect(modal).toContainText(`3 ${analyzer}`)
     await expect(modal).toContainText("0 unindexed")
     await expect(modal.locator(".zaq-ingestion-progress__errors")).toHaveCount(0)
     await modal.getByRole("button", { name: "Close dialog" }).click()

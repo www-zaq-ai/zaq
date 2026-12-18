@@ -9,16 +9,19 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Ingestion.{DocumentChunker, DocumentProcessor}
-
-  @max_content_bytes 5 * 1024 * 1024
+  alias Zaq.Ingestion.Events
+  alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
     name: "chunk_content",
     description: "Split Markdown or plain text into searchable chunks without indexing it.",
     schema:
       Zoi.object(%{
-        content: Zoi.string(description: "UTF-8 content, at most 5 MiB"),
+        content:
+          Zoi.string(
+            description: "UTF-8 content, at most 5 MiB, or a scoped Markdown content reference",
+            metadata: [zaq_semantic_type: :document_content]
+          ),
         format: Zoi.enum(["markdown", "text"]) |> Zoi.default("markdown")
       }),
     output_schema:
@@ -43,30 +46,9 @@ defmodule Zaq.Agent.Tools.Ingestion.ChunkContent do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{content: content, format: format}, _context) do
-    cond do
-      byte_size(content) > @max_content_bytes -> {:error, :content_too_large}
-      not String.valid?(content) -> {:error, :invalid_content}
-      true -> {:ok, %{chunks: split(content, format)}}
-    end
-  end
-
-  defp split(content, format) do
-    layout = if format == "text", do: :text, else: :markdown
-
-    content
-    |> DocumentChunker.parse_layout(format: layout)
-    |> DocumentChunker.chunk_sections()
-    |> Enum.with_index(1)
-    |> Enum.map(fn {chunk, index} ->
-      %{
-        chunk_index: index,
-        content: chunk.content,
-        tokens: chunk.tokens,
-        section_path: chunk.section_path,
-        metadata: DocumentProcessor.build_metadata(chunk),
-        embedding_input: chunk.embedding_input
-      }
-    end)
+  def run(params, context) do
+    event = Events.build_processing_event(:chunk_content, params, actor: context[:actor])
+    router = context[:node_router] || NodeRouter
+    router.dispatch(event).response
   end
 end

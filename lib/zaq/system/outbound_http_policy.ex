@@ -9,6 +9,7 @@ defmodule Zaq.System.OutboundHttpPolicy do
 
   use Ecto.Schema
   import Ecto.Changeset
+  alias Zaq.System.HttpAuthorizationSchemes
 
   @safe_methods ~w(GET HEAD OPTIONS)
   @supported_methods ~w(GET HEAD OPTIONS POST PUT PATCH DELETE QUERY)
@@ -31,6 +32,7 @@ defmodule Zaq.System.OutboundHttpPolicy do
     field :blacklisted_cidrs, {:array, :string}, default: []
     field :allowed_methods, {:array, :string}, default: @safe_methods
     field :allowed_ports, {:array, :integer}, default: []
+    field :custom_authorization_schemes, {:array, :string}, default: []
     field :max_timeout_ms, :integer, default: 30_000
     field :max_response_bytes, :integer, default: 100_000
     field :follow_redirects, :boolean, default: false
@@ -68,12 +70,12 @@ defmodule Zaq.System.OutboundHttpPolicy do
       :max_response_bytes,
       :follow_redirects
     ])
-    |> normalize_allowed_methods()
-    |> validate_subset(:allowed_methods, @supported_methods)
-    |> validate_length(:allowed_methods, min: 1)
+    |> cast(attrs, [:custom_authorization_schemes], empty_values: [])
+    |> validate_allowed_methods()
     |> validate_number(:max_timeout_ms, greater_than: 0, less_than_or_equal_to: 120_000)
     |> validate_number(:max_response_bytes, greater_than: 0, less_than_or_equal_to: 10_000_000)
     |> validate_allowed_ports()
+    |> validate_custom_authorization_schemes()
     # Redirect targets must repeat the full destination validation before this can be configurable.
     |> put_change(:follow_redirects, false)
     |> normalize_string_list(:blacklisted_hosts)
@@ -81,14 +83,49 @@ defmodule Zaq.System.OutboundHttpPolicy do
     |> normalize_string_list(:blacklisted_cidrs)
   end
 
-  defp normalize_allowed_methods(changeset) do
-    update_change(changeset, :allowed_methods, fn methods ->
+  @doc "Validates a replacement for the scheme allowlist without changing other policy fields."
+  def scheme_changeset(schemes) do
+    %__MODULE__{}
+    |> cast(%{custom_authorization_schemes: schemes}, [:custom_authorization_schemes],
+      empty_values: []
+    )
+    |> validate_custom_authorization_schemes()
+  end
+
+  @doc "Validates a replacement for the method allowlist without changing other policy fields."
+  @spec allowed_methods_changeset([String.t()]) :: Ecto.Changeset.t()
+  def allowed_methods_changeset(methods) do
+    %__MODULE__{}
+    |> cast(%{allowed_methods: methods}, [:allowed_methods])
+    |> validate_required(:allowed_methods)
+    |> validate_allowed_methods()
+  end
+
+  defp validate_custom_authorization_schemes(changeset) do
+    case HttpAuthorizationSchemes.validate(get_field(changeset, :custom_authorization_schemes)) do
+      {:ok, _schemes} ->
+        changeset
+
+      :error ->
+        add_error(
+          changeset,
+          :custom_authorization_schemes,
+          "must contain up to 32 unique custom HTTP scheme names"
+        )
+    end
+  end
+
+  defp validate_allowed_methods(changeset) do
+    changeset
+    |> update_change(:allowed_methods, fn methods ->
       methods
       |> List.wrap()
       |> Enum.map(&(&1 |> to_string() |> String.trim() |> String.upcase()))
       |> Enum.reject(&(&1 == ""))
       |> Enum.uniq()
     end)
+    |> validate_subset(:allowed_methods, @supported_methods)
+    |> validate_length(:allowed_methods, min: 1)
   end
 
   defp validate_allowed_ports(changeset) do

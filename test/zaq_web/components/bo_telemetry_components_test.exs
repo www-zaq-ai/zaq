@@ -97,7 +97,12 @@ defmodule ZaqWeb.Components.BOTelemetryComponentsTest do
 
     assert html =~ "data-time-series-lane=\"benchmark\""
     assert html =~ "Mon benchmark"
-    assert html =~ "text-amber-700"
+
+    assert html
+           |> LazyHTML.from_document()
+           |> LazyHTML.query(~s|span[style="color: var(--zaq-text-color-body-secondary);"]|)
+           |> Enum.any?(fn node -> String.trim(LazyHTML.text(node)) == "benchmark" end)
+
     assert html =~ "bg-amber-500"
   end
 
@@ -728,8 +733,12 @@ defmodule ZaqWeb.Components.BOTelemetryComponentsTest do
     low_x = extract_data_number(low_html, "data-pointer-x")
     high_x = extract_data_number(high_html, "data-pointer-x")
 
-    assert low_html =~ ~s(text-2xl font-semibold text-slate-900">0</p>)
-    assert high_html =~ ~s(text-2xl font-semibold text-slate-900">100</p>)
+    assert low_html =~
+             ~s|text-2xl font-semibold" style="color: var(--zaq-text-color-body-default);">0</p>|
+
+    assert high_html =~
+             ~s|text-2xl font-semibold" style="color: var(--zaq-text-color-body-default);">100</p>|
+
     assert low_x < high_x
     assert low_x < 110
     assert high_x > 110

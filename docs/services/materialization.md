@@ -68,6 +68,25 @@ The handler always dispatches `:data_source_download_document` to the Channels r
 trusted context to data-source file callbacks as a separate argument rather than embedding
 identity or permission flags in provider parameters.
 
+Pass the complete `GetDocument.record` to `DownloadDocument` to retain its
+metadata while fetching content. The materializer verifies the Record and
+matches its signed provider, configuration and file identity to the handle.
+The result retains the provenance and ancestry without retrieving metadata
+again. The downloaded MIME type may describe a different representation,
+such as a spreadsheet exported to CSV. Names, URLs and MIME types are
+descriptive. Index grants are reconciled separately from the source.
+
+Record references without a signed `parent_ids` claim are rejected, including
+references persisted by earlier workflow runs. Restart such a run to acquire
+fresh Records rather than resuming it from the old reference.
+
+Back Office previews and queued ingestion resolve source coordinates to a fresh
+Record before materializing it. The lookup matches the requested provider,
+configuration, and file ID against the fresh Record's verified provenance after
+the source read check. These paths do not redeem handles persisted by earlier
+releases. Raw preview references are viewer-bound and carry the source identity;
+the raw request repeats the source access check.
+
 ## Communication Media
 
 `communication_media` is implemented by
@@ -118,6 +137,11 @@ encodings, and returns a materialized file `Record`.
 ## Disk Documents
 
 `disk_document` is implemented by `Zaq.Storage.Materializers.DiskDocument`.
+Disk Records use the bundled extension mappings, including `audio/mp4` for M4A,
+`audio/ogg` for OGG and OGA, and `audio/flac` for FLAC. Storage returns the
+authorized file's name and MIME type alongside its bytes. Audio bytes are
+base64-encoded, and Materialization retains the encoding in Record attributes.
+No ingestion document is required.
 
 Locator fields:
 
@@ -134,12 +158,14 @@ Per-redemption options:
 - `export_mime_type` — accepted for cross-source compatibility with data-source
   document redemption. Storage currently ignores it until export conversion is implemented.
 
-The handler always dispatches `:materialize_document` directly to the Storage role via
-`Zaq.Storage.Events`. A consumer that already has a Disk record redeems this handle without
-going back through Channels. Provider-plus-id consumers still use the generic
-`data_source_document` path first; for Disk, that Channels hop returns an unmaterialized
-record carrying the `disk_document` handle, and `Zaq.Materialization` redeems that second
-handle against Storage.
+The Disk handler dispatches byte reads to `:materialize_document` on Storage.
+Trusted callers can set `:materialization_max_bytes` in the redemption context.
+Storage authorizes the file before reading and returns `{:error, :file_too_large}`
+when the bytes exceed that limit. The context follows nested handles to Disk.
+When a verified Disk handle is scoped to a data-source configuration and
+canonical fields are requested, the materialization registry routes acquisition
+to Channels. Channels assembles the Record using Disk entries and effective
+Storage grants. The nested Disk handle redeems the bytes through Storage.
 
 ## Extension Rules
 
