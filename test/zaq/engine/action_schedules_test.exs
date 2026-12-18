@@ -4,8 +4,10 @@ defmodule Zaq.Engine.ActionSchedulesTest do
 
   import Zaq.ActionScheduleFixtures
 
+  alias Zaq.Accounts.People
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ActionSchedules.Worker
+  alias Zaq.Repo
 
   defmodule MissingValidateParamsAction do
     def schema, do: []
@@ -60,6 +62,32 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   defp future_datetime(seconds \\ 3_600), do: DateTime.add(DateTime.utc_now(), seconds, :second)
   defp arg(job, key), do: job.args[Atom.to_string(key)] || job.args[key]
 
+  defp schedule_person_action(actor, person) do
+    person_actor =
+      actor
+      |> Map.drop([:kind, :subject])
+      |> Map.put(:person, %{
+        id: person.id,
+        full_name: person.full_name,
+        team_ids: person.team_ids
+      })
+
+    Oban.Testing.with_testing_mode(:manual, fn ->
+      assert {:ok, job} =
+               ActionSchedules.schedule_action(
+                 %{
+                   schedule_id: "person:#{System.unique_integer([:positive])}",
+                   action_key: "general.encode_base64",
+                   params: %{"data" => "hello"},
+                   scheduled_at: future_datetime()
+                 },
+                 person_actor
+               )
+
+      Repo.get!(Oban.Job, job.id)
+    end)
+  end
+
   setup do
     agent =
       scheduling_agent_fixture([
@@ -73,6 +101,65 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   end
 
   describe "schedule_action/2" do
+    test "persists a minimal person identity and resolves its current data", %{actor: actor} do
+      {:ok, first_team} = People.create_team(%{name: "Schedule first team"})
+      {:ok, second_team} = People.create_team(%{name: "Schedule second team"})
+
+      {:ok, person} =
+        People.create_person(%{
+          full_name: "Original",
+          status: "active",
+          team_ids: [first_team.id]
+        })
+
+      persisted = schedule_person_action(actor, person)
+      assert persisted.args["actor"]["person"] == %{"id" => person.id}
+
+      assert {:ok, _renamed} =
+               People.update_person(person, %{
+                 full_name: "Renamed",
+                 team_ids: [second_team.id]
+               })
+
+      assert {:ok, Zaq.Agent.Tools.General.EncodeBase64, resolved_actor} =
+               ActionSchedules.authorize_action("general.encode_base64", persisted.args["actor"])
+
+      assert resolved_actor.person == %{
+               id: person.id,
+               full_name: "Renamed",
+               team_ids: [second_team.id]
+             }
+    end
+
+    test "cancels a scheduled action when its person no longer exists", %{actor: actor} do
+      {:ok, person} = People.create_person(%{full_name: "Scheduled person", status: "active"})
+      persisted = schedule_person_action(actor, person)
+
+      assert {:ok, _deleted} = People.delete_person(person)
+      assert perform_job(Worker, persisted.args) == {:cancel, {:error, :action_not_authorized}}
+    end
+
+    test "cancels a scheduled action when its person is inactive", %{actor: actor} do
+      {:ok, person} = People.create_person(%{full_name: "Scheduled person", status: "active"})
+      persisted = schedule_person_action(actor, person)
+
+      assert {:ok, _inactive} = People.update_person(person, %{status: "inactive"})
+      assert perform_job(Worker, persisted.args) == {:cancel, {:error, :action_not_authorized}}
+    end
+
+    test "rejects non-map schedule attributes", %{actor: actor} do
+      assert {:error, :invalid_params} =
+               ActionSchedules.schedule_action(
+                 [
+                   schedule_id: "invalid:attrs",
+                   action_key: "general.encode_base64",
+                   params: %{"data" => "hello"},
+                   scheduled_at: future_datetime()
+                 ],
+                 actor
+               )
+    end
+
     test "creates a pending Oban job for a new schedule id", %{actor: actor} do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, job} =

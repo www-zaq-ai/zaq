@@ -2,6 +2,7 @@ defmodule Zaq.Agent.FactoryTest do
   use Zaq.DataCase, async: false
   use ExUnitProperties
 
+  import Zaq.ActionScheduleFixtures, only: [scheduling_actor: 1]
   import Zaq.SystemConfigFixtures
 
   alias Jido.AI.Actions.Skill.LoadResource
@@ -18,12 +19,13 @@ defmodule Zaq.Agent.FactoryTest do
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Agent.Tools.SearchKnowledgeBase
   alias Zaq.Agent.Tools.Web.Browsing
+  alias Zaq.Engine.ActionSchedules.Worker
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.ResolvedCredential
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Event
-  alias Zaq.TestSupport.OpenAIStub
+  alias Zaq.TestSupport.{IntegrationAgent, OpenAIStub, ToolCallingLLMStub}
 
   @execution_actor %{kind: :system, subject: "factory-test"}
 
@@ -819,6 +821,14 @@ defmodule Zaq.Agent.FactoryTest do
     assert body =~ configured_agent.job
   end
 
+  test "an explicit nil actor cannot fall back to the runtime actor for scheduling" do
+    assert_explicit_invalid_schedule_actor(nil, "nil-actor")
+  end
+
+  test "an explicit non-map actor cannot fall back to the runtime actor for scheduling" do
+    assert_explicit_invalid_schedule_actor("invalid-actor", "non-map-actor")
+  end
+
   test "ask_with_config keeps stored LLM options authoritative while refreshing prompt" do
     # Structural runtime config belongs to the server. A per-request agent value may refresh
     # prompt text, but must not hot-apply model/provider/LLM options.
@@ -1213,6 +1223,72 @@ defmodule Zaq.Agent.FactoryTest do
         Process.put(:runtime_credential_response, previous)
       end
     end
+  end
+
+  defp assert_explicit_invalid_schedule_actor(actor, scope) do
+    scope = "#{scope}-#{Ecto.UUID.generate()}"
+    schedule_id = "factory:#{scope}"
+
+    routes = [
+      %{
+        match: fn _message -> true end,
+        tool: "schedule_action",
+        arguments: fn _message ->
+          %{
+            schedule_id: schedule_id,
+            action_key: "basic.increment",
+            params: %{value: 1},
+            scheduled_at:
+              DateTime.utc_now()
+              |> DateTime.add(3_600, :second)
+              |> DateTime.to_iso8601()
+          }
+        end
+      }
+    ]
+
+    {child, endpoint} =
+      ToolCallingLLMStub.server(routes, final_response: "Schedule rejected.")
+
+    start_supervised!(child)
+
+    agent =
+      IntegrationAgent.create!(
+        endpoint,
+        scope,
+        "Schedule the requested action.",
+        ["workflow.schedule_action", "basic.increment"]
+      )
+
+    runtime_actor = scheduling_actor(agent)
+
+    assert {:ok, server} =
+             ServerManager.ensure_server(
+               agent,
+               "#{agent.name}:#{scope}",
+               nil,
+               actor: runtime_actor
+             )
+
+    assert {:ok, request} =
+             Factory.ask_with_config(server, "Schedule an increment.", agent,
+               tool_context: %{actor: actor},
+               timeout: 35_000
+             )
+
+    assert {:ok, "Schedule rejected."} = Factory.await(request, timeout: 45_000)
+    assert_receive {:llm_tool_call, "schedule_action", %{"schedule_id" => ^schedule_id}}, 5_000
+
+    assert_receive {:llm_tool_result, "schedule_action", %{"ok" => false, "error" => error}},
+                   5_000
+
+    assert inspect(error) =~ "action_not_authorized"
+
+    refute Repo.exists?(
+             from job in Oban.Job,
+               where: job.worker == ^inspect(Worker),
+               where: fragment("?->>'schedule_id' = ?", job.args, ^schedule_id)
+           )
   end
 
   defp streamed_reply("/v1/chat/completions", text, model) do

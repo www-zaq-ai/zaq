@@ -29,6 +29,12 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
     assert {:error, _} = ScheduleAction.validate_params(Map.put(params, "configured_agent_id", 1))
   end
 
+  test "passes non-map input through prevalidation unchanged" do
+    params = [schedule_id: "tool:prevalidation"]
+
+    assert {:ok, ^params} = ScheduleAction.on_before_validate_params(params)
+  end
+
   test "validates the output fields and requires a positive job ID" do
     output = %{schedule_id: "tool:schema", job_id: 123, scheduled_at: "2026-07-15T12:00:00Z"}
 

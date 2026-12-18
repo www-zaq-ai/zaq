@@ -71,6 +71,17 @@ defmodule Zaq.Engine.ActionSchedules.WorkerTest do
              })
   end
 
+  test "cancels jobs missing a schedule ID", %{actor: actor} do
+    assert {:cancel, {:error, {:invalid_params, nil}}} =
+             Worker.perform(%Oban.Job{
+               args: %{
+                 "action_key" => "basic.increment",
+                 "actor" => actor,
+                 "params" => %{"value" => 1}
+               }
+             })
+  end
+
   test "executes a Zoi-schema action from string-keyed persisted params with defaults", %{
     actor: actor
   } do
