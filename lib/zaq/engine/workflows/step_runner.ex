@@ -59,13 +59,18 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   use Jido.Action, name: "workflow_step_runner", schema: []
 
-  alias Jido.Action.Error.ExecutionFailureError
+  alias Jido.Action.Error
+  alias Jido.Action.Error.{ExecutionFailureError, InvalidInputError}
+  alias Zaq.Accounts.{BOActor, People, Person}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
+  alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.WorkflowRun
+  alias Zaq.Identity.ExecutionActor
+  alias Zaq.Permissions
   alias Zaq.Types.WorkflowEvent
 
   @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
@@ -219,6 +224,50 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     end
   end
 
+  defp execute_authorized_action(mod, params, context, timeout_ms, strategy) do
+    with :ok <- authorize_action(mod, params, context) do
+      call_with_strategy(mod, params, context, timeout_ms, strategy)
+    end
+  end
+
+  defp authorize_action(UpdateWorkflow, params, context) do
+    actor = Map.get(context, :actor)
+
+    with {:ok, actor} <- ExecutionActor.validate(actor),
+         true <- bo_workflow_admin?(actor) or workflow_edit_granted?(actor, params[:workflow_id]) do
+      :ok
+    else
+      _ ->
+        {:error,
+         Error.execution_error("Workflow update is not authorized.", %{
+           code: :unauthorized
+         })}
+    end
+  end
+
+  defp authorize_action(_mod, _params, _context), do: :ok
+
+  defp bo_workflow_admin?(%{provider: "bo", user_id: id} = actor) when is_integer(id) do
+    case BOActor.current_user(actor) do
+      {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] -> true
+      _ -> false
+    end
+  end
+
+  defp bo_workflow_admin?(_actor), do: false
+
+  defp workflow_edit_granted?(%{person: %{id: person_id}}, workflow_id)
+       when is_binary(workflow_id) do
+    with {:ok, id} <- Ecto.UUID.cast(workflow_id),
+         %Person{} = person <- People.get_person(person_id) do
+      Permissions.can?(person, :edit, {"workflow", id})
+    else
+      _ -> false
+    end
+  end
+
+  defp workflow_edit_granted?(_actor, _workflow_id), do: false
+
   # Under the :retry strategy a failing map fork is re-run up to @max_retries total
   # attempts before its outcome is written. Mirrors the old Batch/Iterate retry.
   defp call_with_strategy(mod, params, context, timeout, strategy)
@@ -257,11 +306,22 @@ defmodule Zaq.Engine.Workflows.StepRunner do
        when is_binary(message) and is_map(results),
        do: message
 
+  defp reason_text(%InvalidInputError{
+         message: message,
+         details: %{code: :validation, fields: fields}
+       })
+       when is_map(fields),
+       do: message
+
   defp reason_text(reason), do: inspect(reason)
 
   defp failure_options(%ExecutionFailureError{details: %{workflow_results: results}}, status)
        when is_map(results),
        do: [status: status, results: results]
+
+  defp failure_options(%InvalidInputError{details: %{code: :validation, fields: fields}}, status)
+       when is_map(fields),
+       do: [status: status, results: %{code: :validation, fields: fields}]
 
   defp failure_options(_reason, status), do: [status: status]
 
@@ -294,7 +354,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       |> put_step_trace_context(step_run)
 
     try do
-      case call_with_strategy(mod, action_params, enriched_context, timeout_ms, strategy) do
+      case execute_authorized_action(mod, action_params, enriched_context, timeout_ms, strategy) do
         {:ok, result, logs: action_logs} ->
           cascaded = result |> inject_cascade(prev_cascade, step_name) |> put_map_index(map_index)
           step_log = Action.log_entry(:step_completed, t0)

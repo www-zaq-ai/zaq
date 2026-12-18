@@ -42,6 +42,15 @@ defmodule Zaq.Engine.Workflows.Workflow do
 
   def statuses, do: @statuses
 
+  @doc "Returns a comparison token for the persisted workflow definition."
+  def revision(%__MODULE__{} = workflow) do
+    definition =
+      Map.take(workflow, [:id, :name, :description, :status, :settings, :nodes, :edges])
+
+    encoded = :erlang.term_to_binary(definition, [:deterministic])
+    Base.url_encode64(:crypto.hash(:sha256, encoded), padding: false)
+  end
+
   def changeset(workflow, attrs) do
     workflow
     |> cast(attrs, [:name, :description, :status, :settings])

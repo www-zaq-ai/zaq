@@ -23,6 +23,17 @@ defmodule Zaq.Engine.Extension.ActionsTest do
     assert hd(next.actions).key > page.next_page_token
   end
 
+  test "agent-only workflow updates are excluded from Extension discovery and execution" do
+    assert Registry.valid_tool_key?("workflow.update")
+    assert {:listed, page} = Actions.execute(%Invocation{operation: :list, page_size: 100})
+    refute Enum.any?(page.actions, &(&1.key == "workflow.update"))
+
+    for operation <- [:describe, :execute] do
+      assert {:failure, %ActionFailure{code: :UNKNOWN_ACTION}} =
+               Actions.execute(%Invocation{operation: operation, key: "workflow.update"})
+    end
+  end
+
   test "publishes the consolidated public config pair only in the Extension catalog" do
     assert {:listed, page} = Actions.execute(%Invocation{operation: :list, page_size: 100})
     keys = Enum.map(page.actions, & &1.key)

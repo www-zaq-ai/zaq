@@ -103,7 +103,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
     # A running fork sub-step focuses its parent node so the iteration shows inside
     # that node's batch card instead of as a standalone per-fork card.
     socket =
-      if (is_nil(previous) or previous.status != "running") and
+      if not edge_step?(step_run.step_name) and
+           (is_nil(previous) or previous.status != "running") and
            Enum.any?(step_runs, &(&1.id == step_run.id and &1.status == "running")) do
         assign(socket, selected_step: parent_node_name(step_run.step_name))
       else
@@ -299,7 +300,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   # Used on mount to pre-select the active step when loading a live run.
   defp active_step(step_runs) do
     Enum.find_value(step_runs, fn sr ->
-      if sr.status == "running", do: parent_node_name(sr.step_name)
+      if sr.status == "running" and not edge_step?(sr.step_name),
+        do: parent_node_name(sr.step_name)
     end)
   end
 
@@ -897,8 +899,10 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
     end)
   end
 
-  defp edge_step?(step_name),
+  defp edge_step?(step_name) when is_binary(step_name),
     do: String.contains?(step_name, "__to__") and String.ends_with?(step_name, "__edge")
+
+  defp edge_step?(_step_name), do: false
 
   # The StepRun(s) for the selected node — its own row(s), or a synthesized batch step
   # from the fork rows while a map/Batch node's aggregate row (written last) is missing.
@@ -923,7 +927,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
         &(fork_sub_step?(&1.step_name) and parent_node_name(&1.step_name) == node_name)
       )
 
-    if (Map.get(info, :is_batch) or Map.get(info, :is_map)) and forks != [] do
+    if (info[:is_batch] == true or info[:is_map] == true) and forks != [] do
       status = synthetic_batch_status(run.status)
 
       %{

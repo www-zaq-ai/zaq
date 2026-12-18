@@ -68,6 +68,7 @@ defmodule Zaq.Agent.Tools.RegistryTest do
              "workflow.run_agent",
              "workflow.to_utc_datetime",
              "workflow.schedule_action",
+             "workflow.update",
              "workflow.dispatch_event",
              "web.browsing",
              "advanced.lua_eval"
@@ -249,6 +250,7 @@ defmodule Zaq.Agent.Tools.RegistryTest do
              "workflow.run_agent",
              "workflow.to_utc_datetime",
              "workflow.schedule_action",
+             "workflow.update",
              "workflow.dispatch_event",
              "web.browsing",
              "advanced.lua_eval"

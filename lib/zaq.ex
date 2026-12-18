@@ -11,6 +11,7 @@ defmodule Zaq do
     check: [out: false],
     exports: [
       Config,
+      Engine.Workflows.Actions.UpdateWorkflow,
       Event,
       EventHop,
       Events.Helper,

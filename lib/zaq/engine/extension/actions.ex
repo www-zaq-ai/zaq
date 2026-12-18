@@ -283,7 +283,10 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
-  defp catalog, do: Registry.tools() ++ @system_actions ++ @http_management_actions
+  defp catalog do
+    Enum.filter(Registry.tools(), &Map.get(&1, :extension_available, true)) ++
+      @system_actions ++ @http_management_actions
+  end
 
   defp metadata(descriptor) do
     version =

@@ -1264,6 +1264,12 @@ defmodule Zaq.Engine.Api do
     %{event | response: response}
   end
 
+  def handle_event(%Event{request: %{action: "update"} = request} = event, :workflow, _context) do
+    params = Map.take(request, [:workflow_id, :expected_revision, :updates])
+    response = Jido.Exec.run(Zaq.Engine.Workflows.Actions.UpdateWorkflow, params, %{})
+    %{event | response: response}
+  end
+
   def handle_event(%Event{} = event, :workflow, _context) do
     case event.request do
       %{action: "run.approve", run_id: run_id, person_id: person_id} = req ->

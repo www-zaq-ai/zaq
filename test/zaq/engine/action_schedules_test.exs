@@ -272,6 +272,11 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   end
 
   describe "resolve_action/1" do
+    test "does not expose workflow updates through generic scheduling" do
+      assert {:error, {:unknown_action, "workflow.update"}} =
+               ActionSchedules.resolve_action("workflow.update")
+    end
+
     test "returns unknown_action for non-binary action keys" do
       assert {:error, {:unknown_action, :not_binary}} =
                ActionSchedules.resolve_action(:not_binary)

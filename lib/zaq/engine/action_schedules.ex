@@ -92,7 +92,10 @@ defmodule Zaq.Engine.ActionSchedules do
   @doc "Resolves an allowlisted action key to its module."
   @spec resolve_action(String.t()) :: {:ok, module()} | {:error, term()}
   def resolve_action(action_key) when is_binary(action_key) do
-    case Enum.find(Registry.tools(), &(&1.key == action_key)) do
+    tool = Enum.find(Registry.tools(), &(&1.key == action_key))
+
+    case tool do
+      %{schedule_available: false} -> {:error, {:unknown_action, action_key}}
       %{module: module} -> {:ok, module}
       nil -> {:error, {:unknown_action, action_key}}
     end

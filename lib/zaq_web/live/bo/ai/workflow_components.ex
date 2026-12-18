@@ -215,6 +215,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowComponents do
   attr :edges, :list, required: true
   attr :step_runs, :list, default: []
   attr :on_node_click, :boolean, default: false
+  attr :select_start, :boolean, default: true
   attr :selected_step, :string, default: nil
   attr :agents_by_id, :map, default: %{}
 
@@ -570,19 +571,22 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowComponents do
               agent not found
             </text>
           </g>
-          <%!-- Clickable overlay — captures click for the whole node --%>
-          <rect
-            :if={@on_node_click}
+          <foreignObject
+            :if={@on_node_click and (@select_start or not n.is_start)}
             x={n.x}
             y={n.y}
             width={n.w}
             height={n.h}
-            rx="8"
-            fill="transparent"
-            class="cursor-pointer"
-            phx-click="select_step"
-            phx-value-step_name={n.name}
-          />
+          >
+            <button
+              type="button"
+              aria-label={"Inspect #{n.name}"}
+              aria-current={if n.name == @selected_step, do: "true"}
+              class="block size-full cursor-pointer rounded-lg border-0 bg-transparent focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-[var(--zaq-border-color-accent)]"
+              phx-click="select_step"
+              phx-value-step_name={n.name}
+            ></button>
+          </foreignObject>
         </g>
       </svg>
     </div>
