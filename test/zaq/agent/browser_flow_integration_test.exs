@@ -33,7 +33,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
     assert String.trim(output) == "agent-browser #{version}",
            "Install the CLI pinned in priv/browser/agent-browser.version; see docs/e2e-testing.md"
 
-    session = "zaq-flow3-#{Ecto.UUID.generate()}"
+    session = "z-#{Ecto.UUID.generate()}"
     fixture_host = System.get_env("ZAQ_BROWSER_FIXTURE_HOST") || "127.0.0.1"
     bind_ip = if fixture_host == "127.0.0.1", do: {127, 0, 0, 1}, else: {0, 0, 0, 0}
 
@@ -248,6 +248,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
                kind: :file,
                name: name,
                parent_id: signed["parent_id"],
+               parent_ids: signed["parent_ids"],
                attributes: signed["attributes"] || %{},
                permissions: signed["permissions"],
                provenance_ref: signed["provenance_ref"]
