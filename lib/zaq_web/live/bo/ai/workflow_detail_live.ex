@@ -8,7 +8,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   import ZaqWeb.Live.BO.AI.WorkflowComponents
 
   alias Oban.Cron.Expression, as: CronExpression
-  import ZaqWeb.Live.BO.AI.WorkflowRunHelpers, only: [manual_source_event: 1]
+
+  import ZaqWeb.Live.BO.AI.WorkflowRunHelpers,
+    only: [current_user_actor: 1, manual_source_event: 1]
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Workflow
@@ -342,6 +344,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       Event.new(
         %{action: "update", workflow_id: id, expected_revision: revision, updates: updates},
         :engine,
+        actor: current_user_actor(socket.assigns.current_user),
         opts: [action: :workflow, confidential: true]
       )
 
@@ -374,6 +377,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
 
   defp update_error(%{details: %{code: :conflict}}),
     do: "Another edit changed this workflow. Reload the page before trying again."
+
+  defp update_error(%{details: %{code: :unauthorized}}),
+    do: "You no longer have permission to update this workflow."
 
   defp update_error(%{details: %{code: :not_found}}),
     do: "This workflow no longer exists. Return to the workflows list."

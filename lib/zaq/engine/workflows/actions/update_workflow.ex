@@ -4,12 +4,10 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflow do
   Callers own authorization and tool selection.
   """
 
-  @schema Zoi.object(%{
-            workflow_id: Zoi.string(),
-            expected_revision: Zoi.string(),
-            updates: Zoi.map(Zoi.string(), Zoi.any())
-          })
-  @output_schema Zoi.object(%{workflow: Zoi.map(Zoi.string(), Zoi.any())})
+  alias Zaq.Contracts.WorkflowUpdate
+
+  @schema WorkflowUpdate.input_schema()
+  @output_schema WorkflowUpdate.output_schema()
 
   use Zaq.Engine.Workflows.Action,
     name: "update_workflow",

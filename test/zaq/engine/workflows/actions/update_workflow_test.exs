@@ -2,9 +2,12 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.Workflow.UpdateWorkflow, as: AgentUpdateWorkflow
+  alias Zaq.Engine.Api
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
   alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Event
   alias Zaq.Permissions
 
   setup do
@@ -97,14 +100,47 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
   end
 
   test "updates from the agent registry through the selected Action", %{workflow: workflow} do
-    assert {:ok, [UpdateWorkflow]} = Zaq.Agent.Tools.Registry.resolve_modules(["workflow.update"])
+    assert {:ok, [AgentUpdateWorkflow]} =
+             Zaq.Agent.Tools.Registry.resolve_modules(["workflow.update"])
+
+    admin = admin_fixture(%{must_change_password: false})
+    actor = bo_event(admin).actor
+
+    Mox.expect(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event ->
+      Api.handle_event(event, :workflow, %{})
+    end)
 
     assert {:ok, %{workflow: %{"name" => "From agent"}}} =
-             Jido.Exec.run(UpdateWorkflow, %{
-               workflow_id: workflow.id,
-               expected_revision: Workflow.revision(workflow),
-               updates: %{"name" => "From agent"}
-             })
+             Jido.Exec.run(
+               AgentUpdateWorkflow,
+               %{
+                 workflow_id: workflow.id,
+                 expected_revision: Workflow.revision(workflow),
+                 updates: %{"name" => "From agent"}
+               },
+               %{actor: actor, node_router: Zaq.NodeRouterMock}
+             )
+
+    assert Workflows.get_workflow!(workflow.id).name == "From agent"
+  end
+
+  test "the Engine update route requires a trusted actor", %{workflow: workflow} do
+    event =
+      Event.new(
+        %{
+          action: "update",
+          workflow_id: workflow.id,
+          expected_revision: Workflow.revision(workflow),
+          updates: %{"name" => "Requested update"}
+        },
+        :engine,
+        opts: [action: :workflow, confidential: true, skip_permissions: true]
+      )
+
+    assert %{response: {:error, %{details: %{code: :unauthorized}}}} =
+             Api.handle_event(event, :workflow, %{})
+
+    assert Workflows.get_workflow!(workflow.id).name == "Original"
   end
 
   test "a workflow step can execute the same Action", %{workflow: target} do

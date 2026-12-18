@@ -44,6 +44,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
+  alias Zaq.Engine.Workflows.UpdateAuthorization
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
@@ -1266,7 +1268,12 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{request: %{action: "update"} = request} = event, :workflow, _context) do
     params = Map.take(request, [:workflow_id, :expected_revision, :updates])
-    response = Jido.Exec.run(Zaq.Engine.Workflows.Actions.UpdateWorkflow, params, %{})
+
+    response =
+      with :ok <- UpdateAuthorization.authorize(event.actor, params[:workflow_id]) do
+        Jido.Exec.run(UpdateWorkflow, params, %{})
+      end
+
     %{event | response: response}
   end
 

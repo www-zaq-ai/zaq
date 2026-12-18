@@ -13,6 +13,7 @@ defmodule Zaq.Contracts do
       Record,
       Record.Provenance,
       RecordPage,
-      ToolStep
+      ToolStep,
+      WorkflowUpdate
     ]
 end

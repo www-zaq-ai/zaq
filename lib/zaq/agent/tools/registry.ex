@@ -457,7 +457,7 @@ defmodule Zaq.Agent.Tools.Registry do
       schedule_available: false,
       label: "Update workflow",
       description: "Update a workflow definition using its current revision",
-      module: Zaq.Engine.Workflows.Actions.UpdateWorkflow
+      module: Zaq.Agent.Tools.Workflow.UpdateWorkflow
     },
     %{
       key: "workflow.dispatch_event",

@@ -59,18 +59,16 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   use Jido.Action, name: "workflow_step_runner", schema: []
 
-  alias Jido.Action.Error
   alias Jido.Action.Error.{ExecutionFailureError, InvalidInputError}
-  alias Zaq.Accounts.{BOActor, People, Person}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
+  alias Zaq.Engine.Workflows.UpdateAuthorization
   alias Zaq.Engine.Workflows.WorkflowRun
-  alias Zaq.Identity.ExecutionActor
-  alias Zaq.Permissions
+  alias Zaq.MapUtils
   alias Zaq.Types.WorkflowEvent
 
   @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
@@ -231,42 +229,10 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   end
 
   defp authorize_action(UpdateWorkflow, params, context) do
-    actor = Map.get(context, :actor)
-
-    with {:ok, actor} <- ExecutionActor.validate(actor),
-         true <- bo_workflow_admin?(actor) or workflow_edit_granted?(actor, params[:workflow_id]) do
-      :ok
-    else
-      _ ->
-        {:error,
-         Error.execution_error("Workflow update is not authorized.", %{
-           code: :unauthorized
-         })}
-    end
+    UpdateAuthorization.authorize(context[:actor], MapUtils.fetch(params, :workflow_id))
   end
 
   defp authorize_action(_mod, _params, _context), do: :ok
-
-  defp bo_workflow_admin?(%{provider: "bo", user_id: id} = actor) when is_integer(id) do
-    case BOActor.current_user(actor) do
-      {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] -> true
-      _ -> false
-    end
-  end
-
-  defp bo_workflow_admin?(_actor), do: false
-
-  defp workflow_edit_granted?(%{person: %{id: person_id}}, workflow_id)
-       when is_binary(workflow_id) do
-    with {:ok, id} <- Ecto.UUID.cast(workflow_id),
-         %Person{} = person <- People.get_person(person_id) do
-      Permissions.can?(person, :edit, {"workflow", id})
-    else
-      _ -> false
-    end
-  end
-
-  defp workflow_edit_granted?(_actor, _workflow_id), do: false
 
   # Under the :retry strategy a failing map fork is re-run up to @max_retries total
   # attempts before its outcome is written. Mirrors the old Batch/Iterate retry.
