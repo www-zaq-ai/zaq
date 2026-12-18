@@ -172,13 +172,47 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
     actor: actor
   } do
     SystemConfigFixtures.seed_image_to_text_config()
-    assert String.trim(indexed_office_content(office_input(), actor)) != ""
+    test = self()
+
+    stub_embeddings(fn text, conn ->
+      send(test, {:embedded, text})
+      Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
+    end)
+
+    fixtures = [
+      {"docx", "text between pictures must survive"},
+      {"pptx", "Text and slide boundaries must survive"}
+    ]
+
+    placeholders =
+      for {extension, expected} <- fixtures do
+        chunks = indexed_office_chunks(office_input(extension), actor)
+        stored = Enum.map_join(chunks, "\n", & &1.content)
+
+        embedded =
+          Enum.map_join(chunks, "\n", fn _ ->
+            assert_received {:embedded, text}
+            text
+          end)
+
+        refute_received {:embedded, _}
+
+        assert stored =~ expected
+        assert embedded =~ expected
+
+        for {destination, text} <- [chunks: stored, embeddings: embedded],
+            marker <- ["![", "data:image/", "ImageA.jpg"],
+            String.contains?(text, marker) do
+          {extension, destination, marker}
+        end
+      end
 
     required = Map.put(office_input(), :image_handling, "describe")
     root = enqueue(required, %{actor: actor})
     for _ <- 1..3, do: Oban.drain_queue(queue: :ingestion, with_scheduled: true)
     assert %{terminal: true, successful: false} = status(root, %{actor: actor})
     assert Repo.get!(IngestJob, required.attempt_id).error =~ "image_description_unavailable"
+    assert List.flatten(placeholders) == []
   end
 
   test "requires a trusted indexing actor before conversion or embedding" do
@@ -454,18 +488,24 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(@dimension))
     end)
 
+    input
+    |> indexed_office_chunks(actor)
+    |> Enum.map_join("\n", & &1.content)
+  end
+
+  defp indexed_office_chunks(input, actor) do
     context = %{actor: actor}
 
     input
     |> enqueue(context)
     |> complete(context)
     |> list_chunks_by_document()
-    |> Enum.map_join("\n", & &1.content)
   end
 
-  defp office_input do
-    path = Path.expand("../../../../fixtures/office_images/embedded-images.docx", __DIR__)
-    input(Base.encode64(File.read!(path)), "embedded-images.docx", "base64")
+  defp office_input(extension \\ "docx") do
+    name = "embedded-images.#{extension}"
+    path = Path.expand("../../../../fixtures/office_images/#{name}", __DIR__)
+    input(Base.encode64(File.read!(path)), name, "base64")
   end
 
   defp input(content, name \\ "source.md", encoding \\ "utf-8") do

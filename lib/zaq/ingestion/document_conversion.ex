@@ -202,9 +202,16 @@ defmodule Zaq.Ingestion.DocumentConversion do
   end
 
   defp convert_office(path, output, opts, config_key, default) do
-    with {:ok, options} <- office_options(opts) do
-      converter = Zaq.Config.get(:zaq, config_key, default, opts)
-      converter |> run_office_converter(path, output, options) |> read_converted(output)
+    converter = Zaq.Config.get(:zaq, config_key, default, opts)
+
+    with {:ok, options} <- office_options(opts),
+         {:ok, _} <- run_office_converter(converter, path, output, options),
+         {:ok, markdown} <- read_text(output) do
+      if options == [] and opts[:ignore_images_on_fallback] do
+        finalize(markdown, :ignore, @max_ingestion_markdown_bytes)
+      else
+        {:ok, markdown}
+      end
     end
   end
 
@@ -301,7 +308,7 @@ defmodule Zaq.Ingestion.DocumentConversion do
   end
 
   defp conversion_options(_root, :ignore), do: [describe_images: false]
-  defp conversion_options(_root, :auto), do: []
+  defp conversion_options(_root, :auto), do: [ignore_images_on_fallback: true]
   defp conversion_options(_root, :none), do: []
 
   defp finalize(markdown, _mode, limit) when byte_size(markdown) > limit,
