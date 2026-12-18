@@ -41,6 +41,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.PeopleAuthGateway
   alias Zaq.Engine.PeopleConversations
   alias Zaq.Engine.PeopleGateway
+  alias Zaq.Engine.ResourceLifecycle
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Workflows
@@ -50,9 +51,15 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Oban.JobTracking
   alias Zaq.People.IdentityResolver
   alias Zaq.Permissions
+  alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
   alias Zaq.System
 
+  require ResourceEvents
+
   @impl true
+  def handle_event(%Event{} = event, action, _context) when ResourceEvents.is_action(action),
+    do: ResourceLifecycle.handle_event(event, action)
+
   def handle_event(
         %Event{request: %{purpose: :portal_connect}} = event,
         :extension_health,

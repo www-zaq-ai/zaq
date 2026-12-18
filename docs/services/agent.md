@@ -1285,11 +1285,28 @@ see [the deployment upgrade guide](../operations/deployment.md#upgrading-to-conf
 ## Web Browsing Tool
 
 `Zaq.Agent.Tools.Web.Browsing` runs one allowlisted `agent-browser` CLI command
-per call. The browser daemon retains state within the chosen session; the current
-tool still accepts an explicit session, otherwise uses a workflow `run_id` or the
-legacy `zaq` default. Conversation/actor binding is deferred to GitHub #825.
+per call, except that screenshots also read the current URL. The daemon keeps
+state between commands in the same request. The session defaults to the native
+request ID; an explicit name selects a session within that request. Each request
+and session incarnation has a private socket directory, so requests can use the
+same logical name independently.
 
-The action reads the global domain policy from Engine before every command.
+The browser Action registers an incarnation with the
+[Engine resource lifecycle](engine.md#resource-lifecycle) before launching it.
+The existing Executor ends the native request's holder when execution finishes;
+Engine also monitors its execution owner and runtime. Steering continues that
+holder. `RunAgent` dispatches a separate request with its own native request ID.
+Browser calls need a trusted native request context. Lifecycle events are
+confidential and stay out of workflow payloads, Records, and traces.
+
+Engine waits for admitted invocations before dispatching the internal
+`CloseBrowserSession` Action to the browser's node. Explicit close detaches the
+current session and uses the same cleanup path; if no session is attached, it
+succeeds without starting the CLI. MuonTrap manages each CLI invocation through
+`Zaq.System.Command`; agent-browser manages the daemon and Chromium across invocations.
+
+The action reads the global domain policy from Engine before browser operations.
+Closing an owned session does not depend on that lookup.
 Agents cannot pass an `allowed_domains` override. A blank administrator policy
 passes an explicit empty CLI argument so newly started browser daemons do not
 inherit `AGENT_BROWSER_ALLOWED_DOMAINS`. Running daemons retain their original

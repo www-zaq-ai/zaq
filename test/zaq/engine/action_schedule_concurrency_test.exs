@@ -8,7 +8,9 @@ defmodule Zaq.Engine.ActionScheduleConcurrencyTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Zaq.Accounts.Role
   alias Zaq.Engine.ActionSchedules
+  alias Zaq.Engine.Connect.Credential
   alias Zaq.Repo
+  alias Zaq.System, as: ZaqSystem
   alias Zaq.System.AIProviderCredential
 
   test "concurrent first writers cannot both create or claim a pending schedule" do
@@ -27,12 +29,17 @@ defmodule Zaq.Engine.ActionScheduleConcurrencyTest do
       Sandbox.unboxed_run(Repo, fn ->
         Repo.delete_all(jobs)
         Repo.delete!(agent)
-        Repo.delete!(Repo.get!(AIProviderCredential, agent.credential_id))
+        credential = Repo.get!(AIProviderCredential, agent.credential_id)
+        assert {:ok, _deleted} = ZaqSystem.delete_ai_provider_credential(credential)
 
         for user <- users do
           Repo.delete!(user)
           Repo.delete!(Repo.get!(Role, user.role_id))
         end
+
+        refute Repo.exists?(
+                 from c in Credential, where: c.id == ^credential.connect_credential_id
+               )
       end)
     end)
 

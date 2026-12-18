@@ -10,6 +10,8 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
   alias Zaq.Agent.Tools.Web.Browsing
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
+  alias Zaq.NodeRouter
+  alias Zaq.ResourceLifecycle.Events
   alias Zaq.System.Command
 
   setup do
@@ -46,6 +48,191 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
   defp echo_args_bin, do: fake_bin(~s(#!/bin/sh\nfor a in "$@"; do echo "$a"; done\n))
 
   defp argv({:ok, %{output: output}}), do: String.split(output, "\n", trim: true)
+
+  defp run_browser(params, context) do
+    with_holder(context, &Browsing.run(params, &1))
+  end
+
+  defp with_holder(context, fun) do
+    run_id = context[:run_id] || context["run_id"] || "test-#{System.unique_integer([:positive])}"
+    request_id = Ecto.UUID.generate()
+    context = Map.merge(context, %{request_id: request_id, resource_owners: [self()]})
+
+    context =
+      if Map.has_key?(context, "run_id"), do: context, else: Map.put_new(context, :run_id, run_id)
+
+    try do
+      fun.(context)
+    after
+      NodeRouter.dispatch(Events.finish({:jido_request, request_id}))
+    end
+  end
+
+  @tag :tmp_dir
+  test "retains a timed-out launch for cleanup before allowing the session name to reopen", %{
+    tmp_dir: tmp_dir
+  } do
+    log = Path.join(tmp_dir, "closed")
+
+    fake_bin("""
+    #!/bin/sh
+    for name in "$@"; do :; done
+    case "$1" in
+      open)
+        echo "$$" > "$AGENT_BROWSER_SOCKET_DIR/$name.pid"
+        sleep 2
+        ;;
+      close)
+        echo "$AGENT_BROWSER_SOCKET_DIR" > "#{log}"
+        rm -f "$AGENT_BROWSER_SOCKET_DIR/$name.pid"
+        ;;
+      snapshot) echo "$AGENT_BROWSER_SOCKET_DIR" ;;
+    esac
+    """)
+
+    name = "timeout-#{System.unique_integer([:positive])}"
+    context = %{request_id: name, run_id: name, resource_owners: [self()]}
+
+    assert {:error, "open timed out"} = Browsing.run(%{command: "open", timeout_ms: 500}, context)
+
+    assert {:ok, %{output: dir}} = retry_browser_use(context, 100)
+    assert File.dir?(dir)
+    closed = log |> File.read!() |> String.trim()
+    refute dir == closed
+    refute File.exists?(closed)
+    assert [] == Path.wildcard("/tmp/zaq-ab-*/#{name}.pid")
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, name}))
+  end
+
+  @tag :tmp_dir
+  test "a timed-out frontend cannot start a new daemon after cleanup", %{tmp_dir: tmp_dir} do
+    log = Path.join(tmp_dir, "late-start")
+
+    fake_bin("""
+    #!/bin/sh
+    if [ "$1" = open ]; then
+      sleep 0.3
+      touch "#{log}"
+    fi
+    """)
+
+    assert {:error, "open timed out"} = run_browser(%{command: "open", timeout_ms: 100}, %{})
+    Process.sleep(350)
+    refute File.exists?(log)
+  end
+
+  @tag :tmp_dir
+  test "a completed request cannot launch a browser", %{tmp_dir: tmp_dir} do
+    log = Path.join(tmp_dir, "launched")
+    fake_bin("#!/bin/sh\ntouch '#{log}'\n")
+    request_id = Ecto.UUID.generate()
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, request_id}))
+
+    assert {:error, :holder_closed} =
+             Browsing.run(%{command: "open"}, %{request_id: request_id, resource_owners: [self()]})
+
+    refute File.exists?(log)
+  end
+
+  @tag :tmp_dir
+  test "an overlong socket path is rejected before creating a directory or launching", %{
+    tmp_dir: tmp_dir
+  } do
+    root = Path.join(tmp_dir, String.duplicate("x", 104))
+    previous_root = System.get_env("AGENT_BROWSER_SOCKET_DIR")
+    System.put_env("AGENT_BROWSER_SOCKET_DIR", root)
+    on_exit(fn -> restore("AGENT_BROWSER_SOCKET_DIR", previous_root) end)
+    launched = Path.join(tmp_dir, "launched")
+    fake_bin("#!/bin/sh\ntouch '#{launched}'\n")
+
+    assert {:error,
+            "Browser socket path is too long; use a shorter socket directory or session name"} =
+             run_browser(%{command: "open"}, %{})
+
+    refute File.exists?(root)
+    refute File.exists?(launched)
+  end
+
+  @tag :tmp_dir
+  test "cleanup waits for an admitted launch and closes its exact private session", %{
+    tmp_dir: tmp_dir
+  } do
+    started = Path.join(tmp_dir, "started")
+    permit = Path.join(tmp_dir, "permit")
+
+    fake_bin("""
+    #!/bin/sh
+    for name in "$@"; do :; done
+    case "$1" in
+      open)
+        echo "$$" > "$AGENT_BROWSER_SOCKET_DIR/$name.pid"
+        echo "$AGENT_BROWSER_SOCKET_DIR" > "#{started}"
+        while [ ! -f "#{permit}" ]; do sleep 0.02; done
+        ;;
+      close)
+        rm -f "$AGENT_BROWSER_SOCKET_DIR/$name.pid"
+        ;;
+    esac
+    """)
+
+    request_id = Ecto.UUID.generate()
+    context = %{request_id: request_id, resource_owners: [self()]}
+    launch = Task.async(fn -> Browsing.run(%{command: "open", timeout_ms: 5_000}, context) end)
+    assert_eventually(fn -> File.exists?(started) end)
+    socket_dir = started |> File.read!() |> String.trim()
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, request_id}))
+
+    assert {:error, :holder_closed} = Browsing.run(%{command: "open"}, context)
+    assert File.dir?(socket_dir)
+    File.touch!(permit)
+    assert {:ok, _} = Task.await(launch, 1_500)
+    assert_eventually(fn -> not File.exists?(socket_dir) end)
+  end
+
+  defp assert_eventually(fun, attempts \\ 100)
+  defp assert_eventually(fun, 0), do: assert(fun.())
+
+  defp assert_eventually(fun, attempts) do
+    unless fun.() do
+      Process.sleep(20)
+      assert_eventually(fun, attempts - 1)
+    end
+  end
+
+  test "requests can reuse a logical name independently and close without a policy lookup" do
+    fake_bin("#!/bin/sh\necho \"$AGENT_BROWSER_SOCKET_DIR\"\n")
+    name = "exclusive-#{System.unique_integer([:positive])}"
+    other = Ecto.UUID.generate()
+    context = %{request_id: name, run_id: name, resource_owners: [self()]}
+
+    assert {:ok, %{output: first}} = Browsing.run(%{command: "snapshot"}, context)
+
+    assert {:ok, %{output: other_session}} =
+             Browsing.run(%{command: "snapshot"}, %{context | request_id: other})
+
+    refute first == other_session
+
+    assert {:ok, %{output: ^first}} =
+             Browsing.run(%{command: "close"}, Map.put(context, :node_router, :unavailable))
+
+    refute File.exists?(first)
+    assert File.exists?(other_session)
+    assert {:ok, %{output: second}} = Browsing.run(%{command: "snapshot"}, context)
+    refute first == second
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, name}))
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, other}))
+  end
+
+  defp retry_browser_use(context, attempts) do
+    case Browsing.run(%{command: "snapshot"}, context) do
+      {:error, :resource_closing} when attempts > 0 ->
+        Process.sleep(10)
+        retry_browser_use(context, attempts - 1)
+
+      other ->
+        other
+    end
+  end
 
   defp stub_screenshot_destination do
     {:ok, folder} = Provenance.seal(%Record{id: "folder-1", kind: :folder, name: "example.org"})
@@ -163,7 +350,7 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
     end
 
     test "open passes the url and a session derived from the run id" do
-      args = argv(Browsing.run(%{command: "open", url: "https://acme.test"}, %{run_id: "r1"}))
+      args = argv(run_browser(%{command: "open", url: "https://acme.test"}, %{run_id: "r1"}))
 
       # subcommand + positional url come first, in order (agent-browser expects
       # `subcommand [args...] [flags...]`), then the session flag.
@@ -173,39 +360,43 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
     end
 
     test "open without a url still launches" do
-      args = argv(Browsing.run(%{command: "open"}, %{}))
+      args = argv(run_browser(%{command: "open"}, %{}))
       assert "open" in args
       refute Enum.any?(args, &String.starts_with?(&1, "http"))
     end
 
-    test "snapshot requests the ref-annotated tree and default session" do
-      args = argv(Browsing.run(%{command: "snapshot"}, %{}))
+    test "snapshot requests the ref-annotated tree in a tracked session" do
+      args = argv(run_browser(%{command: "snapshot"}, %{run_id: "snapshot-request"}))
       assert Enum.take(args, 2) == ["snapshot", "-i"]
-      # default session when no run id present
-      assert "zaq" in args
+      assert "snapshot-request" in args
+    end
+
+    test "a session name or run ID cannot substitute for a trusted holder" do
+      assert {:error, :holder_required} =
+               Browsing.run(%{command: "snapshot", session: "untracked"}, %{run_id: "request"})
     end
 
     test "fill passes selector and text as separate args" do
       args =
         argv(
-          Browsing.run(%{command: "fill", selector: "@e2", text: "me@acme.test"}, %{run_id: "r"})
+          run_browser(%{command: "fill", selector: "@e2", text: "me@acme.test"}, %{run_id: "r"})
         )
 
       assert Enum.take(args, 3) == ["fill", "@e2", "me@acme.test"]
     end
 
     test "press passes the key (form submit via Enter)" do
-      args = argv(Browsing.run(%{command: "press", key: "Enter"}, %{}))
+      args = argv(run_browser(%{command: "press", key: "Enter"}, %{}))
       assert Enum.take(args, 2) == ["press", "Enter"]
     end
 
     test "select passes selector and value" do
-      args = argv(Browsing.run(%{command: "select", selector: "#country", value: "FR"}, %{}))
+      args = argv(run_browser(%{command: "select", selector: "#country", value: "FR"}, %{}))
       assert ["select", "#country", "FR" | _] = args
     end
 
     test "an explicit session param overrides the context id" do
-      args = argv(Browsing.run(%{command: "snapshot", session: "custom"}, %{run_id: "r1"}))
+      args = argv(run_browser(%{command: "snapshot", session: "custom"}, %{run_id: "r1"}))
       assert "custom" in args
       refute "r1" in args
     end
@@ -216,7 +407,7 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
 
       args =
         argv(
-          Browsing.run(
+          run_browser(
             %{command: "open", url: "https://acme.test", allowed_domains: "attacker.test"},
             %{}
           )
@@ -230,7 +421,7 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
     test "administrator policy takes precedence over the legacy environment variable" do
       System.put_env("AGENT_BROWSER_ALLOWED_DOMAINS", "env.test")
       assert {:ok, _} = Zaq.System.save_web_browsing_config(%{allowed_domains: "admin.test"})
-      args = argv(Browsing.run(%{command: "snapshot"}, %{}))
+      args = argv(run_browser(%{command: "snapshot"}, %{}))
       assert "--allowed-domains" in args
       assert "admin.test" in args
       refute "env.test" in args
@@ -238,7 +429,7 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
 
     test "blank policy explicitly overrides inherited domain restriction" do
       System.put_env("AGENT_BROWSER_ALLOWED_DOMAINS", "env.test")
-      args = argv(Browsing.run(%{command: "snapshot"}, %{}))
+      args = argv(run_browser(%{command: "snapshot"}, %{}))
       assert "--allowed-domains" in args
       refute "env.test" in args
     end
@@ -247,65 +438,76 @@ defmodule Zaq.Agent.Tools.Web.BrowsingTest do
       fake_bin(~s(#!/bin/sh\nfor a in "$@"; do printf '[%s]\\n' "$a"; done\n))
       System.put_env("AGENT_BROWSER_ALLOWED_DOMAINS", "env.test")
 
-      assert {:ok, %{output: output}} = Browsing.run(%{command: "snapshot"}, %{})
+      assert {:ok, %{output: output}} = run_browser(%{command: "snapshot"}, %{})
       assert output =~ "[--allowed-domains]\n[]"
     end
 
     test "wait passes a selector-or-milliseconds value" do
-      args = argv(Browsing.run(%{command: "wait", wait_for: "3000"}, %{}))
+      args = argv(run_browser(%{command: "wait", wait_for: "3000"}, %{}))
       assert ["wait", "3000" | _] = args
     end
 
     test "text maps to the CLI `get text <selector>`" do
-      args = argv(Browsing.run(%{command: "text", selector: "body"}, %{}))
+      args = argv(run_browser(%{command: "text", selector: "body"}, %{}))
       assert ["get", "text", "body" | _] = args
     end
 
     test "uncheck passes the selector" do
-      args = argv(Browsing.run(%{command: "uncheck", selector: "#agree"}, %{}))
+      args = argv(run_browser(%{command: "uncheck", selector: "#agree"}, %{}))
       assert ["uncheck", "#agree" | _] = args
     end
 
     test "url maps to the CLI `get url` (for verifying navigation)" do
-      args = argv(Browsing.run(%{command: "url"}, %{}))
+      args = argv(run_browser(%{command: "url"}, %{}))
       assert ["get", "url" | _] = args
     end
 
     test "scrollintoview passes the selector" do
-      args = argv(Browsing.run(%{command: "scrollintoview", selector: "@e5"}, %{}))
+      args = argv(run_browser(%{command: "scrollintoview", selector: "@e5"}, %{}))
       assert ["scrollintoview", "@e5" | _] = args
     end
 
     test "type passes selector and text" do
       args =
-        argv(Browsing.run(%{command: "type", selector: "@e3", text: "hello world"}, %{}))
+        argv(run_browser(%{command: "type", selector: "@e3", text: "hello world"}, %{}))
 
       assert ["type", "@e3", "hello world" | _] = args
     end
 
     test "check passes the selector" do
-      args = argv(Browsing.run(%{command: "check", selector: "#agree"}, %{}))
+      args = argv(run_browser(%{command: "check", selector: "#agree"}, %{}))
       assert ["check", "#agree" | _] = args
     end
 
-    test "close builds the close command" do
-      args = argv(Browsing.run(%{command: "close"}, %{}))
-      assert "close" in args
+    @tag :tmp_dir
+    test "closing an absent session does not create a directory or invoke the CLI", %{
+      tmp_dir: tmp_dir
+    } do
+      root = Path.join(tmp_dir, "sockets")
+      previous_root = System.get_env("AGENT_BROWSER_SOCKET_DIR")
+      System.put_env("AGENT_BROWSER_SOCKET_DIR", root)
+      on_exit(fn -> restore("AGENT_BROWSER_SOCKET_DIR", previous_root) end)
+      launched = Path.join(tmp_dir, "launched")
+      fake_bin("#!/bin/sh\ntouch '#{launched}'\n")
+
+      assert {:ok, %{command: "close", output: ""}} = run_browser(%{command: "close"}, %{})
+      refute File.exists?(root)
+      refute File.exists?(launched)
     end
 
     test "an integer run id is stringified into the session" do
-      args = argv(Browsing.run(%{command: "snapshot"}, %{run_id: 42}))
+      args = argv(run_browser(%{command: "snapshot"}, %{run_id: 42}))
       assert "42" in args
     end
 
     test "a string-keyed run id in the context is honored" do
-      args = argv(Browsing.run(%{command: "snapshot"}, %{"run_id" => "str-key"}))
+      args = argv(run_browser(%{command: "snapshot"}, %{"run_id" => "str-key"}))
       assert "str-key" in args
     end
 
     test "form-value text with shell metacharacters is passed intact" do
       injection = "a'; drop table; --"
-      args = argv(Browsing.run(%{command: "fill", selector: "@e2", text: injection}, %{}))
+      args = argv(run_browser(%{command: "fill", selector: "@e2", text: injection}, %{}))
       assert injection in args
     end
   end
@@ -354,7 +556,7 @@ fi
         end
       }
 
-      assert {:ok, %{record: ^document}} = Browsing.run(%{command: "screenshot"}, context)
+      assert {:ok, %{record: ^document}} = run_browser(%{command: "screenshot"}, context)
       assert_receive {:browser_trace, folder_started}
       assert_receive {:browser_trace, folder_done}
       assert_receive {:browser_trace, file_started}
@@ -419,9 +621,9 @@ fi
       end)
 
       assert {:ok, %{record: %Record{id: "saved-100"} = saved, output: "Screenshot saved"}} =
-               Jido.Exec.run(Browsing, %{command: "screenshot"}, %{
-                 node_router: Zaq.NodeRouterMock
-               })
+               with_holder(%{node_router: Zaq.NodeRouterMock}, fn context ->
+                 Jido.Exec.run(Browsing, %{command: "screenshot"}, context)
+               end)
 
       assert saved.provenance_ref == document.provenance_ref
 
@@ -439,7 +641,7 @@ fi
       refute name =~ "secret"
 
       assert {:ok, %{record: %Record{id: "saved-100"}}} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert_received {:screenshot_upload, %{"name" => second_name}, _actor}
       refute second_name == name
@@ -450,7 +652,7 @@ fi
       System.put_env("AGENT_BROWSER_BIN", "/nonexistent/should-not-run")
 
       assert {:error, "Screenshot destination is not configured"} =
-               Browsing.run(%{command: "screenshot"}, %{})
+               run_browser(%{command: "screenshot"}, %{})
     end
 
     test "rejects a non-web current page without creating a folder or screenshot" do
@@ -474,7 +676,7 @@ if [ "$1" = "get" ]; then echo 'about:blank'; else exit 14; fi
       end)
 
       assert {:error, "Screenshot requires a current HTTP(S) page"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
     end
 
     test "rejects an HTTP scheme without a host without listing or capturing" do
@@ -499,7 +701,7 @@ if [ "$1" = "get" ]; then echo 'https:relative'; else exit 14; fi
       end)
 
       assert {:error, "Screenshot requires a current HTTP(S) page"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == before
     end
@@ -536,7 +738,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else exit 14; fi
       end)
 
       assert {:error, "Screenshot destination folder could not be listed"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == before
     end
@@ -618,9 +820,9 @@ fi
       before = Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png"))
 
       assert {:ok, %{record: %Record{id: "saved-race-43"}, output: "Screenshot saved"} = result} =
-               Jido.Exec.run(Browsing, %{command: "screenshot"}, %{
-                 node_router: Zaq.NodeRouterMock
-               })
+               with_holder(%{node_router: Zaq.NodeRouterMock}, fn context ->
+                 Jido.Exec.run(Browsing, %{command: "screenshot"}, context)
+               end)
 
       assert result == %{command: "screenshot", record: saved_record, output: "Screenshot saved"}
       assert_received :race_initial_listing
@@ -699,7 +901,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else exit 14; fi
       end)
 
       assert {:error, "Screenshot destination folder could not be created"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert Agent.get(counter, & &1) == 2
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == before
@@ -735,7 +937,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else echo 'ok'; fi
       end)
 
       assert {:error, "Screenshot file missing, too large or not a valid PNG"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == []
     end
@@ -775,7 +977,7 @@ fi
       end)
 
       assert {:error, "Screenshot file missing, too large or not a valid PNG"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == []
     end
@@ -811,7 +1013,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else exit 37; fi
       end)
 
       assert {:error, "Screenshot destination folder listing is incomplete"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
     end
 
     test "creates a hostname folder, uses its canonical ID and does not claim success on upload failure" do
@@ -859,7 +1061,7 @@ fi
       end)
 
       assert {:error, "Screenshot could not be saved to the configured destination"} =
-               Browsing.run(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "screenshot"}, %{node_router: Zaq.NodeRouterMock})
 
       assert_received {:screenshot_create,
                        %{
@@ -881,7 +1083,7 @@ fi
       System.put_env("AGENT_BROWSER_BIN", "/nonexistent/should-not-run")
 
       assert {:error, "Web browsing policy unavailable; browser command not executed"} =
-               Browsing.run(%{command: "snapshot"}, %{node_router: Zaq.NodeRouterMock})
+               run_browser(%{command: "snapshot"}, %{node_router: Zaq.NodeRouterMock})
     end
 
     test "rejects a command outside the allowlist without spawning" do
@@ -941,7 +1143,7 @@ fi
       before = Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png"))
 
       assert {:error, "Screenshot capture failed: agent-browser not installed"} =
-               Browsing.run(%{command: "screenshot"}, stub_screenshot_destination())
+               run_browser(%{command: "screenshot"}, stub_screenshot_destination())
 
       refute File.exists?(path)
       assert Path.wildcard(Path.join(System.tmp_dir!(), "zaq-browser-*.png")) == before
@@ -958,7 +1160,7 @@ fi
 ))
 
       assert {:error, message} =
-               Browsing.run(%{command: "screenshot"}, stub_screenshot_destination())
+               run_browser(%{command: "screenshot"}, stub_screenshot_destination())
 
       assert message =~ "Screenshot capture failed (exit 42)"
       assert message =~ "Capture denied"
@@ -975,16 +1177,37 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else sleep 5; fi
 ))
 
       assert {:error, "Screenshot capture timed out"} =
-               Browsing.run(
+               run_browser(
                  %{command: "screenshot", timeout_ms: 800},
                  stub_screenshot_destination()
                )
     end
 
+    test "a timeout reading the screenshot URL releases the existing session" do
+      fake_bin("""
+      #!/bin/sh
+      case "$1" in
+        get) sleep 5 ;;
+        snapshot) echo "$AGENT_BROWSER_SOCKET_DIR" ;;
+      esac
+      """)
+
+      with_holder(stub_screenshot_destination(), fn context ->
+        assert {:ok, %{output: first}} = Browsing.run(%{command: "snapshot"}, context)
+
+        assert {:error, "url timed out"} =
+                 Browsing.run(%{command: "screenshot", timeout_ms: 100}, context)
+
+        assert {:ok, %{output: reopened}} = retry_browser_use(context, 100)
+        refute reopened == first
+        refute File.exists?(first)
+      end)
+    end
+
     test "maps a CLI non-zero exit to a descriptive error" do
       fake_bin("#!/bin/sh\necho 'element not found'\nexit 4\n")
 
-      assert {:error, message} = Browsing.run(%{command: "click", selector: "@e9"}, %{})
+      assert {:error, message} = run_browser(%{command: "click", selector: "@e9"}, %{})
       assert message =~ "click failed (exit 4)"
       assert message =~ "element not found"
     end
@@ -992,7 +1215,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else sleep 5; fi
     test "maps a missing binary to an install hint" do
       System.put_env("AGENT_BROWSER_BIN", "/nonexistent/agent-browser")
 
-      assert {:error, message} = Browsing.run(%{command: "snapshot"}, %{})
+      assert {:error, message} = run_browser(%{command: "snapshot"}, %{})
       assert message =~ "agent-browser not installed"
     end
 
@@ -1000,7 +1223,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else sleep 5; fi
       fake_bin(~s(#!/bin/sh\nsleep 5\n))
 
       assert {:error, "open timed out"} =
-               Browsing.run(%{command: "open", url: "https://slow.test", timeout_ms: 50}, %{})
+               run_browser(%{command: "open", url: "https://slow.test", timeout_ms: 50}, %{})
     end
 
     test "honors AGENT_BROWSER_TIMEOUT_MS as the default timeout" do
@@ -1008,7 +1231,7 @@ if [ "$1" = "get" ]; then echo 'https://example.org/'; else sleep 5; fi
       fake_bin(~s(#!/bin/sh\nsleep 5\n))
 
       # No per-call timeout_ms → the env-derived default applies.
-      assert {:error, "snapshot timed out"} = Browsing.run(%{command: "snapshot"}, %{})
+      assert {:error, "snapshot timed out"} = run_browser(%{command: "snapshot"}, %{})
     end
   end
 end
