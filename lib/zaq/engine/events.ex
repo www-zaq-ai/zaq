@@ -3,6 +3,8 @@ defmodule Zaq.Engine.Events do
   Standardized Engine role event builders and dispatchers.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq, Zaq.NodeRouter], check: [aliases: true]
+
   alias Zaq.Event
   alias Zaq.Events.Helper
 

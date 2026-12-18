@@ -60,4 +60,23 @@ defmodule Zaq.Contracts.AttachmentMetadataTest do
              }) == %{"id" => "file"}
     end
   end
+
+  test "retains materialization source at the nesting limit and drops it past the limit" do
+    allowed_locator = Enum.reduce(1..5, "leaf", fn _, nested -> [nested] end)
+    allowed_source = %{"locator" => allowed_locator}
+    rejected_source = %{"locator" => [allowed_locator]}
+
+    metadata = %{
+      "id" => "file",
+      "kind" => "file",
+      "attributes" => %{"materialization_source" => allowed_source}
+    }
+
+    assert Record.attachment_metadata(metadata) == metadata
+
+    assert Record.attachment_metadata(%{
+             metadata
+             | "attributes" => %{"materialization_source" => rejected_source}
+           }) == %{"id" => "file", "kind" => "file"}
+  end
 end

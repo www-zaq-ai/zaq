@@ -13,6 +13,8 @@ defmodule Zaq.Types.EncryptedString do
   corrupted token still load without crashing.
   """
 
+  use Boundary, top_level?: true, deps: [Zaq.System.SecretConfig]
+
   use Ecto.Type
 
   alias Zaq.System.SecretConfig

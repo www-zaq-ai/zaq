@@ -119,8 +119,8 @@ defmodule ZaqWeb.E2EController do
   defp put_multilingual_progress!(document, phase) do
     job =
       Repo.get_by!(IngestJob,
-        document_id: document.id,
-        inserted_at: document.chunk_refresh_started_at
+        id: document.chunk_refresh_id,
+        document_id: document.id
       )
 
     indexed = if phase == "partial", do: 2, else: 3
@@ -137,7 +137,6 @@ defmodule ZaqWeb.E2EController do
         status: status,
         total_chunks: 3,
         ingested_chunks: indexed,
-        chunks_count: indexed,
         failed_chunks: length(failed),
         failed_chunk_indices: failed
       })
@@ -167,12 +166,12 @@ defmodule ZaqWeb.E2EController do
               metadata: %{"search_configuration" => "simple"}
             })
 
-          %{status: "completed"}
+          %{error: nil, indexed_at: DateTime.utc_now()}
         else
-          %{status: "failed_final", error: "Embedding unavailable"}
+          %{error: "Embedding unavailable", indexed_at: nil}
         end
 
-      Repo.update!(IngestChunkJob.changeset(child, attrs))
+      Repo.update!(Ecto.Changeset.change(child, attrs))
     end)
   end
 

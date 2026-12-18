@@ -44,6 +44,13 @@ defmodule Zaq.System.CommandTest do
       assert {:ok, "no-newline-tail"} = Command.run(bin, [])
     end
 
+    @tag timeout: 5_000
+    test "accepts an infinite timeout and captures output on successful exit" do
+      bin = fake_bin("#!/bin/sh\necho no-deadline\n")
+
+      assert Command.run(bin, [], timeout_ms: :infinity) == {:ok, "no-deadline"}
+    end
+
     test "runs a bare executable name resolved on PATH" do
       # `true` exits 0 with no output; proves PATH resolution (not just abs paths).
       assert {:ok, ""} = Command.run("true", [])

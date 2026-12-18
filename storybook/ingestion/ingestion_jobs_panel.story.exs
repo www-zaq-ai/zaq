@@ -18,7 +18,6 @@ defmodule Storybook.Ingestion.IngestionJobsPanel do
         total_chunks: 4,
         ingested_chunks: 4,
         failed_chunks: 0,
-        chunks_count: 0,
         error: nil
       },
       %{
@@ -28,10 +27,9 @@ defmodule Storybook.Ingestion.IngestionJobsPanel do
         mode: "async",
         started_at: ~U[2024-06-02 08:00:00Z],
         completed_at: nil,
-        total_chunks: 0,
-        ingested_chunks: 0,
+        total_chunks: 2,
+        ingested_chunks: 2,
         failed_chunks: 0,
-        chunks_count: 2,
         error: "sample error"
       }
     ]

@@ -10,7 +10,7 @@ defmodule Zaq.Ingestion.ExternalPermissionsTest do
   alias Zaq.Permissions
 
   setup do
-    {:ok, document} = Document.upsert(%{source: "external-permissions/test.md"})
+    {:ok, document} = Document.create(%{source: "external-permissions/test.md"})
     %{document: document}
   end
 
@@ -92,6 +92,98 @@ defmodule Zaq.Ingestion.ExternalPermissionsTest do
            )
 
     assert Permissions.list_direct(document) == []
+  end
+
+  test "removes a stale grant when a blank Disk target cannot be mapped",
+       %{document: document} do
+    {:ok, team} = People.create_team(%{name: "Previously authorized team"})
+
+    assert {:ok, _} =
+             Permissions.replace(document, [%{team_id: team.id, access_rights: ["read"]}])
+
+    assert [%{team_id: team_id, access_rights: ["read"]}] =
+             Permissions.list_direct(document)
+
+    assert team_id == team.id
+
+    grant = disk_grant("person", " \t ", ["read"])
+
+    assert {:ok, []} =
+             ExternalPermissions.replace_from_source(
+               document,
+               "disk",
+               "missing-identity-file",
+               [grant]
+             )
+
+    assert Permissions.list_direct(document) == []
+    refute Permissions.can?(nil, :read, document)
+  end
+
+  property "blank Disk targets do not override a valid team read grant", %{document: document} do
+    {:ok, team} = People.create_team(%{name: "Authorized team"})
+
+    check all(
+            target_type <- StreamData.member_of(["person", "team"]),
+            blank_target <-
+              StreamData.string([32, 9, 10], min_length: 1, max_length: 12),
+            max_runs: 20
+          ) do
+      grants = [
+        disk_grant("team", team.id, ["read"]),
+        disk_grant(target_type, blank_target, ["write"])
+      ]
+
+      assert {:ok, _} = ExternalPermissions.replace_from_source(document, "disk", "file", grants)
+
+      assert [entry] = Permissions.list_direct(document)
+      assert entry.team_id == team.id
+      assert is_nil(entry.person_id)
+      assert entry.access_rights == ["read"]
+      refute Permissions.can?(nil, :read, document)
+    end
+  end
+
+  property "unsigned owner metadata cannot create an external person or document grant",
+           %{document: document} do
+    check all(
+            suffix <- StreamData.string(:alphanumeric, min_length: 1, max_length: 12),
+            id <- StreamData.one_of([StreamData.constant(nil), StreamData.constant("")]),
+            max_runs: 20
+          ) do
+      candidate_email = "unsigned-#{suffix}@example.test"
+
+      grant =
+        permission(
+          %{
+            "type" => "user",
+            "access_rights" => ["read"],
+            "principal_key" => "opaque-#{suffix}",
+            "owner" => candidate_email,
+            "provider_user_id" => candidate_email
+          },
+          id
+        )
+
+      log =
+        capture_log(fn ->
+          assert {:ok, []} =
+                   ExternalPermissions.replace_from_source(
+                     document,
+                     "google_drive",
+                     "unsigned-identity-file",
+                     [grant]
+                   )
+        end)
+
+      assert log =~ ":connector_mismatch"
+      assert Permissions.list_direct(document) == []
+
+      refute Repo.exists?(
+               from channel in PersonChannel,
+                 where: channel.channel_identifier == ^candidate_email
+             )
+    end
   end
 
   test "ignores a Disk projection with an unsupported direct target", %{document: document} do

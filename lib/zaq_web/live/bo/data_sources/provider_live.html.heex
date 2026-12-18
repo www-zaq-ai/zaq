@@ -471,6 +471,7 @@
             <div class="font-mono text-[0.68rem] text-black/60 break-all">{native_mime_type}</div>
             <select
               name={"form[settings][connect][export_defaults_by_native_mime][#{native_mime_type}]"}
+              phx-no-unused-field
               class="w-full h-10 px-3 rounded-xl border border-black/10 bg-[#f5f5f5] text-black text-xs font-mono outline-none focus:border-[#03b6d4] transition-colors"
             >
               <option :if={is_nil(selected_mime)} value={unset_export_mime()} selected disabled>

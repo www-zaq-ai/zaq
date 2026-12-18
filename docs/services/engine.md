@@ -667,6 +667,25 @@ Adapter inbound path:
 
 ---
 
+## Background job status
+
+`GetJobStatus` monitors a tracked Oban tree by `root_job_id`. The original
+Back Office requester or a current super admin can read the entire tree.
+Root metadata, counts and details come from one database snapshot. Counts cover
+the root and all descendants. Details show executing jobs first, then ready,
+retrying or scheduled jobs, and terminal failures.
+Completed successes are omitted unless `include_completed` is set.
+Use `next_offset` to see additional details as the live tree changes.
+
+Set `wait_ms` to at most 3,000, within the calling step's timeout. The
+Action returns as soon as the tree is terminal or returns the latest snapshot
+when the wait expires. `terminal` means every job has finished and no more
+children can be added; `successful` also requires every job to have completed.
+Terminal trees become eligible for pruning 30 days after the last job finishes.
+Ingestion retains execution rows until the durable summary has been reconciled.
+Pruning processes whole trees in bounded batches; historical ingestion results
+remain available after Oban status expires.
+
 ## Modules
 
 ### Connect storage (`Zaq.Engine.Connect`)

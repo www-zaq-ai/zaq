@@ -1,14 +1,16 @@
 defmodule Zaq.UserPortal.ConnectBootstrapTest do
   use Zaq.DataCase, async: false
   use Oban.Testing, repo: Zaq.Repo
+  use ExUnitProperties
 
   import Mox
+  alias StreamData
   alias Zaq.Accounts
   alias Zaq.Accounts.User
   alias Zaq.Engine.Extension.Health
   alias Zaq.Repo
   alias Zaq.System
-  alias Zaq.UserPortal.{ClientMock, InstallationWorker, Onboarding}
+  alias Zaq.UserPortal.{ClientMock, GatewayBinding, InstallationWorker, Onboarding}
 
   @fingerprint String.duplicate("ab", 48)
   @portal_url "https://portal.example.test"
@@ -255,6 +257,80 @@ defmodule Zaq.UserPortal.ConnectBootstrapTest do
 
     assert_received {:gateway_operation, :status, _}
     refute_received {:gateway_operation, _, _}
+  end
+
+  test "does not bind when a healthy Gateway Connect omits the bind token", %{admin: admin} do
+    gateway_runtime(:healthy)
+
+    stub(ClientMock, :bind, fn _bind_token, _fingerprint ->
+      flunk("Portal bind should not be called without a bind token")
+    end)
+
+    expect(ClientMock, :connect, fn "portal-token", true -> {:ok, connection()} end)
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, %{must_change_password: false}, _, {:ok, :gateway_enrollment_incomplete}} =
+             finish_connect(admin)
+
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "does not bind when a prepared Gateway reports the Portal URL with the wrong scheme", %{
+    admin: admin
+  } do
+    gateway_runtime(:healthy, %{status: {:ok, prepared("http://portal.example.test")}})
+
+    stub(ClientMock, :bind, fn _bind_token, _fingerprint ->
+      flunk("Portal bind should not be called for a non-HTTPS Portal URL")
+    end)
+
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, %{must_change_password: false}, _, {:ok, :gateway_enrollment_incomplete}} =
+             finish_connect(admin)
+
+    assert_received {:gateway_operation, :status, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  test "does not bind when a prepared Gateway has no usable Portal URL", %{admin: admin} do
+    gateway_runtime(:healthy, %{status: {:ok, prepared(nil)}})
+
+    stub(ClientMock, :bind, fn _bind_token, _fingerprint ->
+      flunk("Portal bind should not be called without a usable Portal URL")
+    end)
+
+    expect_bind_token()
+    expect(ClientMock, :confirm_connection, fn "ack-token" -> :ok end)
+
+    assert {:ok, %{must_change_password: false}, _, {:ok, :gateway_enrollment_incomplete}} =
+             finish_connect(admin)
+
+    assert_received {:gateway_operation, :status, _}
+    refute_received {:gateway_operation, _, _}
+  end
+
+  property "does not enroll for nonbinary bind tokens", %{admin: admin} do
+    gateway_runtime(:healthy, %{status: {:ok, prepared()}})
+
+    stub(ClientMock, :bind, fn _bind_token, _fingerprint ->
+      flunk("Portal bind should not be called for a nonbinary token")
+    end)
+
+    check all(
+            token <-
+              StreamData.one_of([
+                StreamData.constant(nil),
+                StreamData.boolean(),
+                StreamData.integer(),
+                StreamData.list_of(StreamData.integer(0..255), max_length: 12)
+              ]),
+            max_runs: 30
+          ) do
+      assert GatewayBinding.enroll(ClientMock, admin.id, token) == :incomplete
+      refute_received {:gateway_operation, _, _}
+    end
   end
 
   defp finish_connect(admin),

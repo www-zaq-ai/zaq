@@ -33,6 +33,10 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   mechanism.
   """
 
+  use Boundary,
+    top_level?: true,
+    deps: [Zaq.Engine.Workflows.Action, Zaq.Engine.Workflows.Step.Edge]
+
   use Ecto.Schema
   import Ecto.Changeset
 

@@ -32,8 +32,8 @@ defmodule Zaq.Ingestion.IngestJobTest do
     end
 
     test "accepts all valid statuses" do
-      for status <- IngestJob.statuses() do
-        attrs = %{file_path: "file.md", status: status, mode: "inline"}
+      for status <- ~w(pending processing completed completed_with_errors failed cancelled) do
+        attrs = %{file_path: "file.md", status: status, mode: "async"}
         assert IngestJob.changeset(%IngestJob{}, attrs).valid?
       end
     end
@@ -48,7 +48,6 @@ defmodule Zaq.Ingestion.IngestJobTest do
         error: nil,
         started_at: now,
         completed_at: now,
-        chunks_count: 42,
         total_chunks: 50,
         ingested_chunks: 42,
         failed_chunks: 8,
@@ -71,10 +70,6 @@ defmodule Zaq.Ingestion.IngestJobTest do
       changeset = IngestJob.changeset(%IngestJob{}, attrs)
       assert changeset.valid?
       assert Ecto.Changeset.get_change(changeset, :volume_name) == "docs"
-    end
-
-    test "exposes valid mode list" do
-      assert IngestJob.modes() == ["inline", "async"]
     end
 
     test "accepts optional source_record field" do

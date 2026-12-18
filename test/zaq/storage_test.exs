@@ -129,6 +129,33 @@ defmodule Zaq.StorageTest do
     assert second.pagination.cursor == nil
   end
 
+  test "folder-only pages apply the kind filter before pagination", %{
+    root: root,
+    storage_opts: opts
+  } do
+    original = Application.get_env(:zaq, Zaq.Storage)
+    Application.put_env(:zaq, Zaq.Storage, base_path: root, volumes: %{"archives" => root})
+    on_exit(fn -> Application.put_env(:zaq, Zaq.Storage, original || []) end)
+
+    File.write!(Path.join(root, "a.txt"), "")
+    File.mkdir!(Path.join(root, "b"))
+    File.write!(Path.join(root, "c.txt"), "")
+    File.mkdir!(Path.join(root, "d"))
+
+    params = %{"filters" => %{"parent" => "archives", "kind" => "folder"}, "page_size" => 1}
+    opts = Keyword.put(opts, :skip_permissions, true)
+
+    assert {:ok, first} = Storage.list_documents(params, opts)
+    assert Enum.map(first.entries, & &1.name) == ["b"]
+    assert first.pagination.has_more?
+
+    assert {:ok, second} =
+             Storage.list_documents(Map.put(params, "page_token", first.pagination.cursor), opts)
+
+    assert Enum.map(second.entries, & &1.name) == ["d"]
+    refute second.pagination.has_more?
+  end
+
   test "list_documents/1 omits a configured volume whose root does not exist", %{
     root: root,
     storage_opts: opts
@@ -1137,6 +1164,12 @@ defmodule Zaq.StorageTest do
                actor_opts
              )
 
+    assert {:error, :unauthorized} =
+             Storage.update_document(
+               %{"file_id" => source.id, "parent_id" => dest.id},
+               actor_opts
+             )
+
     assert File.exists?(Path.join(root, "renamed.md"))
     refute File.exists?(Path.join(root, "dest/renamed.md"))
 
@@ -1157,6 +1190,39 @@ defmodule Zaq.StorageTest do
 
     assert {:ok, %{entry: _}} =
              Storage.update_document(%{"file_id" => moved.id, "content" => "admin"}, admin_opts)
+  end
+
+  test "a move resolves a canonical directory ID and rejects display paths", %{
+    root: root,
+    storage_opts: opts
+  } do
+    opts = Keyword.put(opts, :skip_permissions, true)
+    File.mkdir!(Path.join(root, "dest"))
+    File.write!(Path.join(root, "report.md"), "report")
+    assert {:ok, source} = Storage.file_info("archives", "report.md", opts)
+    assert {:ok, dest} = Storage.file_info("archives", "dest", opts)
+
+    for invalid_parent <- ["dest", Ecto.UUID.generate(), 17] do
+      assert {:error, :not_found} =
+               Storage.update_document(
+                 %{"file_id" => source.id, "parent_id" => invalid_parent},
+                 opts
+               )
+    end
+
+    assert {:error, :not_a_directory} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => source.id}, opts)
+
+    assert {:ok, %{entry: %{relative_path: "dest/report.md"}}} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => dest.id}, opts)
+
+    assert {:error, :already_in_destination} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => dest.id}, opts)
+
+    assert File.read!(Path.join(root, "dest/report.md")) == "report"
+
+    assert {:ok, %{entry: %{relative_path: "report.md"}}} =
+             Storage.update_document(%{"file_id" => source.id, "parent_id" => "archives"}, opts)
   end
 
   test "delete_document requires delete permission and leaves denied entries intact", %{

@@ -211,4 +211,47 @@ defmodule ZaqWeb.Components.DesignSystem.MetricCardTest do
     assert html =~ "id=\"dashboard-metric-documents-ingested-card\""
     assert html =~ "id=\"dashboard-knowledge-base-metrics-link\""
   end
+
+  test "metric_card/1 leaves the card unlinked for a non-map primary_link" do
+    html =
+      render_component(&MetricCard.metric_card/1,
+        id: "metric-invalid-primary",
+        label: "Requests",
+        value: 42,
+        primary_link: "/bo/invalid-primary"
+      )
+
+    assert html =~ ~s(id="metric-invalid-primary")
+    assert html =~ "Requests"
+    assert html =~ "42"
+    refute html =~ ~r/<a\b/
+    refute html =~ "/bo/invalid-primary"
+  end
+
+  test "metric_card/1 falls back when scalar payload display metadata has an invalid shape" do
+    html =
+      render_component(&MetricCard.metric_card/1,
+        id: "metric-invalid-payload-display",
+        range: "last 14d",
+        hint: "Imported metrics",
+        card: %ScalarPayload{
+          label: "Imports",
+          value: 17,
+          display: %{
+            range: "discarded range",
+            hint: "discarded hint",
+            extra: %{unexpected_owner: "discarded owner"}
+          }
+        }
+      )
+
+    assert html =~ ~s(id="metric-invalid-payload-display")
+    assert html =~ "Imports"
+    assert html =~ "17"
+    assert html =~ "range: last 14d · Imported metrics"
+    refute html =~ "discarded range"
+    refute html =~ "discarded hint"
+    refute html =~ "discarded owner"
+    refute html =~ "unexpected owner:"
+  end
 end

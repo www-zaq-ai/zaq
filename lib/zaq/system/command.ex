@@ -20,6 +20,8 @@ defmodule Zaq.System.Command do
   `output` contains combined stdout and stderr with trailing newlines removed.
   """
 
+  use Boundary, top_level?: true
+
   require Logger
 
   @default_timeout_ms 60_000
