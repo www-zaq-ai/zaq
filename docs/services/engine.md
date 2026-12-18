@@ -650,6 +650,13 @@ Adapter inbound path:
 
 ## Background job status
 
+`workflow.schedule_action` creates a standalone tracked Oban job. The requesting
+Back Office user owns it and can use the returned `job_id` as `root_job_id`.
+Only the owner can replace a pending schedule. The target must be granted to the
+originating agent both when the job is scheduled and when it runs. A permanent
+authorization denial cancels the job. Schedules created before authorization
+was required must be created afresh.
+
 `GetJobStatus` monitors a tracked Oban tree by `root_job_id`. The original
 Back Office requester or a current super admin can read the entire tree.
 Root metadata, counts and details come from one database snapshot. Counts cover

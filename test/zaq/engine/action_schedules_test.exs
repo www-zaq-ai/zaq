@@ -2,6 +2,8 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   use Zaq.DataCase, async: true
   use Oban.Testing, repo: Zaq.Repo
 
+  import Zaq.ActionScheduleFixtures
+
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ActionSchedules.Worker
 
@@ -58,16 +60,31 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   defp future_datetime(seconds \\ 3_600), do: DateTime.add(DateTime.utc_now(), seconds, :second)
   defp arg(job, key), do: job.args[Atom.to_string(key)] || job.args[key]
 
+  setup do
+    agent =
+      scheduling_agent_fixture([
+        "basic.increment",
+        "basic.decrement",
+        "basic.log",
+        "general.encode_base64"
+      ])
+
+    %{actor: scheduling_actor(agent)}
+  end
+
   describe "schedule_action/2" do
-    test "creates a pending Oban job for a new schedule id" do
+    test "creates a pending Oban job for a new schedule id", %{actor: actor} do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, job} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "reminder:1",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: future_datetime()
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "reminder:1",
+                     action_key: "basic.increment",
+                     params: %{value: 1},
+                     scheduled_at: future_datetime()
+                   },
+                   actor
+                 )
 
         assert job.worker == inspect(Worker)
         assert job.queue == "scheduled_actions"
@@ -75,116 +92,87 @@ defmodule Zaq.Engine.ActionSchedulesTest do
         assert arg(job, :action_key) == "basic.increment"
         assert arg(job, :params) in [%{"value" => 1}, %{value: 1}]
 
-        assert %Oban.Job{id: id} = ActionSchedules.get_pending_schedule("reminder:1")
-        assert id == job.id
+        assert %Oban.Job{state: "scheduled"} = Repo.get!(Oban.Job, job.id)
+        assert job.meta["owner_id"] == actor.user_id
       end)
     end
 
-    test "updates an existing pending schedule by schedule id" do
+    test "updates an existing pending schedule by schedule id", %{actor: actor} do
       Oban.Testing.with_testing_mode(:manual, fn ->
         first_time = future_datetime(3_600)
         second_time = future_datetime(7_200)
 
         assert {:ok, first} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "buffer:user-1",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: first_time
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "buffer:user-1",
+                     action_key: "basic.increment",
+                     params: %{value: 1},
+                     scheduled_at: first_time
+                   },
+                   actor
+                 )
 
         assert {:ok, second} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "buffer:user-1",
-                   action_key: "basic.decrement",
-                   params: %{value: 5},
-                   scheduled_at: second_time
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "buffer:user-1",
+                     action_key: "basic.decrement",
+                     params: %{value: 5},
+                     scheduled_at: second_time
+                   },
+                   actor
+                 )
 
         assert second.id == first.id
         assert arg(second, :action_key) == "basic.decrement"
         assert arg(second, :params) in [%{"value" => 5}, %{value: 5}]
         assert DateTime.compare(second.scheduled_at, first.scheduled_at) == :gt
 
-        assert [job] = ActionSchedules.list_pending_schedules(["buffer:user-1"])
+        assert [job] = all_enqueued(worker: Worker, args: %{schedule_id: "buffer:user-1"})
         assert job.id == first.id
+        assert job.meta == first.meta
       end)
     end
 
-    test "list_pending_schedules/0 returns all pending schedules ordered by scheduled_at" do
-      Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, _late} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "list:late",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: future_datetime(7_200)
-                 })
-
-        assert {:ok, _early} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "list:early",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: future_datetime(3_600)
-                 })
-
-        assert {:ok, _middle} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "list:middle",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: future_datetime(5_400)
-                 })
-
-        assert ActionSchedules.list_pending_schedules()
-               |> Enum.map(&arg(&1, :schedule_id)) == ["list:early", "list:middle", "list:late"]
-      end)
-    end
-
-    test "list_pending_schedules/1 returns no jobs for an empty id list" do
-      Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, _job} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "list:not-returned",
-                   action_key: "basic.increment",
-                   params: %{value: 1},
-                   scheduled_at: future_datetime()
-                 })
-
-        assert ActionSchedules.list_pending_schedules([]) == []
-      end)
-    end
-
-    test "rejects unknown actions before enqueueing" do
+    test "rejects unknown actions before enqueueing", %{actor: actor} do
       assert {:error, {:unknown_action, "nope.missing"}} =
-               ActionSchedules.schedule_action(%{
-                 schedule_id: "bad:action",
-                 action_key: "nope.missing",
-                 params: %{},
-                 scheduled_at: future_datetime()
-               })
+               ActionSchedules.schedule_action(
+                 %{
+                   schedule_id: "bad:action",
+                   action_key: "nope.missing",
+                   params: %{},
+                   scheduled_at: future_datetime()
+                 },
+                 actor
+               )
     end
 
-    test "rejects params that do not satisfy the target action schema" do
+    test "rejects params that do not satisfy the target action schema", %{actor: actor} do
       assert {:error, _reason} =
-               ActionSchedules.schedule_action(%{
-                 schedule_id: "bad:params",
-                 action_key: "basic.increment",
-                 params: %{},
-                 scheduled_at: future_datetime()
-               })
+               ActionSchedules.schedule_action(
+                 %{
+                   schedule_id: "bad:params",
+                   action_key: "basic.increment",
+                   params: %{},
+                   scheduled_at: future_datetime()
+                 },
+                 actor
+               )
     end
 
-    test "stores validated params including target action defaults" do
+    test "stores validated params including target action defaults", %{actor: actor} do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, job} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "log:default-level",
-                   action_key: "basic.log",
-                   params: %{message: "Hi in schedule"},
-                   scheduled_at: future_datetime()
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "log:default-level",
+                     action_key: "basic.log",
+                     params: %{message: "Hi in schedule"},
+                     scheduled_at: future_datetime()
+                   },
+                   actor
+                 )
 
         assert arg(job, :params) in [
                  %{"message" => "Hi in schedule", "level" => :info},
@@ -202,10 +190,10 @@ defmodule Zaq.Engine.ActionSchedulesTest do
       }
 
       assert {:error, {:invalid_field, :schedule_id, :blank}} =
-               ActionSchedules.schedule_action(Map.put(base, :schedule_id, "   "))
+               ActionSchedules.schedule_action(Map.put(base, :schedule_id, "   "), nil)
 
       assert {:error, {:invalid_field, :action_key, :blank}} =
-               ActionSchedules.schedule_action(%{base | action_key: "\n\t"})
+               ActionSchedules.schedule_action(%{base | action_key: "\n\t"}, nil)
     end
 
     test "rejects missing or non-string required string fields" do
@@ -217,10 +205,10 @@ defmodule Zaq.Engine.ActionSchedulesTest do
       }
 
       assert {:error, {:invalid_field, :schedule_id, :required_string}} =
-               ActionSchedules.schedule_action(Map.delete(base, :schedule_id))
+               ActionSchedules.schedule_action(Map.delete(base, :schedule_id), nil)
 
       assert {:error, {:invalid_field, :action_key, :required_string}} =
-               ActionSchedules.schedule_action(Map.put(base, :action_key, :basic_increment))
+               ActionSchedules.schedule_action(Map.put(base, :action_key, :basic_increment), nil)
     end
 
     test "rejects params that are missing or not a map" do
@@ -231,21 +219,22 @@ defmodule Zaq.Engine.ActionSchedulesTest do
       }
 
       assert {:error, {:invalid_field, :params, :required_map}} =
-               ActionSchedules.schedule_action(base)
+               ActionSchedules.schedule_action(base, nil)
 
       assert {:error, {:invalid_field, :params, :required_map}} =
-               ActionSchedules.schedule_action(Map.put(base, :params, value: 1))
+               ActionSchedules.schedule_action(Map.put(base, :params, value: 1), nil)
     end
 
     test "rejects scheduled_at that is missing or not a DateTime" do
       base = %{schedule_id: "schedule:1", action_key: "basic.increment", params: %{value: 1}}
 
       assert {:error, {:invalid_field, :scheduled_at, :required_utc_datetime}} =
-               ActionSchedules.schedule_action(base)
+               ActionSchedules.schedule_action(base, nil)
 
       assert {:error, {:invalid_field, :scheduled_at, :required_utc_datetime}} =
                ActionSchedules.schedule_action(
-                 Map.put(base, :scheduled_at, DateTime.to_iso8601(future_datetime()))
+                 Map.put(base, :scheduled_at, DateTime.to_iso8601(future_datetime())),
+                 nil
                )
     end
 
@@ -264,19 +253,19 @@ defmodule Zaq.Engine.ActionSchedulesTest do
       base = %{schedule_id: "bad:time", action_key: "basic.increment", params: %{value: 1}}
 
       assert {:error, {:invalid_field, :scheduled_at, :must_be_utc}} =
-               ActionSchedules.schedule_action(Map.put(base, :scheduled_at, non_utc))
+               ActionSchedules.schedule_action(Map.put(base, :scheduled_at, non_utc), nil)
 
       assert {:error, {:invalid_field, :scheduled_at, :must_be_future}} =
-               ActionSchedules.schedule_action(Map.put(base, :scheduled_at, past))
+               ActionSchedules.schedule_action(Map.put(base, :scheduled_at, past), nil)
     end
   end
 
-  describe "resolve_action/1" do
+  describe "authorize_action/2" do
     test "returns unknown_action for non-binary action keys" do
       assert {:error, {:unknown_action, :not_binary}} =
-               ActionSchedules.resolve_action(:not_binary)
+               ActionSchedules.authorize_action(:not_binary, nil)
 
-      assert {:error, {:unknown_action, 123}} = ActionSchedules.resolve_action(123)
+      assert {:error, {:unknown_action, 123}} = ActionSchedules.authorize_action(123, nil)
     end
   end
 
@@ -315,15 +304,20 @@ defmodule Zaq.Engine.ActionSchedulesTest do
   end
 
   describe "schema-agnostic action params (Nimble, Zoi, JSON Schema)" do
-    test "schedules a registered Zoi action and runs it from the persisted JSON args" do
+    test "schedules a registered Zoi action and runs it from the persisted JSON args", %{
+      actor: actor
+    } do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:ok, job} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "zoi:base64",
-                   action_key: "general.encode_base64",
-                   params: %{"data" => "hello"},
-                   scheduled_at: future_datetime()
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "zoi:base64",
+                     action_key: "general.encode_base64",
+                     params: %{"data" => "hello"},
+                     scheduled_at: future_datetime()
+                   },
+                   actor
+                 )
 
         persisted = Zaq.Repo.get!(Oban.Job, job.id)
 
@@ -334,17 +328,20 @@ defmodule Zaq.Engine.ActionSchedulesTest do
       end)
     end
 
-    test "rejects invalid Zoi params with an error and no job" do
+    test "rejects invalid Zoi params with an error and no job", %{actor: actor} do
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert {:error, _} =
-                 ActionSchedules.schedule_action(%{
-                   schedule_id: "zoi:invalid",
-                   action_key: "general.encode_base64",
-                   params: %{"data" => 123},
-                   scheduled_at: future_datetime()
-                 })
+                 ActionSchedules.schedule_action(
+                   %{
+                     schedule_id: "zoi:invalid",
+                     action_key: "general.encode_base64",
+                     params: %{"data" => 123},
+                     scheduled_at: future_datetime()
+                   },
+                   actor
+                 )
 
-        assert ActionSchedules.get_pending_schedule("zoi:invalid") == nil
+        refute_enqueued(worker: Worker, args: %{schedule_id: "zoi:invalid"})
       end)
     end
 

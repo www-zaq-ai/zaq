@@ -17,7 +17,11 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleAction do
         required: true,
         doc: "Tool registry key for the action to run when the schedule fires."
       ],
-      params: [type: :map, required: true, doc: "Params map passed to the scheduled action."],
+      params: [
+        type: {:map, :any, :any},
+        required: true,
+        doc: "Params map passed to the scheduled action."
+      ],
       scheduled_at: [
         type: :string,
         required: true,

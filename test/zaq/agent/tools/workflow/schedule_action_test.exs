@@ -2,10 +2,16 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
   use Zaq.DataCase, async: true
   use Oban.Testing, repo: Zaq.Repo
 
-  alias Zaq.Agent.Tools.Workflow.ScheduleAction
-  alias Zaq.Engine.ActionSchedules
+  import Zaq.ActionScheduleFixtures
 
-  test "schedules a registered action from UTC ISO8601 input" do
+  alias Zaq.Agent.Tools.Workflow.ScheduleAction
+  alias Zaq.Engine.ActionSchedules.Worker
+
+  setup do
+    %{actor: scheduling_actor(scheduling_agent_fixture(["basic.increment"]))}
+  end
+
+  test "schedules a registered action from UTC ISO8601 input", %{actor: actor} do
     Oban.Testing.with_testing_mode(:manual, fn ->
       scheduled_at = DateTime.utc_now() |> DateTime.add(3_600, :second) |> DateTime.to_iso8601()
 
@@ -17,10 +23,11 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
                    params: %{value: 1},
                    scheduled_at: scheduled_at
                  },
-                 %{}
+                 %{actor: actor}
                )
 
-      assert %Oban.Job{id: ^job_id} = ActionSchedules.get_pending_schedule("tool:schedule")
+      assert [%Oban.Job{id: ^job_id}] =
+               all_enqueued(worker: Worker, args: %{schedule_id: "tool:schedule"})
     end)
   end
 
@@ -49,7 +56,7 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
                %{}
              )
 
-    assert is_nil(ActionSchedules.get_pending_schedule("tool:invalid-date"))
+    refute_enqueued(worker: Worker, args: %{schedule_id: "tool:invalid-date"})
   end
 
   test "rejects non-string scheduled_at values before scheduling" do
@@ -64,10 +71,10 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
                %{}
              )
 
-    assert is_nil(ActionSchedules.get_pending_schedule("tool:non-string-date"))
+    refute_enqueued(worker: Worker, args: %{schedule_id: "tool:non-string-date"})
   end
 
-  test "surfaces target action validation errors" do
+  test "surfaces target action validation errors", %{actor: actor} do
     scheduled_at = DateTime.utc_now() |> DateTime.add(3_600, :second) |> DateTime.to_iso8601()
 
     assert {:error, _reason} =
@@ -78,7 +85,27 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
                  params: %{},
                  scheduled_at: scheduled_at
                },
-               %{}
+               %{actor: actor}
              )
+  end
+
+  test "request fields and flat context cannot supply the configured agent", %{actor: actor} do
+    params = %{
+      schedule_id: "tool:spoof",
+      action_key: "basic.increment",
+      params: %{value: 1},
+      scheduled_at: DateTime.utc_now() |> DateTime.add(3_600, :second) |> DateTime.to_iso8601(),
+      actor: actor,
+      configured_agent_id: actor.configured_agent_id,
+      user_id: actor.user_id
+    }
+
+    assert {:error, :action_not_authorized} =
+             ScheduleAction.run(params, %{
+               actor: Map.delete(actor, :configured_agent_id),
+               configured_agent_id: actor.configured_agent_id
+             })
+
+    refute_enqueued(worker: Worker, args: %{schedule_id: "tool:spoof"})
   end
 end
