@@ -78,6 +78,10 @@ defmodule Zaq.Agent.Tools.DataSource.CreateDocumentTest do
     def dispatch(%Event{}), do: %{Event.new(%{}, :channels) | response: :ok}
   end
 
+  test "pre-validation preserves non-map params" do
+    assert {:ok, :raw_params} = CreateDocument.on_before_validate_params(:raw_params)
+  end
+
   test "dispatches datasource create_file action" do
     assert {:ok, %{status: "created", record: %{"id" => "f1"}}} =
              CreateDocument.run(%{provider: "google_drive", name: "Doc"}, %{

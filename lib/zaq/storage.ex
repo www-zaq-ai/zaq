@@ -125,7 +125,7 @@ defmodule Zaq.Storage do
     end
   end
 
-  @doc "Reads a storage file's bytes."
+  @doc "Reads an authorized storage file's bytes, encoding, filename, and MIME type."
   @spec materialize_document(map()) :: {:ok, map()} | {:error, term()}
   def materialize_document(request, opts \\ []) when is_map(request) do
     with {:ok, opts} <- disk_config_opts(request, opts),
@@ -400,6 +400,7 @@ defmodule Zaq.Storage do
 
       ordered =
         entries
+        |> filter_list_kind(params)
         |> Enum.filter(&can_read_entry?(&1, permission_data, opts))
         |> Enum.sort_by(& &1.source)
 
@@ -430,6 +431,15 @@ defmodule Zaq.Storage do
         maybe_load_returned_permissions(permission_data, returned, include_permissions?, opts)
 
       {:ok, maybe_put_permissions(page, permission_data, include_permissions?, opts)}
+    end
+  end
+
+  defp filter_list_kind(entries, params) do
+    filters = MapUtils.present_value(params, "filters") || %{}
+
+    case MapUtils.present_value(filters, "kind") do
+      "folder" -> Enum.filter(entries, &(&1.type == :directory))
+      _ -> entries
     end
   end
 
@@ -611,10 +621,28 @@ defmodule Zaq.Storage do
          {:ok, %Entry{} = entry} <- file_info(volume_name, path, opts),
          :ok <- authorize_entry(entry, :read, opts),
          {:ok, absolute_path} <- resolve_path(volume_name, entry.relative_path, opts),
-         {:ok, binary} <- File.read(absolute_path) do
+         {:ok, binary} <-
+           read_document(
+             absolute_path,
+             MapUtils.present_value(request, :materialization_max_bytes)
+           ) do
       {:ok, content_answer(entry, binary, request, opts)}
     end
   end
+
+  defp read_document(path, nil), do: File.read(path)
+
+  defp read_document(path, max_bytes) when is_integer(max_bytes) and max_bytes > 0 do
+    case File.open(path, [:read, :binary, :raw], &:file.read(&1, max_bytes + 1)) do
+      {:ok, {:ok, bytes}} when byte_size(bytes) <= max_bytes -> {:ok, bytes}
+      {:ok, {:ok, _bytes}} -> {:error, :file_too_large}
+      {:ok, :eof} -> {:ok, <<>>}
+      {:ok, {:error, _reason} = error} -> error
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp read_document(_path, _max_bytes), do: {:error, :invalid_materialization_limit}
 
   defp disk_config_opts(request, opts) do
     cond do
@@ -669,33 +697,36 @@ defmodule Zaq.Storage do
   defp parse_config_id(_id), do: {:error, :invalid_disk_channel_config_id}
 
   defp resolve_entry_ref(ref, opts) when is_binary(ref) do
-    with true <- dashed_uuid?(ref),
-         {:ok, _uuid} <- Ecto.UUID.cast(ref),
-         %EntryCatalog{volume: volume, relative_path: path} <- entry_catalog(opts).by_id(ref) do
-      {:ok, {volume, path}}
+    {:ok, catalog_entry_ref(ref, opts) || SourcePath.split_source(ref, nil, nil, opts)}
+  end
+
+  defp catalog_entry_ref(ref, opts) when is_binary(ref) and byte_size(ref) == 36 do
+    with {:ok, uuid} <- Ecto.UUID.cast(ref),
+         %EntryCatalog{volume: volume, relative_path: path} <- entry_catalog(opts).by_id(uuid) do
+      {volume, path}
     else
-      _ -> {:ok, SourcePath.split_source(ref, nil, nil, opts)}
+      _ -> nil
     end
   end
 
-  defp dashed_uuid?(ref),
-    do:
-      String.match?(
-        ref,
-        ~r/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
-      )
+  defp catalog_entry_ref(_ref, _opts), do: nil
 
   defp content_answer(%Entry{} = entry, binary, request, opts) do
-    if base64?(entry, binary, request, opts) do
-      %{content: Base.encode64(binary), encoding: "base64"}
-    else
-      %{content: binary, encoding: nil}
-    end
+    mime_type = mime(opts).from_path(entry.name)
+
+    {content, encoding} =
+      if base64?(mime_type, binary, request) do
+        {Base.encode64(binary), "base64"}
+      else
+        {binary, nil}
+      end
+
+    %{content: content, encoding: encoding, name: entry.name, mime_type: mime_type}
   end
 
-  defp base64?(%Entry{name: name}, binary, request, opts) do
+  defp base64?(mime_type, binary, request) do
     MapUtils.present_value(request, "encoding") == "base64" or
-      not (textual_mime?(mime(opts).from_path(name)) and String.valid?(binary))
+      not (textual_mime?(mime_type) and String.valid?(binary))
   end
 
   defp textual_mime?(mime) when is_binary(mime),
@@ -719,6 +750,42 @@ defmodule Zaq.Storage do
   defp move_target(volume_name, path, request, opts) do
     name = MapUtils.present_value(request, "name") || Path.basename(path)
 
+    case MapUtils.present_value(request, "parent_id") do
+      nil -> move_target_for_path(volume_name, path, name, request, opts)
+      parent_id -> move_target_for_parent(volume_name, path, name, parent_id, opts)
+    end
+  end
+
+  defp move_target_for_parent(volume_name, path, name, parent_id, opts) do
+    with {:ok, dir} <- move_parent_directory(volume_name, parent_id, opts),
+         {:ok, %Entry{type: type}} when type in [:directory, "directory"] <-
+           file_info(volume_name, dir, opts) do
+      target = dir |> Path.join(name) |> SourcePath.normalize_relative()
+      if target == path, do: {:error, :already_in_destination}, else: {:ok, target}
+    else
+      {:ok, _} -> {:error, :not_a_directory}
+      error -> error
+    end
+  end
+
+  defp move_parent_directory(volume, volume, _opts), do: {:ok, "."}
+
+  defp move_parent_directory(volume, parent_id, opts) do
+    case catalog_entry_ref(parent_id, opts) do
+      {^volume, dir} ->
+        {:ok, dir}
+
+      {_volume, _dir} ->
+        {:error, :cross_volume_move_unsupported}
+
+      nil ->
+        if Map.has_key?(list_volumes(opts), parent_id),
+          do: {:error, :cross_volume_move_unsupported},
+          else: {:error, :not_found}
+    end
+  end
+
+  defp move_target_for_path(volume_name, path, name, request, opts) do
     case MapUtils.present_value(request, "path") do
       nil ->
         {:ok, path |> Path.dirname() |> Path.join(name) |> SourcePath.normalize_relative()}

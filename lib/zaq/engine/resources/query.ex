@@ -1,4 +1,4 @@
-defmodule Zaq.Agent.Tools.Resources.Query do
+defmodule Zaq.Engine.Resources.Query do
   @moduledoc """
   Safe Ecto query builder for the `resources.query` tool.
 
@@ -12,6 +12,8 @@ defmodule Zaq.Agent.Tools.Resources.Query do
   alias Zaq.Accounts.People
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Channels.RetrievalChannel
+  alias Zaq.Engine.Resources.Fields
+  alias Zaq.Engine.Resources.Registry
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePermission
@@ -21,6 +23,43 @@ defmodule Zaq.Agent.Tools.Resources.Query do
 
   @type query_result ::
           {:ok, map()} | {:error, term()}
+
+  @doc "Describes available resource types or queries one through its allowlisted descriptor."
+  def execute(%{mode: "describe", resource_type: resource_type}, _context)
+      when is_binary(resource_type) do
+    with {:ok, descriptor} <- Registry.get(resource_type) do
+      {:ok, describe_response(resource_type, [Registry.describe(descriptor)])}
+    end
+  end
+
+  def execute(%{mode: "describe"}, _context) do
+    {:ok, describe_response(nil, Registry.describe_all())}
+  end
+
+  def execute(%{mode: "query", resource_type: resource_type} = params, context)
+      when is_binary(resource_type) do
+    with {:ok, descriptor} <- Registry.get(resource_type) do
+      run(descriptor, params, context)
+    end
+  end
+
+  def execute(%{mode: "query"}, _context), do: {:error, :resource_type_required}
+  def execute(_params, _context), do: {:error, :invalid_resource_query}
+
+  defp describe_response(resource_type, descriptions) do
+    %{
+      mode: "describe",
+      resource_type: resource_type,
+      descriptions: descriptions,
+      resources: [],
+      resource: nil,
+      found: descriptions != [],
+      count: length(descriptions),
+      total_count: length(descriptions),
+      limit: length(descriptions),
+      offset: 0
+    }
+  end
 
   @doc """
   Returns the descriptor's base Ecto query with the same private-resource
@@ -71,9 +110,7 @@ defmodule Zaq.Agent.Tools.Resources.Query do
 
   @spec run(map(), map(), map()) :: query_result()
   def run(descriptor, params, context) do
-    with :ok <- validate_requested_fields(descriptor, params),
-         :ok <- validate_filter_fields(descriptor, params),
-         :ok <- validate_sort_field(descriptor, params) do
+    with :ok <- Fields.validate(descriptor, params) do
       if present?(Map.get(params, :id)) do
         get_resource(descriptor, params, context)
       else
@@ -270,40 +307,6 @@ defmodule Zaq.Agent.Tools.Resources.Query do
     |> exclude(:order_by)
     |> Repo.aggregate(:count, :id)
   end
-
-  defp validate_requested_fields(descriptor, params) do
-    validate_field_names(descriptor.fields, Map.get(params, :fields, []), :unsupported_field)
-  end
-
-  defp validate_filter_fields(descriptor, params) do
-    filters = Map.get(params, :filters, %{}) || %{}
-
-    if is_map(filters) do
-      validate_field_names(descriptor.filter_fields, Map.keys(filters), :unsupported_filter)
-    else
-      {:error, :invalid_filters}
-    end
-  end
-
-  defp validate_sort_field(descriptor, params) do
-    case Map.get(params, :sort_by) do
-      nil -> :ok
-      field -> validate_field_names(descriptor.sort_fields, [field], :unsupported_sort)
-    end
-  end
-
-  defp validate_field_names(_allowed, [], _error), do: :ok
-
-  defp validate_field_names(allowed, requested, error) when is_list(requested) do
-    allowed_names = MapSet.new(Enum.map(allowed, &to_string/1))
-
-    case Enum.reject(requested, &(to_string(&1) in allowed_names)) do
-      [] -> :ok
-      fields -> {:error, {error, Enum.map(fields, &to_string/1)}}
-    end
-  end
-
-  defp validate_field_names(_allowed, _requested, error), do: {:error, error}
 
   defp requested_fields(descriptor, params) do
     case Map.get(params, :fields, []) do

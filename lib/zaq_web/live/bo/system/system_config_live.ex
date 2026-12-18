@@ -10,7 +10,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias ReqLLM.Provider.Adapter
   alias Zaq.Agent.MCP
   alias Zaq.Agent.ProviderModels
-  alias Zaq.Agent.Tools.DataSource.CreateDocument
+  alias Zaq.Agent.ProviderSpec
   alias Zaq.Agent.ZAQRouter
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Config
@@ -30,6 +30,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
   alias ZaqWeb.Live.BO.DataSourceBrowser
+  alias ZaqWeb.Live.BO.DataSourceEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.AICredentialEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.ConnectCredentialEvents
   alias ZaqWeb.Live.BO.System.SystemConfig.ConnectEvents
@@ -162,7 +163,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      socket
      |> assign(:active_tab, :global)
      |> load_grpc_limit()
-     |> load_operation_forms([:small, :decision])}
+     |> load_operation_forms([:small, :decision, :transcription])}
   end
 
   def handle_params(%{"tab" => tab}, _uri, socket)
@@ -917,6 +918,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     handle_operation_model(socket, :decision, params, action)
   end
 
+  def handle_event(event, %{"transcription_model_config" => params}, socket)
+      when event in ["validate_transcription_model", "save_transcription_model"] do
+    action = if event == "save_transcription_model", do: :save, else: :validate
+    handle_operation_model(socket, :transcription, params, action)
+  end
+
   def handle_event(event, %{"kind" => kind, "rag_model_config" => params}, socket)
       when event in ["validate_rag_model", "save_rag_model"] and kind == "reranking" do
     action = if event == "save_rag_model", do: :save, else: :validate
@@ -1509,12 +1516,18 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     %{
       options:
         models
-        |> Enum.filter(&OperationModelConfig.supports?(&1, purpose))
+        |> Enum.filter(&operation_model_supported?(&1, purpose))
         |> Enum.map(&{&1.name || &1.id, &1.id})
         |> Enum.sort_by(&elem(&1, 0)),
-      manual?: not is_nil(credential) and models == []
+      manual?: purpose != :transcription and not is_nil(credential) and models == []
     }
   end
+
+  defp operation_model_supported?(model, :transcription),
+    do: ProviderSpec.transcription_model_supported?(model)
+
+  defp operation_model_supported?(model, purpose),
+    do: OperationModelConfig.supports?(model, purpose)
 
   defp handle_operation_model(socket, kind, params, action) do
     previous = socket.assigns.operation_model_forms[kind]
@@ -1542,7 +1555,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     settings = operation_model_settings(kind)
     request = Map.put(settings.request, :attrs, params)
 
-    case dispatch_engine(settings.save, request) do
+    case dispatch_engine(
+           settings.save,
+           request,
+           [confidential: true],
+           BOActor.build(socket.assigns.current_user)
+         ) do
       {:ok, saved} ->
         {:noreply,
          socket
@@ -1606,6 +1624,18 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
       request: %{},
       success: "Decision model settings saved.",
       error: "Could not save decision model settings. Please retry."
+    }
+  end
+
+  defp operation_model_settings(:transcription) do
+    %{
+      purpose: :transcription,
+      form_name: :transcription_model_config,
+      get: :system_config_get_transcription_model_config,
+      save: :system_config_save_transcription_model_config,
+      request: %{},
+      success: "Transcription model settings saved.",
+      error: "Could not save transcription model settings. Please retry."
     }
   end
 
@@ -1743,7 +1773,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     provider_id
     |> ProviderModels.models()
     |> Enum.any?(fn model ->
-      Enum.any?([:chat, :object, :rerank, :evaluate], fn operation ->
+      Enum.any?([:chat, :object, :rerank, :evaluate, :transcription], fn operation ->
         match?({:ok, _}, Adapter.resolve(model, operation))
       end)
     end)
@@ -2175,9 +2205,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   defp ai_oauth_error(:not_found), do: "AI credential was not found."
   defp ai_oauth_error(reason), do: "OAuth2 grant flow could not start: #{inspect(reason)}"
 
-  defp dispatch_engine(action, request \\ %{}, event_opts \\ []) do
+  defp dispatch_engine(action, request \\ %{}, event_opts \\ [], actor \\ nil) do
     Events.build_and_dispatch_invoke_event(request, action,
       node_router: node_router_module(),
+      actor: actor,
       event_opts: event_opts
     )
     |> Map.get(:response)
@@ -2354,16 +2385,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
         assign(socket, :web_browsing_folder_entries, [])
 
       source ->
-        request = %{
-          provider: source.provider,
-          params: DataSourceBrowser.list_params(source, parent_id, false)
-        }
-
-        case dispatch_channels(
-               :data_source_list_files,
-               request,
-               BOActor.build(socket.assigns.current_user)
-             ) do
+        case browse_source_folders(socket, source, parent_id) do
           {:ok, %{records: records}} ->
             socket
             |> assign(
@@ -2372,10 +2394,10 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
             )
             |> assign(:web_browsing_folder_error, nil)
 
-          {:error, reason} ->
+          {:error, %{message: message}} ->
             socket
             |> assign(:web_browsing_folder_entries, [])
-            |> assign(:web_browsing_folder_error, "Could not load folders: #{inspect(reason)}")
+            |> assign(:web_browsing_folder_error, "Could not load folders: #{message}")
         end
     end
   end
@@ -2399,9 +2421,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
             name
           )
 
-        context = skill_resource_create_context(socket)
-
-        case Jido.Exec.run(CreateDocument, params, context) do
+        case create_source_folder(socket, params) do
           {:ok, %{record: _record}} ->
             parent_id =
               DataSourceBrowser.current_folder(source, socket.assigns.web_browsing_folder_stack).id
@@ -2503,9 +2523,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
         name
       )
 
-    action_module = Config.get(:zaq, :ingestion_create_document_module, CreateDocument, [])
-
-    case action_module.run(params, skill_resource_create_context(socket)) do
+    case create_source_folder(socket, params) do
       {:ok, %{record: _record}} ->
         parent_id = current_skill_resource_folder(socket.assigns).id
 
@@ -2533,16 +2551,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     if is_nil(source) do
       assign(socket, :skill_resource_folder_entries, [])
     else
-      request = %{
-        provider: source.provider,
-        params: DataSourceBrowser.list_params(source, parent_id, false)
-      }
-
-      case dispatch_channels(
-             :data_source_list_files,
-             request,
-             BOActor.build(socket.assigns.current_user)
-           ) do
+      case browse_source_folders(socket, source, parent_id) do
         {:ok, %{records: records}} ->
           folders = DataSourceBrowser.folders_from_records(records)
 
@@ -2550,26 +2559,28 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
           |> assign(:skill_resource_folder_entries, folders)
           |> assign(:skill_resource_folder_error, nil)
 
-        {:error, reason} ->
+        {:error, %{message: message}} ->
           socket
           |> assign(:skill_resource_folder_entries, [])
-          |> assign(:skill_resource_folder_error, "Could not load folders: #{inspect(reason)}")
+          |> assign(:skill_resource_folder_error, "Could not load folders: #{message}")
       end
     end
   end
 
-  defp dispatch_channels(action, request, actor) do
-    Event.new(request, :channels, opts: [action: action], actor: actor)
-    |> node_router_module().dispatch()
-    |> Map.get(:response)
-  end
+  defp browse_source_folders(socket, source, parent_id) do
+    params = DataSourceBrowser.listing_params(source, parent_id, %{include_permissions: false})
 
-  defp skill_resource_create_context(socket) do
-    %{
-      actor: BOActor.build(socket.assigns.current_user),
+    DataSourceEvents.list_documents(params, socket.assigns.current_user,
       node_router: node_router_module(),
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    }
+    )
+  end
+
+  defp create_source_folder(socket, params) do
+    DataSourceEvents.create_document(params, socket.assigns.current_user,
+      node_router: node_router_module(),
+      event_opts: [data_source_bridge_module: data_source_bridge_module()]
+    )
   end
 
   defp data_source_bridge_module do

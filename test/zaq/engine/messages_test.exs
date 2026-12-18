@@ -1,5 +1,6 @@
 defmodule Zaq.Engine.MessagesTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Zaq.Engine.Messages
   alias Zaq.Engine.Messages.Incoming
@@ -74,5 +75,25 @@ defmodule Zaq.Engine.MessagesTest do
     }
 
     assert Messages.request_key(incoming2) == 77
+  end
+
+  test "request_id_from_metadata/1 ignores non-map metadata" do
+    assert Messages.request_id_from_metadata(nil) == nil
+    assert Messages.request_id_from_metadata(request_id: "req-keyword") == nil
+  end
+
+  property "correlation_id/2 prefers valid metadata and otherwise preserves message_id" do
+    check all(
+            request_id <-
+              StreamData.one_of([
+                StreamData.string(:alphanumeric, min_length: 1, max_length: 16),
+                StreamData.integer(-100..100)
+              ]),
+            max_runs: 30
+          ) do
+      assert Messages.correlation_id(%{request_id: request_id}, "message-49") == request_id
+      assert Messages.correlation_id(%{"request_id" => request_id}, "message-49") == request_id
+      assert Messages.correlation_id(nil, "message-49") == "message-49"
+    end
   end
 end

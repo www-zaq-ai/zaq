@@ -32,6 +32,27 @@ defmodule ZaqWeb.CoreComponentsTest do
     assert html =~ "alert-error"
   end
 
+  test "flash/1 preserves a caller-supplied dismissal command" do
+    html =
+      render_component(&CoreComponents.flash/1,
+        id: "custom-dismiss-flash",
+        kind: :info,
+        flash: %{"info" => "Saved"},
+        on_clear: JS.push("dismiss-custom", value: %{source: "banner"})
+      )
+
+    dom = LazyHTML.from_fragment(html)
+    alert = LazyHTML.query(dom, "#custom-dismiss-flash[role=alert]")
+    dismiss = LazyHTML.query(dom, "#custom-dismiss-flash button[data-flash-dismiss]")
+
+    assert String.trim(LazyHTML.text(alert)) =~ "Saved"
+    assert [command] = LazyHTML.attribute(dismiss, "phx-click")
+
+    assert Jason.decode!(command) == [
+             ["push", %{"event" => "dismiss-custom", "value" => %{"source" => "banner"}}]
+           ]
+  end
+
   test "flash/1 renders title, explicit id, and rest attrs" do
     html =
       render_component(&CoreComponents.flash/1,
@@ -130,6 +151,63 @@ defmodule ZaqWeb.CoreComponentsTest do
     assert text_html =~ "is invalid"
     assert checkbox_html =~ "type=\"checkbox\""
     assert checkbox_html =~ "Enabled"
+  end
+
+  test "loading_action_button/1 renders idle and loading states and forwards click attrs" do
+    html =
+      render_component(&CoreComponents.loading_action_button/1,
+        label: "Check connection",
+        loading_label: "Checking connection...",
+        class: "custom-loading-action",
+        id: "check-connection",
+        "phx-click": "check_connection",
+        "phx-value-id": "connection-42"
+      )
+
+    dom = LazyHTML.from_fragment(html)
+    button = LazyHTML.query(dom, "button#check-connection")
+    button_classes = button |> LazyHTML.attribute("class") |> hd() |> String.split()
+    loading = LazyHTML.query(button, ".mcp-test-loading")
+    loading_classes = loading |> LazyHTML.attribute("class") |> hd() |> String.split()
+    spinner = LazyHTML.query(loading, ".hero-arrow-path.animate-spin")
+    loading_text = LazyHTML.query(loading, "span span")
+
+    assert LazyHTML.attribute(button, "phx-hook") == ["LoadingActionButton"]
+    assert LazyHTML.attribute(button, "phx-click") == ["check_connection"]
+    assert LazyHTML.attribute(button, "phx-value-id") == ["connection-42"]
+    assert "custom-loading-action" in button_classes
+
+    assert String.trim(LazyHTML.text(LazyHTML.query(button, ".mcp-test-label"))) ==
+             "Check connection"
+
+    assert "hidden" in loading_classes
+    assert Enum.count(spinner) == 1
+    assert String.trim(LazyHTML.text(loading_text)) == "Checking connection..."
+  end
+
+  test "input/1 derives checkbox checked state from the submitted value" do
+    for {value, checked?} <- [{"true", true}, {"false", false}] do
+      html =
+        render_component(&CoreComponents.input/1,
+          type: "checkbox",
+          id: "notifications-enabled",
+          name: "settings[notifications_enabled]",
+          label: "Receive notifications",
+          value: value
+        )
+
+      dom = LazyHTML.from_fragment(html)
+      visible = LazyHTML.query(dom, "input#notifications-enabled[type=checkbox]")
+      checked = LazyHTML.query(dom, "input#notifications-enabled[type=checkbox][checked]")
+      hidden = LazyHTML.query(dom, "input[type=hidden]")
+
+      assert LazyHTML.attribute(visible, "name") == ["settings[notifications_enabled]"]
+      assert LazyHTML.attribute(visible, "value") == ["true"]
+      assert Enum.count(checked) == if(checked?, do: 1, else: 0)
+      assert LazyHTML.attribute(hidden, "name") == ["settings[notifications_enabled]"]
+      assert LazyHTML.attribute(hidden, "value") == ["false"]
+      assert LazyHTML.attribute(hidden, "checked") == []
+    end
   end
 
   test "input/1 renders hidden, select, and textarea variants" do

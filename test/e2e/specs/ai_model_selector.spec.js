@@ -99,7 +99,7 @@ test.describe("Shared AI model selector", () => {
     })
   }
 
-  test("agent switches between catalog and custom selection without stale modalities", async ({ page, request }) => {
+  test("agent switches between catalog and custom selection without stale modalities", { tag: "@ui-parity" }, async ({ page, request }) => {
     const custom = await createE2EAiCredential(page, {
       name: "Shared selector agent custom",
       provider: "Custom",

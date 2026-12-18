@@ -39,6 +39,8 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
   @types ["date", "datetime"]
   @compare_ops ["eq", "neq", "gt", "lt", "gte", "lte"]
 
+  use Boundary, top_level?: true, deps: [Zaq.Engine.Workflows.DateOperand]
+
   use Ecto.Schema
   import Ecto.Changeset
 

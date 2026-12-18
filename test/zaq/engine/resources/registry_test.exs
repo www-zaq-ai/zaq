@@ -1,7 +1,7 @@
-defmodule Zaq.Agent.Tools.Resources.RegistryTest do
+defmodule Zaq.Engine.Resources.RegistryTest do
   use ExUnit.Case, async: true
 
-  alias Zaq.Agent.Tools.Resources.Registry
+  alias Zaq.Engine.Resources.Registry
 
   @expected_keys ~w(agent mcp skill user person ai_provider channel_config incoming_message_routing_rule)
   @required_descriptor_keys [

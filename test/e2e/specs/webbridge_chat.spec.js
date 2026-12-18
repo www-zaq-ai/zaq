@@ -49,7 +49,7 @@ test.describe("Shared WebBridge BO chat", () => {
     }
   });
 
-  test("send, resume, citations, message information and new chat preserve BO behavior", async ({ page }) => {
+  test("send, resume, citations, message information and new chat preserve BO behavior", { tag: "@ui-parity" }, async ({ page }) => {
     await loginToBackOffice(page, { returnTo: "/bo/chat" });
     await startNewChat(page, agent);
     const question = `WebBridge resume ${Date.now()}`;
@@ -135,7 +135,7 @@ test.describe("Shared WebBridge BO chat", () => {
     await expect(page.getByRole("list", { name: "Tool activity" })).toContainText(/evaluate[_ ]decisions/i);
   });
 
-  test("new chat ignores a late result while the previous conversation still completes", async ({ page, context }) => {
+  test("new chat ignores a late result while the previous conversation still completes", { tag: "@ui-parity" }, async ({ page, context }) => {
     await loginToBackOffice(page, { returnTo: "/bo/chat" });
     await startNewChat(page, agent);
     const question = `E2E_DELAYED_WEBBRIDGE ${Date.now()}`;

@@ -48,6 +48,8 @@ defmodule Zaq.Engine.Workflows.FactLookup do
   normally.
   """
 
+  use Boundary, top_level?: true
+
   require Logger
 
   @cascade_keys [:__cascade__, "__cascade__"]

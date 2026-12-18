@@ -2,14 +2,31 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
   @moduledoc """
   Queries allowlisted Ecto resources for agents and workflows.
 
-  Resource names are intentionally limited to: `agent`, `mcp`, `skill`, `user`,
-  `person`, `ai_provider`, `channel_config`, and `incoming_message_routing_rule`. Data source connector configs are `channel_config` resources with `kind: "data_source"`. Use `mode: "describe"` to discover each resource's
-  output fields, search fields, filter fields, sort fields, and public/private
-  access policy. Use `mode: "query"` to get one resource by id or list/search
-  resources with filters and pagination.
+  `Zaq.Engine.Resources.Fields` defines the resource types and field
+  allowlists used by the tool definition, `mode: "describe"`, and query validation.
+  Omit `fields` to return all allowlisted output fields for resources the caller
+  can read. Data source connectors are `channel_config` resources with `kind: "data_source"`.
   """
 
-  @resource_names ~w(agent mcp skill user person ai_provider channel_config incoming_message_routing_rule)
+  alias Jido.Action.Tool
+  alias Jido.AI.Error
+  alias Zaq.Engine.Resources.Fields
+  alias Zaq.Events.Helper
+  alias Zaq.MapUtils
+  alias Zaq.NodeRouter
+
+  @resource_names Enum.map(Fields.all(), & &1.key)
+  @field_guidance Enum.map_join(Fields.all(), "\n", fn resource ->
+                    Enum.join(
+                      [
+                        "#{resource.key}: fields=#{Enum.join(resource.fields, ", ")}",
+                        "filters=#{Enum.join(resource.filter_fields, ", ")}",
+                        "query searches=#{Enum.join(resource.search_fields, ", ")}",
+                        "sort_by=#{Enum.join(resource.sort_fields, ", ")}"
+                      ],
+                      "; "
+                    )
+                  end)
 
   @schema Zoi.object(%{
             mode:
@@ -21,7 +38,7 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
             resource_type:
               Zoi.enum(@resource_names,
                 description:
-                  "Resource type. Allowed: agent, mcp, skill, user, person, ai_provider, channel_config, incoming_message_routing_rule. Use channel_config with filter kind=data_source for data source connector configs. Optional only for mode=describe."
+                  "Resource type. Use channel_config with filter kind=data_source for data source connector configs. Optional only for mode=describe."
               )
               |> Zoi.optional(),
             id:
@@ -44,7 +61,7 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
             fields:
               Zoi.list(Zoi.string(),
                 description:
-                  "Optional output fields. Values must be listed in the resource's fields."
+                  "Omit to return all allowlisted output fields. Specify only when you need specific fields from the resource's field list."
               )
               |> Zoi.default([]),
             sort_by:
@@ -89,55 +106,77 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
 
   use Zaq.Engine.Workflows.Action,
     name: "query_resources",
-    description:
-      "Query allowlisted ZAQ Ecto resources: agent, mcp, skill, user, person, ai_provider, channel_config, incoming_message_routing_rule. Data source connector configs are channel_config rows with kind=data_source. Use mode=describe to discover fields/search_fields/filter_fields/sort_fields. Use mode=query with optional id for get mode, or query/filters/sort/limit/offset for list/search mode. Public reads: agent, mcp, skill. Private reads require permissions or skip_permissions.",
+    description: """
+    Query allowlisted ZAQ resources: #{Enum.join(@resource_names, ", ")}.
+    Query mode is the default. Pass id to get one resource, or use query, filters, sort_by, limit and offset to list or search.
+    Omit fields to return all allowlisted output fields. Specify fields only when you need specific columns and know their names.
+    List data source connectors: {"resource_type":"channel_config","filters":{"kind":"data_source"}}
+    Use mode=describe for field lists and access policy. Private reads require permissions or explicit skip_permissions.
+
+    Supported fields by resource:
+    #{@field_guidance}
+    """,
     schema: @schema,
     output_schema: @output_schema
 
-  alias Jido.Action.Tool
-  alias Zaq.Agent.Tools.Resources.Query
-  alias Zaq.Agent.Tools.Resources.Registry
-
   @impl Jido.Action
-  def on_before_validate_params(params) when is_map(params) do
-    {:ok, Tool.convert_params_using_schema(params, schema())}
-  end
+  def on_before_validate_params(params) when is_map(params),
+    do: {:ok, Tool.convert_params_using_schema(params, @schema)}
 
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{mode: "describe", resource_type: resource_type}, _context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      {:ok, describe_response(resource_type, [Registry.describe(descriptor)])}
+  def on_after_validate_params(%{mode: "query", resource_type: resource_type} = params) do
+    with {:ok, descriptor} <- Fields.get(resource_type) do
+      case Fields.validate(descriptor, params) do
+        :ok ->
+          {:ok, params}
+
+        {:error, {reason, invalid}}
+        when reason in [:unsupported_field, :unsupported_filter, :unsupported_sort] ->
+          {:error, field_validation_error(descriptor, reason, invalid)}
+
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
 
-  def run(%{mode: "describe"}, _context) do
-    {:ok, describe_response(nil, Registry.describe_all())}
+  def on_after_validate_params(params), do: {:ok, params}
+
+  @impl Jido.Action
+  def run(params, context) do
+    :engine
+    |> Helper.build_and_dispatch_invoke_event(params, :query_resources,
+      actor: MapUtils.fetch(context, :actor),
+      node_router: context[:node_router] || NodeRouter,
+      event_opts: [
+        confidential: true,
+        skip_permissions: MapUtils.fetch(context, :skip_permissions) == true
+      ]
+    )
+    |> Map.fetch!(:response)
   end
 
-  def run(%{mode: "query", resource_type: resource_type} = params, context)
-      when is_binary(resource_type) do
-    with {:ok, descriptor} <- Registry.get(resource_type) do
-      Query.run(descriptor, params, context)
-    end
-  end
+  defp field_validation_error(resource, reason, invalid) do
+    {parameter, allowed, hint} =
+      case reason do
+        :unsupported_field ->
+          {"fields", resource.fields, "Omit fields to return all allowlisted output fields."}
 
-  def run(%{mode: "query"}, _context), do: {:error, :resource_type_required}
+        :unsupported_filter ->
+          {"filters", resource.filter_fields, "Use only the listed filter keys."}
 
-  defp describe_response(resource_type, descriptions) do
-    %{
-      mode: "describe",
-      resource_type: resource_type,
-      descriptions: descriptions,
-      resources: [],
-      resource: nil,
-      found: descriptions != [],
-      count: length(descriptions),
-      total_count: length(descriptions),
-      limit: length(descriptions),
-      offset: 0
-    }
+        :unsupported_sort ->
+          {"sort_by", resource.sort_fields, "Choose a listed sort_by field or omit it."}
+      end
+
+    Error.error_envelope(:validation, "Unsupported field names in #{parameter}", %{
+      resource_type: resource.key,
+      parameter: parameter,
+      invalid: invalid,
+      allowed: Enum.map(allowed, &to_string/1),
+      hint: hint
+    })
   end
 end

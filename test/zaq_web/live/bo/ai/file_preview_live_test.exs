@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewLiveTest do
   import Zaq.AccountsFixtures
 
   alias Zaq.Accounts
+  alias Zaq.Ingestion.Document
   alias ZaqWeb.Helpers.DateFormat
   alias ZaqWeb.Live.BO.AI.FilePreviewLive
 
@@ -36,6 +37,29 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewLiveTest do
 
       assert has_element?(view, "p", "File not found")
       assert has_element?(view, "p", "missing.md")
+    end
+
+    test "redirects authenticated users without read access to a private file", %{
+      conn: conn,
+      tmp_dir: tmp_dir
+    } do
+      source = "restricted/private-preview.md"
+      source_path = Path.join(tmp_dir, source)
+      File.mkdir_p!(Path.dirname(source_path))
+      File.write!(source_path, "# Confidential preview")
+
+      assert {:ok, _document} =
+               Document.create(%{
+                 source: source,
+                 content: "Confidential preview"
+               })
+
+      assert {:error,
+              {:live_redirect,
+               %{
+                 to: "/bo/ingestion",
+                 flash: %{"error" => "You do not have access to this file."}
+               }}} = live(conn, "/bo/preview/#{source}")
     end
 
     test "renders markdown files as HTML", %{conn: conn, tmp_dir: tmp_dir} do

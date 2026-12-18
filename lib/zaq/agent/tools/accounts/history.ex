@@ -143,14 +143,15 @@ defmodule Zaq.Agent.Tools.Accounts.History do
 
   require Logger
 
-  alias Zaq.Engine.Conversations
+  alias Zaq.Event
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
+  alias Zaq.NodeRouter
 
   @impl Jido.Action
   def run(params, ctx) do
     with {:ok, person_id} <- effective_person_id(params, ctx),
          {:ok, range} <- resolve_range(params) do
-      fetch_conversations(person_id, params, range)
+      fetch_conversations(person_id, params, range, ctx)
     end
   end
 
@@ -221,7 +222,7 @@ defmodule Zaq.Agent.Tools.Accounts.History do
 
   # ── Fetching ─────────────────────────────────────────────────────────
 
-  defp fetch_conversations(person_id, params, {from, to}) do
+  defp fetch_conversations(person_id, params, {from, to}, context) do
     conv_limit = params[:conversation_limit] || 10
     msg_limit = params[:messages_per_conversation] || 50
 
@@ -233,25 +234,23 @@ defmodule Zaq.Agent.Tools.Accounts.History do
       |> maybe_put(:from, from)
       |> maybe_put(:to, to)
 
-    {conversations, {total_message_groups, current_window_message_groups}} =
-      list_opts
-      |> Conversations.list_conversations()
-      |> Enum.map_reduce({[], []}, fn conv, {total_groups, current_window_groups} ->
-        total_messages = Conversations.list_messages(conv)
+    event =
+      Event.new(%{options: list_opts, limit: msg_limit}, :engine,
+        actor: context[:actor],
+        opts: [action: :agent_conversation_history, confidential: true]
+      )
 
-        current_window_messages =
-          history_window(conv, total_messages, msg_limit)
-          |> Enum.map(&message_output/1)
+    router = context[:node_router] || NodeRouter
 
-        conversation = %{
-          id: conv.id,
-          title: conv.title,
-          updated_at: conv.updated_at,
-          messages: current_window_messages
-        }
+    with {:ok, history} <- router.dispatch(event).response,
+         do: history_result(history, person_id)
+  end
 
-        {conversation,
-         {[total_messages | total_groups], [current_window_messages | current_window_groups]}}
+  defp history_result(%{windows: windows, total: total}, person_id) do
+    {conversations, current_window_message_groups} =
+      Enum.map_reduce(windows, [], fn entry, current_groups ->
+        conversation = Map.put(entry.conversation, :messages, entry.window)
+        {conversation, [entry.window | current_groups]}
       end)
 
     Logger.debug(
@@ -259,7 +258,7 @@ defmodule Zaq.Agent.Tools.Accounts.History do
     )
 
     metadata = %{
-      total: summarize_messages(total_message_groups),
+      total: total,
       current_window: summarize_messages(current_window_message_groups)
     }
 
@@ -269,16 +268,6 @@ defmodule Zaq.Agent.Tools.Accounts.History do
        metadata: metadata,
        messages: flatten_messages(current_window_message_groups)
      }}
-  rescue
-    # Expected data-layer failures must fail the action. Returning an empty
-    # success would make "the person has no history" indistinguishable from
-    # "history could not be fetched".
-    error in [Ecto.QueryError, Ecto.Query.CastError, DBConnection.ConnectionError] ->
-      Logger.warning(
-        "[History] fetch failed person_id=#{inspect(person_id)} error=#{Exception.message(error)}"
-      )
-
-      {:error, Exception.message(error)}
   end
 
   defp maybe_put(opts, _key, nil), do: opts
@@ -298,18 +287,6 @@ defmodule Zaq.Agent.Tools.Accounts.History do
       _ -> :all
     end
   end
-
-  defp message_output(message) do
-    Map.take(message, [:role, :content, :inserted_at, :author, :timestamp])
-  end
-
-  # The full read is already required for summary counts. Reuse its attributed
-  # rows for the window rather than resolving names again for the same messages.
-  defp history_window(_conversation, messages, limit) when is_integer(limit) and limit >= 0,
-    do: Enum.take(messages, limit)
-
-  defp history_window(conversation, _messages, limit),
-    do: Conversations.list_messages(conversation, limit: limit)
 
   # Preserve domain attribution while dropping the ordering-only inserted_at field.
   defp flatten_messages(message_groups) do

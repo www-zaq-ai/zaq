@@ -194,6 +194,16 @@ defmodule Zaq.Contracts.Record do
   def from_map(%{} = map), do: restore_public_record(map, false)
   def from_map(_map), do: {:error, :invalid_record}
 
+  @doc """
+  Restores the public fields of a Record from a trusted server checkpoint.
+
+  The caller must establish that the snapshot came from a native Record. This
+  function does not verify provenance or authenticate content. Use `from_map/1`
+  for ordinary serialized input.
+  """
+  @spec from_trusted_snapshot(map()) :: {:ok, t()} | {:error, :invalid_record}
+  def from_trusted_snapshot(%{} = snapshot), do: build_from_map(snapshot)
+
   defp restore_public_record(map, allow_handle_only?) do
     with {:ok, record} <- build_from_map(map),
          {:ok, _} <- verify_serialized_record(record, allow_handle_only?) do
@@ -212,7 +222,7 @@ defmodule Zaq.Contracts.Record do
          content: public_value(map, "content"),
          name: public_value(map, "name"),
          parent_id: public_value(map, "parent_id"),
-         parent_ids: public_value(map, "parent_ids") || [],
+         parent_ids: public_parent_ids(map),
          mime_type: public_value(map, "mime_type"),
          path: public_value(map, "path"),
          url: public_value(map, "url"),
@@ -232,6 +242,17 @@ defmodule Zaq.Contracts.Record do
        }}
     else
       _ -> {:error, :invalid_record}
+    end
+  end
+
+  defp public_parent_ids(map) do
+    if Map.has_key?(map, "parent_ids") or Map.has_key?(map, :parent_ids) do
+      public_value(map, "parent_ids") || []
+    else
+      case __MODULE__.Provenance.verify_ref(public_value(map, "provenance_ref")) do
+        {:ok, %{"parent_ids" => parent_ids}} -> parent_ids
+        _ -> []
+      end
     end
   end
 

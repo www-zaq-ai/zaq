@@ -1,0 +1,61 @@
+name: CI metrics
+
+on:
+  schedule:
+    - cron: '21 * * * *'
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: Days of available PR reports to scan (1–90)
+        default: '7'
+        type: string
+
+concurrency:
+  group: ci-metrics
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test reporting code from main
+        run: node --test .github/scripts/ci-impact/metrics.test.cjs
+      - name: Open the reporting branch
+        run: |
+          METRICS_WORKTREE="$RUNNER_TEMP/ci-metrics"
+          printf 'METRICS_WORKTREE=%s\n' "$METRICS_WORKTREE" >> "$GITHUB_ENV"
+          if git ls-remote --exit-code --heads origin refs/heads/ci-metrics > /dev/null; then
+            git fetch --no-tags --depth=1 origin refs/heads/ci-metrics
+            git worktree add --detach "$METRICS_WORKTREE" FETCH_HEAD
+          else
+            status=$?
+            if [ "$status" -ne 2 ]; then exit "$status"; fi
+            git worktree add --detach "$METRICS_WORKTREE" HEAD
+            git -C "$METRICS_WORKTREE" switch --orphan ci-metrics
+          fi
+      - name: Refresh sanitized data
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CI_METRICS_LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          CI_LINUX_USD_PER_MINUTE: ${{ vars.ZAQ_CI_LINUX_USD_PER_MINUTE }}
+          CI_MACOS_USD_PER_MINUTE: ${{ vars.ZAQ_CI_MACOS_USD_PER_MINUTE }}
+        run: node .github/scripts/ci-impact/collect.cjs "$METRICS_WORKTREE"
+      - name: Publish data to ci-metrics
+        working-directory: ${{ env.METRICS_WORKTREE }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- dashboard.json
+          if compgen -G 'records/*.json' > /dev/null; then git add -- records; fi
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Update CI metrics"
+          git push origin HEAD:refs/heads/ci-metrics

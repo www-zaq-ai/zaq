@@ -9,10 +9,10 @@ defmodule Zaq.Agent.Tools.Ingestion.GenerateEmbeddings do
   """
 
   alias Jido.Action.Tool
-  alias Zaq.Embedding.Client
+  alias Zaq.Ingestion.Events
+  alias Zaq.NodeRouter
 
   @max_texts 16
-  @max_text_bytes 65_536
 
   use Zaq.Engine.Workflows.Action,
     name: "generate_embeddings",
@@ -29,7 +29,9 @@ defmodule Zaq.Agent.Tools.Ingestion.GenerateEmbeddings do
             Zoi.object(%{
               index: Zoi.integer() |> Zoi.positive(),
               status: Zoi.enum(["ok", "error", "not_attempted"]),
-              vector: Zoi.list(Zoi.number()) |> Zoi.optional(),
+              vector:
+                Zoi.list(Zoi.number(), metadata: [zaq_semantic_type: :embedding_vector])
+                |> Zoi.optional(),
               dimension: Zoi.integer() |> Zoi.positive() |> Zoi.optional(),
               model: Zoi.string() |> Zoi.optional(),
               error: Zoi.string() |> Zoi.optional(),
@@ -46,15 +48,9 @@ defmodule Zaq.Agent.Tools.Ingestion.GenerateEmbeddings do
   def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
-  def run(%{texts: texts}, _context) do
-    if Enum.all?(texts, &valid_text?/1) do
-      {:ok, %{results: Client.embed_batch(texts)}}
-    else
-      {:error, :invalid_embedding_text}
-    end
-  end
-
-  defp valid_text?(text) do
-    byte_size(text) <= @max_text_bytes and String.valid?(text) and String.trim(text) != ""
+  def run(params, context) do
+    event = Events.build_processing_event(:generate_embeddings, params, actor: context[:actor])
+    router = context[:node_router] || NodeRouter
+    router.dispatch(event).response
   end
 end

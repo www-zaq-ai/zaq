@@ -12,7 +12,7 @@ defmodule Zaq.Ingestion.KnowledgeChunksTest do
 
   defp document do
     {:ok, doc} =
-      Document.upsert(%{source: "navigation-#{System.unique_integer([:positive])}.md"})
+      Document.create(%{source: "navigation-#{System.unique_integer([:positive])}.md"})
 
     doc
   end

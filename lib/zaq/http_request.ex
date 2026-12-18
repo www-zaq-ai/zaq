@@ -27,6 +27,8 @@ defmodule Zaq.HttpRequest do
   destinations.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   alias Zaq.HttpRequest.Validator
   alias Zaq.System.OutboundHttpPolicy
 

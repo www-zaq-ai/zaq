@@ -3,6 +3,7 @@ defmodule Zaq.Engine.HistoryDeliveryWorkerTest do
   use Oban.Testing, repo: Zaq.Repo
 
   alias Zaq.Engine.{HistoryDeliveryWorker, HistoryIngress}
+  alias Zaq.Repo
 
   test "invalid references cannot create a recovery job" do
     delivery = %{
@@ -47,6 +48,28 @@ defmodule Zaq.Engine.HistoryDeliveryWorkerTest do
           {%Oban.Job{args: %{"message_id" => nil}}, {:cancel, :missing_confirmation}}
         ] do
       assert ^result = HistoryDeliveryWorker.perform(job)
+    end
+
+    refute_enqueued(worker: HistoryDeliveryWorker)
+  end
+
+  test "reference-only jobs remain retryable when confirmation storage is unavailable" do
+    id = Ecto.UUID.generate()
+    job = %Oban.Job{args: %{"message_id" => id}}
+    unavailable_repo = :history_delivery_worker_unavailable_repo
+
+    assert Process.whereis(unavailable_repo) == nil
+    previous_repo = Repo.put_dynamic_repo(unavailable_repo)
+
+    try do
+      assert_raise RuntimeError, ~r/could not lookup Ecto repo/, fn ->
+        HistoryIngress.associate_confirmation(id)
+      end
+
+      assert {:error, :history_association_unavailable} =
+               HistoryDeliveryWorker.perform(job)
+    after
+      Repo.put_dynamic_repo(previous_repo)
     end
 
     refute_enqueued(worker: HistoryDeliveryWorker)

@@ -203,7 +203,7 @@ defmodule Zaq.Engine.Notifications.EmailThreadingTest do
     {:ok, _} = ChannelConfig.set_default_smtp_connector(sender.id)
 
     {:ok, document} =
-      Document.upsert(%{source: "acl-notification/#{System.unique_integer([:positive])}.md"})
+      Document.create(%{source: "acl-notification/#{System.unique_integer([:positive])}.md"})
 
     grant = %Record{
       id: "grant",

@@ -54,7 +54,6 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverview do
 
   alias Zaq.Agent.{KnowledgeAccess, Status}
   alias Zaq.Event
-  alias Zaq.Ingestion.DocumentAccess
   alias Zaq.NodeRouter
 
   @preview_base "/bo/preview"
@@ -72,14 +71,10 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverview do
 
     router_result =
       Event.new(
-        %{
-          module: DocumentAccess,
-          function: :list_files_with_ingestion_status,
-          args: [access_opts]
-        },
+        %{access_opts: access_opts},
         :ingestion,
         actor: context[:actor],
-        opts: [action: :invoke]
+        opts: [action: :list_files_with_ingestion_status]
       )
       |> node_router_mod.dispatch()
       |> Map.fetch!(:response)

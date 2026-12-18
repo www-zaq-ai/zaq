@@ -3,6 +3,11 @@ defmodule Zaq.Engine.Messages do
   Shared helpers for canonical message structs.
   """
 
+  use Boundary,
+    top_level?: true,
+    deps: [Zaq, Zaq.Contracts],
+    exports: [Incoming, Incoming.RoutingContext, Outgoing]
+
   @doc "Returns true for non-empty string or integer message identifiers."
   @spec present_message_id?(term()) :: boolean()
   def present_message_id?(message_id) when is_binary(message_id), do: message_id != ""

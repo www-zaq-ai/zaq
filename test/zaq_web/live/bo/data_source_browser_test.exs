@@ -27,7 +27,6 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowserTest do
 
         assert source.filters == filters
         assert DataSourceBrowser.source(config, source) == source
-        assert DataSourceBrowser.list_params(source, nil)["filters"] == filters
       end
     end
 
@@ -72,7 +71,7 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowserTest do
                provider: "google_drive",
                config_id: 12,
                scope_id: "root",
-               filters: %{"parent" => "root"},
+               filters: %{},
                label: "Google Drive",
                path: nil
              }
@@ -118,29 +117,30 @@ defmodule ZaqWeb.Live.BO.DataSourceBrowserTest do
   end
 
   describe "provider parameters" do
-    test "builds list filters from source root and current parent" do
-      source = %{config_id: 1, filters: %{"parent" => "volume-a"}}
+    test "builds canonical listing parameters and omits an absent parent or cursor" do
+      source = %{
+        provider: "disk",
+        config_id: 1,
+        scope_id: "volume-a",
+        filters: %{"parent" => "volume-a"}
+      }
 
-      assert DataSourceBrowser.list_params(source, nil) == %{
-               "config_id" => 1,
-               "filters" => %{"parent" => "volume-a"},
-               "include_permissions" => false
+      assert DataSourceBrowser.listing_params(source, "", %{page_token: nil}) == %{
+               provider: "disk",
+               config_id: 1,
+               scope_id: "volume-a"
              }
 
-      assert get_in(DataSourceBrowser.list_params(source, "child"), ["filters", "parent"]) ==
-               "child"
-
-      assert DataSourceBrowser.list_params(source, "child")["filters"] == %{
-               "parent" => "child",
-               "include_shared" => false
-             }
-
-      assert DataSourceBrowser.list_params(source, "volume-a")["filters"] == source.filters
-
-      assert DataSourceBrowser.list_params(source, "", true) == %{
-               "config_id" => 1,
-               "filters" => %{"parent" => "volume-a"},
-               "include_permissions" => true
+      assert DataSourceBrowser.listing_params(source, "child", %{
+               page_token: "next",
+               include_permissions: false
+             }) == %{
+               provider: "disk",
+               config_id: 1,
+               scope_id: "volume-a",
+               parent_id: "child",
+               page_token: "next",
+               include_permissions: false
              }
     end
 

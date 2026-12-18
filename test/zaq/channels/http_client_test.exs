@@ -1,5 +1,6 @@
 defmodule Zaq.Channels.HttpClientTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Zaq.Channels.HttpClient, as: Client
   alias Zaq.HttpRequest
@@ -66,6 +67,108 @@ defmodule Zaq.Channels.HttpClientTest do
   end
 
   describe "performing the request" do
+    test "sends basic credentials only in the authorization header" do
+      with_server(
+        fn conn, parent ->
+          send(
+            parent,
+            {:basic_request, conn.request_path, Plug.Conn.get_req_header(conn, "authorization"),
+             Plug.Conn.get_req_header(conn, "x-trace")}
+          )
+
+          Plug.Conn.resp(conn, 200, "ok")
+        end,
+        fn base_url ->
+          prepared = %{
+            spec(base_url, %{headers: %{"x-trace" => "trace-fixture"}})
+            | credential: {:auth, {:basic, "fixture-user:fixture-password"}}
+          }
+
+          expected_authorization =
+            "Basic " <> Base.encode64("fixture-user:fixture-password")
+
+          assert {:ok, %{status: 200}} = Client.request(prepared)
+
+          assert_received {:basic_request, "/v1/things", [^expected_authorization],
+                           ["trace-fixture"]}
+        end
+      )
+    end
+
+    test "query credentials replace caller values and initialize an absent query" do
+      with_server(
+        fn conn, parent ->
+          conn = Plug.Conn.fetch_query_params(conn)
+          send(parent, {:query_params, conn.query_params})
+          Plug.Conn.resp(conn, 200, "ok")
+        end,
+        fn base_url ->
+          credential = {:query, "api_key", "fixture-query-value"}
+
+          prepared = %{
+            spec(base_url, %{query: %{"page" => "2", "api_key" => "caller-value"}})
+            | credential: credential
+          }
+
+          assert {:ok, %{status: 200}} = Client.request(prepared)
+
+          assert_received {:query_params, %{"page" => "2", "api_key" => "fixture-query-value"}}
+
+          prepared_without_query = %{spec(base_url) | credential: credential}
+          assert {:ok, %{status: 200}} = Client.request(prepared_without_query)
+          assert_received {:query_params, %{"api_key" => "fixture-query-value"}}
+        end
+      )
+    end
+
+    test "confidential requests report DNS failures without dispatch" do
+      prepared = spec("http://zaq-http-client-coverage.invalid.")
+
+      assert {:error, :dns_failed, "could not resolve host"} = Client.request(prepared)
+
+      assert {:error,
+              {:http_not_dispatched, :dns_failed, {:error, :dns_failed, "could not resolve host"}}} =
+               Client.request(prepared, confidential: true)
+    end
+
+    test "resolves permitted localhost hostnames before performing requests" do
+      with_server(
+        fn conn, parent ->
+          send(parent, {:localhost_request, conn.method, conn.request_path})
+          Plug.Conn.resp(conn, 200, "ok")
+        end,
+        fn base_url ->
+          localhost_url =
+            String.replace_prefix(base_url, "http://127.0.0.1:", "http://localhost:")
+
+          assert {:ok, %{status: 200, body: "ok"}} = Client.request(spec(localhost_url))
+          assert_received {:localhost_request, "GET", "/v1/things"}
+        end
+      )
+    end
+
+    test "confidential requests reject resolved loopback hostnames without dispatch" do
+      with_server(
+        fn conn, parent ->
+          send(parent, {:unexpected_localhost_dispatch, conn.request_path})
+          Plug.Conn.resp(conn, 200, "ok")
+        end,
+        fn base_url ->
+          localhost_url =
+            String.replace_prefix(base_url, "http://127.0.0.1:", "http://localhost:")
+
+          prepared = spec(localhost_url, %{}, policy(%{block_loopback: true}))
+
+          assert {:error,
+                  {:http_not_dispatched, :configuration_rejected,
+                   {:error, :blocked_loopback, "loopback destinations are blocked"}}} =
+                   Client.request(prepared, confidential: true)
+
+          refute_received {:unexpected_localhost_dispatch, _}
+        end
+      )
+    end
+
     test "sends method, path, headers, and json body, and returns the response" do
       with_server(
         fn conn, parent ->
@@ -243,6 +346,68 @@ defmodule Zaq.Channels.HttpClientTest do
   end
 
   describe "response shaping" do
+    test "truncates decoded JSON by its wire-size boundary" do
+      wire_body = ~s({"item":"abcdef"})
+      expected_prefix = binary_part(wire_body, 0, 8)
+
+      with_server(
+        fn conn, _parent ->
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.resp(200, wire_body)
+        end,
+        fn base_url ->
+          assert {:ok, %{body: ^expected_prefix, truncated: true}} =
+                   Client.request(spec(base_url, %{}, policy(%{max_response_bytes: 8})))
+
+          assert {:ok, %{body: %{"item" => "abcdef"}, truncated: false}} =
+                   Client.request(
+                     spec(base_url, %{}, policy(%{max_response_bytes: byte_size(wire_body)}))
+                   )
+        end
+      )
+    end
+
+    test "passes decoded JSON scalar values through size limiting" do
+      with_server(
+        fn conn, _parent ->
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.resp(200, "12345")
+        end,
+        fn base_url ->
+          assert {:ok, %{body: 12_345, truncated: false}} =
+                   Client.request(spec(base_url, %{}, policy(%{max_response_bytes: 2})))
+        end
+      )
+    end
+
+    property "truncates decoded JSON collections at byte limits" do
+      wire_body = ~s(["éclair",1])
+
+      with_server(
+        fn conn, _parent ->
+          conn
+          |> Plug.Conn.put_resp_content_type("application/json")
+          |> Plug.Conn.resp(200, wire_body)
+        end,
+        fn base_url ->
+          check all(limit <- integer(1..(2 * byte_size(wire_body))), max_runs: 20) do
+            result = Client.request(spec(base_url, %{}, policy(%{max_response_bytes: limit})))
+
+            if limit < byte_size(wire_body) do
+              expected_prefix = binary_part(wire_body, 0, limit)
+
+              assert {:ok, %{body: ^expected_prefix, truncated: true}} = result
+              assert byte_size(expected_prefix) == limit
+            else
+              assert {:ok, %{body: ["éclair", 1], truncated: false}} = result
+            end
+          end
+        end
+      )
+    end
+
     test "truncates oversized bodies and keeps small ones" do
       with_server(
         fn conn, _parent -> Plug.Conn.resp(conn, 200, String.duplicate("x", 500)) end,

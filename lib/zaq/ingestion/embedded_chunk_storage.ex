@@ -4,64 +4,15 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
   insert have separate transactions so one failed item does not undo others.
   """
 
-  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.EmbeddedChunks
   alias Zaq.Ingestion.{ChunkRefresh, ChunkRefreshSource, DocumentProcessor}
 
-  @max_items 16
-  @max_chunk_index 2_147_483_647
   @metadata_keys ~w(section_id section_type section_level position tokens start end figure_title)
-
-  @doc "Defines the shared input contract for the Action and the Ingestion boundary."
-  @spec schema() :: Zoi.Type.t()
-  def schema do
-    chunk =
-      Zoi.object(%{
-        chunk_index: chunk_index_schema(),
-        content: Zoi.string() |> Zoi.min(1) |> Zoi.max(65_536),
-        section_path: Zoi.list(Zoi.string()),
-        metadata: Zoi.map()
-      })
-
-    embedding =
-      Zoi.object(%{
-        chunk_index: chunk_index_schema(),
-        model: Zoi.string(),
-        dimension: Zoi.integer(),
-        vector: Zoi.list() |> Zoi.max(4000)
-      })
-
-    Zoi.object(
-      %{
-        attempt_id: Zoi.string(description: "Stable UUID for the refresh"),
-        reservation_id:
-          Zoi.string(description: "Reservation returned by an early refresh request")
-          |> Zoi.optional(),
-        record:
-          Zoi.object(
-            %{provenance_ref: Zoi.string()},
-            coerce: true,
-            unrecognized_keys: :preserve,
-            metadata: [zaq_semantic_type: Record.semantic_type()],
-            description: "DownloadDocument Record with signed source metadata; required on start"
-          )
-          |> Zoi.optional(),
-        markdown:
-          Zoi.string(description: "Converted content; required on start") |> Zoi.optional(),
-        items:
-          Zoi.list(Zoi.object(%{chunk: chunk, embedding: embedding}))
-          |> Zoi.min(1)
-          |> Zoi.max(@max_items)
-      },
-      unrecognized_keys: :error
-    )
-  end
-
-  defp chunk_index_schema, do: Zoi.integer() |> Zoi.positive() |> Zoi.max(@max_chunk_index)
 
   @doc "Starts or resumes a source refresh and returns outcomes in input order."
   @spec store(map(), map()) :: {:ok, map()} | {:error, term()}
   def store(input, context) do
-    case Zoi.parse(schema(), input) do
+    case Zoi.parse(EmbeddedChunks.schema(), input) do
       {:ok, params} -> store_validated(params, context)
       {:error, _errors} -> {:error, :invalid_chunk_storage_input}
     end
@@ -69,7 +20,7 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
 
   defp store_validated(%{attempt_id: attempt_id, items: items} = params, context) do
     with :ok <- validate_indices(items),
-         {:ok, _user} <- ChunkRefreshSource.authorize(context[:actor]),
+         {:ok, _user} <- ChunkRefreshSource.owner(context),
          context <- attach_configuration(context),
          {:ok, document} <- prepare(params, context) do
       results =
@@ -107,19 +58,25 @@ defmodule Zaq.Ingestion.EmbeddedChunkStorage do
   defp store_item(%{chunk: chunk, embedding: embedding}, attempt_id, context, configuration) do
     result =
       ChunkRefresh.insert(attempt_id, chunk.chunk_index, context, fn document ->
-        with :ok <- validate_embedding(chunk.chunk_index, embedding, configuration) do
-          DocumentProcessor.insert_precomputed_chunk(
-            document.id,
-            chunk.chunk_index,
-            chunk.content,
-            chunk.section_path,
-            chunk_metadata(chunk.metadata),
-            embedding.vector
-          )
-        end
+        insert_item(document.id, chunk, embedding, configuration)
       end)
 
     outcome(chunk.chunk_index, result)
+  end
+
+  defp insert_item(document_id, chunk, embedding, configuration) do
+    with :ok <- validate_embedding(chunk.chunk_index, embedding, configuration),
+         {:ok, _chunk} <-
+           DocumentProcessor.insert_precomputed_chunk(
+             document_id,
+             chunk.chunk_index,
+             chunk.content,
+             chunk.section_path,
+             chunk_metadata(chunk.metadata),
+             embedding.vector
+           ) do
+      {:ok, :stored}
+    end
   end
 
   defp chunk_metadata(metadata) do

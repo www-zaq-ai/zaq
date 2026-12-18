@@ -53,6 +53,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     # `Workflows.create_run/4`. Holds closures/function references, so it is
     # never persisted — the durable artifact remains `steps_snapshot`.
     field :prepared_dag, :any, virtual: true
+    field :prepared_dag_config, :any, virtual: true
 
     timestamps(type: :utc_datetime)
   end

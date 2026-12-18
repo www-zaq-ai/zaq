@@ -9,7 +9,7 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewUnitTest do
   # ---------------------------------------------------------------------------
 
   defmodule StubRouter do
-    def dispatch(%Event{request: %{function: :list_files_with_ingestion_status}} = event),
+    def dispatch(%Event{opts: [action: :list_files_with_ingestion_status]} = event),
       do: %{
         event
         | response:
@@ -22,20 +22,20 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewUnitTest do
   end
 
   defmodule EmptyRouter do
-    def dispatch(%Event{request: %{function: :list_files_with_ingestion_status}} = event),
+    def dispatch(%Event{opts: [action: :list_files_with_ingestion_status]} = event),
       do: %{event | response: {:ok, []}}
   end
 
   # Returns a plain list (no {:ok, _} wrapper) to exercise the passthrough clause
   # of unwrap_router_result/1.
   defmodule PlainListRouter do
-    def dispatch(%Event{request: %{function: :list_files_with_ingestion_status}} = event),
+    def dispatch(%Event{opts: [action: :list_files_with_ingestion_status]} = event),
       do: %{event | response: [%{source: "plain.md", ingested: true, title: "Plain"}]}
   end
 
   # Returns an error tuple — triggers the rescue path.
   defmodule ErrorRouter do
-    def dispatch(%Event{request: %{function: :list_files_with_ingestion_status}} = event),
+    def dispatch(%Event{opts: [action: :list_files_with_ingestion_status]} = event),
       do: %{event | response: {:error, :simulated_failure}}
   end
 
@@ -43,16 +43,15 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewUnitTest do
   defmodule PermissionRouter do
     def dispatch(
           %Event{
-            request: %{
-              function: :list_files_with_ingestion_status,
-              args: [[person_id: 42, team_ids: [1, 2], skip_permissions: false]]
-            }
+            opts: [action: :list_files_with_ingestion_status],
+            request: %{access_opts: [person_id: 42, team_ids: [1, 2], skip_permissions: false]}
           } = event
         ),
         do: %{event | response: {:ok, []}}
 
     def dispatch(
-          %Event{request: %{function: :list_files_with_ingestion_status, args: [opts]}} = event
+          %Event{opts: [action: :list_files_with_ingestion_status], request: %{access_opts: opts}} =
+            event
         ),
         do: %{event | response: {:ok, [{:unexpected_opts, opts}]}}
   end
@@ -60,7 +59,8 @@ defmodule Zaq.Agent.Tools.KnowledgeBaseOverviewUnitTest do
   # Captures the opts passed to the router for inspection.
   defmodule CaptureRouter do
     def dispatch(
-          %Event{request: %{function: :list_files_with_ingestion_status, args: [opts]}} = event
+          %Event{opts: [action: :list_files_with_ingestion_status], request: %{access_opts: opts}} =
+            event
         ) do
       send(self(), {:captured_opts, opts})
       %{event | response: {:ok, []}}

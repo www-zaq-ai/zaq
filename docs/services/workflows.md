@@ -163,7 +163,35 @@ awkward to express in a dotted path. Scores may be fractional rubric indices.
 Refusals and incomplete answers fail the step, not a successful partial result.
 See the [Agent decision contract](agent.md#decision-evaluation-zaqagentactionsevaluatedecisions).
 
+`Zaq.Agent.Actions.TranscribeAudio` turns a canonical audio `record` with a signed
+source handle into `%{text: transcript}` using the global transcription model.
+For a two-step voice-note workflow, use `TranscribeAudio` followed by `RunAgent`
+with the configured HelpMe agent. Map `transcript` from `transcribe.text` and use
+`{{transcript}}` as HelpMe's input. Pass the Record in the initial workflow fact
+or the transcription node's params; source identity and trusted actor context
+survive the run snapshot. Source denial or transcription failure fails the first
+step and prevents HelpMe from running. No ingestion index is required.
+
+The portable example in
+`test/support/fixtures/workflows/transcribe_audio_help_me.json` leaves the source
+Record to the caller and uses agent ID `0` as a placeholder. Replace that ID with
+the configured HelpMe agent before running it. See the
+[audio contract](agent.md#audio-transcription-zaqagentactionstranscribeaudio) for
+input validation and failure behavior.
+
 ---
+
+## Completed step replay
+
+Completed step results keep their existing JSON representation. The separate
+`result_checkpoint` column marks native Records in those results, including lists
+and cascades. Resume and approval restore those Records before passing results
+downstream. For a materialized Record, replay uses the saved bytes even if the
+source has changed or is gone.
+
+Workflow inputs and unmarked result maps stay ordinary JSON data. Runs created
+before the `AddWorkflowResultCheckpoints` migration have no type metadata and
+retain their previous replay behavior.
 
 ## Nested Action evidence
 
@@ -182,6 +210,22 @@ semantics remain authoritative. Cached terminal replay emits no new invocations;
 interruption can leave a persisted start without a completion, displayed as unknown
 once the enclosing execution is terminal. Callback failures do not replace Action
 outcomes, and closures never enter workflow snapshots or service events.
+
+`IndexDocument` completes when the document is queued. Map its `root_job_id`
+to [`GetJobStatus`](engine.md#background-job-status) to monitor processing.
+Branch on `terminal` and `successful` before running a step that needs the
+finished index. Workflow history retains authorized inputs under its normal
+run access rules.
+
+Map `GetDocument.record` to `DownloadDocument.record` to preserve metadata
+and its provenance while fetching the bytes. Map the resulting `record` to
+`IndexDocument.record` and supply a new UUID as `attempt_id`.
+For individual Actions, map `ConvertDocumentToMarkdown.content` to
+`ChunkContent.content`. Build the ordered `GenerateEmbeddings.texts` from
+`chunks[*].embedding_input`, then map each successful result's batch `index`
+back to the corresponding `chunk_index` before building `StoreEmbeddedChunks.items`.
+In an export-only workflow, bind the converted `content`, `name`, and `mime_type`
+to `CreateDocument` with an explicit destination.
 
 The local `Workflows.record_step_event/2` API validates the captured
 `workflow_step:<step_run_uuid>` root, child identity/path and lifecycle kind, then

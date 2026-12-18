@@ -1,7 +1,8 @@
 defmodule Zaq.Ingestion.DataSourcePermissionsTest do
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: false
 
   alias Zaq.Contracts.{Record, RecordPage}
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
   alias Zaq.Ingestion
   alias Zaq.Ingestion.{Document, ExternalPermissions, SyncSourcePermissionsWorker}
@@ -54,6 +55,20 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
     defp list_children(_page, _skip_permissions), do: {:error, :content_listing_failed}
   end
 
+  defmodule FailedFolderListing do
+    def get_file(provider, %{"file_id" => id, "config_id" => config}, _context) do
+      {:ok, record} =
+        Provenance.seal(%Record{id: id, kind: :folder}, %{
+          "provider" => provider,
+          "config_id" => config
+        })
+
+      {:ok, %{record: record}}
+    end
+
+    def list_files(_provider, _params, _context), do: {:error, :content_listing_failed}
+  end
+
   for provider <- ["google_drive", "another_provider"] do
     @provider provider
     test "#{provider} watched-folder updates reconcile before a content-listing failure" do
@@ -66,15 +81,29 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
       Process.put(:children, %{{"root", nil} => child_page()})
       Process.put(:permission_response, {:ok, %{records: []}})
 
-      folder = %Record{id: "root", kind: :folder, change_type: :updated}
+      {:ok, %{record: folder}} =
+        FailedFolderListing.get_file(@provider, %{"file_id" => "root", "config_id" => "12"}, %{})
 
-      assert {:error, {:partial_failure, [], [_]}} =
+      assert {:ok, %{root_job_id: id}} =
                Ingestion.process_data_source_changes(
                  %{provider: @provider, config_id: "12", records: [folder]},
                  %{node_router: StubNodeRouter}
                )
 
       refute Permissions.can?(nil, :read, document)
+
+      previous = Application.get_env(:zaq, :ingestion_data_source_bridge_module)
+      Application.put_env(:zaq, :ingestion_data_source_bridge_module, FailedFolderListing)
+
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:zaq, :ingestion_data_source_bridge_module, previous),
+          else: Application.delete_env(:zaq, :ingestion_data_source_bridge_module)
+      end)
+
+      assert %{failure: 1} = Oban.drain_queue(queue: :ingestion)
+      assert [%{"error" => error}] = Repo.get!(Oban.Job, id).errors
+      assert error =~ "content_listing_failed"
     end
   end
 
@@ -88,7 +117,7 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
     Process.put(:children, %{{"root", nil} => child_page()})
     Process.put(:permission_response, {:ok, %{records: []}})
 
-    assert {:ok, %{jobs: []}} =
+    assert {:ok, %{root_job_id: nil}} =
              Ingestion.process_data_source_changes(
                %{
                  provider: "another_provider",
@@ -135,7 +164,7 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
     Process.put(:permission_response, {:error, :unavailable})
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert {:ok, %{jobs: []}} =
+      assert {:ok, %{root_job_id: nil}} =
                Ingestion.process_data_source_changes(
                  %{
                    provider: "google_drive",
@@ -235,7 +264,7 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
       "nested" => {:ok, %{records: [direct_grant]}}
     })
 
-    assert {:ok, %{jobs: [], removed: 0}} =
+    assert {:ok, %{root_job_id: nil, removed: 0}} =
              Ingestion.process_data_source_changes(
                %{
                  provider: "google_drive",

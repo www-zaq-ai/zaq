@@ -8,6 +8,9 @@ supervisors and the web endpoint are enabled per node; shared infrastructure
 The startup and dispatch maps live in `lib/zaq/application.ex`,
 `lib/zaq/node_roles.ex` and `lib/zaq/node_router.ex`.
 
+Oban owns the execution state of tracked jobs. Ingestion owns durable indexing
+outcomes and reconciles its summaries after Oban acknowledges worker results.
+
 ```
 ZAQ (single OTP application, distributed by role)
   Engine     — routing, conversations, workflows, coordination
@@ -83,10 +86,36 @@ Use a private cookie and trusted network for real deployments. Successful connec
 
 ## NodeRouter — CRITICAL
 
-All cross-service calls from BO go through `Zaq.NodeRouter`, not direct module calls.
+Cross-service calls from BO and Agent go through `Zaq.NodeRouter`.
 New code uses **`NodeRouter.dispatch/1` with `%Zaq.Event{}` and an explicit domain
 action**, not generic invoke calls. Verify the action and request shape in the
 destination role's `Api.handle_event/3` before dispatching.
+
+The receiving `Api` adapts the event: it extracts the request and trusted
+context, delegates to a domain operation, and puts the result in `response`.
+Domain modules own validation, authorization, orchestration, and persistence.
+Callers do not invoke `Api.handle_event/3` themselves.
+
+`Zaq` exports common event and utility modules. Checked service roles use
+`deps: Zaq.role_deps() ++ [...]` to depend on `Zaq`, `Zaq.NodeRouter`,
+`Zaq.Contracts`, and `Zaq.InternalBoundaries`, then add their own grants.
+These are dependencies on independent boundaries, not re-exports from `Zaq`.
+
+Agent declares its specific grants in `lib/zaq/agent.ex`, including event
+builders; `Repo` for local persistence; account, credential, and workflow
+modules; and HTTP request building, materialization handles, and encrypted
+storage. Depending on `Zaq.Contracts` does not grant direct access to its
+dependencies, such as `Zaq.Materialization.Handle`.
+
+Narrower consumers declare only what they use. For example, `Zaq.Ingestion.Events`
+uses the common event helpers without depending on `Zaq.InternalBoundaries`
+or `Repo`. A grant to a role's event builder does not grant access to its
+`Api` or private implementation. Boundary roots are public to their
+dependents, so keep roots narrow. The remaining service and web namespaces
+retain their existing outgoing policy.
+
+Boundary checks static module references. Keep dispatch actions explicit so
+dynamic calls do not bypass the same rule.
 
 Example: `incoming` is an already normalized `%Zaq.Engine.Messages.Incoming{}`;
 `actor` is trusted caller context, not an identity taken from model/user parameters.

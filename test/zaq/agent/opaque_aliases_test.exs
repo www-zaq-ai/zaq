@@ -3,8 +3,19 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
   use ExUnitProperties
 
   alias Jido.AI.Turn
+  alias Jido.RuntimeStore
+  alias ReqLLM.Message.ContentPart
+  alias ReqLLM.ToolResult
   alias Zaq.Agent.{Factory, OpaqueAliases}
-  alias Zaq.Agent.Tools.DataSource.{DeleteDocument, SearchDocuments}
+
+  alias Zaq.Agent.Tools.DataSource.{
+    DeleteDocument,
+    DownloadDocument,
+    ListDocuments,
+    SearchDocuments
+  }
+
+  alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown}
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Materialization.Handle
@@ -208,6 +219,54 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              })
   end
 
+  test "a listing exposes opaque aliases that download and delete can consume", %{scope: scope} do
+    handle = handle!("listed-file")
+    {:ok, record} = Provenance.seal(record("listed-file", handle))
+
+    assert {:ok, page} =
+             ListDocuments.validate_output(%{
+               records: [record],
+               count: 1,
+               pagination: %{cursor: "opaque-page", has_more?: true},
+               stats: %{}
+             })
+
+    context = %{opaque_alias_scope: scope}
+
+    assert {:ok, output} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: ListDocuments},
+               {:ok, page, []},
+               context
+             )
+
+    assert %{
+             "result" => %{
+               "records" => [
+                 %{"materialization_handle" => short_handle, "provenance_ref" => ref} = listed
+               ],
+               "pagination" => %{"cursor" => "opaque-page"}
+             }
+           } = output |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    assert String.starts_with?(short_handle, "mat_")
+    assert String.starts_with?(ref, "prov_")
+
+    download = %{
+      action_module: DownloadDocument,
+      arguments: %{materialization_handle: short_handle}
+    }
+
+    assert {:ok, %{arguments: %{materialization_handle: ^handle}}} =
+             OpaqueAliases.expand_tool_call(download, context)
+
+    delete = %{action_module: DeleteDocument, arguments: %{record: listed}}
+    assert {:ok, %{arguments: arguments}} = OpaqueAliases.expand_tool_call(delete, context)
+
+    assert {:ok, %{record: %Record{id: "listed-file"}}} =
+             DeleteDocument.validate_params(arguments)
+  end
+
   test "search document provenance refs survive model turn formatting for delete validation", %{
     scope: scope
   } do
@@ -286,7 +345,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: DirectHandleAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "mat_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
@@ -298,10 +357,50 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: RecordStructAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "prov_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
+  end
+
+  test "relays complete embedding vectors only within their Agent scope", %{scope: scope} do
+    alias Zaq.Agent.Tools.Ingestion.{GenerateEmbeddings, StoreEmbeddedChunks}
+
+    vector = List.duplicate(0.125, 1536)
+    result = {:ok, %{results: [%{vector: vector}]}, []}
+    generate = %{action_module: GenerateEmbeddings}
+    context = %{opaque_alias_scope: scope}
+    other_scope = scope <> "-other"
+    other_context = %{opaque_alias_scope: other_scope}
+    on_exit(fn -> OpaqueAliases.clear_scope(other_scope) end)
+
+    assert {:ok, {:ok, %{results: [%{vector: "vec_" <> _ = reference}]}, []}} =
+             aliased =
+             OpaqueAliases.alias_tool_result(generate, result, context)
+
+    assert OpaqueAliases.alias_tool_result(generate, result, context) == aliased
+    assert RuntimeStore.list(Zaq.Agent.Jido, {:opaque_aliases, scope}) == [{reference, vector}]
+
+    call = %{
+      action_module: StoreEmbeddedChunks,
+      arguments: %{"items" => [%{"embedding" => %{"vector" => reference}}]}
+    }
+
+    assert {:ok, %{arguments: %{"items" => [%{"embedding" => %{"vector" => ^vector}}]}}} =
+             expanded =
+             OpaqueAliases.expand_tool_call(call, context)
+
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
+             OpaqueAliases.expand_tool_call(call, other_context)
+
+    assert OpaqueAliases.alias_tool_result(generate, result, other_context) == aliased
+    assert :ok = OpaqueAliases.clear_scope(scope)
+    assert RuntimeStore.list(Zaq.Agent.Jido, {:opaque_aliases, scope}) == []
+
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
+             OpaqueAliases.expand_tool_call(call, context)
+
+    assert OpaqueAliases.expand_tool_call(call, other_context) == expanded
   end
 
   test "propagates unknown alias errors from list traversal", %{scope: scope} do
@@ -310,10 +409,87 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: LegacyNimbleAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "mat_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
+  end
+
+  property "large document content round trips unchanged and is confined to its scope" do
+    check all(fragment <- string(:printable, min_length: 1, max_length: 80), max_runs: 20) do
+      scope = make_ref()
+      context = %{opaque_alias_scope: scope}
+      content = String.duplicate(fragment, 16_385)
+      producer = %{action_module: ConvertDocumentToMarkdown}
+
+      try do
+        assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+                 OpaqueAliases.alias_tool_result(
+                   producer,
+                   {:ok, %{content: content}, []},
+                   context
+                 )
+
+        consumer = %{action_module: ChunkContent, arguments: %{"content" => reference}}
+
+        assert {:ok, %{arguments: %{"content" => ^content}}} =
+                 OpaqueAliases.expand_tool_call(consumer, context)
+
+        assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
+                 OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
+
+        assert :ok = OpaqueAliases.clear_scope(scope)
+
+        assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
+                 OpaqueAliases.expand_tool_call(consumer, context)
+      after
+        OpaqueAliases.clear_scope(scope)
+      end
+    end
+  end
+
+  test "storage restores the original Markdown from a conversion reference", %{scope: scope} do
+    context = %{opaque_alias_scope: scope}
+    markdown = String.duplicate("# Original Markdown\n\n", 1_000)
+    producer = %{action_module: ConvertDocumentToMarkdown}
+
+    assert {:ok, {:ok, %{content: "doc_" <> _ = reference}, []}} =
+             OpaqueAliases.alias_tool_result(producer, {:ok, %{content: markdown}, []}, context)
+
+    consumer = %{
+      action_module: Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunks,
+      arguments: %{"markdown" => reference}
+    }
+
+    assert {:ok, %{arguments: %{"markdown" => ^markdown}}} =
+             OpaqueAliases.expand_tool_call(consumer, context)
+
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
+             OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
+  end
+
+  test "large communication media keeps its multimodal part when its Record is aliased", %{
+    scope: scope
+  } do
+    bytes = String.duplicate(<<0, 255>>, 9_000)
+
+    record = %Record{
+      id: "image",
+      kind: :file,
+      mime_type: "image/png",
+      content: Base.encode64(bytes),
+      attributes: %{"source_type" => "communication_media", "encoding" => "base64"}
+    }
+
+    assert {:ok, {:ok, %ToolResult{} = result, []}} =
+             Factory.after_tool_call(
+               %{action_module: DownloadDocument},
+               {:ok, %{record: record}, []},
+               %{opaque_alias_scope: scope}
+             )
+
+    assert %{record: %Record{content: "doc_" <> _}} = result.output
+    assert [%ContentPart{type: :image, data: ^bytes}] = result.content
   end
 
   test "tools without declared handle paths do not require alias scope" do
@@ -404,7 +580,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
     send(first_pid, :expand)
     send(second_pid, :expand)
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} = Task.await(first)
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} = Task.await(first)
     assert {:ok, %{arguments: %{materialization_handle: ^handle}}} = Task.await(second)
   end
 
@@ -422,7 +598,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
                %{opaque_alias_scope: scope}
              )
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(
                %{tool_call | arguments: %{materialization_handle: alias}},
                %{opaque_alias_scope: other_scope}
@@ -442,7 +618,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
     OpaqueAliases.clear_scope(scope)
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(
                %{tool_call | arguments: %{materialization_handle: alias}},
                %{opaque_alias_scope: scope}
@@ -595,7 +771,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       assert {:ok, %{arguments: %{default_handle: ^handle}}} =
                OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope})
 
-      assert {:error, {:unknown_opaque_alias, ^alias}} =
+      assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
                OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope <> ":foreign"})
 
       assert {:error, :missing_opaque_alias_scope} =

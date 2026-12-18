@@ -190,6 +190,32 @@ defmodule Zaq.Agent.ExecutorTest do
     def dispatch(%Zaq.Event{} = event), do: %{event | response: :ok}
   end
 
+  defmodule ManagedPolicyFailureRouter do
+    alias Zaq.ConnectorConfig.LiveUpdates
+
+    def dispatch(%Zaq.Event{opts: opts} = event) do
+      if opts[:action] == :resolve_live_update_policy do
+        send(
+          self(),
+          {:managed_policy_resolution, event.actor, event.request.routing_context, opts}
+        )
+
+        case Process.get(:managed_policy_failure) do
+          :raise ->
+            raise "policy unavailable"
+
+          :exit ->
+            exit(:policy_router_unavailable)
+
+          {:invalid, field, value} ->
+            %{event | response: {:ok, Map.put(LiveUpdates.defaults(), field, value)}}
+        end
+      else
+        StubNodeRouter.dispatch(event)
+      end
+    end
+  end
+
   defmodule PolicyRouter do
     alias Zaq.ConnectorConfig.LiveUpdates
 
@@ -520,6 +546,58 @@ defmodule Zaq.Agent.ExecutorTest do
         assert outgoing.metadata.error
         refute outgoing.metadata[:suppressed]
       end
+    end
+  end
+
+  test "a managed policy exception fails closed without interrupting the answer trace" do
+    assert_managed_policy_failure(:raise)
+  end
+
+  test "a managed policy exit fails closed without interrupting the answer trace" do
+    assert_managed_policy_failure(:exit)
+  end
+
+  property "malformed managed policy booleans fail closed" do
+    check all(
+            field <- member_of(["enabled", "throttle_enabled"]),
+            invalid_value <- one_of([integer(-10..10), member_of([nil, "true", "false"])]),
+            max_runs: 12
+          ) do
+      assert_managed_policy_failure({:invalid, field, invalid_value})
+    end
+  end
+
+  defp assert_managed_policy_failure(behavior) do
+    incoming = %{
+      @incoming
+      | metadata: Map.put(@incoming.metadata, :status_message_id, "placeholder")
+    }
+
+    Process.put(:managed_policy_failure, behavior)
+
+    try do
+      outgoing =
+        Executor.run(
+          incoming,
+          Keyword.merge(@base_opts,
+            node_router: ManagedPolicyFailureRouter,
+            status_module: ToolStepStatus,
+            factory_module: PublishedAnswerFactory
+          )
+        )
+
+      assert_receive {:managed_policy_resolution, %{kind: :anonymous, subject: "executor-test"},
+                      routing_context, opts}
+
+      assert routing_context == incoming.routing_context
+      assert opts[:confidential]
+      assert outgoing.metadata.error
+      refute outgoing.metadata[:suppressed]
+      assert [%{"type" => "content"}] = outgoing.metadata.trace
+      refute outgoing.body =~ "An answer long enough to publish"
+      refute_received {:public_tool_snapshot, _}
+    after
+      Process.delete(:managed_policy_failure)
     end
   end
 
@@ -1334,6 +1412,23 @@ defmodule Zaq.Agent.ExecutorTest do
       assert tool_context.incoming == incoming
     end
 
+    test "tool_context carries the scoped config to nested agent tools" do
+      incoming = %Incoming{content: "hello", channel_id: "c1", provider: :web, person: %{id: 21}}
+      config = Zaq.TestSupport.AgentConfig
+
+      Executor.run(incoming,
+        agent_id: "stub",
+        agent_module: CoverageStubAgent,
+        server_manager_module: CoverageStubServerManager,
+        factory_module: CoverageStubFactory,
+        status_module: CoverageStubStatus,
+        node_router: StubNodeRouter,
+        config: config
+      )
+
+      assert_received {:coverage_ask, _, _, %{config: ^config}}
+    end
+
     test "tool_context carries the event actor when an :event opt is given" do
       incoming = %Incoming{content: "hello", channel_id: "c1", provider: :web, person: %{id: 21}}
       actor = %{id: "u1", name: "alice", provider: :web, person: %{id: 21}}
@@ -1595,7 +1690,7 @@ defmodule Zaq.Agent.ExecutorTest do
 
       OpaqueAliases.clear_scope(logical_server_id)
 
-      assert {:error, {:unknown_opaque_alias, ^alias}} =
+      assert {:reject, %{type: :unknown_opaque_alias, retryable?: true, details: %{}}} =
                Factory.before_tool_call(tool_call, %{
                  opaque_alias_scope: logical_server_id
                })
