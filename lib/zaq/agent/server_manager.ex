@@ -110,6 +110,12 @@ defmodule Zaq.Agent.ServerManager do
     GenServer.call(__MODULE__, {:sync_runtime, configured_agent}, @lifecycle_call_timeout)
   end
 
+  @doc "Returns the exact running server instances tracked for a configured agent."
+  @spec live_servers(integer()) :: [%{server_ref: GenServer.server(), server_pid: pid()}]
+  def live_servers(agent_id) when is_integer(agent_id) do
+    GenServer.call(__MODULE__, {:live_servers, agent_id}, @lifecycle_call_timeout)
+  end
+
   @spec ensure_server(ConfiguredAgent.t(), String.t(), AIContext.t() | nil) ::
           {:ok, GenServer.server()} | {:error, term()}
   def ensure_server(%ConfiguredAgent{} = configured_agent, server_id, context \\ nil)
@@ -594,6 +600,15 @@ defmodule Zaq.Agent.ServerManager do
     end
   end
 
+  def handle_call({:live_servers, agent_id}, _from, state) do
+    servers =
+      for server_id <- tracked_server_ids(state, agent_id),
+          pid when is_pid(pid) <- [safe_whereis(server_id)],
+          do: %{server_ref: server_ref(server_id), server_pid: pid}
+
+    {:reply, servers, state}
+  end
+
   def handle_call({:stop_server, %ConfiguredAgent{} = configured_agent}, _from, state) do
     next_state =
       Enum.reduce(tracked_server_ids(state, configured_agent.id), state, fn server_id,
@@ -829,6 +844,7 @@ defmodule Zaq.Agent.ServerManager do
            spawn_server(server_id, configured_agent, %{
              model: model_spec,
              runtime_config: runtime_config,
+             mcp_server_ref: server_ref(server_id),
              execution_actor: actor,
              execution_scope: Keyword.get(opts, :execution_scope, server_id),
              history_binding: Keyword.get(opts, :history_binding),
@@ -1237,6 +1253,7 @@ defmodule Zaq.Agent.ServerManager do
             synced_server = %{
               server_id: server_id,
               server_ref: response.server_ref,
+              server_pid: response.server_pid,
               runtime: response.runtime
             }
 
@@ -1296,7 +1313,7 @@ defmodule Zaq.Agent.ServerManager do
       pid when is_pid(pid) and current_fingerprint == expected_fingerprint ->
         case hydrate_mcp_assignments(configured_agent, server_id) do
           {:ok, runtime} ->
-            {:ok, %{server_ref: server_ref(server_id), runtime: runtime}, state}
+            {:ok, %{server_ref: server_ref(server_id), server_pid: pid, runtime: runtime}, state}
 
           {:error, reason} ->
             {:error, reason, state}

@@ -1,18 +1,120 @@
 defmodule Zaq.Agent.MCP.Runtime do
-  @moduledoc "Runtime helpers for MCP endpoint testing and registration."
+  @moduledoc "Runtime helpers for MCP endpoint testing, registration, and tool budgets."
 
   require Logger
 
   alias Anubis.MCP.Error, as: MCPError
   alias Jido.{MCP, MCP.Actions.ListTools, MCP.ClientPool}
+  alias Jido.MCP.JidoAI.ProxyRegistry
   alias Zaq.Agent.MCP, as: MCPContext
   alias Zaq.Agent.MCP.Endpoint
+  alias Zaq.Agent.MCP.TimeoutTransition
   alias Zaq.Types.EncryptedString
 
   @test_endpoint_id :zaq_mcp_test
   @runtime_endpoint_prefix "mcp_"
   @max_runtime_endpoints 2000
   @atom_usage_threshold 0.85
+  @react_timeout_headroom_ms 5_000
+  # ProxyGenerator places all generated tool modules in this namespace.
+  @proxy_module_prefix "Elixir.Jido.MCP.JidoAI.Proxy."
+
+  @doc """
+  Returns the largest live MCP request timeout plus ReAct headroom, `nil` if
+  nothing contributes, or an error if the live budget cannot be determined.
+
+  `server_ref` is the same reference used to sync proxies. Only endpoints with a
+  registered proxy still in `tools` on that server contribute.
+  """
+  @spec live_tool_timeout_ms(GenServer.server() | nil, [module()]) ::
+          pos_integer() | nil | {:error, term()}
+  def live_tool_timeout_ms(nil, _tools), do: nil
+
+  def live_tool_timeout_ms(server_ref, tools) do
+    case Enum.filter(tools, &generated_proxy?/1) do
+      [] -> nil
+      proxies -> resolve_proxy_budget(server_ref, MapSet.new(proxies))
+    end
+  end
+
+  defp generated_proxy?(tool), do: String.starts_with?(Atom.to_string(tool), @proxy_module_prefix)
+
+  defp resolve_proxy_budget(server_ref, live_proxies) do
+    identity = ProxyRegistry.agent_identity(server_ref)
+
+    with {:ok, entries} <- proxy_entries() do
+      endpoints =
+        for {{^identity, endpoint_id}, proxies} <- entries,
+            Enum.any?(proxies, &MapSet.member?(live_proxies, &1)),
+            do: endpoint_id
+
+      Enum.reduce_while(endpoints, nil, &accumulate_budget/2)
+    end
+  end
+
+  defp accumulate_budget(endpoint_id, budget) do
+    case endpoint_timeout(endpoint_id) do
+      {:ok, timeout} ->
+        {:cont, max(budget || 0, timeout + @react_timeout_headroom_ms)}
+
+      {:error, :unknown_endpoint} ->
+        {:cont, budget}
+
+      {:error, _reason} = error ->
+        {:halt, error}
+    end
+  end
+
+  defp endpoint_timeout(id) do
+    case read_endpoint_timeout(id) do
+      # Replacement can start between reading the marker and reading the pool.
+      {:error, :unknown_endpoint} -> read_endpoint_timeout(id)
+      result -> result
+    end
+  end
+
+  defp read_endpoint_timeout(id) do
+    case TimeoutTransition.lookup(id) do
+      timeout when is_integer(timeout) -> {:ok, timeout}
+      nil -> read_pool_timeout(id)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp read_pool_timeout(id) do
+    case fetch_endpoint(id) do
+      {:ok, %{timeouts: %{request_ms: timeout}}} -> {:ok, timeout}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  @doc "Reads the live proxy associations or reports that the registry is unavailable."
+  def proxy_entries do
+    mcp_call(:proxy_registry_unavailable, fn -> {:ok, ProxyRegistry.entries()} end)
+  end
+
+  @doc "Reads a pooled endpoint, distinguishing an unknown endpoint from an unavailable pool."
+  @spec fetch_endpoint(atom()) ::
+          {:ok, Jido.MCP.Endpoint.t()} | {:error, term()}
+  def fetch_endpoint(endpoint_id) do
+    mcp_call(:client_pool_unavailable, fn -> ClientPool.fetch_endpoint(endpoint_id) end)
+  end
+
+  @doc """
+  Normalizes expected exits from a synchronous MCP call without disclosing its arguments.
+
+  Unexpected exits propagate so programming errors are not mistaken for temporary outages.
+  """
+  def mcp_call(operation, call) do
+    call.()
+  catch
+    :exit, {reason, {GenServer, :call, _args}}
+    when reason in [:timeout, :noproc, :shutdown, :normal] ->
+      {:error, {operation, reason}}
+
+    :exit, {{:shutdown, _reason}, {GenServer, :call, _args}} ->
+      {:error, {operation, :shutdown}}
+  end
 
   @doc """
   Converts a DB endpoint integer ID to a stable runtime atom used by the Jido MCP registry.

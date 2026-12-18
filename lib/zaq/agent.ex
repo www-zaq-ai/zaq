@@ -42,7 +42,8 @@ defmodule Zaq.Agent do
     ProviderModels,
     ProviderSpec,
     QueryFilters,
-    ServerManager
+    ServerManager,
+    Skill
   }
 
   alias Zaq.Agent.Tools.Registry
@@ -81,8 +82,14 @@ defmodule Zaq.Agent do
 
   @spec list_agents_with_mcp_endpoint(integer()) :: [ConfiguredAgent.t()]
   def list_agents_with_mcp_endpoint(endpoint_id) when is_integer(endpoint_id) do
+    supplying_skills =
+      from skill in Skill,
+        where: skill.active and ^endpoint_id in skill.enabled_mcp_endpoint_ids,
+        where: fragment("? = ANY(?)", skill.id, parent_as(:agent).enabled_skill_ids)
+
     ConfiguredAgent
-    |> where([a], fragment("? @> ARRAY[?]::bigint[]", a.enabled_mcp_endpoint_ids, ^endpoint_id))
+    |> from(as: :agent)
+    |> where([agent], ^endpoint_id in agent.enabled_mcp_endpoint_ids or exists(supplying_skills))
     |> order_by([a], asc: a.name)
     |> preload(:credential)
     |> Repo.all()

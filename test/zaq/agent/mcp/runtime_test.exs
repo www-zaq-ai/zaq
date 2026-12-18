@@ -1,11 +1,19 @@
 defmodule Zaq.Agent.MCP.RuntimeTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   doctest Zaq.Agent.MCP.Runtime
 
+  import Zaq.MCPFixtures
+
   alias Anubis.MCP.Error, as: MCPError
+  alias Jido.Agent.Strategy.State
+  alias Jido.MCP.ClientPool
+  alias Jido.MCP.JidoAI.ProxyRegistry
+  alias Zaq.Agent.Factory
   alias Zaq.Agent.MCP.Endpoint
   alias Zaq.Agent.MCP.Runtime
+  alias Zaq.Agent.Tools.SearchKnowledgeBase
   alias Zaq.Types.EncryptedString
 
   setup do
@@ -21,6 +29,142 @@ defmodule Zaq.Agent.MCP.RuntimeTest do
     end)
 
     :ok
+  end
+
+  describe "live_tool_timeout_ms/2" do
+    setup do
+      server_ref = {:session, make_ref()}
+      other_server_ref = {:session, make_ref()}
+      endpoints = [mcp_budget_short: 60_000, mcp_budget_long: 300_000, mcp_budget_other: 900_000]
+
+      for {id, timeout} <- endpoints do
+        {:ok, endpoint} =
+          Jido.MCP.Endpoint.new(id,
+            transport: {:streamable_http, [url: "http://localhost/mcp"]},
+            client_info: %{name: "runtime-budget-test"},
+            timeouts: %{request_ms: timeout}
+          )
+
+        assert {:ok, _} = ClientPool.register_endpoint(endpoint)
+
+        on_exit(fn ->
+          ClientPool.unregister_endpoint(id)
+          ProxyRegistry.delete(server_ref, id)
+          ProxyRegistry.delete(other_server_ref, id)
+        end)
+      end
+
+      short = generated_mcp_proxy(:mcp_budget_short, "short")
+      long = generated_mcp_proxy(:mcp_budget_long, "long")
+      second_long = generated_mcp_proxy(:mcp_budget_long, "second_long")
+      other = generated_mcp_proxy(:mcp_budget_other, "other")
+      missing = generated_mcp_proxy(:mcp_budget_missing, "missing")
+
+      ProxyRegistry.put(server_ref, :mcp_budget_short, [short])
+      ProxyRegistry.put(server_ref, :mcp_budget_long, [long, second_long])
+      ProxyRegistry.put(server_ref, :mcp_budget_other, [])
+      ProxyRegistry.put(other_server_ref, :mcp_budget_other, [other])
+      ProxyRegistry.put(server_ref, :mcp_budget_missing, [missing])
+      on_exit(fn -> ProxyRegistry.delete(server_ref, :mcp_budget_missing) end)
+
+      %{
+        server_ref: server_ref,
+        other_server_ref: other_server_ref,
+        short: short,
+        long: long,
+        second_long: second_long,
+        other: other,
+        missing: missing
+      }
+    end
+
+    test "only live proxies on the current server contribute", %{
+      server_ref: server,
+      other_server_ref: other_server,
+      short: short,
+      long: long,
+      second_long: second_long,
+      other: other,
+      missing: missing
+    } do
+      assert Runtime.live_tool_timeout_ms(server, [short, long, second_long, other]) == 305_000
+      assert Runtime.live_tool_timeout_ms(server, [short, second_long]) == 305_000
+      assert Runtime.live_tool_timeout_ms(server, [short, other, missing]) == 65_000
+      assert Runtime.live_tool_timeout_ms(server, [other, missing]) == nil
+      assert Runtime.live_tool_timeout_ms(server, []) == nil
+      assert Runtime.live_tool_timeout_ms(other_server, [other]) == 905_000
+
+      assert {:ok, %{timeouts: %{request_ms: 300_000}}} =
+               ClientPool.fetch_endpoint(:mcp_budget_long)
+    end
+
+    property "ordering and duplicate proxies do not affect the largest live budget", context do
+      %{short: short, long: long, second_long: second_long, other: other} = context
+
+      check all(
+              modules <-
+                list_of(member_of([short, long, second_long, other, SearchKnowledgeBase]))
+            ) do
+        timeout = Runtime.live_tool_timeout_ms(context.server_ref, modules)
+
+        assert timeout ==
+                 Runtime.live_tool_timeout_ms(
+                   context.server_ref,
+                   Enum.reverse(modules) ++ modules
+                 )
+
+        assert timeout ==
+                 Enum.max(
+                   for(
+                     {module, budget} <- [
+                       {short, 65_000},
+                       {long, 305_000},
+                       {second_long, 305_000}
+                     ],
+                     module in modules,
+                     do: budget
+                   ),
+                   fn -> nil end
+                 )
+      end
+    end
+  end
+
+  test "an unavailable proxy registry rejects the request before starting a worker" do
+    proxy = generated_mcp_proxy(:unavailable_mcp_budget, "unavailable")
+    agent = Factory.new(state: %{model: "openai:gpt-4.1-mini", mcp_server_ref: make_ref()})
+    {agent, _} = Factory.cmd(agent, {:ai_react_register_tool, %{tool_module: proxy}})
+    :sys.suspend(ProxyRegistry)
+
+    try do
+      {agent, _} =
+        Factory.cmd(agent, {:ai_react_start, %{query: "test", request_id: "unavailable"}})
+
+      refute State.get(agent).pending_worker_start
+      assert agent.state.requests["unavailable"].status == :failed
+      assert {:rejected, :mcp_budget_unavailable, _} = agent.state.requests["unavailable"].error
+    after
+      :sys.resume(ProxyRegistry)
+    end
+  end
+
+  test "a native-only request keeps its budget when the MCP proxy registry is unavailable" do
+    agent = Factory.new(state: %{model: "openai:gpt-4.1-mini", mcp_server_ref: make_ref()})
+
+    {agent, _} =
+      Factory.cmd(agent, {:ai_react_register_tool, %{tool_module: SearchKnowledgeBase}})
+
+    :sys.suspend(ProxyRegistry)
+
+    try do
+      {agent, _} =
+        Factory.cmd(agent, {:ai_react_start, %{query: "test", request_id: "native-only"}})
+
+      assert State.get(agent).pending_worker_start.config.tool_exec.timeout_ms ==
+               SearchKnowledgeBase.tool_timeout_ms()
+    after
+      :sys.resume(ProxyRegistry)
+    end
   end
 
   test "build_endpoint builds local stdio endpoint and decrypts secret env vars" do
