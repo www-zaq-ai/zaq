@@ -6,6 +6,8 @@ defmodule Zaq.Accounts.People do
   survivor within one outer transaction; explicit edits override merge precedence.
   Permanent single/bulk deletion orchestrates Connect secret cleanup before removing
   People, in the same identity transaction. Connect owns all secret and event queries.
+
+  Phone and email participate in discovery and native identity conflict checks.
   """
 
   use Boundary, top_level?: true, check: [out: false]
@@ -195,6 +197,14 @@ defmodule Zaq.Accounts.People do
   Finds or creates a person from an incoming channel message.
   On match: back-fills canonical fields if they were missing.
   On miss: creates a partial entry with incomplete: true.
+  `phone` participates in identity matching and conflict checks, including phones
+  returned by provider profile lookups.
+  Optional `additional_identifiers` are verified native aliases supplied by the
+  provider profile. They are linked to the same Person and connector atomically;
+  another Person's ownership is never reassigned or merged by discovery.
+  Connector authority remains keyed
+  by the native channel identifier. A generated name equal to that identifier may
+  be replaced while the person is incomplete; other stored names are preserved.
   Returns `{:ok, person}` or a controlled error; failed links roll back all writes.
   """
   @spec find_or_create_from_channel(atom() | String.t(), map()) ::
@@ -1099,22 +1109,42 @@ defmodule Zaq.Accounts.People do
     do: {:error, :invalid_merge_precedence}
 
   defp link_discovery_channels(person, platform, attrs) do
+    identifiers = additional_identifiers(attrs["additional_identifiers"])
     ensure_channel_linked(person, platform, attrs) |> linked!()
+
+    identifiers
+    |> Enum.uniq()
+    |> Enum.reject(&(&1 == attrs["channel_id"]))
+    |> Enum.each(fn identifier ->
+      # A primary address's observed DM destination is not evidence for its aliases.
+      alias_attrs = attrs |> Map.put("channel_id", identifier) |> Map.delete("dm_channel_id")
+      ensure_channel_linked(person, platform, alias_attrs) |> linked!()
+    end)
   end
 
-  defp backfill_person(person, attrs) do
-    # If full_name looks like an email address it was seeded from a channel identifier.
-    # Treat it as absent so an incoming display_name can replace it.
-    effective_name =
-      if is_binary(person.full_name) and String.contains?(person.full_name, "@"),
-        do: nil,
-        else: person.full_name
+  defp additional_identifiers(nil), do: []
 
+  defp additional_identifiers(identifiers) when is_list(identifiers) do
+    if Enum.all?(identifiers, fn identifier ->
+         is_binary(identifier) and String.valid?(identifier) and String.trim(identifier) != ""
+       end),
+       do: identifiers,
+       else: Repo.rollback(:invalid_additional_identifiers)
+  end
+
+  defp additional_identifiers(_), do: Repo.rollback(:invalid_additional_identifiers)
+
+  defp backfill_person(person, attrs) do
     updates =
       %{}
       |> maybe_put_if_nil(:email, person.email, attrs)
       |> maybe_put_if_nil(:phone, person.phone, attrs)
-      |> maybe_put_if_nil(:full_name, effective_name, attrs, "display_name")
+      |> maybe_put_if_nil(
+        :full_name,
+        profile_name(person, attrs),
+        attrs,
+        "display_name"
+      )
 
     if map_size(updates) > 0 do
       update_person(person, updates)
@@ -1122,6 +1152,14 @@ defmodule Zaq.Accounts.People do
       {:ok, person}
     end
   end
+
+  defp profile_name(%Person{incomplete: true, full_name: id}, %{"channel_id" => id}),
+    do: nil
+
+  defp profile_name(%Person{full_name: name, email: name}, _attrs) when is_binary(name),
+    do: nil
+
+  defp profile_name(%Person{full_name: name}, _attrs), do: name
 
   defp maybe_put_if_nil(acc, field, current_val, attrs, attr_key \\ nil) do
     key = if attr_key, do: attr_key, else: to_string(field)
