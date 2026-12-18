@@ -127,7 +127,7 @@ defmodule Zaq.MixProject do
       {:mdex, "~> 0.15.0"},
       {:nimble_csv, "~> 1.2"},
       {:mailroom, "~> 0.7.1"},
-      {:lingua, "~> 0.3.6"},
+      {:lingua, "~> 0.4.1"},
       {:stream_data, "~> 1.3"},
       {:sage, "~> 0.6.3"},
 
