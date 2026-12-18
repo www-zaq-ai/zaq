@@ -11,6 +11,32 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleActionTest do
     %{actor: scheduling_actor(scheduling_agent_fixture(["basic.increment"]))}
   end
 
+  test "validates JSON input while preserving target parameters" do
+    target_params = %{"value" => 1, "options" => [%{"custom_key" => true}]}
+
+    params = %{
+      "schedule_id" => "tool:schema",
+      "action_key" => "basic.increment",
+      "params" => target_params,
+      "scheduled_at" => "2026-07-15T12:00:00Z"
+    }
+
+    assert {:ok, %{schedule_id: "tool:schema", params: ^target_params}} =
+             ScheduleAction.validate_params(params)
+
+    assert {:error, _} = ScheduleAction.validate_params(Map.delete(params, "params"))
+    assert {:error, _} = ScheduleAction.validate_params(%{params | "params" => []})
+    assert {:error, _} = ScheduleAction.validate_params(Map.put(params, "configured_agent_id", 1))
+  end
+
+  test "validates the output fields and requires a positive job ID" do
+    output = %{schedule_id: "tool:schema", job_id: 123, scheduled_at: "2026-07-15T12:00:00Z"}
+
+    assert {:ok, ^output} = ScheduleAction.validate_output(output)
+    assert {:error, _} = ScheduleAction.validate_output(%{output | job_id: 0})
+    assert {:error, _} = ScheduleAction.validate_output(Map.delete(output, :scheduled_at))
+  end
+
   test "schedules a registered action from UTC ISO8601 input", %{actor: actor} do
     Oban.Testing.with_testing_mode(:manual, fn ->
       scheduled_at = DateTime.utc_now() |> DateTime.add(3_600, :second) |> DateTime.to_iso8601()
