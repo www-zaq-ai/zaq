@@ -19,6 +19,7 @@ defmodule Zaq do
       Identity.ActorNormalizer,
       Identity.ExecutionActor,
       MapUtils,
+      ResourceLifecycle.Events,
       Utils.DateUtils,
       Utils.Map,
       Utils.ParseUtils

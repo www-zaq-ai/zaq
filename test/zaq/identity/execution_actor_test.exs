@@ -5,6 +5,18 @@ defmodule Zaq.Identity.ExecutionActorTest do
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Identity.ExecutionActor
 
+  test "canonicalizes configured agent provenance without changing caller identity" do
+    actor = %{"configured_agent_id" => 7, "person" => %{"id" => 42}}
+
+    assert {:ok, %{configured_agent_id: 7, person: %{id: 42}}} =
+             ExecutionActor.validate(actor)
+
+    assert ExecutionActor.identity(actor) == {:ok, {:person, 42}}
+
+    assert ExecutionActor.validate(Map.put(actor, :configured_agent_id, 8)) ==
+             {:error, :invalid_execution_actor}
+  end
+
   test "event normalization validates raw declarations before enrichment" do
     incoming = %Incoming{content: "hello", channel_id: "c", provider: :web, person: %{id: 42}}
 

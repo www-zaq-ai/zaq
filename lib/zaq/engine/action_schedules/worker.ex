@@ -2,12 +2,8 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
   @moduledoc """
   Oban worker that executes a previously scheduled action.
 
-  Scheduled actions execute through `Zaq.Agent.Tools.ActionContract.execute/4`, which
-  normalizes persisted JSON params and runs `Jido.Exec`, because this worker and the
-  scheduled actions context both live inside the engine node. This path does not
-  need a `NodeRouter` hop while the Oban worker is engine-local. If the worker is
-  moved to another node, this execution path must be refactored to dispatch a
-  `%Zaq.Event{}` through `NodeRouter.dispatch/1`.
+  Checks current authorization before restoring the caller context and executing
+  the target through `Zaq.Agent.Tools.ActionContract`.
   """
 
   use Oban.Worker, queue: :scheduled_actions, max_attempts: 3
@@ -17,22 +13,35 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   @impl Oban.Worker
   def perform(%Oban.Job{
-        args: %{"schedule_id" => schedule_id, "action_key" => action_key, "params" => params}
+        args: %{
+          "schedule_id" => schedule_id,
+          "action_key" => action_key,
+          "params" => params,
+          "actor" => actor
+        }
       })
       when is_map(params) do
-    case ActionSchedules.resolve_action(action_key) do
-      {:ok, module} ->
+    case ActionSchedules.authorize_action(action_key, actor) do
+      {:ok, module, actor} ->
         ActionContract.execute(module, params, %{
+          actor: actor,
           schedule_id: schedule_id,
           scheduled_action?: true
         })
 
+      {:error, :action_not_authorized} = error ->
+        {:cancel, error}
+
       {:error, {:unknown_action, _}} = error ->
         {:cancel, error}
+
+      {:error, _} = error ->
+        error
     end
   end
 
-  def perform(%Oban.Job{args: %{"schedule_id" => schedule_id}}) do
-    {:cancel, {:error, {:invalid_params, schedule_id}}}
-  end
+  def perform(%Oban.Job{args: %{"schedule_id" => schedule_id}}),
+    do: {:cancel, {:error, {:invalid_params, schedule_id}}}
+
+  def perform(%Oban.Job{}), do: {:cancel, {:error, {:invalid_params, nil}}}
 end

@@ -107,6 +107,17 @@ defmodule Zaq.Agent.Api do
   def handle_event(%Event{} = event, :processing_status, _context),
     do: %{event | response: RequestControl.processing_status(event), next_hop: nil}
 
+  def handle_event(%Event{} = event, :close_browser_session, _context) do
+    response =
+      if event.opts[:confidential] == true and is_map(event.request) do
+        Jido.Exec.run(Zaq.Agent.Tools.Web.CloseBrowserSession, event.request, %{}, max_retries: 0)
+      else
+        {:error, :invalid_cleanup_event}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{request: params} = event, :list_documents, context)
       when is_map(params),
       do: run_document_action(event, ListDocuments, context)
@@ -227,6 +238,19 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, :system_config_agent_list_active_agents, _context) do
     %{event | response: Agent.list_active_agents()}
+  end
+
+  def handle_event(%Event{} = event, :authorize_scheduled_action, _context) do
+    response =
+      case event do
+        %Event{actor: %{configured_agent_id: id}, request: %{action_key: key}} ->
+          Agent.authorize_registered_tool(id, key)
+
+        _ ->
+          {:error, :action_not_authorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :system_config_mcp_get_endpoint, _context) do

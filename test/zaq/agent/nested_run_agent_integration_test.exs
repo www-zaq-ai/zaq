@@ -22,6 +22,7 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
   alias Zaq.Accounts.Person
   alias Zaq.Agent
   alias Zaq.Agent.Executor
+  alias Zaq.Agent.Factory
   alias Zaq.Agent.ServerManager
   alias Zaq.Agent.Tools.DataSource.GetDocument
   alias Zaq.Agent.Tools.Workflow.RunAgent
@@ -819,6 +820,177 @@ defmodule Zaq.Agent.NestedRunAgentIntegrationTest do
     timeouts = :sys.get_state(ServerManager).drain_timeouts
     assert timeouts[x_server] == 200
     assert timeouts[y_server] == 200
+  end
+
+  for outcome <- [:success, :error, :cancel] do
+    @tag :tmp_dir
+    test "nested browser ownership is independent on child #{outcome}", %{tmp_dir: tmp_dir} do
+      outcome = unquote(outcome)
+      binary = nested_browser_binary(tmp_dir)
+      previous_binary = System.get_env("AGENT_BROWSER_BIN")
+      System.put_env("AGENT_BROWSER_BIN", binary)
+
+      on_exit(fn ->
+        if previous_binary do
+          System.put_env("AGENT_BROWSER_BIN", previous_binary)
+        else
+          System.delete_env("AGENT_BROWSER_BIN")
+        end
+      end)
+
+      assert {:ok, _} = ZaqSystem.save_web_browsing_config(%{})
+      test_pid = self()
+      y_id = :atomics.new(1, [])
+      session = "nested-#{Ecto.UUID.generate()}"
+
+      {child, endpoint} =
+        OpenAIStub.server(
+          fn _conn, body ->
+            nested_browser_response(body, y_id, session, outcome, test_pid, tmp_dir)
+          end,
+          test_pid
+        )
+
+      start_supervised!(child)
+      {parent, child} = create_x_and_y(endpoint)
+
+      {:ok, parent} =
+        Agent.update_agent(parent, %{enabled_tool_keys: ["web.browsing", "workflow.run_agent"]})
+
+      {:ok, child} = Agent.update_agent(child, %{enabled_tool_keys: ["web.browsing"]})
+      :atomics.put(y_id, 1, child.id)
+
+      on_exit(fn ->
+        _ = ServerManager.stop_server(parent)
+        _ = ServerManager.stop_server(child)
+      end)
+
+      person = Repo.insert!(Person.changeset(%Person{}, %{full_name: "Browser Actor"}))
+
+      incoming = %Incoming{
+        content: "consult Y",
+        channel_id: session,
+        provider: :web,
+        person: %{id: person.id}
+      }
+
+      request = Task.async(fn -> Executor.run(incoming, agent_id: to_string(parent.id)) end)
+      maybe_cancel_child(outcome, child)
+      outgoing = Task.await(request, 15_000)
+      assert outgoing.body == "PARENT_STILL_OPEN"
+      assert outgoing.metadata.error == false
+      child_succeeded? = unquote(outcome == :success)
+      assert_received {:child_browser_result, %{"ok" => ^child_succeeded?}}
+      assert_received {:child_browser_closed, true}
+      assert_received {:parent_browser_result, %{"ok" => true}}
+
+      for payload <- [inspect(outgoing.metadata) | drain_llm_bodies([])],
+          internal_key <- ["resource_holder", "resource_owners", "settle_resource_use"] do
+        refute payload =~ internal_key
+      end
+
+      assert await_browser_close(Path.join(tmp_dir, "#{session}-parent.closed"))
+    end
+  end
+
+  defp nested_browser_binary(tmp_dir) do
+    binary = Path.join(tmp_dir, "agent-browser")
+
+    File.write!(binary, """
+    #!/bin/sh
+    for session in "$@"; do :; done
+    pid_file="$AGENT_BROWSER_SOCKET_DIR/$session.pid"
+    case "$1" in
+      open) touch "$pid_file"; echo "opened" ;;
+      snapshot) test -f "$pid_file" && echo "still open" ;;
+      close) rm -f "$pid_file"; touch "#{tmp_dir}/$session.closed" ;;
+    esac
+    """)
+
+    File.chmod!(binary, 0o700)
+    binary
+  end
+
+  defp nested_browser_response(body, child_id, session, outcome, test_pid, tmp_dir) do
+    send(test_pid, {:llm_request, body})
+    model = "gpt-4.1-mini"
+    results = MultiAgentOpenAIStub.tool_results(body)
+
+    case {body =~ "MARKER_AGENT_Y", results} do
+      {true, []} ->
+        browser_call("open", session <> "-child", "child_open", model)
+
+      {true, [_opened]} when outcome == :success ->
+        {200, MultiAgentOpenAIStub.text_sse("CHILD_OPENED", model)}
+
+      {true, [_opened]} when outcome == :cancel ->
+        send(test_pid, :child_browser_waiting)
+        Process.sleep(5_000)
+        {200, MultiAgentOpenAIStub.text_sse("CHILD_WAIT_EXPIRED", model)}
+
+      {true, [_opened]} ->
+        {400, Jason.encode!(%{error: %{message: "Child completion refused"}})}
+
+      {false, []} ->
+        browser_call("open", session <> "-parent", "parent_open", model)
+
+      {false, [%{output: %{"ok" => true}}]} ->
+        {200,
+         MultiAgentOpenAIStub.tool_call_sse(
+           "run_agent",
+           %{agent_id: :atomics.get(child_id, 1), input: "child task"},
+           model: model,
+           call_id: "run_child",
+           fc_id: "fc_run_child"
+         )}
+
+      {false, [_opened, %{output: child_result}]} ->
+        send(test_pid, {:child_browser_result, child_result})
+
+        send(
+          test_pid,
+          {:child_browser_closed,
+           await_browser_close(Path.join(tmp_dir, "#{session}-child.closed"))}
+        )
+
+        browser_call("snapshot", session <> "-parent", "parent_snapshot", model)
+
+      {false, [_opened, _child_result, %{output: output}]} ->
+        send(test_pid, {:parent_browser_result, output})
+        {200, MultiAgentOpenAIStub.text_sse("PARENT_STILL_OPEN", model)}
+    end
+  end
+
+  defp browser_call(command, session, call_id, model) do
+    {200,
+     MultiAgentOpenAIStub.tool_call_sse("web_browsing", %{command: command, session: session},
+       model: model,
+       call_id: call_id,
+       fc_id: "fc_#{call_id}"
+     )}
+  end
+
+  defp maybe_cancel_child(:cancel, child) do
+    assert_receive :child_browser_waiting, 5_000
+    [server_id] = server_ids_for(child.name)
+    runtime = server_pid(server_id)
+
+    assert {:ok, %{raw_state: %{__strategy__: %{active_request_id: id}}}} =
+             Jido.AgentServer.status(runtime)
+
+    assert is_binary(id)
+    assert :ok = Factory.cancel(runtime, request_id: id)
+  end
+
+  defp maybe_cancel_child(_outcome, _child), do: :ok
+
+  defp await_browser_close(path, attempts \\ 100) do
+    if attempts > 0 and not File.exists?(path) do
+      Process.sleep(25)
+      await_browser_close(path, attempts - 1)
+    else
+      File.exists?(path)
+    end
   end
 
   test "a nested agent tool call forwards lazy attachments from model-facing aliases" do

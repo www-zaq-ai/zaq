@@ -160,6 +160,7 @@ defmodule Zaq.MixProject do
       {:jido_studio, github: "agentjido/jido_studio"},
       {:jido_runic, github: "agentjido/jido_runic", branch: "main"},
       {:gen_stage, "~> 1.2"},
+      {:muontrap, "2.1.0"},
       {:flow, "~> 1.2"},
       {:req_llm, github: "agentjido/req_llm", branch: "main", override: true},
       {:jido_connect,

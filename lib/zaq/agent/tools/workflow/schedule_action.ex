@@ -10,29 +10,48 @@ defmodule Zaq.Agent.Tools.Workflow.ScheduleAction do
   use Zaq.Engine.Workflows.Action,
     name: "schedule_action",
     description: "Create or update a pending scheduled action by schedule id.",
-    schema: [
-      schedule_id: [type: :string, required: true, doc: "Stable identifier for this schedule."],
-      action_key: [
-        type: :string,
-        required: true,
-        doc: "Tool registry key for the action to run when the schedule fires."
-      ],
-      params: [type: :map, required: true, doc: "Params map passed to the scheduled action."],
-      scheduled_at: [
-        type: :string,
-        required: true,
-        doc: "Absolute UTC ISO8601 datetime, e.g. 2026-07-15T12:00:00Z."
-      ]
-    ],
-    output_schema: [
-      schedule_id: [type: :string, required: true],
-      job_id: [type: :integer, required: true],
-      scheduled_at: [type: :string, required: true]
-    ]
+    schema:
+      Zoi.object(
+        %{
+          schedule_id: Zoi.string(description: "Stable identifier for this schedule."),
+          action_key:
+            Zoi.string(
+              description: "Tool registry key for the action to run when the schedule fires."
+            ),
+          params: Zoi.map(description: "Params map passed to the scheduled action."),
+          scheduled_at:
+            Zoi.string(description: "Absolute UTC ISO8601 datetime, e.g. 2026-07-15T12:00:00Z.")
+        },
+        unrecognized_keys: :error
+      ),
+    output_schema:
+      Zoi.object(%{
+        schedule_id: Zoi.string(),
+        job_id:
+          Zoi.integer(description: "Use as root_job_id in basic.get_job_status.")
+          |> Zoi.positive(),
+        scheduled_at:
+          Zoi.string(description: "Scheduled time as an absolute UTC ISO8601 datetime.")
+      })
 
+  alias Jido.Action.{Schema, Tool}
   alias Zaq.Event
   alias Zaq.MapUtils
   alias Zaq.NodeRouter
+
+  @impl Jido.Action
+  def on_before_validate_params(params) when is_map(params) do
+    schema = schema()
+    params = Tool.convert_params_using_schema(params, schema)
+
+    # Jido separates unknown keys before passing the remaining input to Zoi.
+    case Map.drop(params, Schema.known_keys(schema)) do
+      leftovers when map_size(leftovers) == 0 -> {:ok, params}
+      _ -> {:error, "Unexpected schedule_action input fields"}
+    end
+  end
+
+  def on_before_validate_params(params), do: {:ok, params}
 
   @impl Jido.Action
   def run(params, context) do

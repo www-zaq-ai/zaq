@@ -4,4 +4,8 @@ set -eu
 # Thin transport into the real production browser image, not a browser mock.
 # Every argument stays separate, including form text and CSS selectors.
 : "${ZAQ_BROWSER_CONTAINER:?Set ZAQ_BROWSER_CONTAINER to the running browser-runtime container}"
+if [ -n "${AGENT_BROWSER_SOCKET_DIR:-}" ]; then
+  exec docker exec -e AGENT_BROWSER_SOCKET_DIR -e AGENT_BROWSER_NAMESPACE \
+    "$ZAQ_BROWSER_CONTAINER" /usr/local/bin/agent-browser "$@"
+fi
 exec docker exec "$ZAQ_BROWSER_CONTAINER" /usr/local/bin/agent-browser "$@"

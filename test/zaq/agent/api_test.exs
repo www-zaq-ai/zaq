@@ -740,6 +740,41 @@ defmodule Zaq.Agent.ApiTest do
     end
   end
 
+  test "scheduled action authorization denies events missing either required atom-key field" do
+    assert_scheduled_action_denied(nil, %{action_key: "accounts.fetch_history"})
+    assert_scheduled_action_denied(%{configured_agent_id: 1}, %{})
+  end
+
+  property "scheduled action authorization denies missing atom-key fields" do
+    check all(
+            id <- integer(1..100_000),
+            action_key <- string(:alphanumeric, min_length: 1, max_length: 24),
+            unrelated_entries <-
+              list_of(
+                tuple({
+                  member_of([:unrelated, "configured_agent_id", "action_key"]),
+                  integer(1..1_000)
+                }),
+                max_length: 3
+              )
+          ) do
+      unrelated = Map.new(unrelated_entries)
+      assert_scheduled_action_denied(unrelated, %{action_key: action_key})
+      assert_scheduled_action_denied(%{configured_agent_id: id}, unrelated)
+    end
+  end
+
+  defp assert_scheduled_action_denied(actor, request) do
+    event =
+      Event.new(request, :agent,
+        actor: actor,
+        opts: [action: :authorize_scheduled_action, confidential: true]
+      )
+
+    assert Api.handle_event(event, :authorize_scheduled_action, nil) ==
+             %{event | response: {:error, :action_not_authorized}}
+  end
+
   test "run_pipeline normalizes incoming person into actor identity" do
     incoming = %Incoming{
       content: "hi",
