@@ -32,7 +32,7 @@ defmodule Zaq.Agent.Tools.Workflow.ToUtcDateTime do
           "Timezone for naive datetime input. Only UTC/Etc/UTC is supported without extra deps."
       ],
       delay: [
-        type: :map,
+        type: {:map, :any, :any},
         required: false,
         doc:
           "Delay map with amount and unit, e.g. %{amount: 15, unit: \"minutes\"}. Supported units: second, minute, hour, day."

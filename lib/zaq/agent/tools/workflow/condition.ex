@@ -60,7 +60,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
     description: "Checks that all key/value conditions hold on an input map.",
     schema: [
       input: [
-        type: {:or, [:map, :string]},
+        type: {:or, [{:map, :any, :any}, :string]},
         required: true,
         doc:
           "Map to evaluate conditions against. Normally delivered by the upstream node " <>
@@ -72,7 +72,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
             "`start.<field>` dotted keys reach the trigger payload."
       ],
       conditions: [
-        type: {:list, :map},
+        type: {:list, {:map, :any, :any}},
         required: false,
         default: [],
         doc:
@@ -89,7 +89,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
     output_schema: [
       passed: [type: :boolean, required: true, doc: "true if all conditions matched."],
       input: [
-        type: :map,
+        type: {:or, [{:map, :any, :any}, :string]},
         required: false,
         doc:
           "The original input map, passed through — present only in :halt mode. In :continue " <>
@@ -107,6 +107,11 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   alias Zaq.Engine.Workflows.FactLookup
 
   require Logger
+
+  @impl Jido.Action
+  def on_before_validate_params(params) do
+    {:ok, Map.put_new_lazy(params, :input, fn -> root_input(params) end)}
+  end
 
   @impl Jido.Action
   def run(params, context) do
@@ -213,9 +218,11 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
     case Map.fetch(params, :input) do
       {:ok, ref} when is_binary(ref) -> resolve_reference(ref, context)
       {:ok, input} -> input
-      :error -> Map.drop(params, [:conditions, :on_fail])
+      :error -> root_input(params)
     end
   end
+
+  defp root_input(params), do: Map.drop(params, [:conditions, :on_fail])
 
   # Resolve a dotted `input` reference against the run cascade. Falls back to the raw
   # string when it does not resolve, so an unrelated literal never crashes the run

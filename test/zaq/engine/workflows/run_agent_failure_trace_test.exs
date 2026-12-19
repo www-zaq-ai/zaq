@@ -43,12 +43,16 @@ defmodule Zaq.Engine.Workflows.RunAgentFailureTraceTest do
   end
 
   defmodule ConfiguredAgentStep do
+    use Jido.Action, name: "test_configured_agent_failure", schema: []
+
     def run(params, context) do
       RunAgent.run(params, Map.put(context, :node_router, FailedAgentRouter))
     end
   end
 
   defmodule DiagnosticFailureStep do
+    use Jido.Action, name: "test_workflow_diagnostic_failure", schema: []
+
     def run(%{failure: failure}, _context), do: {:error, failure}
   end
 

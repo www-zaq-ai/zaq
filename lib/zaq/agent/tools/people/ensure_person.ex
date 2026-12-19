@@ -11,7 +11,7 @@ defmodule Zaq.Agent.Tools.People.EnsurePerson do
     3. create a partial Person and link the identity
 
   Conflicting established owners fail atomically. Bot configuration identifies a
-  delivery link, not a distinct Person; every link requires an explicit connector.
+  delivery link, not a distinct Person. Every link is scoped to a resolved connector.
 
   On match: back-fills canonical fields (full_name, email, phone) if missing.
   On miss: creates a partial Person entry with `incomplete: true` and links
@@ -28,7 +28,8 @@ defmodule Zaq.Agent.Tools.People.EnsurePerson do
                      username, user_id). Defaults to the `email` field when
                      `platform` is `"email"`.
   - `display_name` — optional. Person display name for new entries.
-  - `channel_config_id` — required. Connector supplying the native identity authority.
+  - `channel_config_id` — connector supplying the native identity authority.
+    When omitted for email, the People service resolves the default email connector.
   - `email`        — optional. Email address; also used as `channel_id` for
                      `"email"` platform.
   - `phone`        — optional. Phone number for matching.
@@ -49,7 +50,11 @@ defmodule Zaq.Agent.Tools.People.EnsurePerson do
         %{
           platform: Zoi.string(description: "Channel platform: email, mattermost, slack, etc."),
           channel_config_id:
-            Zoi.integer(description: "Connector supplying the native identity authority."),
+            Zoi.integer(
+              description:
+                "Connector supplying the native identity authority. Email can use its default connector."
+            )
+            |> Zoi.optional(),
           channel_id:
             Zoi.string(
               description:

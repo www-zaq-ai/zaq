@@ -188,7 +188,7 @@ defmodule Zaq.Engine.Workflows.ScopedConfigTest do
   end
 
   defp probe_node do
-    %{name: "probe", type: "action", module: inspect(Probe), params: %{}, index: 0}
+    %{name: "probe", type: "action", module: inspect(Probe), params: %{input: %{}}, index: 0}
   end
 
   defp create_workflow(nodes, edges \\ []) do
