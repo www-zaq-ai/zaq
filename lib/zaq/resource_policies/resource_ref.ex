@@ -92,6 +92,11 @@ defmodule Zaq.ResourcePolicies.ResourceRef do
   @spec clearance_eligible?(t()) :: boolean()
   def clearance_eligible?({type, _id}), do: type in @clearance_types
 
+  @doc "Checks the governed types available for explicit type-wide visibility."
+  @spec visibility_type?(term()) :: boolean()
+  def visibility_type?(type),
+    do: type in @types or type in ~w(agent_tool source_file source_folder)
+
   @doc """
   Encodes a native source permission target without checking its existence.
 

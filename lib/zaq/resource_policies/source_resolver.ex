@@ -48,9 +48,14 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
 
   @doc "Verifies a source's current owner and returns its policy target without reading levels."
   def verify_target(input, context) when is_map(context) do
+    with {:ok, {ref, _kind}} <- verify_target_kind(input, context), do: {:ok, ref}
+  end
+
+  @doc "Verifies a source policy target and returns the kind attested by its owner."
+  def verify_target_kind(input, context) when is_map(context) do
     with {:ok, _, _, proofs} <- verified_inputs([input], context) do
       [{graph, _revision}] = Map.values(proofs)
-      {:ok, graph.resource}
+      {:ok, {graph.resource, Map.fetch!(graph.nodes, graph.resource).kind}}
     end
   end
 

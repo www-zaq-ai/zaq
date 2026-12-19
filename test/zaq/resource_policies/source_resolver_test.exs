@@ -10,6 +10,7 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
   alias Zaq.Ingestion.{Document, SourceBinding}
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePolicy
+  alias Zaq.ResourcePolicies
   alias Zaq.ResourcePolicies.SourceResolver
   alias Zaq.Storage
   alias Zaq.Storage.StorageEntry
@@ -85,6 +86,25 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
     assert own.classification_level == 0
     assert own.clearance_level == 1
     assert own.sources.classification_level == [binding.resource]
+  end
+
+  test "visibility targets derive file and folder scope from the current Disk owner", %{
+    first: first,
+    second: second,
+    source_file: source
+  } do
+    target = %{resource_type: "storage_entry", resource_id: source.id, disk_config_id: first.id}
+    file_id = source.id
+    folder_id = source.parent_id
+
+    assert {:ok, {{"storage_entry", ^file_id}, "source_file"}} =
+             ResourcePolicies.verify_visibility_target(Map.put(target, :kind, :folder))
+
+    assert {:ok, {{"storage_entry", ^folder_id}, "source_folder"}} =
+             ResourcePolicies.verify_visibility_target(%{target | resource_id: folder_id})
+
+    assert {:error, _} =
+             ResourcePolicies.verify_visibility_target(%{target | disk_config_id: second.id})
   end
 
   test "unindexed folder and root resolve from signed owner records", %{

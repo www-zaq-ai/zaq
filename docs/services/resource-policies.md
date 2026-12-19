@@ -155,6 +155,18 @@ when absent. System commits both levels, the next version, and a per-version
 audit record together. Each audit record contains the BO user ID and the
 before and after defaults and versions.
 
+## Scoped policy visibility
+
+Policy visibility grants are separate from content permissions and BO
+administration. An exact grant uses the verified owner's resource type and ID
+and can apply to a Person or Team. A type-wide grant must explicitly select one
+governed type and applies only to a Team. For Disk and external sources, the
+verified owner determines whether the target is a file or folder.
+
+The internal visibility predicate checks the active Person's persisted
+membership and excludes the system Everyone team. It does not disclose
+classification or grant access to content on its own.
+
 ## Internal source resolution
 
 `SourceResolver.resolve/2` and `resolve_many/2` refresh each distinct source route

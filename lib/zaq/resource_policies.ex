@@ -182,31 +182,42 @@ defmodule Zaq.ResourcePolicies do
     end
   end
 
-  defp verify_target(%{resource_type: "storage_entry", resource_id: id} = target) do
+  defp verify_target(target) do
+    with {:ok, {ref, _type}} <- verify_visibility_target(target), do: {:ok, ref}
+  end
+
+  @doc "Resolves canonical coordinates and governed type without authorizing policy access."
+  def verify_visibility_target(%{resource_type: "storage_entry", resource_id: id} = target) do
     case Map.fetch(target, :disk_config_id) do
       {:ok, config_id} -> verify_source({:disk_source, id, config_id})
       :error -> {:error, :source_route_required}
     end
   end
 
-  defp verify_target(%{disk_config_id: _}), do: {:error, :invalid_resource}
+  def verify_visibility_target(%{disk_config_id: _}), do: {:error, :invalid_resource}
 
-  defp verify_target(%{resource_type: type, resource_id: id})
-       when type in ["data_source", "document"],
-       do: verify_source({type, id})
+  def verify_visibility_target(%{resource_type: type, resource_id: id})
+      when type in ["data_source", "document"],
+      do: verify_source({type, id})
 
-  defp verify_target(%{resource_type: type, resource_id: id}) do
+  def verify_visibility_target(%{resource_type: type, resource_id: id}) do
     with {:ok, ref} <- ResourceRef.new({type, id}),
          :ok <- target_exists(ref) do
-      {:ok, ref}
+      {:ok, {ref, type}}
     end
   end
 
-  defp verify_target(_), do: {:error, :invalid_resource}
+  def verify_visibility_target(_), do: {:error, :invalid_resource}
 
-  # The BO capability has already been checked. The owner still verifies
-  # structure and exact routing; the caller need not have a Person identity.
-  defp verify_source(input), do: SourceResolver.verify_target(input, %{skip_permissions: true})
+  # Ownership is checked independently of access to the underlying content.
+  defp verify_source(input) do
+    with {:ok, {ref, kind}} <- SourceResolver.verify_target_kind(input, %{skip_permissions: true}) do
+      {:ok, {ref, visibility_source_type(kind)}}
+    end
+  end
+
+  defp visibility_source_type(:file), do: "source_file"
+  defp visibility_source_type(:folder), do: "source_folder"
 
   defp lock_current_target({"storage_entry", id}) do
     from(e in EntryCatalog,
