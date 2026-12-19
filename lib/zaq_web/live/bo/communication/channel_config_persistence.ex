@@ -17,6 +17,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelConfigPersistence do
       |> ChannelConfig.changeset(params)
       |> validate_fun.(provider)
 
-    if modal == :new, do: Repo.insert(changeset), else: Repo.update(changeset)
+    persist(modal, changeset)
   end
+
+  @spec persist(:new | :edit, Ecto.Changeset.t()) ::
+          {:ok, ChannelConfig.t()} | {:error, Ecto.Changeset.t()}
+  def persist(:new, %Ecto.Changeset{} = changeset), do: Repo.insert(changeset)
+  def persist(:edit, %Ecto.Changeset{} = changeset), do: Repo.update(changeset)
 end

@@ -7,7 +7,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
   import Zaq.AccountsFixtures
   import Zaq.ChannelCapabilityFixtures
 
-  alias ZaqWeb.Live.BO.Communication.ChannelsLive
+  alias ZaqWeb.Live.BO.Communication.{CapabilitySnapshot, ChannelsLive}
 
   setup %{conn: conn} do
     stub(Zaq.NodeRouterMock, :find_node, fn _ -> :channels@localhost end)
@@ -42,6 +42,25 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
     end
   end
 
+  property "capability requests preserve provider scope and pass exact IDs through for validation" do
+    check all(
+            provider <- member_of(["mattermost", "email:smtp", "web_widget"]),
+            scope <- member_of([nil, :new, :provider]),
+            id <- one_of([integer(), string(:alphanumeric), constant(:invalid)])
+          ) do
+      assert CapabilitySnapshot.request(provider, scope) == %{
+               provider: provider,
+               scope: :provider
+             }
+
+      assert CapabilitySnapshot.request(provider, id) == %{
+               provider: provider,
+               scope: :configuration,
+               config_id: id
+             }
+    end
+  end
+
   property "successful capability reopening preserves snapshots and unrelated draft state" do
     observe_capability_lookups()
 
@@ -54,7 +73,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
       socket = %Phoenix.LiveView.Socket{
         assigns: %{
           __changed__: %{},
+          provider: "mattermost",
+          modal: nil,
           capabilities_snapshot: snapshot,
+          capabilities_scope: {:provider, "mattermost"},
           capabilities_error: false,
           capability_modal_open: false,
           selected_config_id: selected_id,
