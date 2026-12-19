@@ -14,6 +14,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.StepRunner
 
@@ -1853,6 +1854,35 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              )
 
     refute_received {:drive_update_request, _}
+  end
+
+  test "a successful Drive move invalidates the previous catalog proof" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    trusted = [skip_permissions: true]
+
+    node = %{
+      native_id: "record",
+      kind: "file",
+      parent_ids: ["old-parent"],
+      complete: true,
+      root: false,
+      revision: "verified"
+    }
+
+    assert {:ok, _} = ResourceCatalog.upsert_nodes("google_drive", config.id, [node], trusted)
+    params = %{"file_id" => "record", "parent_id" => "new-parent"}
+
+    assert {:error, :unauthorized} = JidoConnectBridge.update_file(config, params, %{})
+
+    assert {:ok, [%{complete: true}]} =
+             ResourceCatalog.lookup_nodes("google_drive", config.id, ["record"], trusted)
+
+    assert {:ok, _} = JidoConnectBridge.update_file(config, params, %{skip_permissions: true})
+
+    assert {:ok, [%{complete: false, deleted_at: nil}]} =
+             ResourceCatalog.lookup_nodes("google_drive", config.id, ["record"], trusted)
   end
 
   test "mixed-key moves reject extra edits before invoking the connector" do

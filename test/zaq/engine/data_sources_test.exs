@@ -836,6 +836,73 @@ defmodule Zaq.Engine.DataSourcesTest do
     assert updated.metadata["watch"]["checkpoint"] == "checkpoint-2"
   end
 
+  test "Drive watch observations invalidate only known ancestry in the persisted connector" do
+    config = insert_data_source_config()
+    other = insert_data_source_config()
+
+    {:ok, watch} =
+      DataSources.upsert_watch_channel(watch_attrs(config, %{target_kind: "collection"}))
+
+    catalog = Zaq.Engine.DataSources.ResourceCatalog
+    context = [skip_permissions: true]
+
+    nodes =
+      for id <- ["moved", "removed", "untouched"] do
+        %{
+          native_id: id,
+          kind: "file",
+          parent_ids: ["original-parent"],
+          complete: true,
+          root: false,
+          revision: "verified"
+        }
+      end
+
+    for connector <- [config, other] do
+      assert {:ok, _} = catalog.upsert_nodes("google_drive", connector.id, nodes, context)
+    end
+
+    request = %{
+      watch_channel_id: watch.id,
+      checkpoint: watch.checkpoint,
+      resource_changes: %{"moved" => false, "removed" => true, "unknown" => true}
+    }
+
+    assert {:ok, _} = DataSources.process_watch_changes(request)
+
+    assert {:ok, [moved, removed, untouched]} =
+             catalog.lookup_nodes(
+               "google_drive",
+               config.id,
+               Map.keys(request.resource_changes) ++ ["untouched"],
+               context
+             )
+
+    refute moved.complete
+    assert moved.parent_ids == ["original-parent"]
+    assert is_nil(moved.deleted_at)
+    refute removed.complete
+    assert %DateTime{} = removed.deleted_at
+    assert untouched.complete
+
+    assert {:ok, [other_moved, other_removed]} =
+             catalog.lookup_nodes("google_drive", other.id, ["moved", "removed"], context)
+
+    assert other_moved.complete and other_removed.complete
+    assert is_nil(other_removed.deleted_at)
+
+    assert {:ok, _} =
+             DataSources.process_watch_changes(%{
+               request
+               | resource_changes: %{"removed" => false}
+             })
+
+    assert {:ok, [still_removed]} =
+             catalog.lookup_nodes("google_drive", config.id, ["removed"], context)
+
+    assert still_removed == removed
+  end
+
   test "watch bypass admission refuses stopped, expired and disabled connector scopes" do
     config = insert_data_source_config()
     {:ok, watch} = DataSources.upsert_watch_channel(watch_attrs(config))

@@ -4,7 +4,8 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
   alias Jido.Connect.Google.Drive.Normalizer
   alias Zaq.Accounts.People
   alias Zaq.Channels.JidoConnectBridge
-  alias Zaq.Engine.{ChannelConfig, Connect}
+  alias Zaq.Engine.{ChannelConfig, Connect, DataSources}
+  alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Permissions.ResourcePolicy
   alias Zaq.ResourcePolicies.{ResourceRef, SourceResolver}
   alias Zaq.System, as: SystemConfig
@@ -244,6 +245,51 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
     assert {:ok, current} = SourceResolver.resolve(old_proof.record, context)
     assert current.classification_level == 0
     refute current.parent_revision == old.parent_revision
+  end
+
+  test "an observed Drive removal invalidates the catalog and cannot fall back to defaults", %{
+    config: config,
+    context: context
+  } do
+    {:ok, target} = ResourceRef.data_source("google_drive", config.id, "document")
+    policy(target, 7, nil)
+    assert {:ok, %{classification_level: 7}} = SourceResolver.resolve(target, context)
+
+    {:ok, watch} =
+      DataSources.upsert_watch_channel(%{
+        provider: "google_drive",
+        config_id: config.id,
+        target_source: "data_source/google_drive/#{config.id}/document",
+        target_provider_id: "document",
+        target_kind: "file",
+        channel_id: "drive-document"
+      })
+
+    files = Process.get({MetadataConnector, :files})
+    Process.put({MetadataConnector, :files}, Map.delete(files, "document"))
+
+    assert {:ok, _} =
+             DataSources.process_watch_changes(%{
+               watch_channel_id: watch.id,
+               resource_changes: %{"document" => true}
+             })
+
+    assert {:ok, [removed]} =
+             ResourceCatalog.lookup_nodes("google_drive", config.id, ["document"],
+               skip_permissions: true
+             )
+
+    refute removed.complete
+    assert %DateTime{} = removed.deleted_at
+    assert {:error, _} = SourceResolver.resolve(target, context)
+
+    Process.put({MetadataConnector, :files}, files)
+    assert {:ok, %{classification_level: 7}} = SourceResolver.resolve(target, context)
+
+    assert {:ok, [%{complete: true, deleted_at: nil}]} =
+             ResourceCatalog.lookup_nodes("google_drive", config.id, ["document"],
+               skip_permissions: true
+             )
   end
 
   test "two current Drive branches contribute independent nearest fields regardless of parent order",

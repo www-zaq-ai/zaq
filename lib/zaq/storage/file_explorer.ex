@@ -121,7 +121,8 @@ defmodule Zaq.Storage.FileExplorer do
     end
   end
 
-  defp resolve_mounted_path(volume, path, opts) do
+  @doc "Resolves a path to its physical location inside the configured mount."
+  def resolve_mounted_path(volume, path, opts) do
     with {:ok, mount} <- resolve_mount(volume, opts),
          true <- Keyword.get(opts, :expected_mount_id, mount.id) == mount.id,
          {:ok, full_path} <- path_within_mount(mount, path) do

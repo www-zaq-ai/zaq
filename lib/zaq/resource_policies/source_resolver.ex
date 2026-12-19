@@ -7,16 +7,13 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
   does not establish current ownership. Results are snapshots, not permission grants.
   """
 
-  import Ecto.Query
-
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
   alias Zaq.Events.TrustedContext
   alias Zaq.Ingestion.{Document, SourceBinding}
   alias Zaq.NodeRouter
-  alias Zaq.Permissions.ResourcePolicy
-  alias Zaq.Repo
+  alias Zaq.ResourcePolicies
   alias Zaq.ResourcePolicies.{ResourceRef, SourceInheritance}
   alias Zaq.System, as: SystemConfig
 
@@ -393,7 +390,12 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
         {:error, :invalid_source_graph}
 
       true ->
-        {:ok, %{resource: route.resource, nodes: disk_chain_nodes(refs, claims["kind"])}}
+        {:ok,
+         SourceInheritance.storage_graph(
+           route.resource,
+           String.to_existing_atom(claims["kind"]),
+           ancestors
+         )}
     end
   end
 
@@ -425,22 +427,6 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
       end) and
       claims["parent_ids"] == direct_parent and
       (ancestors != [] or claims["kind"] == "folder")
-  end
-
-  defp disk_chain_nodes(refs, target_kind) do
-    refs
-    |> Enum.with_index()
-    |> Map.new(fn {ref, index} ->
-      parents = Enum.slice(refs, index + 1, 1)
-
-      {ref,
-       %{
-         kind: if(index == 0, do: String.to_existing_atom(target_kind), else: :folder),
-         parents: parents,
-         root: parents == [],
-         complete: true
-       }}
-    end)
   end
 
   defp valid_drive_node?(
@@ -515,30 +501,10 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
   end
 
   defp load_policies(proofs) do
-    refs =
-      proofs
-      |> Map.values()
-      |> Enum.flat_map(fn {graph, _} -> Map.keys(graph.nodes) end)
-      |> Enum.uniq()
-
-    refs
-    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.flat_map(fn {type, ids} ->
-      ids |> Enum.sort() |> Enum.chunk_every(@max_batch) |> Enum.map(&{type, &1})
-    end)
-    |> Enum.reduce(%{}, fn {type, ids}, acc ->
-      rows =
-        Repo.all(
-          from p in ResourcePolicy, where: p.resource_type == ^type and p.resource_id in ^ids
-        )
-
-      Enum.reduce(rows, acc, &Map.put(&2, {&1.resource_type, &1.resource_id}, &1))
-    end)
-    |> then(&{:ok, &1})
-  rescue
-    error in [Postgrex.Error, DBConnection.ConnectionError] ->
-      {:error, {:policy_database_error, error}}
+    proofs
+    |> Map.values()
+    |> Enum.flat_map(fn {graph, _} -> Map.keys(graph.nodes) end)
+    |> ResourcePolicies.fetch_many()
   end
 
   defp calculate(proofs, policies, defaults) do

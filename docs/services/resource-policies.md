@@ -84,7 +84,20 @@ an explicit file field wins. An unset branch does not raise another branch's exp
 value to the default: the default applies only when no branch contributes an explicit
 value for that field. Ingestion rows and indexed chunks/extracts have no separately
 editable override or authority to weaken their source. Lifecycle and enforcement
-integration remain separate delivery gates.
+are separate concerns.
+
+Moving a mounted Disk entry between folders compares its effective classification
+and clearance before and after the move. A change to either level requires the
+current BO role's `edit_resource_policies` capability in addition to the ordinary
+move rights. Descendants inherit through the moved entry or have a nearer override.
+Managed moves preserve the entry UUID and its policy. Deleting and recreating a
+Disk path creates a new identity; it does not restore the deleted entry's policy.
+
+Successful Drive moves and deletions, and changes observed through an active
+watch, invalidate known ancestry in the connector's catalog. Removals leave
+tombstones. A fresh, complete owner proof can replace those facts; a sparse
+update cannot. Policy resolution always asks the owner and fails if current
+ancestry cannot be verified.
 
 Version-2 Record provenance binds source scope, kind, direct parents/revision and
 the opaque materialization handle. `Provenance.verify_source/2` returns only these

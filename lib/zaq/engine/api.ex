@@ -733,6 +733,21 @@ defmodule Zaq.Engine.Api do
     %{event | response: response}
   end
 
+  def handle_event(
+        %Event{request: %{provider: provider, config_id: config_id, changes: changes}} = event,
+        :invalidate_data_source_resources,
+        _context
+      ) do
+    response =
+      if event.opts[:skip_permissions] == true and event.opts[:confidential] == true do
+        ResourceCatalog.invalidate_nodes(provider, config_id, changes, skip_permissions: true)
+      else
+        {:error, :unauthorized}
+      end
+
+    %{event | response: response}
+  end
+
   def handle_event(%Event{} = event, :upsert_data_source_watch_channel, _context) do
     case event.request do
       attrs when is_map(attrs) ->

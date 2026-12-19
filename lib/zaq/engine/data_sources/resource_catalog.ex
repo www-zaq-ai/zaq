@@ -62,6 +62,68 @@ defmodule Zaq.Engine.DataSources.ResourceCatalog do
     end
   end
 
+  @doc """
+  Invalidates known nodes for the exact connector. A removal records a tombstone;
+  other observations leave an existing tombstone intact until a fresh owner proof.
+  The change map contains native IDs and booleans indicating removal.
+  """
+  @spec invalidate_nodes(String.t(), pos_integer() | String.t(), map(), keyword()) ::
+          :ok | {:error, term()}
+  def invalidate_nodes(provider, config_id, changes, opts) do
+    with :ok <- trusted?(opts),
+         {:ok, scope} <- scope(provider, config_id),
+         :ok <- validate_observations(changes) do
+      invalidate_known_nodes(scope, changes)
+    end
+  end
+
+  defp validate_observations(changes) when is_map(changes) do
+    if Enum.all?(changes, fn {id, removed?} ->
+         valid_text(id, 2048) == :ok and is_boolean(removed?)
+       end),
+       do: :ok,
+       else: {:error, :invalid_resource_changes}
+  end
+
+  defp validate_observations(_changes), do: {:error, :invalid_resource_changes}
+
+  defp invalidate_known_nodes(_scope, changes) when map_size(changes) == 0, do: :ok
+
+  defp invalidate_known_nodes(scope, changes) do
+    timestamp = DateTime.utc_now(:second)
+
+    Repo.transaction(fn ->
+      case active_config?(scope, true) do
+        :ok -> :ok
+        {:error, reason} -> Repo.rollback(reason)
+      end
+
+      changes
+      |> Map.keys()
+      |> Enum.sort()
+      |> Enum.chunk_every(@max_batch)
+      |> Enum.each(fn ids ->
+        rows = Repo.all(from r in nodes_query(scope, ids), lock: "FOR UPDATE")
+        Enum.each(rows, &invalidate_node!(&1, changes, timestamp))
+      end)
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  rescue
+    error in [Ecto.ConstraintError, Postgrex.Error] -> {:error, error}
+  end
+
+  defp invalidate_node!(row, changes, timestamp) do
+    deleted_at = row.deleted_at || if(Map.fetch!(changes, row.native_id), do: timestamp)
+
+    case row |> change(complete: false, deleted_at: deleted_at) |> Repo.update() do
+      {:ok, _} -> :ok
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
   @type t :: %__MODULE__{}
 
   defp trusted?(opts) when is_list(opts) do
@@ -301,11 +363,12 @@ defmodule Zaq.Engine.DataSources.ResourceCatalog do
     end
   end
 
-  defp fetch({provider, config_id}, ids) do
+  defp fetch(scope, ids), do: Repo.all(nodes_query(scope, ids))
+
+  defp nodes_query({provider, config_id}, ids) do
     from(r in __MODULE__,
       where: r.provider == ^provider and r.config_id == ^config_id and r.native_id in ^ids,
       order_by: r.native_id
     )
-    |> Repo.all()
   end
 end

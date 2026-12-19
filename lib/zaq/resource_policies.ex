@@ -19,10 +19,14 @@ defmodule Zaq.ResourcePolicies do
   source resolution is implemented; source coordinates alone do not prove existence.
   """
 
+  import Ecto.Query
+
   alias Zaq.Accounts.BOAuthorization
   alias Zaq.Permissions.ResourcePolicy
   alias Zaq.Repo
   alias Zaq.ResourcePolicies.ResourceRef
+
+  @lookup_batch_size 1000
 
   @doc "False until the full enforcement deployment contract has been implemented."
   @spec ready?() :: false
@@ -44,6 +48,34 @@ defmodule Zaq.ResourcePolicies do
     with {:ok, {type, id}} <- ResourceRef.new(resource) do
       {:ok, Repo.get_by(ResourcePolicy, resource_type: type, resource_id: id)}
     end
+  end
+
+  @doc "Loads policy rows for canonical targets in bounded batches for internal resolution."
+  @spec fetch_many([ResourceRef.t()]) ::
+          {:ok, %{ResourceRef.t() => ResourcePolicy.t()}} | {:error, term()}
+  def fetch_many(resources) do
+    resources
+    |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {type, ids} ->
+      ids
+      |> Enum.uniq()
+      |> Enum.sort()
+      |> Enum.chunk_every(@lookup_batch_size)
+      |> Enum.map(&{type, &1})
+    end)
+    |> Enum.reduce(%{}, fn {type, ids}, acc ->
+      rows =
+        Repo.all(
+          from p in ResourcePolicy, where: p.resource_type == ^type and p.resource_id in ^ids
+        )
+
+      Enum.reduce(rows, acc, &Map.put(&2, {&1.resource_type, &1.resource_id}, &1))
+    end)
+    |> then(&{:ok, &1})
+  rescue
+    error in [Postgrex.Error, DBConnection.ConnectionError] ->
+      {:error, {:policy_database_error, error}}
   end
 
   @doc "Reads a policy only after its independent policy-view authorization."

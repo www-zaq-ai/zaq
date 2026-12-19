@@ -7,6 +7,9 @@ defmodule Zaq.Storage do
   sources, but it does not manage mounted files directly.
   """
 
+  import Ecto.Query
+
+  alias Zaq.Accounts.BOAuthorization
   alias Zaq.Accounts.People
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Identity.ActorNormalizer
@@ -17,6 +20,7 @@ defmodule Zaq.Storage do
   alias Zaq.Storage.FileExplorer
   alias Zaq.Storage.FileExplorer.Entry
   alias Zaq.Storage.Mount
+  alias Zaq.Storage.MovePolicy
   alias Zaq.Storage.SourcePath
   alias Zaq.Storage.StorageEntry
   alias Zaq.Storage.VolumeConfig
@@ -65,8 +69,80 @@ defmodule Zaq.Storage do
     do: file_explorer(opts).delete_directory(volume_name, path, opts)
 
   @doc "Renames or moves a storage entry inside one volume."
-  def rename_entry(volume_name, old_path, new_path, opts \\ []),
-    do: file_explorer(opts).rename(volume_name, old_path, new_path, opts)
+  def rename_entry(volume_name, old_path, new_path, opts \\ []) do
+    Repo.transact(fn ->
+      with {:ok, mount, opts} <- lock_move_mount(volume_name, opts) do
+        rename_mounted_entry(mount, volume_name, old_path, new_path, opts)
+      end
+    end)
+    |> case do
+      {:ok, result} -> result
+      error -> error
+    end
+  end
+
+  defp rename_result(:ok), do: {:ok, :ok}
+  defp rename_result({:ok, _} = result), do: {:ok, result}
+  defp rename_result(error), do: error
+
+  defp lock_move_mount(volume, opts) do
+    with {:ok, mount, _root} <- FileExplorer.resolve_mounted_path(volume, ".", opts),
+         :ok <- lock_move_mount_row(mount) do
+      {:ok, mount, Keyword.put(opts, :expected_mount_id, mount.id)}
+    end
+  end
+
+  defp lock_move_mount_row(%Mount{id: id}) do
+    case Repo.one(from m in Mount, where: m.id == ^id, select: m.id, lock: "FOR UPDATE") do
+      ^id -> :ok
+      nil -> {:error, :not_found}
+    end
+  end
+
+  defp rename_mounted_entry(mount, volume, old_path, new_path, opts) do
+    with {:ok, old_path} <- physical_move_path(volume, old_path, opts),
+         {:ok, new_path} <- physical_move_path(volume, new_path, opts),
+         :ok <- authorize_policy_move(mount, volume, old_path, new_path, opts) do
+      file_explorer(opts).rename(volume, old_path, new_path, opts)
+      |> rename_result()
+    end
+  end
+
+  defp physical_move_path(volume, path, opts) do
+    with {:ok, mount, full_path} <- FileExplorer.resolve_mounted_path(volume, path, opts) do
+      {:ok, Path.relative_to(full_path, mount.root_path)}
+    end
+  end
+
+  defp authorize_policy_move(mount, volume, old_path, new_path, opts) do
+    destination_path = Path.dirname(new_path)
+
+    if Path.dirname(old_path) == destination_path,
+      do: :ok,
+      else: verify_move_policy(mount, volume, old_path, destination_path, opts)
+  end
+
+  defp verify_move_policy(mount, volume, old_path, destination_path, opts) do
+    with {:ok, source} <- file_info(volume, old_path, opts),
+         {:ok, %Entry{type: type} = destination} when type in [:directory, "directory"] <-
+           file_info(volume, destination_path, opts),
+         {:ok, changes?} <- MovePolicy.changes?(mount, source, destination) do
+      authorize_changed_policy(changes?, source, destination, opts)
+    else
+      {:ok, _} -> {:error, :enotdir}
+      error -> error
+    end
+  end
+
+  defp authorize_changed_policy(false, _source, _destination, _opts), do: :ok
+
+  defp authorize_changed_policy(true, source, destination, opts) do
+    with :ok <- authorize_entry(source, :update, opts),
+         :ok <- authorize_entry(destination, :write, opts),
+         {:ok, _user} <- BOAuthorization.authorize(opts[:actor], :edit_resource_policies) do
+      :ok
+    end
+  end
 
   @doc "Resolves a volume-relative path to an absolute path."
   def resolve_path(volume_name, path, opts \\ []),
@@ -224,19 +300,27 @@ defmodule Zaq.Storage do
   @doc "Updates content, name, or parent directory for a storage file."
   @spec update_document(map()) :: {:ok, map()} | {:error, term()}
   def update_document(request, opts \\ []) when is_map(request) do
-    with {:ok, opts} <- disk_config_opts(request, opts),
-         {:ok, file_id} <- required(request, "file_id", :file_id_required),
-         {:ok, %Entry{volume: volume_name, relative_path: path} = current_entry} <-
-           entry_for_ref(file_id, opts),
-         opts = Keyword.put(opts, :expected_mount_id, current_entry.mount_id),
-         :ok <- authorize_entry(current_entry, :update, opts),
-         {:ok, target} <- move_target(volume_name, path, request, opts),
-         :ok <- authorize_move_destination(volume_name, path, target, opts),
-         {:ok, content} <- prepare_content(request),
-         :ok <- move(volume_name, path, target, opts),
+    with {:ok, {volume_name, target, content, opts}} <-
+           Repo.transact(fn -> prepare_document_update(request, opts) end),
          :ok <- write_content(volume_name, target, content, opts),
          {:ok, entry} <- file_info(volume_name, target, opts) do
       {:ok, %{status: "updated", entry: entry}}
+    end
+  end
+
+  defp prepare_document_update(request, opts) do
+    with {:ok, opts} <- disk_config_opts(request, opts),
+         {:ok, file_id} <- required(request, "file_id", :file_id_required),
+         {:ok, {volume_name, _path}} <- resolve_entry_ref(file_id, opts),
+         {:ok, mount, opts} <- lock_move_mount(volume_name, opts),
+         {:ok, %Entry{relative_path: path} = current_entry} <- entry_for_ref(file_id, opts),
+         :ok <- authorize_entry(current_entry, :update, opts),
+         {:ok, target} <- move_target(volume_name, path, request, opts),
+         {:ok, target} <- physical_move_path(volume_name, target, opts),
+         :ok <- authorize_move_destination(volume_name, path, target, opts),
+         {:ok, content} <- prepare_content(request),
+         :ok <- move(mount, volume_name, path, target, opts) do
+      {:ok, {volume_name, target, content, opts}}
     end
   end
 
@@ -968,11 +1052,11 @@ defmodule Zaq.Storage do
     end
   end
 
-  defp move(_volume_name, path, path, _opts), do: :ok
+  defp move(_mount, _volume, path, path, _opts), do: :ok
 
-  defp move(volume_name, path, target, opts) do
-    case rename_entry(volume_name, path, target, opts) do
-      {:ok, _absolute_path} -> :ok
+  defp move(mount, volume, path, target, opts) do
+    case rename_mounted_entry(mount, volume, path, target, opts) do
+      {:ok, _result} -> :ok
       error -> error
     end
   end

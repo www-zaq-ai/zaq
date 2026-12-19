@@ -22,6 +22,24 @@ defmodule Zaq.ResourcePolicies.SourceInheritance do
   @node_fields [:kind, :parents, :root, :complete, :deleted_at]
   @coordinate_fields [:resource_type, :resource_id, "resource_type", "resource_id"]
 
+  @doc "Builds a graph from a verified storage entry and its ordered nearest-first ancestors."
+  def storage_graph(resource, kind, ancestors) do
+    nodes =
+      [resource | ancestors]
+      |> Enum.zip(ancestors ++ [nil])
+      |> Map.new(fn {ref, parent} ->
+        {ref,
+         %{
+           kind: if(ref == resource, do: kind, else: :folder),
+           parents: List.wrap(parent),
+           root: is_nil(parent),
+           complete: true
+         }}
+      end)
+
+    %{resource: resource, nodes: nodes}
+  end
+
   @doc "Resolves validated source ancestry and policy overrides without performing I/O."
   @spec resolve(term(), term(), term()) ::
           {:ok,

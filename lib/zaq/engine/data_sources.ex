@@ -16,6 +16,7 @@ defmodule Zaq.Engine.DataSources do
   alias Ecto.Changeset
   alias Zaq.Channels.WebhookUrl
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Engine.DataSources.WatchChannel
   alias Zaq.Engine.DataSources.WatchChannelRenewalWorker
   alias Zaq.{Event, Repo}
@@ -159,6 +160,7 @@ defmodule Zaq.Engine.DataSources do
            Repo.get(WatchChannel, id) || {:error, :watch_channel_not_found},
          :ok <- validate_ingestion_watch(watch_channel),
          :ok <- maybe_validate_checkpoint(watch_channel, request),
+         :ok <- invalidate_watch_resources(watch_channel, request),
          {:ok, result} <- dispatch_ingestion_changes(watch_channel, request),
          {:ok, _watch_channel} <- maybe_update_checkpoint(watch_channel, request) do
       {:ok, result}
@@ -521,6 +523,23 @@ defmodule Zaq.Engine.DataSources do
       {:error, :stale_checkpoint}
     end
   end
+
+  defp invalidate_watch_resources(
+         %WatchChannel{provider: "google_drive"} = watch,
+         %{resource_changes: changes}
+       )
+       when is_map(changes) do
+    changes =
+      if watch.target_kind == "file",
+        do: Map.take(changes, [watch.target_provider_id]),
+        else: changes
+
+    ResourceCatalog.invalidate_nodes(watch.provider, watch.config_id, changes,
+      skip_permissions: true
+    )
+  end
+
+  defp invalidate_watch_resources(_watch, _request), do: :ok
 
   defp dispatch_ingestion_changes(%WatchChannel{} = watch_channel, request) do
     event =

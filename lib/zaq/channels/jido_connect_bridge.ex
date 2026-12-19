@@ -289,6 +289,11 @@ defmodule Zaq.Channels.JidoConnectBridge do
   defp update_native_file(config, params) do
     with {:ok, payload} <- invoke_intent(config, :update_item, params),
          {:ok, record} <- map_file_from_payload(payload) do
+      if read_stringish(params, [:add_parents, "add_parents"]) ||
+           read_stringish(params, [:remove_parents, "remove_parents"]) do
+        invalidate_resource_ancestry(config, record.id, false)
+      end
+
       {:ok, %{status: "updated", record: record}}
     end
   end
@@ -303,6 +308,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
          {:ok, payload} <-
            invoke_action(config, action, %{item_id: item_id, destination_parent_id: destination}),
          {:ok, item} <- file_storage_item(payload) do
+      invalidate_resource_ancestry(config, item_id, false)
       {:ok, %{status: "updated", record: map_storage_item(item, config, params)}}
     end
   end
@@ -338,10 +344,34 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
   @impl true
   def delete_file(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
-    with {:ok, payload} <- invoke_intent(config, :delete_item, provider_params(params)) do
+    params = provider_params(params)
+
+    with {:ok, payload} <- invoke_intent(config, :delete_item, params) do
+      invalidate_resource_ancestry(config, read_stringish(params, [:file_id, "file_id"]), true)
       {:ok, %{status: "deleted", result: payload}}
     end
   end
+
+  defp invalidate_resource_ancestry(%{provider: "google_drive", id: config_id}, id, removed?)
+       when is_integer(config_id) and is_binary(id) do
+    event =
+      Event.new(
+        %{provider: "google_drive", config_id: config_id, changes: %{id => removed?}},
+        :engine,
+        opts: [
+          action: :invalidate_data_source_resources,
+          confidential: true,
+          skip_permissions: true
+        ]
+      )
+
+    case NodeRouter.dispatch(event) do
+      %Event{response: :ok} -> :ok
+      _ -> Logger.warning("[DataSource] Could not invalidate ancestry after a Drive mutation")
+    end
+  end
+
+  defp invalidate_resource_ancestry(_config, _id, _removed?), do: :ok
 
   @impl true
   def search_files(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
@@ -2962,6 +2992,7 @@ defmodule Zaq.Channels.JidoConnectBridge do
 
     request =
       attrs
+      |> put_resource_changes(config)
       |> Map.put(:watch_channel_id, Map.fetch!(watch_channel, :id))
       |> Map.put(:provider, to_string(config.provider))
       |> Map.put(:config_id, Map.get(config, :id))
@@ -2992,6 +3023,37 @@ defmodule Zaq.Channels.JidoConnectBridge do
       _ -> :ok
     end
   end
+
+  defp put_resource_changes(attrs, %{provider: "google_drive"}) do
+    records =
+      for %Record{id: id} = record <- attrs.records do
+        {id, record.lifecycle_state == :deleted or record.change_type == :deleted}
+      end
+
+    signals =
+      for signal <- Map.get(attrs, :signals, []), is_map(signal) do
+        record = read_any(signal, [:record, "record"]) || %{}
+
+        id =
+          read_stringish(record, [:id, "id", :file_id, "file_id"]) ||
+            read_stringish(signal, [:provider_record_id, "provider_record_id", :id, "id"])
+
+        {id, deleted_signal?(signal)}
+      end
+
+    changes =
+      Enum.reduce(records ++ signals, %{}, fn
+        {id, removed?}, changes when is_binary(id) and byte_size(id) in 1..2048 ->
+          Map.update(changes, id, removed?, &(&1 or removed?))
+
+        _, changes ->
+          changes
+      end)
+
+    Map.put(attrs, :resource_changes, changes)
+  end
+
+  defp put_resource_changes(attrs, _config), do: attrs
 
   defp watch_channel_kind(watch_channel),
     do: read_stringish(watch_channel, [:target_kind, "target_kind"]) || "file"
