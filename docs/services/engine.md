@@ -1542,7 +1542,12 @@ Delivery confirmation forwards the existing persisted-answer evidence separately
 from reservation. Engine history policy preserves transport success but skips
 association when `persisted_assistant_message_id` is explicitly nil; an absent
 legacy evidence field still follows the existing canonical validation path.
-This does not change standalone message creation or finalization replay behavior.
+`finalize_incoming` returns the conversation, user and optional saved assistant
+IDs alongside a terminal `outcome` and its `origin` (`:committed` or `:replayed`).
+A completed outcome contains the saved body and sources for both execution-backed
+and Message-only admissions. A failed outcome has no saved assistant ID. The
+first failure can carry transient text and recovery information; a repeated
+failure returns a generic error. A retry cannot replace a finalized outcome.
 
 Available runtime timings and turn/model/tool-call measurements are retained in
 the root's private `outcome["measurements"]`, for success and handled failure.

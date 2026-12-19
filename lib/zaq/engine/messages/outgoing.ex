@@ -20,6 +20,11 @@ defmodule Zaq.Engine.Messages.Outgoing do
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Messages.Incoming.RoutingContext
 
+  @answer_fields ~w(sources error error_type error_recovery error_retryable reason suppressed)a
+  @finalization_keys ~w(answer conversation_id user_message_id persisted_assistant_message_id trace_artifacts)a ++
+                       @answer_fields
+  @finalization_keys Enum.flat_map(@finalization_keys, &[&1, Atom.to_string(&1)])
+
   @enforce_keys [:body, :channel_id, :provider]
 
   defstruct [
@@ -72,6 +77,61 @@ defmodule Zaq.Engine.Messages.Outgoing do
         |> put_person(incoming.person)
     }
   end
+
+  @doc "Binds the Engine reservation, rejecting a conflicting public reply identity."
+  @spec bind_answer_identity(t(), String.t()) :: {:ok, t()} | {:error, atom()}
+  def bind_answer_identity(%__MODULE__{} = outgoing, id) do
+    existing = [
+      outgoing.metadata[:assistant_message_id],
+      outgoing.metadata["assistant_message_id"]
+    ]
+
+    with {:ok, ^id} <- Ecto.UUID.cast(id),
+         true <- Enum.all?(existing, &(is_nil(&1) or &1 == id)) do
+      metadata =
+        outgoing.metadata
+        |> Map.delete("assistant_message_id")
+        |> Map.put(:assistant_message_id, id)
+
+      {:ok, %{outgoing | metadata: metadata}}
+    else
+      false -> {:error, :answer_identity_conflict}
+      _ -> {:error, :invalid_answer_reservation}
+    end
+  end
+
+  @doc """
+  Applies a validated Engine reply to a reserved envelope.
+
+  The reserved identity is retained even when there is no saved answer. The reply
+  replaces stale answer fields and private trace artifacts without changing routing.
+  """
+  @spec with_finalization(t(), map()) :: {:ok, t()} | {:error, :answer_identity_conflict}
+  def with_finalization(
+        %__MODULE__{metadata: %{assistant_message_id: reserved}} = outgoing,
+        %{
+          assistant_message_id: answer_id,
+          conversation_id: conversation_id,
+          user_message_id: user_message_id,
+          outcome: %{body: body} = answer
+        }
+      )
+      when is_nil(answer_id) or answer_id == reserved do
+    metadata =
+      outgoing.metadata
+      |> Map.drop(@finalization_keys)
+      |> Map.merge(Map.take(answer, @answer_fields))
+      |> Map.merge(%{
+        answer: body,
+        conversation_id: conversation_id,
+        user_message_id: user_message_id,
+        persisted_assistant_message_id: answer_id
+      })
+
+    {:ok, %{outgoing | body: body, metadata: metadata}}
+  end
+
+  def with_finalization(%__MODULE__{}, _finalization), do: {:error, :answer_identity_conflict}
 
   defp put_person(metadata, nil), do: metadata
   defp put_person(metadata, person), do: Map.put(metadata, :person, person)

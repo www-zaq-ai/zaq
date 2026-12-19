@@ -33,9 +33,20 @@ defmodule Zaq.Channels.MessageFormatter do
   accepts dependency overrides for isolated tests.
   """
 
-  alias Zaq.Channels.{Bridge, PeoplePortalUrl}
+  alias Zaq.Channels.{Bridge, PeoplePortalUrl, WebBridge}
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.Utils.HtmlUtils
+
+  @doc "Formats a terminal reply, preserving saved web answers so they match restored history."
+  @spec format_reply(Outgoing.t(), module()) :: Outgoing.t()
+  def format_reply(
+        %Outgoing{metadata: %{error: false, persisted_assistant_message_id: id}} = outgoing,
+        WebBridge
+      )
+      when is_binary(id) and id != "",
+      do: outgoing
+
+  def format_reply(%Outgoing{} = outgoing, _bridge), do: format_outgoing(outgoing)
 
   @doc """
   Formats an outbound message body according to provider `:message_format`

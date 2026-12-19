@@ -1360,6 +1360,13 @@ validated public snapshots, and widget canonical display history restores them.
 The widget package owns conversion into UI steps and browser presentation; other
 adapters retain their current presentation.
 
+Answer snapshots display numbered citations as they stream. Terminal replies use
+the saved answer when one exists. The formatter preserves successful saved replies
+on the web bridge so completion matches restored history. Other channels and
+failures use the configured formatting and recovery links. Widget completion and
+restored history expose citation index, type and optional label; document paths
+stay in the BO preview flow.
+
 BO renders ordered tool activity above the answer with inline recorded durations.
 While a step is running, a message-scoped browser hook shows approximate elapsed
 time since first observation on that page, using a monotonic local clock. Normal

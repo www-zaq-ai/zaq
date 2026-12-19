@@ -392,7 +392,7 @@ defmodule Zaq.Engine.ConversationsTest do
                  result
                )
 
-      assert finalized == duplicate
+      assert duplicate == %{finalized | origin: :replayed}
 
       assert {:ok, replay} = admit_incoming(incoming)
       refute replay.admitted?
@@ -410,6 +410,52 @@ defmodule Zaq.Engine.ConversationsTest do
       assert assistant.id == finalized.assistant_message_id
       assert assistant.content == "Answer"
       assert assistant.metadata["in_reply_to_message_id"] == input.id
+    end
+
+    test "returns the saved citation labels and content on initial finalization and replay" do
+      incoming =
+        Incoming.new(%{
+          content: "Question",
+          channel_id: "channel-1",
+          author_id: "person-1",
+          provider: :mattermost
+        })
+
+      assert {:ok, binding} = admit_incoming(incoming)
+
+      path = "data_source/google_drive/1/file-id"
+      reference = %{"index" => 1, "type" => "document", "path" => path, "label" => "Guide.pdf"}
+
+      outcome = %{
+        answer: "See [[source:#{path}]]",
+        sources: [%{"path" => path, "label" => "Guide.pdf"}]
+      }
+
+      assert {:ok, finalized} =
+               Conversations.finalize_incoming(
+                 binding.user_message_id,
+                 binding.finalization_token,
+                 outcome
+               )
+
+      assert finalized.outcome == %{
+               status: :completed,
+               body: "See [1]",
+               sources: [reference],
+               error: false
+             }
+
+      assert %{content: "See [1]", sources: [^reference]} =
+               Repo.get!(Message, finalized.assistant_message_id)
+
+      replay = %{finalized | origin: :replayed}
+
+      assert {:ok, ^replay} =
+               Conversations.finalize_incoming(
+                 binding.user_message_id,
+                 binding.finalization_token,
+                 %{answer: "A different answer"}
+               )
     end
 
     test "stores handled failure traces on the input without adding an assistant turn" do

@@ -669,11 +669,34 @@ defmodule Zaq.Agent.HistoryContextSyncTest do
     HistorySync.with_session(fn session ->
       assert {:ok, lease} = ServerManager.begin_history_request(ctx.scope, ctx.pid, ctx.actor)
       assert :ok = ServerManager.bind_history_request(ctx.scope, lease.token, %{session: session})
-      assert :ok = HistorySync.complete(session, %{}, %{metadata: %{error: true}})
+      finalized = %{origin: :committed, outcome: %{status: :failed}, assistant_message_id: nil}
+      assert :ok = HistorySync.complete(session, finalized, %{body: "Failed"})
       assert ServerManager.history_requests(session) == []
     end)
 
     assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
+    assert :sys.get_state(ServerManager).history[ctx.scope] == nil
+  end
+
+  test "a replayed success discards the runtime containing the uncommitted attempt", ctx do
+    pid = ctx.pid
+    monitor = Process.monitor(pid)
+
+    HistorySync.with_session(fn session ->
+      assert {:ok, lease} = ServerManager.begin_history_request(ctx.scope, pid, ctx.actor)
+      assert :ok = ServerManager.bind_history_request(ctx.scope, lease.token, %{session: session})
+
+      finalized = %{
+        origin: :replayed,
+        assistant_message_id: Ecto.UUID.generate(),
+        outcome: %{status: :completed, body: "Original answer"}
+      }
+
+      assert :ok = HistorySync.complete(session, finalized, %{body: "Different answer"})
+      assert ServerManager.history_requests(session) == []
+    end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, _}, 5_000
     assert :sys.get_state(ServerManager).history[ctx.scope] == nil
   end
 
@@ -1114,7 +1137,11 @@ defmodule Zaq.Agent.HistoryContextSyncTest do
         assert :ok =
                  HistorySync.complete(
                    session,
-                   %{assistant_message_id: Ecto.UUID.generate()},
+                   %{
+                     assistant_message_id: Ecto.UUID.generate(),
+                     origin: :committed,
+                     outcome: %{status: :completed}
+                   },
                    %{body: "Answer", metadata: %{}}
                  )
 
@@ -1165,7 +1192,8 @@ defmodule Zaq.Agent.HistoryContextSyncTest do
     HistorySync.with_session(fn session ->
       assert {:ok, lease} = ServerManager.begin_history_request(ctx.scope, ctx.pid, ctx.actor)
       assert :ok = ServerManager.bind_history_request(ctx.scope, lease.token, %{session: session})
-      assert :ok = HistorySync.complete(session, %{}, %{body: "", metadata: %{}})
+      finalized = %{origin: :committed, outcome: %{status: :completed}}
+      assert :ok = HistorySync.complete(session, finalized, %{body: ""})
       assert ServerManager.history_requests(session) == []
     end)
 

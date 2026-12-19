@@ -837,6 +837,10 @@ defmodule ZaqWeb.Components.ChatMessage do
   # Private helpers
   # ---------------------------------------------------------------------------
 
+  defp source_label(%{"index" => index, "path" => _path, "label" => label})
+       when is_integer(index) and is_binary(label) and label != "",
+       do: "[#{index}] #{label}"
+
   defp source_label(%{"index" => index, "path" => path}) when is_integer(index),
     do: "[#{index}] #{Path.basename(path)}"
 

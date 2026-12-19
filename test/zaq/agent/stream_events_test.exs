@@ -197,6 +197,49 @@ defmodule Zaq.Agent.StreamEventsTest do
     assert next.sources == []
   end
 
+  test "source declarations deduplicate paths across legacy and labeled entries" do
+    path = "data_source/google_drive/1/file-id"
+    labeled = %{"path" => path, "label" => "Employee Handbook.pdf"}
+
+    result =
+      {:ok,
+       %ToolResult{
+         output: %{"sources" => [path, "legacy.md", labeled, %{"path" => "denied.md"}]}
+       }}
+
+    events = [event(:tool_completed, 1, %{result: result}, tool_call_id: "knowledge")]
+
+    assert {:ok, answer} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+    assert answer.sources == [labeled, "legacy.md", %{"path" => "denied.md"}]
+  end
+
+  test "answer snapshots normalize citations without changing the execution result" do
+    path = "data_source/google_drive/1/file-id"
+    source = %{"path" => path, "label" => "Guide.pdf"}
+    first = "See the attached guide [[source:#{path}"
+    rest = "]] and [[memory:llm-general-knowledge]]."
+    answer = first <> rest
+
+    events = [
+      event(:tool_completed, 1, %{result: {:ok, %{"sources" => [source]}}},
+        tool_call_id: "search"
+      ),
+      event(:llm_delta, 200, %{chunk_type: :content, delta: first}),
+      event(:llm_delta, 400, %{chunk_type: :content, delta: rest}),
+      event(:request_completed, 500, %{result: answer})
+    ]
+
+    opts = [status_module: FakeStatus, started_at: 0]
+
+    assert {:ok, %{answer: ^answer, sources: [^source], answer_published?: true}} =
+             StreamEvents.consume(events, incoming(), opts)
+
+    assert_received {:broadcast, :answering, "See the attached guide", :stream_delta}
+    assert_received {:broadcast, :answering, "See the attached guide [1] and [2].", :stream_delta}
+    refute_received {:broadcast, :answering, _, :stream_delta}
+  end
+
   property "source union is stable under repeated completions" do
     check all(
             paths <- list_of(string(:alphanumeric, min_length: 1, max_length: 20), max_length: 15)
