@@ -27,6 +27,8 @@ defmodule Zaq.ResourcePolicies.ResourceRef do
     Zaq.Permissions.ResourcePolicy => "resource_policy"
   }
   @types Map.values(@modules)
+  @clearance_types ~w(person team ai_provider_credential endpoint agent_tool)
+  @tool_key_length 128
   @max_id 9_223_372_036_854_775_807
   @source_providers ~w(google_drive sharepoint)
   @max_source_id_bytes 2048
@@ -70,6 +72,13 @@ defmodule Zaq.ResourcePolicies.ResourceRef do
   def new({type, "default"}) when type in ["configured_agent", "ai_provider_credential"],
     do: {:ok, {type, "default"}}
 
+  def new({"agent_tool", key} = ref)
+      when is_binary(key) and byte_size(key) in 1..@tool_key_length do
+    if String.valid?(key) and Regex.match?(~r/\A[a-z0-9_]+(?:[.-][a-z0-9_]+)*\z/, key),
+      do: {:ok, ref},
+      else: invalid()
+  end
+
   def new({type, id}) when type in @types do
     case numeric_id(id) do
       {:ok, normalized} -> {:ok, {type, normalized}}
@@ -78,6 +87,10 @@ defmodule Zaq.ResourcePolicies.ResourceRef do
   end
 
   def new(_), do: invalid()
+
+  @doc "Whether a canonical target type can carry a configurable clearance override."
+  @spec clearance_eligible?(t()) :: boolean()
+  def clearance_eligible?({type, _id}), do: type in @clearance_types
 
   @doc """
   Encodes a native source permission target without checking its existence.

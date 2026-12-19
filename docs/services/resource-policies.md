@@ -2,10 +2,9 @@
 
 ## Foundation status
 
-This increment provides internal persistence, identity, policy authorization,
-read-only Person/Team resolution, and current-owner source resolution. Source
-bindings and inheritance are internal primitives; confidentiality enforcement,
-routed policy-management Actions and BO policy editing are not active.
+The internal resolver supports Person/Team policies and current-owner source
+policies. Engine exposes validated administration Actions behind the deployment
+gate. Back Office editing and confidentiality enforcement are inactive.
 `Zaq.ResourcePolicies.ready?/0` returns `false` with no configuration
 override. Follow Beadwork epic `zaq-w2e` for delivery, not this guide as a plan.
 
@@ -116,13 +115,45 @@ This internal coordinate lookup is not a hierarchy resolver or an existence chec
 a caller must establish verified source identity before using it for resolution.
 An unresolved ingestion reference is an error, never an absent row/default policy.
 
-`Zaq.System.get_confidentiality_defaults/0` reads the independent
-`system.confidentiality.classification_level` and
-`system.confidentiality.clearance_level` values in a single query. Absent values
-initially resolve to zero; malformed persisted values return an error. This
-read uses a required schemaless Ecto changeset with the same integer bounds;
-unlike policy overrides, a persisted null default is invalid. This increment
-adds no default-writing or activation API.
+`Zaq.System.get_confidentiality_defaults/0` reads both defaults in a single
+query. Each absent value initially resolves to zero. A malformed persisted
+value, including null, returns an error.
+
+## Engine administration
+
+Build confidential Engine events with `Zaq.Engine.Events.build_resource_policy_event/3`
+and dispatch through `NodeRouter`. The request contains data; the event actor
+supplies the Back Office identity. A current role capability is required even
+when the caller has ordinary source ACL bypass. The Engine routes return
+`:resource_policies_unavailable` while readiness is false.
+
+- `:read_resource_policies` accepts 1–50 targets and returns an explicit policy
+  or `nil` for each verified target in request order. An invalid target fails
+  the batch. It requires `view_resource_policies`.
+- `:create_resource_policy` requires `add_resource_policies`. It rejects an
+  existing policy on the same target.
+- `:update_resource_policy` requires `edit_resource_policies` and the row's
+  `expected_version`. Omitted fields stay unchanged; `nil` resets a field to
+  inherit; `0` is an explicit override. A stale version returns `:conflict`.
+
+A target contains `resource_type` and `resource_id`. A Disk target also needs
+its exact `disk_config_id`. Indexed document targets are resolved through their
+persisted binding; responses identify the canonical source and its policy.
+The owner verifies current existence, including for files that are not indexed.
+
+Clearance overrides are configurable only for People, Teams, AI providers, MCP
+endpoints, and Agent Tools. Tool targets use `agent_tool` and the exact stable key
+from the Agent tool registry. An Agent has no configurable clearance. Requests that
+supply clearance for an ineligible target return `:unsupported_clearance`; editing
+classification never clears a retained value. Existing source policy resolution
+and move checks still use both stored fields.
+
+`:read_confidentiality_defaults` requires `view_resource_policies`.
+`:update_confidentiality_defaults` requires `manage_confidentiality_defaults`,
+both default levels and the `expected_version`. The version starts at zero
+when absent. System commits both levels, the next version, and a per-version
+audit record together. Each audit record contains the BO user ID and the
+before and after defaults and versions.
 
 ## Internal source resolution
 

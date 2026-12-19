@@ -457,9 +457,7 @@ defmodule Zaq.Storage.FileExplorer do
 
   def delete(volume_name, relative_path, opts) when is_binary(volume_name) do
     with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts) do
-      with :ok <- File.rm(full_path) do
-        EntryCatalog.tombstone(mount, Path.relative_to(full_path, mount.root_path))
-      end
+      delete_mounted(mount, full_path, &File.rm/1)
     end
   end
 
@@ -487,15 +485,30 @@ defmodule Zaq.Storage.FileExplorer do
 
   def delete_directory(volume_name, relative_path, opts) when is_binary(volume_name) do
     with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts),
-         true <- File.dir?(full_path),
-         {:ok, _removed} <- File.rm_rf(full_path) do
-      EntryCatalog.tombstone(mount, Path.relative_to(full_path, mount.root_path))
+         true <- File.dir?(full_path) do
+      delete_mounted(mount, full_path, &File.rm_rf/1)
     else
       false -> {:error, :not_a_directory}
-      {:error, reason, _path} -> {:error, reason}
       error -> error
     end
   end
+
+  defp delete_mounted(mount, full_path, delete) do
+    Repo.transact(fn ->
+      with :ok <- EntryCatalog.tombstone(mount, Path.relative_to(full_path, mount.root_path)) do
+        full_path |> delete.() |> delete_result()
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  end
+
+  defp delete_result(:ok), do: {:ok, :ok}
+  defp delete_result({:ok, _paths}), do: {:ok, :ok}
+  defp delete_result({:error, reason, _path}), do: {:error, reason}
+  defp delete_result(error), do: error
 
   @doc """
   Renames (moves) a file or directory. Both paths are relative to base path.

@@ -2,6 +2,7 @@ defmodule Zaq.ResourcePolicies.ResourceRefTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Zaq.Agent.Tools.Registry
   alias Zaq.ResourcePolicies.ResourceRef
   alias Zaq.Storage.StorageEntry
 
@@ -62,6 +63,31 @@ defmodule Zaq.ResourcePolicies.ResourceRefTest do
           "v1:" <> Base.url_encode64(Jason.encode!(["person", "12"]), padding: false)
         ] do
       assert ResourceRef.new({"resource_policy_scope", id}) == {:error, :invalid_resource}
+    end
+  end
+
+  test "all registered tool keys fit the canonical policy coordinate" do
+    for key <- Registry.keys() do
+      ref = {"agent_tool", key}
+      assert ResourceRef.new(ref) == {:ok, ref}
+      assert ResourceRef.clearance_eligible?(ref)
+    end
+  end
+
+  test "only the five clearance-bearing types support overrides" do
+    for type <- ~w(person team ai_provider_credential endpoint agent_tool) do
+      assert ResourceRef.clearance_eligible?({type, "id"})
+    end
+
+    for type <-
+          ~w(configured_agent channel_config retrieval_channel storage_entry data_source workflow resource_policy) do
+      refute ResourceRef.clearance_eligible?({type, "id"})
+    end
+  end
+
+  property "tool coordinates reject arbitrary paths without normalizing them" do
+    check all(fragment <- binary(max_length: 128)) do
+      assert ResourceRef.new({"agent_tool", "tool/" <> fragment}) == {:error, :invalid_resource}
     end
   end
 

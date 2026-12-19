@@ -8,6 +8,19 @@ defmodule Zaq.Engine.Events do
   alias Zaq.Event
   alias Zaq.Events.Helper
 
+  @doc "Builds a confidential Engine policy-administration event with trusted actor identity."
+  @spec build_resource_policy_event(atom(), map(), map() | nil) :: Event.t()
+  def build_resource_policy_event(action, request, actor)
+      when action in [
+             :read_resource_policies,
+             :create_resource_policy,
+             :update_resource_policy,
+             :read_confidentiality_defaults,
+             :update_confidentiality_defaults
+           ] and is_map(request) do
+    Event.new(request, :engine, actor: actor, opts: [action: action, confidential: true])
+  end
+
   @doc "Reads one authorized canonical message through the existing conversation boundary."
   @spec build_and_dispatch_canonical_message_event(String.t(), String.t(), keyword()) :: Event.t()
   def build_and_dispatch_canonical_message_event(transcript_id, message_id, opts \\ []) do

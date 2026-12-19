@@ -36,10 +36,7 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
   def resolve_many([], _context), do: {:ok, %{}}
 
   def resolve_many(inputs, context) when is_list(inputs) and is_map(context) do
-    with {:ok, requests, documents} <- normalize_inputs(inputs),
-         {:ok, bindings} <- SourceBinding.from_documents(documents),
-         {:ok, routes} <- collect_routes(requests, bindings),
-         {:ok, proofs} <- refresh_routes(routes, TrustedContext.normalize(context)),
+    with {:ok, requests, bindings, proofs} <- verified_inputs(inputs, context),
          {:ok, policies} <- load_policies(proofs),
          {:ok, defaults} <- SystemConfig.get_confidentiality_defaults(),
          {:ok, resolved} <- calculate(proofs, policies, defaults) do
@@ -49,9 +46,27 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
 
   def resolve_many(_, _), do: {:error, :invalid_resource}
 
+  @doc "Verifies a source's current owner and returns its policy target without reading levels."
+  def verify_target(input, context) when is_map(context) do
+    with {:ok, _, _, proofs} <- verified_inputs([input], context) do
+      [{graph, _revision}] = Map.values(proofs)
+      {:ok, graph.resource}
+    end
+  end
+
+  defp verified_inputs(inputs, context) do
+    with {:ok, requests, documents} <- normalize_inputs(inputs),
+         {:ok, bindings} <- SourceBinding.from_documents(documents),
+         {:ok, routes} <- collect_routes(requests, bindings),
+         {:ok, proofs} <- refresh_routes(routes, TrustedContext.normalize(context)) do
+      {:ok, requests, bindings, proofs}
+    end
+  end
+
   defp request_key(%Document{id: id}), do: document_key(id)
   defp request_key({"document", id}), do: document_key(id)
   defp request_key(%SourceBinding{resource: ref}), do: ResourceRef.new(ref)
+  defp request_key({:disk_source, id, _config_id}), do: ResourceRef.new({"storage_entry", id})
 
   defp request_key(%Record{} = record) do
     case record_route(record) do
@@ -181,6 +196,20 @@ defmodule Zaq.ResourcePolicies.SourceResolver do
   defp input_route({"document", _}), do: {:ok, nil}
   defp input_route(%SourceBinding{} = binding), do: validate_route(binding, :file)
   defp input_route(%Record{} = record), do: record_route(record)
+
+  defp input_route({:disk_source, id, config_id}) do
+    with {:ok, {"channel_config", config_id}} <- ResourceRef.new({"channel_config", config_id}),
+         {:ok, resource} <- source_ref("disk", config_id, id) do
+      {:ok,
+       %{
+         resource: resource,
+         provider: "disk",
+         config_id: config_id,
+         provider_record_id: id,
+         kind: nil
+       }}
+    end
+  end
 
   defp input_route({"data_source", _} = ref) do
     with {:ok, route} <- ResourceRef.decode_data_source(ref) do

@@ -3,7 +3,9 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
 
   alias Ecto.Adapters.SQL
   alias Plug.Crypto.{KeyGenerator, MessageVerifier}
+  alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record.Provenance
+  alias Zaq.Engine.Actions.ResourcePolicies.{Contract, Create, Read, Update}
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Ingestion.{Document, SourceBinding}
   alias Zaq.Permissions
@@ -232,6 +234,75 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
 
     assert {:ok, %{^key => ^direct, ^resource => ^direct}} =
              SourceResolver.resolve_many([forged, binding, forged], context)
+  end
+
+  test "policy Actions use the same verified target for unindexed Disk entries and indexed aliases",
+       %{first: first, second: second, source_file: file, context: owner_context, opts: opts} do
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    context = %{actor: %{user_id: user.id}}
+    target = %{resource_type: "storage_entry", resource_id: file.id, disk_config_id: first.id}
+    folder = %{target | resource_id: file.parent_id}
+    wrong_connector = %{target | disk_config_id: second.id}
+
+    assert {:error, _} =
+             Jido.Exec.run(Create, %{target: wrong_connector, classification_level: 5}, context)
+
+    assert {:error, _} =
+             Jido.Exec.run(Read, %{targets: [Map.delete(target, :disk_config_id)]}, context)
+
+    assert {:error, rejected} =
+             Jido.Exec.run(Create, %{target: folder, clearance_level: 4}, context)
+
+    assert {:error, :unsupported_clearance} = Contract.error(rejected)
+
+    assert {:ok, %{policy: %{classification_level: 4, clearance_level: nil}}} =
+             Jido.Exec.run(Create, %{target: folder, classification_level: 4}, context)
+
+    assert {:ok, %{policy: policy}} =
+             Jido.Exec.run(Create, %{target: target, classification_level: 5}, context)
+
+    assert {:ok, proof} = routed_proof(first, file.id, owner_context)
+    assert {:ok, binding} = SourceBinding.from_record(proof.record)
+
+    assert {:ok, document} =
+             Document.insert_new(%{source: "data_source/disk/#{first.id}/#{file.id}"})
+
+    assert {:ok, changeset} =
+             document |> Document.changeset(%{}) |> SourceBinding.put_changes(binding)
+
+    Repo.update!(changeset)
+
+    indexed = %{resource_type: "document", resource_id: to_string(document.id)}
+
+    assert {:ok, %{policies: [%{policy: ^policy}, %{policy: ^policy}]}} =
+             Jido.Exec.run(Read, %{targets: [indexed, target]}, context)
+
+    assert {:ok, %{target: %{resource_id: id}, policy: %{classification_level: 0}}} =
+             Jido.Exec.run(
+               Update,
+               %{target: indexed, expected_version: 1, classification_level: 0},
+               context
+             )
+
+    assert id == file.id
+
+    refute Repo.get_by(ResourcePolicy,
+             resource_type: "document",
+             resource_id: to_string(document.id)
+           )
+
+    assert {:ok, _} =
+             Storage.delete_document(
+               %{"file_id" => file.id},
+               Keyword.put(opts, :skip_permissions, true)
+             )
+
+    assert {:error, _} =
+             Jido.Exec.run(
+               Update,
+               %{target: target, expected_version: 2, classification_level: 1},
+               context
+             )
   end
 
   test "two aliases of the same mounted source agree without choosing an arbitrary route", %{

@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
+  alias Zaq.Engine.Actions.ResourcePolicies, as: PolicyActions
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
@@ -55,10 +56,18 @@ defmodule Zaq.Engine.Api do
   alias Zaq.People.IdentityResolver
   alias Zaq.Permissions
   alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
+  alias Zaq.ResourcePolicies
   alias Zaq.System
 
   require ResourceEvents
 
+  @policy_actions %{
+    read_resource_policies: PolicyActions.Read,
+    create_resource_policy: PolicyActions.Create,
+    update_resource_policy: PolicyActions.Update,
+    read_confidentiality_defaults: PolicyActions.ReadDefaults,
+    update_confidentiality_defaults: PolicyActions.UpdateDefaults
+  }
   @impl true
   def handle_event(%Event{} = event, action, _context) when ResourceEvents.is_action(action),
     do: ResourceLifecycle.handle_event(event, action)
@@ -134,6 +143,17 @@ defmodule Zaq.Engine.Api do
       end
 
     %{event | response: response}
+  end
+
+  def handle_event(%Event{} = event, action, _context) when is_map_key(@policy_actions, action) do
+    response =
+      if event.opts[:confidential] == true do
+        dispatch_policy_action(&ResourcePolicies.ready?/0, @policy_actions[action], event)
+      else
+        {:error, :unauthorized}
+      end
+
+    %{event | request: nil, response: response}
   end
 
   def handle_event(%Event{} = event, :resolve_live_update_policy, _context) do
@@ -1504,6 +1524,19 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
   end
+
+  defp dispatch_policy_action(ready?, action, event) do
+    if ready?.() do
+      action
+      |> Jido.Exec.run(event.request, %{actor: event.actor})
+      |> policy_action_result()
+    else
+      {:error, :resource_policies_unavailable}
+    end
+  end
+
+  defp policy_action_result({:ok, _} = result), do: result
+  defp policy_action_result({:error, reason}), do: PolicyActions.Contract.error(reason)
 
   defp channel_conversation_request(%{operation: :initialize} = scope) do
     with {:ok, person} <- IdentityResolver.resolve_channel_sender(scope),

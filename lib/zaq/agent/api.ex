@@ -32,7 +32,7 @@ defmodule Zaq.Agent.Api do
     Status
   }
 
-  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, ListDocuments}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
@@ -58,6 +58,9 @@ defmodule Zaq.Agent.Api do
 
   - `:list_documents` and `:create_document` — execute the document Actions with
     the trusted event actor and route data-source operations to Channels.
+
+  - `:verify_registered_policy_tool` — checks an exact, code-registered tool key
+    for the confidential Engine policy administration path.
 
   - `:invoke` — generic passthrough to `InternalBoundaries.invoke_request/1`.
 
@@ -248,6 +251,19 @@ defmodule Zaq.Agent.Api do
 
         _ ->
           {:error, :action_not_authorized}
+      end
+
+    %{event | response: response}
+  end
+
+  def handle_event(%Event{} = event, :verify_registered_policy_tool, _context) do
+    response =
+      with true <- event.opts[:confidential],
+           %{key: key} <- event.request,
+           true <- Registry.valid_tool_key?(key) do
+        :ok
+      else
+        _ -> {:error, :not_found}
       end
 
     %{event | response: response}

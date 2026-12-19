@@ -3,7 +3,9 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
 
   alias Jido.Connect.Google.Drive.Normalizer
   alias Zaq.Accounts.People
+  alias Zaq.AccountsFixtures
   alias Zaq.Channels.JidoConnectBridge
+  alias Zaq.Engine.Actions.ResourcePolicies.{Create, Read, Update}
   alias Zaq.Engine.{ChannelConfig, Connect, DataSources}
   alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Permissions.ResourcePolicy
@@ -290,6 +292,37 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
              ResourceCatalog.lookup_nodes("google_drive", config.id, ["document"],
                skip_permissions: true
              )
+  end
+
+  test "policy Actions verify Drive folder ownership before persisting an override", %{
+    config: config
+  } do
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    context = %{actor: %{user_id: user.id}}
+    {:ok, {type, id}} = ResourceRef.data_source("google_drive", config.id, "folder")
+    target = %{resource_type: type, resource_id: id}
+
+    assert {:ok, %{target: ^target, policy: %{classification_level: 3}}} =
+             Jido.Exec.run(Create, %{target: target, classification_level: 3}, context,
+               timeout: 0
+             )
+
+    assert {:ok, %{policies: [%{policy: %{clearance_level: nil, lock_version: 1}}]}} =
+             Jido.Exec.run(Read, %{targets: [target]}, context, timeout: 0)
+
+    files = Process.get({MetadataConnector, :files})
+    Process.put({MetadataConnector, :files}, Map.delete(files, "folder"))
+
+    assert {:error, _} =
+             Jido.Exec.run(
+               Update,
+               %{target: target, expected_version: 1, classification_level: 2},
+               context,
+               timeout: 0
+             )
+
+    assert %ResourcePolicy{lock_version: 1, clearance_level: nil} =
+             Repo.get_by!(ResourcePolicy, resource_type: type, resource_id: id)
   end
 
   test "two current Drive branches contribute independent nearest fields regardless of parent order",
