@@ -392,7 +392,7 @@ defmodule Zaq.Engine.ConversationsTest do
                  result
                )
 
-      assert finalized == duplicate
+      assert duplicate == %{finalized | origin: :replayed}
 
       assert {:ok, replay} = admit_incoming(incoming)
       refute replay.admitted?
@@ -438,12 +438,19 @@ defmodule Zaq.Engine.ConversationsTest do
                  outcome
                )
 
-      assert finalized.finalized_answer == %{body: "See [1]", sources: [reference]}
+      assert finalized.outcome == %{
+               status: :completed,
+               body: "See [1]",
+               sources: [reference],
+               error: false
+             }
 
       assert %{content: "See [1]", sources: [^reference]} =
                Repo.get!(Message, finalized.assistant_message_id)
 
-      assert {:ok, ^finalized} =
+      replay = %{finalized | origin: :replayed}
+
+      assert {:ok, ^replay} =
                Conversations.finalize_incoming(
                  binding.user_message_id,
                  binding.finalization_token,

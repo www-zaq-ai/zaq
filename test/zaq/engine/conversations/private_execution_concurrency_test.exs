@@ -251,9 +251,10 @@ defmodule Zaq.Engine.Conversations.PrivateExecutionConcurrencyTest do
         Sandbox.unboxed_run(Repo, fn -> assert_blocked(contender, fixture) end)
         send(writer.pid, {:resume, barrier})
         assert {:ok, finalized} = Task.await(writer, 5_000)
+        replay = %{finalized | origin: :replayed}
 
         Sandbox.unboxed_run(Repo, fn ->
-          assert {:ok, ^finalized} = finalize(fixture)
+          assert {:ok, ^replay} = finalize(fixture)
           root = Repo.get_by!(ExecutionRecord, user_message_id: fixture.root.user_message_id)
           assert root.status == "completed"
           assert root.public_answer_message_id == finalized.assistant_message_id

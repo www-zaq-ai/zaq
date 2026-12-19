@@ -582,14 +582,13 @@ without safe permission mutation support return `:unsupported`.
   Accessible matches already contain usable content, not just references. Tool
   descriptions instruct agents to use it directly, avoid near-identical parallel
   searches without distinct information needs, and stop when evidence is sufficient.
-  Both knowledge tools declare a deduplicated `sources` list from the chunks
-  actually returned. Exposed source identities on denied chunks are included;
-  citation propagation does not decide access. Agents cite only sources used in
-  their answers with `[[source:path]]`. StreamEvents collects successful tool
-  declarations per request and Executor forwards them to the existing citation
-  normalizer and history pipeline. Uncited declarations do not produce badges;
-  unknown citation paths remain excluded. Opening content retains its existing
-  authorization checks.
+  Both knowledge tools declare deduplicated `sources` from returned chunks. Each
+  entry has a citation `path` and may have a filename `label`. Denied chunks can
+  still declare their path but do not supply a label. Agents cite sources they
+  use with `[[source:path]]`. StreamEvents collects successful tool declarations
+  for web streaming and passes them through Executor for finalization. Unknown
+  paths and uncited declarations do not produce badges. Opening a citation still
+  requires authorization.
   Accessible chunks carry `chunk_id`, `previous_chunk_id` and `next_chunk_id`.
   The exact fetch tool `GetKnowledgeBaseChunks` (key `answering.get_knowledge_base_chunks`)
   accepts a nonempty list of positive integer `chunk_ids`; use a one-item list
@@ -1025,8 +1024,8 @@ codes without image bytes, credentials, or provider payloads.
 - Prevents ad-hoc filter shaping across retrieval callers
 
 ### Citation Normalizer (`Zaq.Agent.CitationNormalizer`)
-- `normalize/3` — rewrites inline `[[source:path]]` and `[[memory:label]]` markers to numbered citation references
-- Validates sources against the retrieved chunk sources; strips unknown markers
+- `normalize/3` rewrites validated document and memory markers into numbered references. It removes unknown and unfinished markers.
+- Answer streams normalize a copy of each cumulative display snapshot against declared retrieval sources. The raw answer stays available for Engine finalization and runtime history.
 - Returns `%{body: String.t(), sources: [normalized_reference()]}`
 - Supports custom memory labels via opts (defaults: `"llm-general-knowledge"`, `"llm-reasoning-inference"`, `"llm-linguistic-normalization"`)
 

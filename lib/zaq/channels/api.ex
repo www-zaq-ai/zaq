@@ -205,11 +205,7 @@ defmodule Zaq.Channels.Api do
         outgoing
         |> publish_tool_steps()
         |> maybe_attach_status_message_id()
-
-      outgoing_reply =
-        if is_list(event.opts) and event.opts[:preserve_delivery_body] == true,
-          do: outgoing_reply,
-          else: MessageFormatter.format_outgoing(outgoing_reply)
+        |> MessageFormatter.format_reply(bridge)
 
       response =
         outgoing_reply

@@ -62,7 +62,13 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
     assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
     owner = self()
     hold_response = Map.get(context, :hold_response, false)
-    answer = Map.get(context, :model_answer, "Widget answer")
+
+    deltas =
+      Map.get_lazy(context, :model_deltas, fn ->
+        [Map.get(context, :model_answer, "Widget answer")]
+      end)
+
+    answer = Enum.join(deltas)
     request_count = :atomics.new(1, [])
 
     {spec, endpoint} =
@@ -79,7 +85,10 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
           end
 
           if payload["stream"] do
-            text = Jason.encode!(%{"delta" => answer})
+            events =
+              Enum.map_join(deltas, fn delta ->
+                "event: response.output_text.delta\ndata: #{Jason.encode!(%{"delta" => delta})}\n\n"
+              end)
 
             completed =
               Jason.encode!(%{
@@ -90,8 +99,7 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
                 }
               })
 
-            {200,
-             "event: response.output_text.delta\ndata: #{text}\n\nevent: response.completed\ndata: #{completed}\n\n"}
+            {200, events <> "event: response.completed\ndata: #{completed}\n\n"}
           else
             response =
               if String.ends_with?(conn.request_path, "chat/completions"),
@@ -149,7 +157,8 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
         name: "Conformance widget",
         provider: "web_widget",
         kind: "retrieval",
-        enabled: true
+        enabled: true,
+        settings: Map.get(context, :channel_settings, %{})
       })
       |> Repo.insert()
 
@@ -286,6 +295,81 @@ defmodule Zaq.Channels.Web.WidgetConformanceTest do
     assert %Response{
              payload: %{messages: [_, %{content: "Widget answer [1]", sources: ^sources}]}
            } = AdapterFixture.ingress(history, config.id, topic)
+  end
+
+  @tag model_answer: "**Saved answer** [[memory:llm-general-knowledge]]"
+  test "widget completion preserves the saved body even with plain-text conversion configured", %{
+    config: config,
+    topic: topic
+  } do
+    channels = Application.fetch_env!(:zaq, :channels)
+
+    Application.put_env(
+      :zaq,
+      :channels,
+      put_in(channels, [:web_widget, :message_format], :plain_text)
+    )
+
+    on_exit(fn -> Application.put_env(:zaq, :channels, channels) end)
+
+    {:ok, message} =
+      Message.new(%{
+        request_id: "saved-markdown",
+        message_id: Ecto.UUID.generate(),
+        timestamp: DateTime.utc_now(),
+        content: "Answer in Markdown",
+        channel: "default",
+        mode: :async
+      })
+
+    assert {:ok, %Response{conversation_id: id}} =
+             AdapterFixture.ingress(message, config.id, topic)
+
+    assert_receive {:web_response, "response.message_complete",
+                    %Response{payload: %{body: "**Saved answer** [1]", sources: references}}},
+                   30_000
+
+    {:ok, history} =
+      Command.new(%{request_id: "history", type: :conversation_history, conversation_id: id})
+
+    assert %Response{
+             payload: %{messages: [_, %{content: "**Saved answer** [1]", sources: ^references}]}
+           } = AdapterFixture.ingress(history, config.id, topic)
+  end
+
+  @tag model_deltas: [
+         "Widget cited answer [[source:data_source/google_drive/1/file-id",
+         "]][[memory:llm-general-knowledge]]."
+       ]
+  @tag channel_settings: %{"live_updates" => %{"throttle_enabled" => false}}
+  test "widget edits withhold incomplete citation markers and show numbers before completion", %{
+    config: config,
+    topic: topic
+  } do
+    {:ok, message} =
+      Message.new(%{
+        request_id: "stream-citation",
+        message_id: Ecto.UUID.generate(),
+        timestamp: DateTime.utc_now(),
+        content: "Answer with citations",
+        channel: "default",
+        mode: :async
+      })
+
+    assert {:ok, %Response{}} = AdapterFixture.ingress(message, config.id, topic)
+
+    assert_receive {:web_response, "response.message_edit",
+                    %Response{payload: %{body: "Widget cited answer"}}},
+                   30_000
+
+    assert_receive {:web_response, "response.message_edit",
+                    %Response{payload: %{body: "Widget cited answer [1]."}}}
+
+    assert_receive {:web_response, "response.message_complete",
+                    %Response{payload: %{body: "Widget cited answer [1]."}}},
+                   30_000
+
+    refute_received {:web_response, "response.message_edit", %Response{}}
   end
 
   test "async fixture returns creation receipt and delivers a correlated final once", %{

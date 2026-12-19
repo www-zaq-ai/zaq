@@ -3,6 +3,7 @@ defmodule Zaq.Agent.ApiTest do
   use ExUnitProperties
 
   alias Zaq.Agent.Api
+  alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.MCP
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
@@ -17,14 +18,14 @@ defmodule Zaq.Agent.ApiTest do
     def run(%Incoming{} = incoming, opts) do
       send(self(), {:pipeline_called, incoming, opts})
 
-      %Outgoing{body: "ok", channel_id: incoming.channel_id, provider: incoming.provider}
+      Outgoing.from_pipeline_result(incoming, %{answer: "ok"})
     end
   end
 
   defmodule StubExecutor do
     def run(%Incoming{} = incoming, opts) do
       send(self(), {:executor_called, incoming, opts})
-      %Outgoing{body: "selected", channel_id: incoming.channel_id, provider: incoming.provider}
+      Outgoing.from_pipeline_result(incoming, %{answer: "selected"})
     end
   end
 
@@ -126,49 +127,94 @@ defmodule Zaq.Agent.ApiTest do
   end
 
   defmodule SpyNodeRouter do
+    alias Zaq.Agent.ApiTest.CorrelationRouter
+
     def dispatch(%{opts: [action: :admit_execution, confidential: true]} = event),
       do: %{event | response: {:ok, %{kind: :legacy}}}
 
     def dispatch(event) do
       send(self(), {:node_router_dispatch, Keyword.get(event.opts, :action), event})
 
-      response =
-        if event.opts[:action] == :reserve_answer_identity,
-          do: {:ok, %{assistant_message_id: "11111111-1111-4111-8111-111111111111"}},
-          else: :ok
-
-      %{event | response: response}
+      %{event | response: CorrelationRouter.response(event.opts[:action], event)}
     end
   end
 
   defmodule CorrelationRouter do
     @answer "11111111-1111-4111-8111-111111111111"
     @other "22222222-2222-4222-8222-222222222222"
+    @guide_reference %{"index" => 1, "type" => "document", "path" => "guide.md"}
     @citation_answer %{
-      assistant_message_id: @answer,
-      finalized_answer: %{
-        body: "See [1]",
-        sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}]
-      }
+      status: :completed,
+      body: "See [1]",
+      sources: [@guide_reference],
+      error: false
+    }
+    @partial_answer %{
+      status: :failed,
+      body: "See [1]. \n\nOutput limit.",
+      error: true,
+      sources: [@guide_reference]
     }
 
     def dispatch(event) do
       action = event.opts[:action]
       send(self(), {:correlation_dispatch, action, event})
+      %{event | response: response(action, event)}
+    end
 
-      response =
-        case {action, event.trace_id} do
-          {:admit_execution, _} -> {:ok, %{kind: :legacy}}
-          {:reserve_answer_identity, "refused"} -> {:error, :unavailable}
-          {:reserve_answer_identity, _} -> {:ok, %{assistant_message_id: @answer}}
-          {:finalize_incoming, "conflict"} -> {:ok, %{assistant_message_id: @other}}
-          {:finalize_incoming, "no-answer"} -> {:ok, %{assistant_message_id: nil}}
-          {:finalize_incoming, "citations"} -> {:ok, @citation_answer}
-          {:finalize_incoming, _} -> {:ok, %{assistant_message_id: @answer}}
-          _ -> :ok
-        end
+    def response(:admit_execution, _), do: {:ok, %{kind: :legacy}}
+    def response(:reserve_answer_identity, %{trace_id: "refused"}), do: {:error, :unavailable}
+    def response(:reserve_answer_identity, _), do: {:ok, %{assistant_message_id: @answer}}
 
-      %{event | response: response}
+    def response(:finalize_incoming, %{trace_id: "id-only"}),
+      do: {:ok, %{assistant_message_id: @answer}}
+
+    def response(:finalize_incoming, %{trace_id: "incomplete-map"}), do: {:ok, %{persisted: true}}
+    def response(:finalize_incoming, %{trace_id: "non-map"}), do: {:ok, :persisted}
+
+    def response(:finalize_incoming, %{trace_id: "conflict"} = event),
+      do: finalized(event, @other, @citation_answer)
+
+    def response(:finalize_incoming, %{trace_id: "citations"} = event),
+      do: finalized(event, @answer, @citation_answer)
+
+    def response(:finalize_incoming, %{trace_id: "replayed-success"} = event),
+      do: finalized(event, @answer, @citation_answer, :replayed)
+
+    def response(:finalize_incoming, %{trace_id: "partial-failure"} = event),
+      do: finalized(event, nil, @partial_answer)
+
+    def response(:finalize_incoming, %{trace_id: "suppressed"} = event),
+      do: finalized(event, nil, %{@partial_answer | error: false} |> Map.put(:suppressed, true))
+
+    def response(:finalize_incoming, %{trace_id: "replayed-failure"} = event) do
+      outcome = %{status: :failed, body: ErrorMessage.from_reason(:dispatch_error), error: true}
+      finalized(event, nil, outcome, :replayed)
+    end
+
+    def response(:finalize_incoming, %{request: %{outcome: %{error: true} = result}} = event) do
+      outcome = %{status: :failed, body: result.answer, reason: result[:reason], error: true}
+      finalized(event, nil, outcome)
+    end
+
+    def response(:finalize_incoming, %{request: %{outcome: result}} = event) do
+      outcome = %{status: :completed, body: result.answer, sources: [], error: false}
+      finalized(event, @answer, outcome)
+    end
+
+    def response(_, _), do: :ok
+
+    defp finalized(event, answer_id, outcome, origin \\ :committed) do
+      binding = event.assigns["conversation_binding"]
+
+      {:ok,
+       %{
+         conversation_id: binding[:conversation_id] || binding["conversation_id"],
+         user_message_id: event.request.user_message_id,
+         assistant_message_id: answer_id,
+         origin: origin,
+         outcome: outcome
+       }}
     end
   end
 
@@ -191,7 +237,84 @@ defmodule Zaq.Agent.ApiTest do
     end
   end
 
-  test "opted-in deliveries use the saved answer in the existing outgoing fields" do
+  defmodule PartialCitationPipeline do
+    def run(%Incoming{} = incoming, _opts) do
+      suppressed? = incoming.content == "Suppressed"
+
+      Outgoing.from_pipeline_result(incoming, %{
+        answer: "See [[source:guide.md]]. [[source:unfinished\n\nOutput limit.",
+        error: not suppressed?,
+        suppressed: suppressed?,
+        sources: ["guide.md"]
+      })
+    end
+  end
+
+  test "a failed retry delivers the persisted answer as a success" do
+    assert %Event{request: outgoing} = widget_answer("replayed-success", NoAnswerPipeline)
+
+    assert %Outgoing{body: "See [1]", metadata: %{error: false, sources: [_]}} = outgoing
+  end
+
+  test "a successful retry does not deliver a new answer after a persisted failure" do
+    assert %Event{request: outgoing} = widget_answer("replayed-failure", CitationPipeline)
+
+    assert %Outgoing{body: body, metadata: %{error: true, persisted_assistant_message_id: nil}} =
+             outgoing
+
+    refute body =~ "See"
+    refute Map.has_key?(outgoing.metadata, :sources)
+  end
+
+  test "an ID-only, incomplete map, or non-map response does not trigger delivery" do
+    for trace <- ["id-only", "incomplete-map", "non-map"] do
+      result = widget_answer(trace, CitationPipeline)
+
+      assert result.response == {:error, {:persist_failed, :invalid_finalization_outcome}}
+      assert result.next_hop == nil
+    end
+  end
+
+  for {trace, content, error?} <- [
+        {"partial-failure", "Question", true},
+        {"suppressed", "Suppressed", false}
+      ] do
+    test "normalizes terminal partial text while preserving its status (#{content})" do
+      assert %Event{request: outgoing} =
+               widget_answer(unquote(trace), PartialCitationPipeline, unquote(content))
+
+      assert %Outgoing{
+               body: "See [1]. \n\nOutput limit.",
+               metadata: %{
+                 error: unquote(error?),
+                 persisted_assistant_message_id: nil,
+                 sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}]
+               }
+             } = outgoing
+
+      assert_received {:correlation_dispatch, :finalize_incoming, finalization}
+      assert finalization.request.outcome.answer =~ "[[source:guide.md]]"
+    end
+  end
+
+  defp widget_answer(trace_id, executor_module, content \\ "Question") do
+    incoming = %Incoming{content: content, channel_id: "channel", provider: :web_widget}
+
+    event =
+      pipeline_event(incoming,
+        trace_id: trace_id,
+        opts: [
+          executor_module: executor_module,
+          node_router: CorrelationRouter,
+          status_module: NoopStatus,
+          prompt_guard: PassthroughPromptGuard
+        ]
+      )
+
+    Api.handle_event(event, :run_pipeline, nil)
+  end
+
+  test "deliveries use the saved answer in the existing outgoing fields" do
     incoming = %Incoming{content: "Question", channel_id: "channel", provider: :web}
 
     event =
@@ -201,8 +324,7 @@ defmodule Zaq.Agent.ApiTest do
           executor_module: CitationPipeline,
           node_router: CorrelationRouter,
           status_module: NoopStatus,
-          prompt_guard: PassthroughPromptGuard,
-          pipeline_opts: [use_finalized_answer: true]
+          prompt_guard: PassthroughPromptGuard
         ]
       )
 
@@ -212,8 +334,10 @@ defmodule Zaq.Agent.ApiTest do
 
     assert outgoing.body == "See [1]"
     assert %{answer: "See [1]", sources: [^reference]} = outgoing.metadata
-    refute Map.has_key?(outgoing.metadata, :finalized_answer)
-    assert result.opts[:preserve_delivery_body]
+    refute Map.has_key?(outgoing.metadata, :outcome)
+
+    assert outgoing.metadata.persisted_assistant_message_id ==
+             outgoing.metadata.assistant_message_id
 
     assert_receive {:correlation_dispatch, :finalize_incoming, finalization}
 
@@ -221,7 +345,7 @@ defmodule Zaq.Agent.ApiTest do
              finalization.request.outcome
   end
 
-  test "deliveries without opt-in keep the original answer and formatting" do
+  test "non-web deliveries use the normalized answer before channel formatting" do
     incoming = %Incoming{content: "Question", channel_id: "channel", provider: :mattermost}
 
     event =
@@ -237,14 +361,15 @@ defmodule Zaq.Agent.ApiTest do
 
     result = Api.handle_event(event, :run_pipeline, nil)
 
-    assert %Outgoing{body: "See [[source:guide.md]]", metadata: %{sources: ["guide.md"]}} =
-             result.request
+    assert %Outgoing{
+             body: "See [1]",
+             metadata: %{sources: [%{"index" => 1, "type" => "document"}]}
+           } = result.request
 
-    refute Map.has_key?(result.request.metadata, :finalized_answer)
-    refute result.opts[:preserve_delivery_body]
+    refute Map.has_key?(result.request.metadata, :outcome)
   end
 
-  test "an opted-in failed answer still goes through formatting without partial citations" do
+  test "a failed answer without partial citations does not inherit raw sources" do
     incoming = %Incoming{content: "Question", channel_id: "channel", provider: :web_widget}
 
     event =
@@ -254,15 +379,14 @@ defmodule Zaq.Agent.ApiTest do
           executor_module: NoAnswerPipeline,
           node_router: CorrelationRouter,
           status_module: NoopStatus,
-          prompt_guard: PassthroughPromptGuard,
-          pipeline_opts: [use_finalized_answer: true]
+          prompt_guard: PassthroughPromptGuard
         ]
       )
 
     result = Api.handle_event(event, :run_pipeline, nil)
     assert %Outgoing{body: "Unable to answer", metadata: %{error: true}} = result.request
     refute Map.has_key?(result.request.metadata, :sources)
-    refute result.opts[:preserve_delivery_body]
+    assert result.request.metadata.persisted_assistant_message_id == nil
   end
 
   test "an explicit no-answer persistence result keeps reservation but marks absent stored identity" do
@@ -370,23 +494,12 @@ defmodule Zaq.Agent.ApiTest do
   end
 
   defmodule NilPersonNodeRouter do
-    def dispatch(%{opts: [action: :admit_execution, confidential: true]} = event),
-      do: %{event | response: {:ok, %{kind: :legacy}}}
+    alias Zaq.Agent.ApiTest.SpyNodeRouter
 
     def dispatch(event) do
-      response =
-        case Keyword.get(event.opts, :action) do
-          :get_person ->
-            nil
-
-          :reserve_answer_identity ->
-            {:ok, %{assistant_message_id: "11111111-1111-4111-8111-111111111111"}}
-
-          _ ->
-            :ok
-        end
-
-      %{event | response: response}
+      if event.opts[:action] == :get_person,
+        do: %{event | response: nil},
+        else: SpyNodeRouter.dispatch(event)
     end
   end
 
@@ -453,48 +566,6 @@ defmodule Zaq.Agent.ApiTest do
         case Keyword.get(event.opts, :action) do
           :finalize_incoming ->
             :unexpected
-
-          :reserve_answer_identity ->
-            {:ok, %{assistant_message_id: "11111111-1111-4111-8111-111111111111"}}
-
-          _ ->
-            :ok
-        end
-
-      %{event | response: response}
-    end
-  end
-
-  defmodule PersistOkTupleNodeRouter do
-    def dispatch(%{opts: [action: :admit_execution, confidential: true]} = event),
-      do: %{event | response: {:ok, %{kind: :legacy}}}
-
-    def dispatch(event) do
-      response =
-        case Keyword.get(event.opts, :action) do
-          :finalize_incoming ->
-            {:ok, %{persisted: true}}
-
-          :reserve_answer_identity ->
-            {:ok, %{assistant_message_id: "11111111-1111-4111-8111-111111111111"}}
-
-          _ ->
-            :ok
-        end
-
-      %{event | response: response}
-    end
-  end
-
-  defmodule PersistOkNonMapNodeRouter do
-    def dispatch(%{opts: [action: :admit_execution, confidential: true]} = event),
-      do: %{event | response: {:ok, %{kind: :legacy}}}
-
-    def dispatch(event) do
-      response =
-        case Keyword.get(event.opts, :action) do
-          :finalize_incoming ->
-            {:ok, :persisted}
 
           :reserve_answer_identity ->
             {:ok, %{assistant_message_id: "11111111-1111-4111-8111-111111111111"}}
@@ -1561,6 +1632,7 @@ defmodule Zaq.Agent.ApiTest do
           provider: incoming.provider,
           metadata: %{
             "telemetry_dimensions" => %{"channel_config_id" => "unknown"},
+            answer: "ok",
             trace_artifacts: [%{content: <<0, 1, 2, 3>>}]
           }
         }
@@ -1691,33 +1763,6 @@ defmodule Zaq.Agent.ApiTest do
     refute result.opts[:action] == :deliver_outgoing
   end
 
-  test "legacy non-map persistence response preserves reservation without claiming a stored UUID" do
-    incoming = %Incoming{content: "hi", channel_id: "c1", provider: :mattermost}
-
-    event =
-      pipeline_event(incoming,
-        opts: [
-          action: :run_pipeline,
-          executor_module: StubPipeline,
-          pipeline_opts: [],
-          identity_plug: PassthroughIdentityPlug,
-          node_router: PersistOkNonMapNodeRouter,
-          server_manager: PassthroughServerManager
-        ]
-      )
-
-    result = Api.handle_event(event, :run_pipeline, nil)
-
-    assert %Outgoing{} = result.response
-
-    assert result.response.metadata == %{
-             assistant_message_id: "11111111-1111-4111-8111-111111111111"
-           }
-
-    assert result.next_hop.destination == :channels
-    assert result.opts[:action] == :deliver_outgoing
-  end
-
   test "internal runs need no binding and return outgoing directly when provider is nil" do
     incoming = %Incoming{content: "hi", channel_id: "c1", provider: nil}
 
@@ -1743,24 +1788,8 @@ defmodule Zaq.Agent.ApiTest do
     refute_received {:node_router_dispatch, :finalize_incoming, _}
   end
 
-  test "run_pipeline accepts {:ok, _} persist response and passes through unexpected pipeline output" do
+  test "run_pipeline passes through unexpected pipeline output" do
     incoming = %Incoming{content: "hi", channel_id: "c1", provider: :mattermost}
-
-    ok_tuple_event =
-      pipeline_event(incoming,
-        opts: [
-          action: :run_pipeline,
-          executor_module: StubPipeline,
-          pipeline_opts: [],
-          identity_plug: PassthroughIdentityPlug,
-          node_router: PersistOkTupleNodeRouter,
-          server_manager: PassthroughServerManager
-        ]
-      )
-
-    result_ok_tuple = Api.handle_event(ok_tuple_event, :run_pipeline, nil)
-    assert result_ok_tuple.next_hop.destination == :channels
-    assert result_ok_tuple.opts[:action] == :deliver_outgoing
 
     bad_pipeline_event =
       pipeline_event(incoming,

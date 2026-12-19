@@ -5,6 +5,15 @@ defmodule Zaq.Agent.CitationNormalizer do
 
   # Branch reset keeps kind/value captures identical for both paired bracket styles.
   @marker_regex ~r/(?|\[\[(source|memory):([^\]]+)\]\]|【(source|memory):([^】]+)】)/u
+  @unfinished_marker_regex ~r/(?:\[\[(?:source|memory):[^\]】\r\n]*\]?|【(?:source|memory):[^\]】\r\n]*)(?=\r?\n|\z)/u
+  @partial_openers for(
+                     opener <- ["[[source:", "[[memory:", "【source:", "【memory:"],
+                     length <- 1..(String.length(opener) - 1),
+                     do: String.slice(opener, 0, length)
+                   )
+                   |> Enum.uniq()
+                   |> Enum.sort_by(&byte_size/1, :desc)
+
   @default_memory_labels MapSet.new([
                            "llm-general-knowledge",
                            "llm-reasoning-inference",
@@ -21,6 +30,12 @@ defmodule Zaq.Agent.CitationNormalizer do
   @type normalized_reference :: %{required(binary()) => String.t() | pos_integer()}
   @type normalized_result :: %{body: String.t(), sources: [normalized_reference()]}
 
+  @doc """
+  Rewrites validated citation markers and removes unfinished markers.
+
+  Use `streaming: true` for cumulative snapshots to also withhold a trailing
+  partial opener until the following text disambiguates it.
+  """
   @spec normalize(String.t(), [KnowledgeSources.entry()], keyword()) :: normalized_result()
   def normalize(answer, retrieved_sources, opts \\ [])
 
@@ -35,11 +50,20 @@ defmodule Zaq.Agent.CitationNormalizer do
     state = %{next_index: 1, refs: %{}, ordered_refs: []}
 
     {body, final_state} = normalize_text(answer, sources_by_path, allowed_memory_labels, state)
+    body = Regex.replace(@unfinished_marker_regex, body, "")
+    body = if opts[:streaming], do: withhold_partial_opener(body), else: body
 
     %{body: String.trim(body), sources: Enum.reverse(final_state.ordered_refs)}
   end
 
   def normalize(_answer, _retrieved_sources, _opts), do: %{body: "", sources: []}
+
+  defp withhold_partial_opener(body) do
+    case Enum.find(@partial_openers, &String.ends_with?(body, &1)) do
+      nil -> body
+      opener -> binary_part(body, 0, byte_size(body) - byte_size(opener))
+    end
+  end
 
   defp normalize_text(text, sources_by_path, allowed_memory_labels, state) do
     case Regex.run(@marker_regex, text, return: :index) do

@@ -138,6 +138,38 @@ defmodule Zaq.Agent.CitationNormalizerTest do
     end
   end
 
+  property "stream snapshots withhold unfinished markers at every split" do
+    check all(name <- string(:alphanumeric, min_length: 1, max_length: 20)) do
+      path = "data_source/google_drive/1/#{name}"
+
+      for marker <- ["[[source:#{path}]]", "【source:#{path}】", "[[memory:llm-general-knowledge]]"],
+          length <- 1..(String.length(marker) - 1) do
+        prefix = String.slice(marker, 0, length)
+
+        assert CitationNormalizer.normalize("A reference #{prefix}", [path], streaming: true) ==
+                 %{body: "A reference", sources: []}
+      end
+    end
+  end
+
+  test "an unfinished marker does not consume the failure explanation" do
+    assert CitationNormalizer.normalize(
+             "See [[source:guide.md]] and 【source:secret\n\nOutput limit.",
+             [
+               "guide.md"
+             ]
+           ) == %{
+             body: "See [1] and \n\nOutput limit.",
+             sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}]
+           }
+  end
+
+  test "ordinary brackets remain visible once they cannot start a citation" do
+    body = "See [the guide] and [[ordinary]]"
+    assert CitationNormalizer.normalize(body, [], streaming: true) == %{body: body, sources: []}
+    assert CitationNormalizer.normalize("Ordinary [", []) == %{body: "Ordinary [", sources: []}
+  end
+
   test "supports unicode marker values" do
     answer = "Voir les details [[source:docs/références.md]]."
     result = CitationNormalizer.normalize(answer, ["docs/références.md"])

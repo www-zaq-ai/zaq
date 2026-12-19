@@ -509,7 +509,6 @@ defmodule Zaq.Channels.WebBridge do
       history: context.history,
       skip_permissions: MapSet.member?(context.capabilities, :skip_permissions),
       node_router: Keyword.get(sink_opts, :node_router, NodeRouter),
-      use_finalized_answer: true,
       notify_execution_lifecycle: context.consumer == :widget
     ]
   end
