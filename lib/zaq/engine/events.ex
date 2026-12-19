@@ -16,7 +16,10 @@ defmodule Zaq.Engine.Events do
              :create_resource_policy,
              :update_resource_policy,
              :read_confidentiality_defaults,
-             :update_confidentiality_defaults
+             :update_confidentiality_defaults,
+             :list_resource_policy_visibility,
+             :grant_resource_policy_visibility,
+             :revoke_resource_policy_visibility
            ] and is_map(request) do
     Event.new(request, :engine, actor: actor, opts: [action: action, confidential: true])
   end

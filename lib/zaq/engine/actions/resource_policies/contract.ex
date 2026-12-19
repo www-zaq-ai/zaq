@@ -51,6 +51,41 @@ defmodule Zaq.Engine.Actions.ResourcePolicies.Contract do
     Zoi.object(%{classification_level: level(), clearance_level: level(), version: version(0)})
   end
 
+  def visibility_scope do
+    Zoi.union([
+      Zoi.object(%{kind: Zoi.literal("resource"), target: target()}, unrecognized_keys: :error),
+      Zoi.object(
+        %{kind: Zoi.literal("resource_type"), resource_type: Zoi.string() |> Zoi.max(64)},
+        unrecognized_keys: :error
+      )
+    ])
+  end
+
+  def visibility_recipient do
+    Zoi.object(%{kind: Zoi.enum(["person", "team"]), id: version(1)}, unrecognized_keys: :error)
+  end
+
+  def visibility_grant do
+    Zoi.object(%{
+      id: version(1),
+      scope: Zoi.enum(["resource", "resource_type"]),
+      resource_type: Zoi.string(),
+      resource_id: Zoi.string() |> Zoi.nullable(),
+      recipient: visibility_recipient()
+    })
+  end
+
+  def to_visibility_grant(grant) do
+    recipient =
+      if grant.person_id,
+        do: %{kind: "person", id: grant.person_id},
+        else: %{kind: "team", id: grant.team_id}
+
+    grant
+    |> Map.take([:id, :resource_type, :resource_id])
+    |> Map.merge(%{scope: Atom.to_string(grant.scope), recipient: recipient})
+  end
+
   def override_fields do
     Map.new(@levels, &{&1, level() |> Zoi.nullable() |> Zoi.optional()})
   end

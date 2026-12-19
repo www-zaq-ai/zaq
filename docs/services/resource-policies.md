@@ -167,6 +167,13 @@ The internal visibility predicate checks the active Person's persisted
 membership and excludes the system Everyone team. It does not disclose
 classification or grant access to content on its own.
 
+Confidential Engine list, grant and revoke Actions require the distinct
+`manage_resource_policy_visibility` BO capability. A grant retry returns its
+existing ID; revocation checks the addressed grant ID so it cannot remove a
+replacement grant. Each committed change writes an audit row in the same
+transaction. The list is bounded to one exact resource or explicit resource
+type and returns a cursor when more grants are available.
+
 ## Internal source resolution
 
 `SourceResolver.resolve/2` and `resolve_many/2` refresh each distinct source route

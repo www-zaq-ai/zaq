@@ -66,7 +66,10 @@ defmodule Zaq.Engine.Api do
     create_resource_policy: PolicyActions.Create,
     update_resource_policy: PolicyActions.Update,
     read_confidentiality_defaults: PolicyActions.ReadDefaults,
-    update_confidentiality_defaults: PolicyActions.UpdateDefaults
+    update_confidentiality_defaults: PolicyActions.UpdateDefaults,
+    list_resource_policy_visibility: PolicyActions.ListVisibilityGrants,
+    grant_resource_policy_visibility: PolicyActions.GrantVisibility,
+    revoke_resource_policy_visibility: PolicyActions.RevokeVisibility
   }
   @impl true
   def handle_event(%Event{} = event, action, _context) when ResourceEvents.is_action(action),
