@@ -30,8 +30,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
     EnsurePersonStub,
     InboxEmpty,
     InboxWithResults,
-    SendReplyStub,
-    WaitingAction
+    SendReplyStub
   }
 
   setup do
@@ -98,7 +97,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
       %{
         name: "review_draft",
         type: "action",
-        module: inspect(WaitingAction),
+        module: inspect(HumanInTheLoop),
         params: %{},
         index: 2
       },
