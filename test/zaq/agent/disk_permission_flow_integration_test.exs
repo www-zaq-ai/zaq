@@ -16,7 +16,7 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
   alias Zaq.Ingestion.Document
   alias Zaq.Permissions
   alias Zaq.Storage
-  alias Zaq.Storage.{EntryCatalog, StorageEntry, VolumeConfig}
+  alias Zaq.Storage.{StorageEntry, VolumeConfig}
 
   alias Zaq.TestSupport.{
     DiskConfigFixture,
@@ -45,10 +45,10 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
     File.write!(Path.join(owned_root, "sibling/untouched.md"), "unchanged")
     on_exit(fn -> File.rm_rf!(owned_root) end)
 
-    {:ok, parent} = EntryCatalog.ensure(volume, namespace, "directory")
-    {:ok, target} = EntryCatalog.ensure(volume, target_path, "directory")
-    {:ok, child} = EntryCatalog.ensure(volume, child_path, "file")
-    {:ok, sibling} = EntryCatalog.ensure(volume, sibling_path, "directory")
+    {:ok, parent} = Storage.file_info(volume, namespace, storage_opts)
+    {:ok, target} = Storage.file_info(volume, target_path, storage_opts)
+    {:ok, child} = Storage.file_info(volume, child_path, storage_opts)
+    {:ok, sibling} = Storage.file_info(volume, sibling_path, storage_opts)
 
     {:ok, actor} = People.create_person(%{full_name: "Permission manager #{namespace}"})
     {:ok, reader} = People.create_person(%{full_name: "Permission reader #{namespace}"})
@@ -112,6 +112,7 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
     assert record["id"] == context.target.id
     assert record["kind"] == "folder"
     assert String.starts_with?(record["provenance_ref"], "prov_")
+    assert record["parent_ids"] == [context.target.parent_id]
 
     assert Map.take(record, ~w(id kind parent_id attributes provenance_ref)) == %{
              "id" => context.target.id,
@@ -225,8 +226,10 @@ defmodule Zaq.Agent.DiskPermissionFlowIntegrationTest do
 
           record =
             listed_record
-            |> Map.take(~w(id kind parent_id permissions attributes provenance_ref))
-            |> update_in(["attributes"], &Map.take(&1, ["provider_record_id"]))
+            |> Map.take(
+              ~w(id kind parent_id parent_ids materialization_handle permissions attributes provenance_ref)
+            )
+            |> update_in(["attributes"], &Map.take(&1, ["provider_record_id", "parent_revision"]))
 
           send(test_pid, {:llm_selected_record, record})
 

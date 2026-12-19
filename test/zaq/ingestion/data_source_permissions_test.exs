@@ -140,7 +140,12 @@ defmodule Zaq.Ingestion.DataSourcePermissionsTest do
     document = indexed_public_child("data_source/google_drive/12/child")
     repeated = %{child_page() | pagination: %{has_more?: true, cursor: "repeated"}}
     Process.put(:children, %{{"root", nil} => repeated, {"root", "repeated"} => repeated})
-    folder = %Record{id: "root", kind: :folder, change_type: :updated}
+
+    {:ok, folder} =
+      Provenance.seal(%Record{id: "root", kind: :folder, change_type: :updated}, %{
+        "provider" => "google_drive",
+        "config_id" => "12"
+      })
 
     assert {:error, :incomplete_watch_children} =
              Ingestion.process_data_source_changes(

@@ -5,7 +5,6 @@ defmodule Zaq.Storage.ApiTest do
   alias Zaq.Event
   alias Zaq.Permissions
   alias Zaq.Storage.Api
-  alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.StorageEntry
 
   defmodule TestConfig do
@@ -193,10 +192,13 @@ defmodule Zaq.Storage.ApiTest do
   end
 
   test "replace_document_grants forwards actor context and accepts inherited manage access", %{
+    archives: archives,
     storage_opts: opts
   } do
-    {:ok, parent} = EntryCatalog.ensure("archives", "parent", "directory")
-    {:ok, child} = EntryCatalog.ensure("archives", "parent/child.md", "file")
+    File.mkdir_p!(Path.join(archives, "parent"))
+    File.write!(Path.join(archives, "parent/child.md"), "child")
+    {:ok, parent} = Zaq.Storage.file_info("archives", "parent", opts)
+    {:ok, child} = Zaq.Storage.file_info("archives", "parent/child.md", opts)
     {:ok, person} = People.create_person(%{full_name: "Inherited Storage Manager"})
     {:ok, team} = People.create_team(%{name: "Direct Storage Team"})
 
@@ -217,14 +219,18 @@ defmodule Zaq.Storage.ApiTest do
     assert {:ok, %{status: "updated", file_id: id}} = result.response
     assert id == child.id
 
-    assert {:ok, %{effective_permissions: grants}} = Zaq.Storage.list_document_grants(child.id)
+    assert {:ok, %{effective_permissions: grants}} =
+             Zaq.Storage.list_document_grants(child.id, opts)
+
     assert Enum.any?(grants, &(&1.type == "team" and &1.target_id == to_string(team.id)))
   end
 
   test "update_document_grants forwards actor context for incremental changes", %{
+    archives: archives,
     storage_opts: opts
   } do
-    {:ok, entry} = EntryCatalog.ensure("archives", "incremental-api.md", "file")
+    File.write!(Path.join(archives, "incremental-api.md"), "incremental")
+    {:ok, entry} = Zaq.Storage.file_info("archives", "incremental-api.md", opts)
     {:ok, person} = People.create_person(%{full_name: "Incremental Storage Manager"})
     {:ok, team} = People.create_team(%{name: "Incremental Storage Team"})
 
@@ -246,7 +252,9 @@ defmodule Zaq.Storage.ApiTest do
     assert {:ok, %{status: "updated", file_id: id}} = result.response
     assert id == entry.id
 
-    assert {:ok, %{effective_permissions: grants}} = Zaq.Storage.list_document_grants(entry.id)
+    assert {:ok, %{effective_permissions: grants}} =
+             Zaq.Storage.list_document_grants(entry.id, opts)
+
     assert Enum.any?(grants, &(&1.type == "team" and &1.target_id == to_string(team.id)))
   end
 

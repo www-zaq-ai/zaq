@@ -22,7 +22,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Event
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{Api, Document}
+  alias Zaq.Ingestion.{Api, Document, SourceBinding}
   alias Zaq.NodeRouterMock
   alias Zaq.Permissions
   alias Zaq.Storage
@@ -37,6 +37,10 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
 
   defmodule Provider do
     @moduledoc false
+
+    alias Zaq.Channels.JidoConnectBridge.GoogleDriveAncestry
+
+    @folder_mime "application/vnd.google-apps.folder"
 
     def download_document(
           _config,
@@ -95,10 +99,42 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
       {:ok, %{record: source(id)}}
     end
 
+    def source_ancestry(config, %{"file_id" => id, "include_permissions" => false}, _context) do
+      send(self(), {:source_ancestry_loaded, config.id, id})
+      {:ok, %{record: record}} = read_ancestry(%{"file_id" => id})
+      GoogleDriveAncestry.resolve(config.id, record, &read_ancestry/1)
+    end
+
     def list_permissions(_config, _params, _context) do
       send(self(), :source_permissions_loaded)
       {:ok, %RecordPage{resource_type: :permission, records: []}}
     end
+
+    defp read_ancestry(%{"file_id" => id}) do
+      record = source(id)
+
+      raw = %{
+        file_id: record.id,
+        mime_type: record.mime_type,
+        parents: record.parent_ids,
+        trashed?: false
+      }
+
+      {:ok, %{record: %{record | raw: raw}}}
+    end
+
+    defp source("root"), do: source("root-native")
+
+    defp source("root-native"),
+      do: %Record{id: "root-native", kind: :folder, mime_type: @folder_mime}
+
+    defp source("folder"),
+      do: %Record{
+        id: "folder",
+        kind: :folder,
+        mime_type: @folder_mime,
+        parent_ids: ["root-native"]
+      }
 
     defp source(id) do
       %Record{
@@ -106,7 +142,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
         kind: :file,
         name: "Quarterly report",
         parent_id: "folder",
-        parent_ids: ["folder", "root"],
+        parent_ids: ["folder", "root-native"],
         url: "https://example.org/reports/quarterly",
         mime_type: "application/vnd.google-apps.spreadsheet"
       }
@@ -262,7 +298,7 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
     assert %{
              "provenance_ref" => "prov_" <> _,
              "name" => "Quarterly report",
-             "parent_ids" => ["folder", "root"],
+             "parent_ids" => ["folder", "root-native"],
              "mime_type" => "text/csv",
              "permissions" => nil,
              "attributes" => %{"encoding" => "base64"}
@@ -316,14 +352,17 @@ defmodule Zaq.Agent.Tools.Ingestion.SourceSnapshotWorkflowTest do
 
     document = Document.get(id)
     assert document.source == "data_source/google_drive/#{config.id}/report"
+    assert {:ok, %{provider_record_id: "report"}} = SourceBinding.from_document(document)
     assert document.title == "Invented title"
     assert document.metadata["provider_url"] == "https://example.org/forged"
     assert document.metadata["provider_mime_type"] == "text/html"
     assert document.metadata["provider_parent_id"] == "folder"
-    assert document.metadata["provider_parent_ids"] == ["folder", "root"]
+    assert document.metadata["provider_parent_ids"] == ["folder", "root-native"]
     refute Permissions.public?(document)
     assert [%{content: stored_content}] = list_chunks_by_document(id)
     assert stored_content == chunk.content
+    config_id = config.id
+    assert_received {:source_ancestry_loaded, ^config_id, "report"}
     refute_received {:source_metadata_loaded, _}
     refute_received :source_permissions_loaded
   end

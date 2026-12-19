@@ -4,15 +4,14 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLive do
 
   Paginated table of all `notification_logs` rows, ordered newest-first.
   A "View more" modal shows the full payload (subject + body) for a row.
+  Engine owns these reads; Channels availability affects delivery, not browsing.
   """
 
   use ZaqWeb, :live_view
-  on_mount {ZaqWeb.Live.BO.Communication.ServiceGate, [:channels]}
+  on_mount {ZaqWeb.Live.BO.Communication.ServiceGate, [:engine]}
 
-  import Ecto.Query
-
-  alias Zaq.Engine.Notifications.NotificationLog
-  alias Zaq.Repo
+  alias Zaq.Event
+  alias Zaq.RuntimeDeps
   alias ZaqWeb.Helpers.Timezone
 
   @per_page 20
@@ -29,6 +28,8 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLive do
       |> assign(:per_page, @per_page)
       |> assign(:selected_log, nil)
       |> assign(:recipient_filter, "")
+      |> assign(:logs, [])
+      |> assign(:total, 0)
 
     socket = if available, do: load_logs(socket), else: socket
 
@@ -74,8 +75,21 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLive do
   end
 
   def handle_event("view_log", %{"id" => id}, socket) do
-    log = Repo.get(NotificationLog, id)
-    {:noreply, assign(socket, :selected_log, log)}
+    socket =
+      case read_logs(socket, :get_notification_log, %{id: id}) do
+        {:ok, log} ->
+          assign(socket, :selected_log, log)
+
+        {:error, :not_found} ->
+          socket
+          |> assign(:selected_log, nil)
+          |> put_flash(:error, "Notification log is no longer available.")
+
+        _error ->
+          engine_unavailable(socket)
+      end
+
+    {:noreply, socket}
   end
 
   def handle_event("close_modal", _params, socket) do
@@ -87,31 +101,44 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLive do
   # ---------------------------------------------------------------------------
 
   defp load_logs(socket) do
-    page = socket.assigns.page
-    per_page = socket.assigns.per_page
-    offset = (page - 1) * per_page
-    filter = String.trim(socket.assigns.recipient_filter)
+    request = %{
+      page: socket.assigns.page,
+      per_page: socket.assigns.per_page,
+      recipient_filter: socket.assigns.recipient_filter
+    }
 
-    base_query =
-      if filter == "" do
-        from(l in NotificationLog)
-      else
-        pattern = "%#{filter}%"
-        from(l in NotificationLog, where: ilike(l.recipient_name, ^pattern))
-      end
+    case read_logs(socket, :list_notification_logs, request) do
+      {:ok, %{logs: logs, total: total}} ->
+        socket |> assign(:logs, logs) |> assign(:total, total)
 
-    total = Repo.aggregate(base_query, :count)
+      {:error, :invalid_notification_log_query} ->
+        put_flash(socket, :error, "Invalid notification log filters or page.")
 
-    logs =
-      from(l in base_query,
-        order_by: [desc: l.inserted_at],
-        limit: ^per_page,
-        offset: ^offset
-      )
-      |> Repo.all()
+      _error ->
+        engine_unavailable(socket)
+    end
+  end
 
+  defp read_logs(socket, action, request) do
+    user_id = socket.assigns.current_user.id
+    actor = %{kind: :bo_user, user_id: user_id, subject: to_string(user_id)}
+    event = Event.new(request, :engine, actor: actor, opts: [action: action, confidential: true])
+
+    case RuntimeDeps.node_router().dispatch(event) do
+      %Event{response: response} -> response
+      _ -> {:error, :engine_unavailable}
+    end
+  rescue
+    _error -> {:error, :engine_unavailable}
+  catch
+    :exit, _reason -> {:error, :engine_unavailable}
+  end
+
+  defp engine_unavailable(socket) do
     socket
-    |> assign(:logs, logs)
-    |> assign(:total, total)
+    |> assign(:service_available, false)
+    |> assign(:logs, [])
+    |> assign(:total, 0)
+    |> assign(:selected_log, nil)
   end
 end

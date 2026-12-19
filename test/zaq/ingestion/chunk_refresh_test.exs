@@ -60,7 +60,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     source = source_record()
     context = context(super_admin())
     other_context = context(super_admin())
-    other_source = source_record([], "disk")
+    other_source = source_record([], "fixture_disk")
     id = Ecto.UUID.generate()
     unknown = Ecto.UUID.generate()
 
@@ -68,7 +68,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
              ChunkRefresh.start(unknown, source, "Unknown", context, unknown)
 
     assert {:ok, ^id} = ChunkRefresh.reserve(id, source, context)
-    refute Document.get_by_source("data_source/google_drive/7/file")
+    refute Document.get_by_source("data_source/fixture_drive/7/file")
 
     assert {:error, :invalid_refresh_reservation} =
              ChunkRefresh.start(id, source, "Wrong attempt", context, unknown)
@@ -99,7 +99,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, ^id} = ChunkRefresh.reserve(id, locator, context)
 
     assert {:ok,
-            %{id: document_id, source: "data_source/google_drive/7/file", title: "original.pdf"}} =
+            %{id: document_id, source: "data_source/fixture_drive/7/file", title: "original.pdf"}} =
              ChunkRefresh.start(id, locator, "Text", context, id)
 
     assert {:ok, %{id: ^document_id}} = ChunkRefresh.start(id, source, "Text", context, id)
@@ -153,7 +153,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, doc} =
              ChunkRefresh.start(
                Ecto.UUID.generate(),
-               source_record(permissions, "disk"),
+               source_record(permissions, "fixture_disk"),
                "Text",
                context(super_admin()),
                nil
@@ -233,7 +233,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
   test "missing snapshot permissions do not prevent replacing content or change grants" do
     user = super_admin()
     source = source_record(nil)
-    {:ok, doc} = Document.create(%{source: "data_source/google_drive/7/file", content: "Old"})
+    {:ok, doc} = Document.create(%{source: "data_source/fixture_drive/7/file", content: "Old"})
     assert {:ok, _} = Permissions.grant_public(doc)
     assert {:ok, _chunk} = insert(doc, 1, "Old")
 
@@ -249,7 +249,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
   test "only permission sync removes grants on an explicitly empty provider projection" do
     user = super_admin()
     fresh_projection = source_record([])
-    {:ok, document} = Document.create(%{source: "data_source/google_drive/7/file"})
+    {:ok, document} = Document.create(%{source: "data_source/fixture_drive/7/file"})
     assert {:ok, _} = Permissions.grant_public(document)
 
     assert {:ok, refreshed} =
@@ -286,7 +286,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
       }
     }
 
-    source = source_record([permission], "disk")
+    source = source_record([permission], "fixture_disk")
 
     modified = %{
       source
@@ -492,7 +492,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
     assert {:ok, ^id} = ChunkRefresh.reserve(id, source, ctx)
     assert {:error, :refresh_not_found} = ChunkRefresh.resume(id, ctx, id)
     assert {:error, :refresh_not_found} = ChunkRefresh.insert(id, 1, ctx, &never_insert/1)
-    refute Document.get_by_source("data_source/google_drive/7/file")
+    refute Document.get_by_source("data_source/fixture_drive/7/file")
   end
 
   test "deleting a document makes its initialized refresh stale" do
@@ -550,7 +550,7 @@ defmodule Zaq.Ingestion.ChunkRefreshTest do
 
   defp super_admin, do: AccountsFixtures.super_admin_fixture(%{must_change_password: false})
 
-  defp source_record(permissions \\ [], provider \\ "google_drive") do
+  defp source_record(permissions \\ [], provider \\ "fixture_drive") do
     record = %Record{
       id: "file",
       kind: :file,

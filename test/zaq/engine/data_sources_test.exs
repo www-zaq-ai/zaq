@@ -143,7 +143,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionOkNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: :ok}
     end
@@ -152,7 +160,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionErrorNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: {:error, :ingestion_failed}}
     end
@@ -161,7 +177,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionUnexpectedNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: :unexpected_ingestion_response}
     end
@@ -812,6 +836,42 @@ defmodule Zaq.Engine.DataSourcesTest do
     assert updated.metadata["watch"]["checkpoint"] == "checkpoint-2"
   end
 
+  test "watch bypass admission refuses stopped, expired and disabled connector scopes" do
+    config = insert_data_source_config()
+    {:ok, watch} = DataSources.upsert_watch_channel(watch_attrs(config))
+
+    for {status, expiration, enabled, archived, provider} <- [
+          {"stopped", nil, true, nil, "google_drive"},
+          {"active", DateTime.utc_now(:second) |> DateTime.add(-60, :second), true, nil,
+           "google_drive"},
+          {"active", nil, false, nil, "google_drive"},
+          {"active", nil, false, DateTime.utc_now(:second), "google_drive"},
+          {"active", nil, true, nil, "sharepoint"}
+        ] do
+      Repo.update!(
+        Ecto.Changeset.change(watch,
+          status: status,
+          expiration_at: expiration,
+          provider: provider
+        )
+      )
+
+      Repo.update!(Ecto.Changeset.change(config, enabled: enabled, archived_at: archived))
+
+      assert {:error, _reason} =
+               DataSources.process_watch_changes(%{
+                 watch_channel_id: watch.id,
+                 checkpoint: "checkpoint-1",
+                 next_checkpoint: "checkpoint-2"
+               })
+
+      assert Repo.get!(WatchChannel, watch.id).checkpoint == "checkpoint-1"
+    end
+
+    assert {:error, :watch_channel_not_found} =
+             DataSources.process_watch_changes(%{watch_channel_id: -1})
+  end
+
   test "resolve_watch_channel returns not found for unknown provider or channel" do
     config = insert_data_source_config()
     {:ok, _watch_channel} = DataSources.upsert_watch_channel(watch_attrs(config))
@@ -1005,6 +1065,9 @@ defmodule Zaq.Engine.DataSourcesTest do
                DataSources.process_watch_changes(%{
                  watch_channel_id: watch_channel.id,
                  checkpoint: "checkpoint-1",
+                 provider: "sharepoint",
+                 config_id: -1,
+                 target_source: "data_source/sharepoint/forged",
                  signals: [%{"kind" => "signal"}],
                  records: [%{"id" => "record-1"}],
                  delivery: %{attempt: 1},
@@ -1078,6 +1141,9 @@ defmodule Zaq.Engine.DataSourcesTest do
                DataSources.process_watch_changes(%{
                  watch_channel_id: watch_channel.id,
                  checkpoint: "checkpoint-1",
+                 provider: "sharepoint",
+                 config_id: -1,
+                 target_source: "data_source/sharepoint/forged",
                  signals: [%{"kind" => "signal"}],
                  records: [%{"id" => "record-1"}],
                  delivery: %{attempt: 1},

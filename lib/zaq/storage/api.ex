@@ -87,6 +87,10 @@ defmodule Zaq.Storage.Api do
     %{event | response: Storage.describe_document(file_id, opts(event))}
   end
 
+  def handle_event(%Event{request: %{file_id: file_id}} = event, :source_ancestry, _context) do
+    %{event | response: Storage.source_ancestry(file_id, opts(event))}
+  end
+
   def handle_event(%Event{request: %{params: params}} = event, :list_documents, _context)
       when is_map(params) do
     %{event | response: Storage.list_documents(params, opts(event))}

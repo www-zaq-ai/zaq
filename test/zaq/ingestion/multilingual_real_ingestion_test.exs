@@ -121,7 +121,7 @@ defmodule Zaq.Ingestion.MultilingualRealIngestionTest do
     assert_received {:embedded, input} when input == second.embedding_input
     refute_received {:embedded, _input}
 
-    source = "data_source/disk/fixtures/#{Path.basename(fixture)}"
+    source = "data_source/fixture/fixtures/#{Path.basename(fixture)}"
     {:ok, %{id: document_id}} = Document.create(%{source: source, content: "Older content"})
 
     {:ok, reader} = People.create_person(%{full_name: "Ingestion parity reader"})

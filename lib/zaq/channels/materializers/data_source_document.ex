@@ -85,6 +85,7 @@ defmodule Zaq.Channels.Materializers.DataSourceDocument do
 
   defp data_source_event_opts(context, fields) do
     opts = if fields == [], do: [], else: [required_record_fields: fields]
+    opts = Keyword.put(opts, :confidential, true)
 
     case context[:data_source_bridge_module] do
       nil -> opts

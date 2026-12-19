@@ -7,11 +7,13 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Ingestion
-  alias Zaq.Ingestion.{Chunk, Document, IngestChunkJob, IngestJob, IngestWorker}
+  alias Zaq.Ingestion.{Chunk, Document, IndexRequest, IngestChunkJob, IngestJob, IngestWorker}
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   defmodule ChannelsStub do
+    alias Zaq.Channels.Materializers.DataSourceDocument
+
     def get_file(provider, %{"file_id" => id, "config_id" => config}, context) do
       send(self(), {:get_source, context.skip_permissions})
 
@@ -35,6 +37,8 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
     end
 
     def signed_file(id, provider, config, parents \\ []) do
+      {:ok, handle} = DataSourceDocument.issue(provider, id, %{"config_id" => config})
+
       {:ok, record} =
         Provenance.seal(
           %Record{
@@ -44,6 +48,7 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
             mime_type: "text/markdown",
             parent_id: List.first(parents),
             parent_ids: parents,
+            materialization_handle: handle,
             attributes: %{"provider" => provider, "config_id" => config}
           },
           %{"provider" => provider, "config_id" => config}
@@ -67,20 +72,20 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
   end
 
   test "rechecks inherited watch authority before downloading lazy source content" do
-    source = "data_source/google_drive/watch-config/"
-    watched = ChannelsStub.signed_file("file", "google_drive", "watch-config", ["folder"])
+    source = "data_source/fixture_drive/watch-config/"
+    watched = ChannelsStub.signed_file("file", "fixture_drive", "watch-config", ["folder"])
 
     assert {:ok, _} =
              Ingestion.mark_watch_active(%{source: source <> "folder", kind: :folder}, %{})
 
     assert {:ok, %{root_job_id: id}} =
              Ingestion.process_data_source_changes(%{
-               provider: "google_drive",
+               provider: "fixture_drive",
                config_id: "watch-config",
                records: [watched]
              })
 
-    moved = ChannelsStub.signed_file("file", "google_drive", "watch-config", ["other-folder"])
+    moved = ChannelsStub.signed_file("file", "fixture_drive", "watch-config", ["other-folder"])
     Process.put(:fresh_record, moved)
 
     assert {:cancel, :watch_no_longer_active} = IngestWorker.perform(oban_attempt(id, 1))
@@ -98,15 +103,15 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
       Req.Test.json(conn, OpenAIStub.embedding_response(1536))
     end)
 
-    record = ChannelsStub.signed_file("file", "google_drive", "watch-config", ["folder"])
-    source = "data_source/google_drive/watch-config/file"
-    folder = "data_source/google_drive/watch-config/folder"
+    record = ChannelsStub.signed_file("file", "fixture_drive", "watch-config", ["folder"])
+    source = "data_source/fixture_drive/watch-config/file"
+    folder = "data_source/fixture_drive/watch-config/folder"
     assert {:ok, _} = Ingestion.mark_watch_active(%{source: folder, kind: :folder}, %{})
     Process.put(:fresh_record, record)
 
     assert {:ok, %{root_job_id: id}} =
              Ingestion.process_data_source_changes(%{
-               provider: "google_drive",
+               provider: "fixture_drive",
                config_id: "watch-config",
                records: [record]
              })
@@ -123,9 +128,39 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
              Document.get_by_source(source)
   end
 
+  test "a lazy provider Record without a handle acquires one only for the download" do
+    SystemConfigFixtures.seed_embedding_config()
+    :ok = Chunk.create_table(1536)
+
+    record = ChannelsStub.signed_file("file", "fixture_drive", "watch-config")
+    assert {:ok, ref} = Provenance.without_materialization_handle(record.provenance_ref)
+    record = %{record | provenance_ref: ref, materialization_handle: nil}
+    Process.put(:fresh_record, record)
+
+    assert {:ok, _document} =
+             Document.insert_new(%{
+               source: "data_source/fixture_drive/watch-config/file",
+               watch_status: "watched"
+             })
+
+    assert {:ok, %{root_job_id: id}} =
+             Ingestion.process_data_source_changes(%{
+               provider: "fixture_drive",
+               config_id: "watch-config",
+               records: [record]
+             })
+
+    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+    assert_received {:download_source, true}
+    assert %{"record" => stored} = IndexRequest.read_input(id)
+
+    assert {:ok, %Record{materialization_handle: nil, provenance_ref: ^ref}} =
+             Record.from_map(stored)
+  end
+
   test "retries lazy acquisition failures with the same job and preserves its staged input" do
     user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
-    record = ChannelsStub.signed_file("retry", "google_drive", "config")
+    record = ChannelsStub.signed_file("retry", "fixture_drive", "config")
     attempt = Ecto.UUID.generate()
 
     assert {:ok, %{root_job_id: id}} =
@@ -147,10 +182,10 @@ defmodule Zaq.Ingestion.IngestWorkerTest do
 
   test "expands every folder page and deduplicates a file listed twice" do
     user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
-    claims = %{"provider" => "google_drive", "config_id" => "pages"}
+    claims = %{"provider" => "fixture_drive", "config_id" => "pages"}
     {:ok, folder} = Provenance.seal(%Record{id: "folder", kind: :folder}, claims)
-    first = ChannelsStub.signed_file("first", "google_drive", "pages", ["folder"])
-    second = ChannelsStub.signed_file("second", "google_drive", "pages", ["folder"])
+    first = ChannelsStub.signed_file("first", "fixture_drive", "pages", ["folder"])
+    second = ChannelsStub.signed_file("second", "fixture_drive", "pages", ["folder"])
     Process.put(:fresh_record, folder)
 
     Process.put(:folder_pages, %{

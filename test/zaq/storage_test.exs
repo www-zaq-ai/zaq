@@ -9,6 +9,7 @@ defmodule Zaq.StorageTest do
   alias Zaq.Repo
   alias Zaq.Storage
   alias Zaq.Storage.EntryCatalog
+  alias Zaq.Storage.FileExplorer
   alias Zaq.Storage.StorageEntry
 
   defmodule TestConfig do
@@ -23,7 +24,7 @@ defmodule Zaq.StorageTest do
   end
 
   defmodule UncataloguedCatalog do
-    def ensure(_volume, _path, _kind), do: {:error, :unavailable}
+    def ensure(_mount, _volume, _path, _kind), do: {:error, :unavailable}
   end
 
   defmodule UnavailableMIME do
@@ -392,7 +393,7 @@ defmodule Zaq.StorageTest do
     on_exit(fn -> restore_storage_config(original) end)
 
     File.write!(Path.join(root, "protected.md"), "protected")
-    {:ok, entry} = EntryCatalog.ensure("archives", "protected.md", :file)
+    {:ok, entry} = Storage.file_info("archives", "protected.md")
 
     assert {:error, :unauthorized} = Storage.delete_document(entry.id)
     assert File.read!(Path.join(root, "protected.md")) == "protected"
@@ -411,19 +412,27 @@ defmodule Zaq.StorageTest do
       People.create_team(%{name: "Storage Team #{System.unique_integer([:positive])}"})
 
     assert {:ok, person_permission} =
-             Storage.grant_document_access(entry.id, %{
-               person_id: person.id,
-               access_rights: ["read", "write"]
-             })
+             Storage.grant_document_access(
+               entry.id,
+               %{
+                 person_id: person.id,
+                 access_rights: ["read", "write"]
+               },
+               opts
+             )
 
     assert {:ok, _} =
-             Storage.grant_document_access(entry.id, %{team_id: team.id, access_rights: ["read"]})
+             Storage.grant_document_access(
+               entry.id,
+               %{team_id: team.id, access_rights: ["read"]},
+               opts
+             )
 
     assert :ok = Permissions.revoke(%StorageEntry{id: entry.id}, person_permission)
     assert person_permission.person_id == person.id
     assert person_permission.access_rights == ["read", "write"]
 
-    assert {:ok, %{effective_permissions: grants}} = Storage.list_document_grants(entry.id)
+    assert {:ok, %{effective_permissions: grants}} = Storage.list_document_grants(entry.id, opts)
     grant = Enum.find(grants, &(&1.type == "team"))
 
     assert grant.type == "team"
@@ -466,7 +475,7 @@ defmodule Zaq.StorageTest do
     File.mkdir_p!(Path.join(root, "parent"))
     File.write!(Path.join(root, "parent/child.md"), "child")
 
-    {:ok, root_entry} = EntryCatalog.ensure("archives", ".", :directory)
+    {:ok, root_entry} = Storage.file_info("archives", ".", opts)
     assert {:ok, folder_entry} = Storage.file_info("archives", "parent", opts)
     assert {:ok, file_entry} = Storage.file_info("archives", "parent/child.md", opts)
 
@@ -479,8 +488,9 @@ defmodule Zaq.StorageTest do
     {:ok, _} = Storage.grant_document_access(file_entry.id, %{person_id: person.id}, opts)
     {:ok, _} = Storage.grant_document_access(file_entry.id, %{team_id: team.id}, opts)
 
-    {:ok, unrelated} = EntryCatalog.ensure("archives", "missing.md", :file)
-    {:ok, _} = Storage.grant_document_access(unrelated.id, %{person_id: other_person.id}, opts)
+    {:ok, mount} = FileExplorer.resolve_mount("archives", opts)
+    {:ok, unrelated} = EntryCatalog.ensure(mount, "archives", "missing.md", :file)
+    {:ok, _} = Permissions.grant(%StorageEntry{id: unrelated.id}, %{person_id: other_person.id})
 
     assert {{:ok, stats}, [_query]} =
              capture_resource_permission_queries(fn -> Storage.volume_stats(opts) end)
@@ -496,7 +506,7 @@ defmodule Zaq.StorageTest do
       People.create_team(%{name: "Permission Team #{System.unique_integer([:positive])}"})
 
     {:ok, _} =
-      Storage.grant_document_access(entry.id, %{team_id: team.id, access_rights: ["read"]})
+      Storage.grant_document_access(entry.id, %{team_id: team.id, access_rights: ["read"]}, opts)
 
     assert {:ok, page} =
              Storage.list_documents(
@@ -808,19 +818,16 @@ defmodule Zaq.StorageTest do
              Storage.list_documents(%{"path" => "/"}, opts)
   end
 
-  test "uncatalogued roots remain listable and have no permissions", %{storage_opts: opts} do
+  test "uncatalogued roots fail instead of issuing an ID-less canonical entry", %{
+    storage_opts: opts
+  } do
     opts = Keyword.put(opts, :entry_catalog_module, UncataloguedCatalog)
 
-    assert {:ok, page} =
+    assert {:error, {:catalog_unavailable, :unavailable}} =
              Storage.list_documents(
                %{"include_permissions" => true},
                Keyword.put(opts, :skip_permissions, true)
              )
-
-    [root] = page.entries
-    assert root.id == nil
-    assert root.parent_id == nil
-    assert page.permissions_by_id[nil] == []
   end
 
   test "entries keep a stable id across ZAQ-managed rename", %{root: root, storage_opts: opts} do
@@ -1098,7 +1105,7 @@ defmodule Zaq.StorageTest do
     root: root,
     storage_opts: opts
   } do
-    {:ok, root_entry} = EntryCatalog.ensure("archives", ".", "directory")
+    {:ok, root_entry} = Storage.file_info("archives", ".", opts)
     person = person_fixture()
 
     assert {:error, :unauthorized} =
@@ -1389,7 +1396,7 @@ defmodule Zaq.StorageTest do
 
     {:ok, stale} = EntryCatalog.ensure("unmounted", "folder", "directory")
 
-    assert {:error, :unknown_volume} =
+    assert {:error, :not_found} =
              Storage.search_documents(%{"query" => "match", "path" => stale.id}, opts)
   end
 
@@ -1540,42 +1547,46 @@ defmodule Zaq.StorageTest do
     assert described.relative_path == "guide.md"
   end
 
-  test "replace_document_grants stores public source ACLs and exposes them as effective grants" do
-    {:ok, entry} = EntryCatalog.ensure("archives", "guide.md", "file")
+  test "replace_document_grants stores public source ACLs and exposes them as effective grants",
+       %{storage_opts: opts} do
+    {:ok, entry} = source_entry("guide.md", :file, opts)
 
     assert {:ok, %{affected_file_ids: [affected_id]}} =
              Storage.replace_document_grants(
                entry.id,
                [%{"type" => "public", "access_rights" => ["read"]}],
-               skip_permissions: true
+               Keyword.put(opts, :skip_permissions, true)
              )
 
     assert affected_id == entry.id
 
     assert {:ok, %{effective_permissions: grants}} =
-             Storage.list_document_grants(entry.id, skip_permissions: true)
+             Storage.list_document_grants(entry.id, Keyword.put(opts, :skip_permissions, true))
 
     assert Enum.any?(grants, &(&1.type == "public" and &1.name == "Public"))
   end
 
-  test "child entries inherit parent source ACLs" do
-    {:ok, parent} = EntryCatalog.ensure("archives", "docs", "directory")
-    {:ok, child} = EntryCatalog.ensure("archives", "docs/guide.md", "file")
+  test "child entries inherit parent source ACLs", %{storage_opts: opts} do
+    {:ok, parent} = source_entry("docs", :directory, opts)
+    {:ok, child} = source_entry("docs/guide.md", :file, opts)
     person = person_fixture()
 
     assert {:ok, _} =
              Storage.replace_document_grants(
                parent.id,
                [%{"type" => "person", "target_id" => person.id, "access_rights" => ["read"]}],
-               skip_permissions: true
+               Keyword.put(opts, :skip_permissions, true)
              )
 
-    assert {:ok, %{effective_permissions: grants}} = Storage.list_document_grants(child.id)
+    assert {:ok, %{effective_permissions: grants}} = Storage.list_document_grants(child.id, opts)
     assert Enum.any?(grants, &(&1.type == "person" and &1.inherited? == true))
   end
 
   test "replace_document_grants denies missing manage permission", %{storage_opts: opts} do
-    {:ok, entry} = EntryCatalog.ensure("archives", "protected.md", "file")
+    original = Application.fetch_env(:zaq, Zaq.Storage)
+    Application.put_env(:zaq, Zaq.Storage, Keyword.fetch!(opts, :storage_config))
+    on_exit(fn -> restore_storage_config(original) end)
+    {:ok, entry} = source_entry("protected.md", :file, opts)
 
     {:ok, existing} =
       Permissions.grant(%StorageEntry{id: entry.id}, %{
@@ -1589,8 +1600,9 @@ defmodule Zaq.StorageTest do
     assert Repo.get(Permissions.ResourcePermission, existing.id) != nil
   end
 
-  test "update_document_grants adds, updates, and revokes direct grants without replacing others" do
-    {:ok, entry} = EntryCatalog.ensure("archives", "incremental.md", "file")
+  test "update_document_grants adds, updates, and revokes direct grants without replacing others",
+       %{storage_opts: opts} do
+    {:ok, entry} = source_entry("incremental.md", :file, opts)
     retained_person = person_fixture()
     updated_person = person_fixture()
     {:ok, revoked_team} = People.create_team(%{name: "Revoked Storage Team"})
@@ -1624,7 +1636,7 @@ defmodule Zaq.StorageTest do
                  %{"type" => "public", "access_rights" => ["manage"]}
                ],
                [%{"type" => "team", "target_id" => revoked_team.id}],
-               skip_permissions: true
+               Keyword.put(opts, :skip_permissions, true)
              )
 
     assert affected_id == entry.id
@@ -1648,8 +1660,9 @@ defmodule Zaq.StorageTest do
            )
   end
 
-  test "update_document_grants rejects conflicting grant and revoke without changing permissions" do
-    {:ok, entry} = EntryCatalog.ensure("archives", "conflict.md", "file")
+  test "update_document_grants rejects conflicting grant and revoke without changing permissions",
+       %{storage_opts: opts} do
+    {:ok, entry} = source_entry("conflict.md", :file, opts)
     person = person_fixture()
 
     assert {:error, {:invalid_permissions, :conflicting_principals}} =
@@ -1657,26 +1670,30 @@ defmodule Zaq.StorageTest do
                entry.id,
                [%{"type" => "person", "target_id" => person.id, "access_rights" => ["read"]}],
                [%{"type" => "person", "target_id" => person.id}],
-               skip_permissions: true
+               Keyword.put(opts, :skip_permissions, true)
              )
 
     assert Permissions.list_direct(%StorageEntry{id: entry.id}) == []
   end
 
-  test "update_document_grants rejects malformed principal ids without raising" do
-    {:ok, entry} = EntryCatalog.ensure("archives", "invalid-principal.md", "file")
+  test "update_document_grants rejects malformed principal ids without raising", %{
+    storage_opts: opts
+  } do
+    {:ok, entry} = source_entry("invalid-principal.md", :file, opts)
 
     assert {:error, {:invalid_permissions, :invalid_principal}} =
              Storage.update_document_grants(
                entry.id,
                [%{"type" => "person", "target_id" => "not-an-id", "access_rights" => ["read"]}],
                [],
-               skip_permissions: true
+               Keyword.put(opts, :skip_permissions, true)
              )
   end
 
-  test "update_document_grants denies a missing actor and preserves direct grants" do
-    {:ok, entry} = EntryCatalog.ensure("archives", "protected-incremental.md", "file")
+  test "update_document_grants denies a missing actor and preserves direct grants", %{
+    storage_opts: opts
+  } do
+    {:ok, entry} = source_entry("protected-incremental.md", :file, opts)
     person = person_fixture()
     resource = %StorageEntry{id: entry.id}
 
@@ -1684,13 +1701,13 @@ defmodule Zaq.StorageTest do
              Permissions.grant(resource, %{person_id: person.id, access_rights: ["read"]})
 
     assert {:error, :unauthorized} =
-             Storage.update_document_grants(entry.id, [], [%{type: :person, id: person.id}])
+             Storage.update_document_grants(entry.id, [], [%{type: :person, id: person.id}], opts)
 
     assert Repo.get(Permissions.ResourcePermission, existing.id) != nil
   end
 
   test "replace grants normalizes every accepted input shape", %{storage_opts: opts} do
-    {:ok, entry} = EntryCatalog.ensure("archives", "normalize.md", "file")
+    {:ok, entry} = source_entry("normalize.md", :file, opts)
 
     opts =
       opts
@@ -1725,7 +1742,7 @@ defmodule Zaq.StorageTest do
             %{type: "public", access_rights: ["delete"]},
             %{type: :public, access_rights: [:write]}
           ]) do
-      {:ok, entry} = EntryCatalog.ensure("archives", "public-#{index}.md", :file)
+      {:ok, entry} = source_entry("public-#{index}.md", :file, opts)
 
       assert {:ok, _} =
                Storage.replace_document_grants(
@@ -1746,7 +1763,7 @@ defmodule Zaq.StorageTest do
             max_runs: 12
           ) do
       {:ok, entry} =
-        EntryCatalog.ensure("archives", "public-property-#{System.unique_integer()}.md", :file)
+        source_entry("public-property-#{System.unique_integer()}.md", :file, opts)
 
       grant = %{type: :public, access_rights: rights}
 
@@ -1765,7 +1782,7 @@ defmodule Zaq.StorageTest do
   property "atom-key person rights are stringified", %{storage_opts: opts} do
     check all(rights <- list_of(atom(:alphanumeric), min_length: 1, max_length: 4), max_runs: 8) do
       {:ok, entry} =
-        EntryCatalog.ensure("archives", "property-#{System.unique_integer()}.md", "file")
+        source_entry("property-#{System.unique_integer()}.md", :file, opts)
 
       test_opts =
         opts
@@ -1808,6 +1825,19 @@ defmodule Zaq.StorageTest do
     assert grant.target_id == "42"
     assert grant.access_rights == ["read"]
     assert grant.name == nil
+  end
+
+  defp source_entry(path, kind, opts) do
+    {:ok, full_path} = Storage.resolve_path("archives", path, opts)
+
+    if kind == :directory do
+      File.mkdir_p!(full_path)
+    else
+      File.mkdir_p!(Path.dirname(full_path))
+      unless File.exists?(full_path), do: File.write!(full_path, "source fixture")
+    end
+
+    Storage.file_info("archives", path, opts)
   end
 
   defp capture_resource_permission_queries(fun) do

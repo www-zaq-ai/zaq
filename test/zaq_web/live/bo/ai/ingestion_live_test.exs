@@ -471,19 +471,27 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   end
 
   defp disk_source(relative_path, opts \\ []) do
-    volume = Keyword.get(opts, :volume, "default")
-    config_id = Keyword.get(opts, :config_id) || Repo.get_by!(ChannelConfig, provider: "disk").id
-    kind = opts |> Keyword.get(:kind, "file") |> to_string()
-    {:ok, entry} = EntryCatalog.ensure(volume, relative_path, kind)
-
-    "data_source/disk/#{config_id}/#{entry.id}"
+    relative_path |> disk_record(opts) |> ExternalSource.source()
   end
 
   defp config_id_for(provider), do: Repo.get_by!(ChannelConfig, provider: provider).id
 
-  defp source_entry(relative_path, kind \\ "file") do
-    EntryCatalog.get_active("default", relative_path) ||
-      elem(EntryCatalog.ensure("default", relative_path, kind), 1)
+  defp source_entry(relative_path, _kind \\ "file") do
+    relative_path |> disk_record() |> Map.fetch!(:id) |> EntryCatalog.by_id()
+  end
+
+  defp disk_record(relative_path, opts \\ []) do
+    volume = Keyword.get(opts, :volume, "default")
+    config_id = Keyword.get(opts, :config_id) || Repo.get_by!(ChannelConfig, provider: "disk").id
+
+    {:ok, %{record: record}} =
+      DataSourceBridge.get_file(
+        "disk",
+        %{"config_id" => config_id, "file_id" => Path.join(volume, relative_path)},
+        %{skip_permissions: true}
+      )
+
+    record
   end
 
   defp open_upload_modal(view) do

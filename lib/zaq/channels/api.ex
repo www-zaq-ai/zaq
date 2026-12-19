@@ -557,6 +557,21 @@ defmodule Zaq.Channels.Api do
   end
 
   def handle_event(
+        %Event{request: %{provider: provider, params: params}} = event,
+        :data_source_ancestry,
+        _context
+      )
+      when is_map(params) do
+    data_source_module = Keyword.get(event.opts, :data_source_bridge_module, DataSourceBridge)
+
+    %{
+      event
+      | response:
+          data_source_module.source_ancestry(provider, params, TrustedContext.from_event(event))
+    }
+  end
+
+  def handle_event(
         %Event{request: %{record: %Record{} = record, params: params}} = event,
         :data_source_update_file,
         _context

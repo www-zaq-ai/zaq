@@ -18,11 +18,22 @@ actors, or permission decisions. Do not mint or expose a materialization handle 
 Record until its caller is authorized to read that Record; redemption does not re-check
 provider ACLs.
 
+Record provenance v2 binds the exact opaque handle alongside source facts, so
+substituting another valid handle invalidates that Record's provenance. This does
+not change handle redemption into a policy or permission check. Current source
+identity/revision verification remains separate; see
+[signed source identity](ingestion.md#signed-source-identity).
+
 `Zaq.Events.TrustedContext` is the only reusable projection of that runtime context across
 role and bridge boundaries. It retains the canonical actor and literal
 `skip_permissions: true`; credentials, arbitrary event options, request parameters, and
 runtime module overrides are not transported. Event builders may consume local router and
 config dependencies without storing them in the transported context.
+
+Document materializers mark their content and metadata role events confidential,
+including child download dispatches. The flag comes from trusted event construction,
+not a locator or provider payload, and keeps identifiers and bytes out of the router's
+observer stream. It adds no authority or redemption-time policy check.
 
 ## Flow
 

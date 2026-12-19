@@ -54,8 +54,10 @@ defmodule Zaq.Channels.DataSourceBridge do
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Contracts.RecordPage
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Event
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
+  alias Zaq.NodeRouter
 
   @callback auth_handshake(map(), map()) :: {:ok, term()} | {:error, term()}
   @callback list_resources(map(), map()) :: {:ok, RecordPage.t()} | {:error, term()}
@@ -77,6 +79,7 @@ defmodule Zaq.Channels.DataSourceBridge do
               {:ok, RecordPage.t()} | {:error, term()}
   @callback create_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback get_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
+  @callback source_ancestry(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback update_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback delete_file(map(), map(), TrustedContext.t()) :: {:ok, map()} | {:error, term()}
   @callback search_files(map(), map(), TrustedContext.t()) ::
@@ -137,6 +140,7 @@ defmodule Zaq.Channels.DataSourceBridge do
                       list_files: 3,
                       create_file: 3,
                       get_file: 3,
+                      source_ancestry: 3,
                       update_file: 3,
                       delete_file: 3,
                       search_files: 3,
@@ -447,6 +451,22 @@ defmodule Zaq.Channels.DataSourceBridge do
     end
   end
 
+  defp project_source_ancestry({:ok, %{nodes: nodes} = proof}, %ChannelConfig{} = config)
+       when is_list(nodes) do
+    event =
+      Event.new(%{provider: config.provider, config_id: config.id, nodes: nodes}, :engine,
+        opts: [action: :project_data_source_resources, confidential: true, skip_permissions: true]
+      )
+
+    case NodeRouter.dispatch(event) do
+      %Event{response: {:ok, _rows}} -> {:ok, proof}
+      %Event{response: {:error, _reason} = error} -> error
+      _ -> {:error, :resource_projection_unavailable}
+    end
+  end
+
+  defp project_source_ancestry(response, _config), do: response
+
   @doc "Creates a provider file through the configured DataSource bridge."
   @spec create_file(atom() | String.t(), map(), map() | TrustedContext.t()) ::
           {:ok, map()} | {:error, term()}
@@ -476,6 +496,26 @@ defmodule Zaq.Channels.DataSourceBridge do
       )
       |> authorize_response(bridge, :read, trusted_context)
       |> seal_response(config)
+    end
+  end
+
+  @doc "Reads source-owner verified ancestry when that data-source bridge supports it."
+  @spec source_ancestry(String.t(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def source_ancestry(provider, params \\ %{}, context \\ %{})
+      when is_map(params) and is_map(context) do
+    trusted_context = TrustedContext.normalize(context)
+
+    with {:ok, bridge} <- Bridge.resolve_bridge(provider),
+         {:ok, config} <- resolve_data_source_config(provider, params),
+         true <- supports_callback?(bridge, :source_ancestry, 3) || {:error, :unsupported} do
+      bridge.source_ancestry(
+        config,
+        permission_projection_params(params, trusted_context),
+        trusted_context
+      )
+      |> authorize_response(bridge, :read, trusted_context)
+      |> seal_response(config)
+      |> project_source_ancestry(config)
     end
   end
 
@@ -896,6 +936,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   @doc """
   Seals successful canonical Records issued by a trusted data-source bridge.
 
+  Document source scope comes from the resolved connector, not adapter attributes.
   Used by synchronous operations and verified provider-change processing. This
   is not an authorization boundary: callers must not pass untrusted requests,
   synthetic fallback Records, or tombstones as successful provider records.
@@ -919,7 +960,9 @@ defmodule Zaq.Channels.DataSourceBridge do
   defp seal_value(%Record{} = record, %ChannelConfig{} = config) do
     case seal_permissions(record.permissions, config) do
       {:ok, permissions} ->
-        Provenance.seal(%{record | permissions: permissions}, provenance_claims(config))
+        %{record | permissions: permissions}
+        |> put_source_scope(config)
+        |> Provenance.seal(provenance_claims(config))
 
       {:error, reason} ->
         {:error, reason}
@@ -958,6 +1001,18 @@ defmodule Zaq.Channels.DataSourceBridge do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  defp put_source_scope(%Record{kind: kind} = record, config)
+       when kind in [:file, :folder, :spreadsheet, "file", "folder", "spreadsheet"] do
+    attributes =
+      (record.attributes || %{})
+      |> Map.drop([:provider, :config_id, "provider", "config_id"])
+      |> Map.merge(%{"provider" => config.provider, "config_id" => to_string(config.id)})
+
+    %{record | attributes: attributes}
+  end
+
+  defp put_source_scope(record, _config), do: record
 
   defp provenance_claims(%ChannelConfig{id: id, provider: provider}) do
     %{"provider" => provider, "config_id" => id}

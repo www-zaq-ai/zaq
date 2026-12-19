@@ -33,11 +33,13 @@ defmodule Zaq.Engine.Notifications do
   import Ecto.Query
 
   alias Zaq.Accounts
+  alias Zaq.Accounts.BOActor
   alias Zaq.Accounts.People
   alias Zaq.Channels.Events, as: ChannelEvents
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Messages.Outgoing
+  alias Zaq.Engine.Notifications.AdminReport
   alias Zaq.Engine.Notifications.Notification
   alias Zaq.Engine.Notifications.NotificationLog
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
@@ -59,6 +61,68 @@ defmodule Zaq.Engine.Notifications do
         }
 
   @doc """
+  Lists shared notification audit-log summaries for a current authenticated BO actor.
+
+  Supports page/per_page and recipient_filter with atom or string keys. Pages have
+  1–100 rows, offsets at most 1,000,000, and valid UTF8 filters at most 256 graphemes
+  and 1024 bytes. Recipient filtering retains its case-insensitive SQL wildcards.
+  Admin recipients do not restrict the existing shared BO browsing audience.
+  """
+  @spec list_logs(term(), term()) :: {:ok, map()} | {:error, term()}
+  def list_logs(params, actor) do
+    with {:ok, _user} <- BOActor.current_user(actor),
+         {:ok, {page, per_page, filter}} <- log_page_params(params) do
+      {:ok, NotificationLog.list_page(page, per_page, filter)}
+    end
+  end
+
+  @doc "Reads full saved log detail for a current BO actor; invalid or missing IDs return not_found."
+  @spec get_log(term(), term()) :: {:ok, NotificationLog.t()} | {:error, term()}
+  def get_log(id, actor) do
+    with {:ok, _user} <- BOActor.current_user(actor),
+         {:ok, id} <- log_id(id) do
+      case NotificationLog.get(id) do
+        nil -> {:error, :not_found}
+        log -> {:ok, log}
+      end
+    end
+  end
+
+  defp log_page_params(params) when is_map(params) do
+    page = get_attr(params, :page, 1)
+    per_page = get_attr(params, :per_page, 20)
+    filter = get_attr(params, :recipient_filter, "")
+
+    if valid_log_page?(page, per_page) and valid_log_filter?(filter),
+      do: {:ok, {page, per_page, String.trim(filter)}},
+      else: {:error, :invalid_notification_log_query}
+  end
+
+  defp log_page_params(_params), do: {:error, :invalid_notification_log_query}
+
+  defp valid_log_page?(page, per_page) do
+    is_integer(page) and page >= 1 and is_integer(per_page) and per_page in 1..100 and
+      (page - 1) * per_page <= 1_000_000
+  end
+
+  defp valid_log_filter?(filter) do
+    is_binary(filter) and byte_size(filter) <= 1024 and String.valid?(filter) and
+      String.length(filter) <= 256
+  end
+
+  defp log_id(id) when is_integer(id) and id > 0 and id <= 9_223_372_036_854_775_807,
+    do: {:ok, id}
+
+  defp log_id(id) when is_binary(id) and byte_size(id) <= 20 do
+    case Integer.parse(id) do
+      {parsed, ""} -> log_id(parsed)
+      _ -> {:error, :not_found}
+    end
+  end
+
+  defp log_id(_id), do: {:error, :not_found}
+
+  @doc """
   Returns true if a bridge is configured for the given platform string.
   """
   @spec bridge_available?(String.t(), keyword()) :: boolean()
@@ -68,7 +132,7 @@ defmodule Zaq.Engine.Notifications do
         opts: [action: :bridge_available] |> maybe_put_config(opts)
       )
 
-    node_router_module().dispatch(event)
+    node_router_module(opts).dispatch(event)
     |> Map.get(:response, false)
     |> Kernel.==(true)
   end
@@ -147,6 +211,158 @@ defmodule Zaq.Engine.Notifications do
   end
 
   @doc """
+  Records immutable maintenance-report text and publication intent.
+
+  Requires explicit trusted `skip_permissions: true` options, never request or
+  actor fields. May participate in the producer's local maintenance transaction;
+  no delivery occurs here. Exact key/payload retries return the same report.
+  """
+  @spec record_admin_report(String.t(), map(), keyword()) ::
+          {:ok, AdminReport.t()} | {:error, term()}
+  def record_admin_report(key, attrs, opts \\ []) when is_map(attrs) do
+    if Keyword.get(opts, :skip_permissions) == true do
+      with {:ok, _} <- Notification.build(Map.take(attrs, [:subject, :body])) do
+        AdminReport.record(key, attrs)
+      end
+    else
+      {:error, :unauthorized}
+    end
+  end
+
+  @doc """
+  Publishes a committed report to current BO admins, then optionally delivers it.
+
+  Requires explicit trusted `skip_permissions: true`. The report and unique user
+  logs commit before Channels is consulted. `deliver: false` persists BO-only
+  receipts for later delivery. Retrying resumes pending logs, not grant cleanup.
+  External delivery is at-least-once across a crash; BO logs are never duplicated.
+  """
+  @spec publish_admin_report(pos_integer(), keyword()) :: {:ok, map()} | {:error, term()}
+  def publish_admin_report(report_id, opts \\ []) do
+    cond do
+      Keyword.get(opts, :skip_permissions) != true -> {:error, :unauthorized}
+      Repo.in_transaction?() -> {:error, :report_not_committed}
+      not (is_integer(report_id) and report_id > 0) -> {:error, :invalid_report_id}
+      true -> publish_report(report_id, opts)
+    end
+  end
+
+  defp publish_report(report_id, opts) do
+    with {:ok, logs} <- persist_admin_report_logs(report_id) do
+      results = Enum.map(logs, &report_delivery_result(&1, opts))
+
+      {:ok,
+       %{
+         status: :published,
+         report_id: report_id,
+         notification_log_ids: Enum.map(logs, & &1.id),
+         results: results
+       }}
+    end
+  end
+
+  defp report_delivery_result(log, opts) do
+    if Keyword.get(opts, :deliver, true),
+      do: deliver_report_log(log, opts),
+      else: report_log_result(log)
+  end
+
+  defp persist_admin_report_logs(report_id) do
+    Repo.transaction(fn ->
+      report = Repo.one(from r in AdminReport, where: r.id == ^report_id, lock: "FOR UPDATE")
+      if is_nil(report), do: Repo.rollback(:not_found)
+      admins = Accounts.list_users() |> Enum.filter(&admin_user?/1) |> Enum.sort_by(& &1.id)
+      if admins == [], do: Repo.rollback(:no_admin_recipients)
+
+      Enum.each(admins, &persist_admin_report_log(report, &1))
+
+      case AdminReport.mark_published(report) do
+        {:ok, _} ->
+          Repo.all(
+            from l in NotificationLog, where: l.admin_report_id == ^report.id, order_by: l.id
+          )
+
+        {:error, reason} ->
+          Repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp persist_admin_report_log(report, user) do
+    with {:ok, notification} <-
+           build_user_notification(user, %{subject: report.subject, body: report.body}),
+         {:ok, _log} <-
+           NotificationLog.create_report_log(report.id, notification_log_attrs(notification)) do
+      :ok
+    else
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
+
+  defp admin_user?(%{role: %{name: "admin"}}), do: true
+  defp admin_user?(_user), do: false
+
+  defp deliver_report_log(receipt, opts) do
+    result =
+      Repo.transaction(fn ->
+        from(l in NotificationLog, where: l.id == ^receipt.id, lock: "FOR UPDATE")
+        |> Repo.one!()
+        |> resume_report_log(opts)
+      end)
+
+    case result do
+      {:ok, delivery} ->
+        delivery
+
+      {:error, reason} ->
+        Map.merge(report_log_result(receipt), %{status: :failed, reason: reason})
+    end
+  end
+
+  defp resume_report_log(%{status: "pending"} = log, opts) do
+    user = Accounts.get_user(log.recipient_ref_id)
+
+    if admin_user?(user) do
+      {:ok, notification} =
+        build_user_notification(user, %{
+          subject: log.payload["subject"],
+          body: log.payload["body"],
+          sender: log.sender
+        })
+
+      deliver_saved_report(log, notification, opts)
+    else
+      {:ok, skipped} = NotificationLog.transition_status(log, "skipped")
+      Map.put(report_log_result(skipped), :reason, :recipient_no_longer_admin)
+    end
+  end
+
+  defp resume_report_log(log, _opts), do: report_log_result(log)
+
+  defp deliver_saved_report(log, notification, opts) do
+    {channels, skipped} = configured_notification_channels(notification, opts)
+    {_outcome, result} = dispatch_notification(log, channels, skipped, notification, opts)
+    Map.put(result, :user_id, log.recipient_ref_id)
+  rescue
+    _error -> failed_report_delivery(log)
+  catch
+    :exit, _reason -> failed_report_delivery(log)
+  end
+
+  defp failed_report_delivery(log) do
+    {:ok, failed} = NotificationLog.transition_status(log, "failed")
+    Map.put(report_log_result(failed), :reason, :delivery_unavailable)
+  end
+
+  defp report_log_result(log) do
+    %{
+      notification_log_id: log.id,
+      user_id: log.recipient_ref_id,
+      status: String.to_existing_atom(log.status)
+    }
+  end
+
+  @doc """
   Dispatches a validated `%Notification{}` struct.
 
   - Empty `recipient_channels` → returns a skipped result without creating a log
@@ -169,51 +385,59 @@ defmodule Zaq.Engine.Notifications do
   end
 
   def notify(%Notification{} = notification, opts) do
-    {channels, skipped_channels} =
-      Enum.reduce(notification.recipient_channels, {[], []}, fn ch, {configured, skipped} ->
-        platform = Map.get(ch, :platform)
-        identifier = Map.get(ch, :identifier)
+    {channels, skipped_channels} = configured_notification_channels(notification, opts)
+    {:ok, log} = NotificationLog.create_log(notification_log_attrs(notification))
+    dispatch_notification(log, channels, skipped_channels, notification, opts)
+  end
 
-        case Enum.any?(
-               ChannelConfig.list_person_channel_configs(
-                 platform,
-                 Map.get(ch, :channel_config_id)
-               ),
-               & &1.enabled
-             ) and bridge_available?(platform, opts) do
-          true ->
-            entry = %{
-              "platform" => platform,
-              "identifier" => identifier,
-              "channel_config_id" => Map.get(ch, :channel_config_id)
-            }
+  defp configured_notification_channels(notification, opts) do
+    Enum.reduce(notification.recipient_channels, {[], []}, fn ch, {configured, skipped} ->
+      platform = Map.get(ch, :platform)
+      identifier = Map.get(ch, :identifier)
 
-            {configured ++ [entry], skipped}
+      case Enum.any?(
+             ChannelConfig.list_person_channel_configs(
+               platform,
+               Map.get(ch, :channel_config_id)
+             ),
+             & &1.enabled
+           ) and bridge_available?(platform, opts) do
+        true ->
+          entry = %{
+            "platform" => platform,
+            "identifier" => identifier,
+            "channel_config_id" => Map.get(ch, :channel_config_id)
+          }
 
-          _ ->
-            {configured, skipped ++ [ch]}
-        end
-      end)
+          {configured ++ [entry], skipped}
 
+        _ ->
+          {configured, skipped ++ [ch]}
+      end
+    end)
+  end
+
+  defp notification_log_attrs(notification) do
     {ref_type, ref_id} =
       case notification.recipient_ref do
         {type, id} -> {to_string(type), id}
         nil -> {nil, nil}
       end
 
-    {:ok, log} =
-      NotificationLog.create_log(%{
-        sender: notification.sender,
-        recipient_name: notification.recipient_name,
-        recipient_ref_type: ref_type,
-        recipient_ref_id: ref_id,
-        payload: %{
-          "subject" => notification.subject,
-          "body" => notification.body,
-          "html_body" => notification.html_body
-        }
-      })
+    %{
+      sender: notification.sender,
+      recipient_name: notification.recipient_name,
+      recipient_ref_type: ref_type,
+      recipient_ref_id: ref_id,
+      payload: %{
+        "subject" => notification.subject,
+        "body" => notification.body,
+        "html_body" => notification.html_body
+      }
+    }
+  end
 
+  defp dispatch_notification(log, channels, skipped_channels, notification, opts) do
     Enum.each(skipped_channels, fn channel ->
       NotificationLog.append_attempt(
         log.id,
@@ -231,16 +455,27 @@ defmodule Zaq.Engine.Notifications do
 
       Logger.info(message)
 
-      {:ok, %{status: :skipped, notification_log_id: log.id, reason: :no_configured_channels}}
+      reason =
+        if notification.recipient_channels == [],
+          do: :no_recipient_channels,
+          else: :no_configured_channels
+
+      {:ok, %{status: :skipped, notification_log_id: log.id, reason: reason}}
     else
-      dispatch_inline(log, channels, notification.metadata, opts, threading_ctx(notification))
+      dispatch_inline(
+        log,
+        channels,
+        notification.metadata,
+        opts,
+        threading_ctx(notification, opts)
+      )
     end
   end
 
   # Everything the email arm needs to resolve an anchor: who we are writing to and
   # the key their conversation is grouped under (`topic` first, then `subject` —
   # the same precedence persistence uses).
-  defp threading_ctx(%Notification{} = notification) do
+  defp threading_ctx(%Notification{} = notification, opts) do
     person_id =
       case notification.recipient_ref do
         {:person, id} -> id
@@ -251,6 +486,7 @@ defmodule Zaq.Engine.Notifications do
     subject = notification.subject
 
     %{
+      node_router: node_router_module(opts),
       person_id: person_id,
       topic: topic,
       subject: subject,
@@ -358,7 +594,7 @@ defmodule Zaq.Engine.Notifications do
         opts: [action: :conversation_identity]
       )
 
-    case node_router_module().dispatch(event) do
+    case ctx.node_router.dispatch(event) do
       %{response: %{} = identity} -> identity
       _ -> nil
     end
@@ -419,7 +655,7 @@ defmodule Zaq.Engine.Notifications do
 
   defp deliver_via_channels(%Outgoing{} = outgoing, opts) do
     case ChannelEvents.build_and_dispatch_deliver_outgoing_event(outgoing,
-           node_router: node_router_module(),
+           node_router: node_router_module(opts),
            event_opts: channels_event_opts(opts)
          ) do
       %{response: {:ok, receipt}} when is_map(receipt) -> {:ok, receipt}
@@ -583,8 +819,11 @@ defmodule Zaq.Engine.Notifications do
   defp get_attr(attrs, key, default \\ nil),
     do: Map.get(attrs, key, Map.get(attrs, to_string(key), default))
 
-  defp node_router_module,
-    do: Application.get_env(:zaq, :notifications_node_router_module, Zaq.NodeRouter)
+  defp node_router_module(opts) do
+    Keyword.get_lazy(opts, :node_router, fn ->
+      Application.get_env(:zaq, :notifications_node_router_module, Zaq.NodeRouter)
+    end)
+  end
 
   defp maybe_put_config(event_opts, opts) do
     if Keyword.has_key?(opts, :config),

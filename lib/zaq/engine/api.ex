@@ -28,6 +28,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Conversations.MessageAuthor
   alias Zaq.Engine.Conversations.MessageDelivery
   alias Zaq.Engine.DataSources
+  alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Engine.EmailConnectorSettings
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Actions, as: ExtensionActions
@@ -650,6 +651,28 @@ defmodule Zaq.Engine.Api do
     end
   end
 
+  def handle_event(%Event{} = event, :list_notification_logs, _context) do
+    %{event | response: Notifications.list_logs(event.request, event.actor)}
+  end
+
+  def handle_event(%Event{} = event, :get_notification_log, _context) do
+    case event.request do
+      %{id: id} -> %{event | response: Notifications.get_log(id, event.actor)}
+      _ -> %{event | response: {:error, :invalid_request}}
+    end
+  end
+
+  def handle_event(%Event{} = event, :publish_admin_report, _context) do
+    case event.request do
+      %{report_id: report_id} ->
+        opts = Keyword.take(event.opts, [:skip_permissions, :deliver, :node_router, :config])
+        %{event | response: Notifications.publish_admin_report(report_id, opts)}
+
+      _ ->
+        %{event | response: {:error, :invalid_request}}
+    end
+  end
+
   def handle_event(%Event{} = event, :notify_users, _context) do
     case event.request do
       %{user_ids: user_ids, subject: subject, message: message} when is_list(user_ids) ->
@@ -685,6 +708,29 @@ defmodule Zaq.Engine.Api do
       other ->
         %{event | response: {:error, {:invalid_request, other}}}
     end
+  end
+
+  def handle_event(%Event{} = event, :project_data_source_resources, _context) do
+    response =
+      case event do
+        %Event{
+          request: %{provider: provider, config_id: config_id, nodes: nodes} = request,
+          opts: opts
+        }
+        when map_size(request) == 3 and is_binary(provider) and is_list(nodes) and
+               is_list(opts) ->
+          if Keyword.get(opts, :skip_permissions) == true and
+               Keyword.get(opts, :confidential) == true do
+            ResourceCatalog.upsert_nodes(provider, config_id, nodes, skip_permissions: true)
+          else
+            {:error, :unauthorized}
+          end
+
+        _ ->
+          {:error, :invalid_request}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :upsert_data_source_watch_channel, _context) do

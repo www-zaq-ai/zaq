@@ -229,6 +229,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   end
 
   defmodule StubJidoConnectIngestFile do
+    alias Jido.Connect.Google.Drive.Normalizer
+
     def actions(integration) do
       {:ok, actions} = StubJidoConnectGetFileWithFields.actions(integration)
 
@@ -241,8 +243,22 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       {:ok, %{file: file}} =
         StubJidoConnectGetFileWithFields.invoke(integration, action, params, opts)
 
-      id = if file["id"] == "mismatched-id", do: "other-file", else: file["id"]
-      {:ok, %{file: %{file | "id" => id}}}
+      file =
+        case file["id"] do
+          root when root in ["root", "drive-root"] ->
+            Map.merge(file, %{
+              "id" => "drive-root",
+              "mimeType" => "application/vnd.google-apps.folder",
+              "parents" => [],
+              "trashed" => false
+            })
+
+          id ->
+            id = if id == "mismatched-id", do: "other-file", else: id
+            Map.merge(file, %{"id" => id, "parents" => ["drive-root"], "trashed" => false})
+        end
+
+      with {:ok, normalized} <- Normalizer.file(file), do: {:ok, %{file: normalized}}
     end
 
     def invoke(_integration, "stub.file.download", params, _opts) do
@@ -2640,7 +2656,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              Provenance.verify(fresh)
 
     assert to_string(claims["config_id"]) == config_id
-    assert ExternalSource.source(fresh) == "data_source///diagnostic-pdf"
+    assert ExternalSource.source(fresh) == "data_source/google_drive/#{config_id}/diagnostic-pdf"
 
     assert {:error, :not_found} =
              ExternalSource.fetch_record("data_source/google_drive/#{config_id}/mismatched-id", %{
@@ -2667,7 +2683,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert %{response: {:ok, %{root_job_id: root_id}}} = NodeRouter.dispatch(event)
     assert %IngestJob{root_job_id: ^root_id} = job = Repo.get!(IngestJob, attempt)
     assert job.file_path == "data_source/google_drive/#{config_id}/diagnostic-pdf"
-    assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+
+    drained = Oban.drain_queue(queue: :ingestion)
+    assert match?(%{success: 1}, drained), inspect(Repo.get!(Oban.Job, root_id).errors)
+
     assert %{state: "completed", attempt: 1, errors: []} = Repo.get!(Oban.Job, job.root_job_id)
 
     assert %{status: "processing", error: nil, total_chunks: count} = Repo.get!(IngestJob, job.id)

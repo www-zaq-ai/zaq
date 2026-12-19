@@ -410,8 +410,23 @@ policy. Ingestion consumes records; it does not own mounted filesystem operation
 
 `Zaq.Channels.DiskBridge` dispatches to Storage and maps filesystem entries/grants
 into `Zaq.Contracts.Record`. Listings return metadata with `content: nil` and a
-materialization handle, not file bytes. Disk identity is volume plus relative source
-path, independent of whether a document has been ingested.
+materialization handle, not file bytes. Catalog entry UUIDs are the `storage_entry`
+permission targets, independent of whether a document has been ingested. Volume
+names and relative paths are source locators, not permission keys.
+
+`Storage.Mount` persists immutable root namespaces. Mount-scoped catalog operations
+separate entries by mount and relative path while retaining globally unique entry
+UUIDs. Volume-only catalog operations address unresolved rows; they cannot adopt a
+mounted identity. Disk resolves physical roots through Storage before issuing
+catalog entries and verifies a requested UUID's mount membership before source
+access or permission mutation. A permission bypass does not bypass source
+ownership. Automatic legacy reconciliation and ambiguous-grant cleanup remain
+pending under `zaq-w2e.48`; unresolved identities are not adopted by first access.
+
+`Storage.MountUpgrade.Classifier` produces a read-only complete-tree plan from
+catalog rows and owner-resolved root evidence. `FileExplorer.resolve_root/2` verifies
+roots without registering a mount. Classification does not bind entries or remove
+grants; the coordinated offline writer must freeze and revalidate the snapshot.
 
 Handle redemption uses trusted materializers and the owning role. Storage returns
 bytes rather than shaping provider Records or routing back through Channels.

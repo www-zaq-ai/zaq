@@ -44,6 +44,8 @@ defmodule Zaq.Ingestion do
     SyncSourcePermissionsWorker
   }
 
+  alias Zaq.Ingestion.{SourceBinding, SourcePermissionInventory}
+
   alias Zaq.Accounts.People
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
@@ -62,6 +64,19 @@ defmodule Zaq.Ingestion do
 
   @max_permission_pages 100
   @queue_version JobLifecycle.queue_version()
+
+  @doc """
+  Inventories indexed grants for an already-classified source snapshot.
+
+  This maintenance read does not resolve owners, refetch source permissions or
+  delete grants. Unresolved references are returned explicitly. The upgrade caller
+  must freeze writers and revalidate before committing cleanup and its report.
+  See `Zaq.Ingestion.SourcePermissionInventory` for the snapshot contract.
+  """
+  @spec inventory_source_permissions(term()) :: {:ok, map()} | {:error, term()}
+  defdelegate inventory_source_permissions(classification),
+    to: SourcePermissionInventory,
+    as: :inventory
 
   @doc """
   Processes metadata-only provider changes for a data-source watch channel.
@@ -87,13 +102,14 @@ defmodule Zaq.Ingestion do
 
     log_ignored_data_source_changes(ignored_records, provider, config_id)
 
-    removed_count = delete_removed_data_source_documents(request, provider, config_id)
-
     permission_changes = records ++ sparse_folder_changes(request, provider, config_id)
     folders = changed_folder_ids(permission_changes, provider, config_id)
     content_changes = Enum.reject(records, &permissions_only_or_sparse_folder?(&1, folders))
 
-    with :ok <-
+    with :ok <- validate_watch_scope(records, provider, config_id),
+         {:ok, signed} <-
+           load_watch_records(content_changes, Map.put(context, :skip_permissions, true)),
+         :ok <-
            reconcile_watched_permissions(
              permission_changes,
              folders,
@@ -101,28 +117,25 @@ defmodule Zaq.Ingestion do
              config_id,
              context
            ),
-         {:ok, root_job_id} <- enqueue_watched_records(content_changes, context) do
+         {:ok, root_job_id} <- enqueue_watched_records(signed) do
+      removed_count = delete_removed_data_source_documents(request, provider, config_id)
       {:ok, %{root_job_id: root_job_id, removed: removed_count}}
     end
   end
 
   def process_data_source_changes(_request, _context), do: {:error, :invalid_request}
 
-  defp enqueue_watched_records([], _context), do: {:ok, nil}
+  defp enqueue_watched_records([]), do: {:ok, nil}
 
-  defp enqueue_watched_records(records, context) do
-    context = Map.put(context, :skip_permissions, true)
+  defp enqueue_watched_records(records) do
+    selection = if match?([_], records), do: %{record: hd(records)}, else: %{records: records}
 
-    with {:ok, signed} <- load_watch_records(records, context) do
-      selection = if match?([_], signed), do: %{record: hd(signed)}, else: %{records: signed}
-
-      with {:ok, %{root_job_id: root_id}} <-
-             IndexRequest.enqueue(
-               Map.put(selection, :attempt_id, Ecto.UUID.generate()),
-               %{watch_delivery: true}
-             ) do
-        {:ok, root_id}
-      end
+    with {:ok, %{root_job_id: root_id}} <-
+           IndexRequest.enqueue(
+             Map.put(selection, :attempt_id, Ecto.UUID.generate()),
+             %{watch_delivery: true}
+           ) do
+      {:ok, root_id}
     end
   end
 
@@ -135,6 +148,16 @@ defmodule Zaq.Ingestion do
     end)
   end
 
+  defp validate_watch_scope(records, provider, config_id) do
+    if Enum.all?(records, &watch_route_matches?(&1, provider, config_id)),
+      do: :ok,
+      else: {:error, :invalid_watch_source}
+  end
+
+  defp watch_route_matches?(record, provider, config_id) do
+    data_source_record_source(provider, config_id, record.id) == ExternalSource.source(record)
+  end
+
   defp watch_index_record(record, context) do
     source = ExternalSource.source(record)
 
@@ -142,7 +165,11 @@ defmodule Zaq.Ingestion do
          {:ok, ^source} <- ChunkRefreshSource.source_key(record, record.kind) do
       {:ok, record}
     else
-      _ -> RecordSource.fetch_source(source, context, record.kind)
+      _ when is_nil(record.provenance_ref) and not is_map_key(context, :confidential) ->
+        RecordSource.fetch_source(source, context, record.kind)
+
+      _ ->
+        {:error, :invalid_watch_source}
     end
   end
 
@@ -839,23 +866,24 @@ defmodule Zaq.Ingestion do
         "source_permissions:" <> source
       ])
 
-      case Document.get_by_source(source) do
-        nil ->
-          :ok
+      document = Repo.one(from d in Document, where: d.source == ^source, lock: "FOR UPDATE")
 
-        document ->
-          replace_document_projection(document, provider, params, file_id, context)
+      case replace_document_projection(document, provider, params, file_id, context) do
+        :ok -> :ok
+        {:error, reason} -> Repo.rollback(reason)
       end
     end)
     |> case do
       {:ok, :ok} -> :ok
-      {:ok, {:error, _reason} = error} -> error
       {:error, _reason} = error -> error
     end
   end
 
+  defp replace_document_projection(nil, _provider, _params, _file_id, _context), do: :ok
+
   defp replace_document_projection(document, provider, params, file_id, context) do
-    with {:ok, grants} <- list_source_permission_records(provider, params, file_id, context),
+    with :ok <- SourceBinding.check_route(document),
+         {:ok, grants} <- list_source_permission_records(provider, params, file_id, context),
          {:ok, _} <-
            ExternalPermissions.replace_from_source(document, to_string(provider), file_id, grants) do
       :ok
@@ -873,7 +901,7 @@ defmodule Zaq.Ingestion do
       |> Helper.build_and_dispatch_invoke_event(
         %{provider: provider, params: params},
         :data_source_list_permissions,
-        TrustedContext.event_builder_opts(context)
+        TrustedContext.event_builder_opts(context, event_opts: [confidential: true])
       )
       |> Map.get(:response)
 
@@ -1445,17 +1473,27 @@ defmodule Zaq.Ingestion do
 
   defp delete_data_source_documents(provider, config_id, %Record{} = record, force_delete?)
        when is_binary(provider) and is_binary(config_id) do
-    source = ExternalSource.source(record)
-    doc = Document.get_by_source(source)
+    if watch_route_matches?(record, provider, config_id) do
+      source = ExternalSource.source(record)
+      prefix = data_source_record_source(provider, config_id, "")
 
-    delete_data_source_documents_for(source, doc, record, force_delete?)
+      delete_data_source_documents_for(
+        prefix,
+        Document.get_by_source(source),
+        record,
+        force_delete?
+      )
+    else
+      0
+    end
   end
 
   defp delete_data_source_documents(_provider, _config_id, _record, _force_delete?), do: 0
 
-  defp delete_data_source_documents_for(_source, nil, %Record{id: parent_id}, _force_delete?)
+  defp delete_data_source_documents_for(prefix, nil, %Record{id: parent_id}, _force_delete?)
        when is_binary(parent_id) do
     Document
+    |> where([d], fragment("starts_with(?, ?)", d.source, ^prefix))
     |> where(
       [d],
       fragment("? @> ?", d.metadata, ^%{"provider_parent_ids" => [parent_id]}) or
@@ -1465,38 +1503,42 @@ defmodule Zaq.Ingestion do
     |> Enum.reduce(0, fn doc, count -> count + delete_existing_data_source_document(doc) end)
   end
 
-  defp delete_data_source_documents_for(_source, nil, _record, _force_delete?), do: 0
+  defp delete_data_source_documents_for(_prefix, nil, _record, _force_delete?), do: 0
 
-  defp delete_data_source_documents_for(_source, %Document{} = doc, _record, force_delete?) do
-    if force_delete? or removable_data_source_document?(doc) do
+  defp delete_data_source_documents_for(prefix, %Document{} = doc, _record, force_delete?) do
+    if force_delete? or removable_data_source_document?(doc, prefix) do
       delete_existing_data_source_document(doc)
     else
       0
     end
   end
 
-  defp removable_data_source_document?(%Document{watch_status: status})
+  defp removable_data_source_document?(%Document{watch_status: status}, _prefix)
        when status in ["pending", "watched"],
        do: true
 
-  defp removable_data_source_document?(%Document{metadata: metadata}) when is_map(metadata) do
+  defp removable_data_source_document?(%Document{metadata: metadata}, prefix)
+       when is_map(metadata) do
     metadata
     |> Map.get("provider_parent_ids", [])
     |> List.wrap()
-    |> Enum.any?(&watched_data_source_folder?/1)
+    |> Enum.any?(&watched_data_source_folder?(prefix, &1))
   end
 
-  defp removable_data_source_document?(_doc), do: false
+  defp removable_data_source_document?(_doc, _prefix), do: false
 
-  defp watched_data_source_folder?(parent_id) when is_binary(parent_id) and parent_id != "" do
+  defp watched_data_source_folder?(prefix, parent_id)
+       when is_binary(parent_id) and parent_id != "" do
+    source = prefix <> parent_id
+
     Document
     |> where([d], d.watch_status in ["pending", "watched"])
     |> where([d], fragment("? @> ?", d.metadata, ^%{"entry_type" => "folder"}))
-    |> where([d], like(d.source, ^"%/#{parent_id}"))
+    |> where([d], d.source == ^source)
     |> Repo.exists?()
   end
 
-  defp watched_data_source_folder?(_parent_id), do: false
+  defp watched_data_source_folder?(_prefix, _parent_id), do: false
 
   defp delete_existing_data_source_document(%Document{} = doc) do
     case Document.delete(doc) do

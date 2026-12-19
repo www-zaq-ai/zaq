@@ -27,7 +27,7 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
     second = Ecto.UUID.generate()
     test_process = self()
     source = source_record(first)
-    source_key = "data_source/google_drive/7/#{source.id}"
+    source_key = "data_source/fixture_drive/7/#{source.id}"
     ctx = %{actor: %{user_id: user.id}}
 
     on_exit(fn ->
@@ -233,12 +233,12 @@ defmodule Zaq.Ingestion.ChunkRefreshConcurrencyTest do
       name: "source.pdf",
       kind: :file,
       permissions: [],
-      attributes: %{"provider" => "google_drive", "config_id" => "7"}
+      attributes: %{"provider" => "fixture_drive", "config_id" => "7"}
     }
 
     {:ok, record} =
       Provenance.seal(record, %{
-        "provider" => "google_drive",
+        "provider" => "fixture_drive",
         "config_id" => 7,
         "source_metadata" => %{"name" => record.name}
       })

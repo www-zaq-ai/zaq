@@ -16,6 +16,7 @@ defmodule Zaq.Storage do
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.FileExplorer
   alias Zaq.Storage.FileExplorer.Entry
+  alias Zaq.Storage.Mount
   alias Zaq.Storage.SourcePath
   alias Zaq.Storage.StorageEntry
   alias Zaq.Storage.VolumeConfig
@@ -79,6 +80,92 @@ defmodule Zaq.Storage do
     end
   end
 
+  @doc """
+  Returns current, complete source ancestry for a mount-bound catalog UUID.
+
+  Verifies configured physical ownership, active canonical filesystem identity and
+  the strict catalog graph before ordinary source-read authorization. No mount or
+  catalog row is registered or repaired. Paths are not accepted as identity, and
+  source ACL bypass cannot bypass structural/root verification. The revision is a
+  snapshot of parent edges, not a permanent freshness or policy-authorization grant.
+  """
+  @spec source_ancestry(term(), keyword()) :: {:ok, map()} | {:error, term()}
+  def source_ancestry(file_id, opts \\ []) do
+    with {:ok, id} <- source_uuid(file_id),
+         {:ok, opts} <- disk_config_opts(%{}, opts),
+         %EntryCatalog{mount_id: mount_id} = catalog when not is_nil(mount_id) <-
+           entry_catalog(opts).by_id(id),
+         %Mount{} = mount <- Repo.get(Mount, mount_id),
+         {:ok, volume} <- source_volume(catalog, mount, opts),
+         {:ok, graph} <- entry_catalog(opts).verified_ancestry(mount, id),
+         :ok <- verify_source_path(catalog, mount, volume, opts),
+         entry = source_entry(catalog, graph, volume),
+         :ok <- authorize_entry(entry, :read, opts) do
+      {:ok,
+       %{
+         entry: entry,
+         resource: {"storage_entry", id},
+         ancestors: Enum.map(graph.ancestor_ids, &{"storage_entry", &1}),
+         parent_revision: graph.parent_revision
+       }}
+    else
+      nil -> {:error, :not_found}
+      %EntryCatalog{} -> {:error, :not_found}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp source_uuid(id) do
+    if match?({:ok, ^id}, Ecto.UUID.cast(id)),
+      do: {:ok, id},
+      else: {:error, :invalid_source_identity}
+  end
+
+  defp source_volume(catalog, mount, opts) do
+    file_explorer(opts).list_volumes(opts)
+    |> Map.keys()
+    |> Enum.sort_by(&{&1 != catalog.volume, &1})
+    |> Enum.find_value(fn volume ->
+      case file_explorer(opts).resolve_root(volume, opts) do
+        {:ok, root} when root == mount.root_path -> {:ok, volume}
+        _unverified_root -> nil
+      end
+    end)
+    |> case do
+      nil -> {:error, :not_found}
+      owner -> owner
+    end
+  end
+
+  defp verify_source_path(catalog, mount, volume, opts) do
+    expected_kind = if catalog.kind == "directory", do: :directory, else: :file
+
+    case file_explorer(opts).inspect_root_path(volume, catalog.relative_path, opts) do
+      {:ok, %{root_path: root, relative_path: path, kind: kind}}
+      when root == mount.root_path and path == catalog.relative_path and kind == expected_kind ->
+        :ok
+
+      _unverified_path ->
+        {:error, :not_found}
+    end
+  end
+
+  defp source_entry(catalog, graph, volume) do
+    %Entry{
+      id: catalog.id,
+      mount_id: catalog.mount_id,
+      parent_id: graph.parent_id,
+      parent_revision: graph.parent_revision,
+      ancestor_ids: graph.ancestor_ids,
+      name:
+        if(catalog.relative_path == ".", do: volume, else: Path.basename(catalog.relative_path)),
+      type: if(catalog.kind == "directory", do: :directory, else: :file),
+      volume: volume,
+      relative_path: catalog.relative_path,
+      source: SourcePath.build_source(volume, catalog.relative_path)
+    }
+  end
+
   @doc "Returns storage entries as a page-shaped map consumed by DiskBridge."
   @spec list_documents(map()) :: {:ok, map()} | {:error, term()}
   def list_documents(params \\ %{}, opts \\ []) when is_map(params) do
@@ -139,13 +226,15 @@ defmodule Zaq.Storage do
   def update_document(request, opts \\ []) when is_map(request) do
     with {:ok, opts} <- disk_config_opts(request, opts),
          {:ok, file_id} <- required(request, "file_id", :file_id_required),
-         {:ok, {volume_name, path}} <- resolve_entry_ref(file_id, opts),
-         {:ok, %Entry{} = current_entry} <- file_info(volume_name, path, opts),
+         {:ok, %Entry{volume: volume_name, relative_path: path} = current_entry} <-
+           entry_for_ref(file_id, opts),
+         opts = Keyword.put(opts, :expected_mount_id, current_entry.mount_id),
          :ok <- authorize_entry(current_entry, :update, opts),
          {:ok, target} <- move_target(volume_name, path, request, opts),
          :ok <- authorize_move_destination(volume_name, path, target, opts),
-         :ok <- write_content(volume_name, path, request, opts),
+         {:ok, content} <- prepare_content(request),
          :ok <- move(volume_name, path, target, opts),
+         :ok <- write_content(volume_name, target, content, opts),
          {:ok, entry} <- file_info(volume_name, target, opts) do
       {:ok, %{status: "updated", entry: entry}}
     end
@@ -163,8 +252,10 @@ defmodule Zaq.Storage do
   end
 
   def delete_document(file_id, opts) when is_binary(file_id) do
-    with {:ok, {volume_name, path}} <- resolve_entry_ref(file_id, opts),
-         {:ok, %Entry{type: type} = entry} <- file_info(volume_name, path, opts),
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, %Entry{type: type, volume: volume_name, relative_path: path} = entry} <-
+           entry_for_ref(file_id, opts),
+         opts = Keyword.put(opts, :expected_mount_id, entry.mount_id),
          :ok <- authorize_entry(entry, :delete, opts),
          :ok <- delete_entry(volume_name, path, type, opts) do
       {:ok, %{status: "deleted"}}
@@ -174,10 +265,10 @@ defmodule Zaq.Storage do
   @doc "Lists source-scoped grants for a storage entry."
   @spec list_document_grants(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def list_document_grants(file_id, opts \\ []) when is_binary(file_id) do
-    catalog = entry_catalog(opts)
     permissions = permissions(opts)
 
-    with %EntryCatalog{} = entry <- catalog.by_id(file_id) || {:error, :not_found} do
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, entry} <- permission_entry(file_id, opts) do
       ancestors = entry_ancestor_resources(entry.id, opts)
 
       grants =
@@ -195,8 +286,13 @@ defmodule Zaq.Storage do
 
   @doc "Grants source-scoped access to a storage entry."
   @spec grant_document_access(String.t(), map()) :: {:ok, term()} | {:error, term()}
-  def grant_document_access(file_id, attrs, opts \\ []) when is_binary(file_id) and is_map(attrs),
-    do: file_id |> storage_resource() |> permissions(opts).grant(attrs)
+  def grant_document_access(file_id, attrs, opts \\ [])
+      when is_binary(file_id) and is_map(attrs) do
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, entry} <- permission_entry(file_id, opts) do
+      entry.id |> storage_resource() |> permissions(opts).grant(attrs)
+    end
+  end
 
   @doc "Replaces direct source-scoped grants for a storage entry."
   @spec replace_document_grants(String.t(), [map()], keyword()) :: {:ok, map()} | {:error, term()}
@@ -204,16 +300,17 @@ defmodule Zaq.Storage do
       when is_binary(file_id) and is_list(grants) do
     catalog = entry_catalog(opts)
 
-    with %EntryCatalog{} = entry <- catalog.by_id(file_id) || {:error, :not_found},
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, entry} <- permission_entry(file_id, opts),
          :ok <- authorize_manage_entry(entry, opts),
          {:ok, _direct} <-
            permissions(opts).replace(
-             storage_resource(file_id),
+             storage_resource(entry.id),
              normalize_grants(grants, opts),
              opts
            ) do
-      affected_ids = [file_id | Enum.map(catalog.descendants(file_id), & &1.id)]
-      {:ok, %{status: "updated", file_id: file_id, affected_file_ids: affected_ids}}
+      affected_ids = [entry.id | Enum.map(catalog.descendants(entry.id), & &1.id)]
+      {:ok, %{status: "updated", file_id: entry.id, affected_file_ids: affected_ids}}
     end
   end
 
@@ -228,19 +325,20 @@ defmodule Zaq.Storage do
       when is_binary(file_id) and is_list(grants) and is_list(revocations) do
     catalog = entry_catalog(opts)
 
-    with %EntryCatalog{} = entry <- catalog.by_id(file_id) || {:error, :not_found},
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, entry} <- permission_entry(file_id, opts),
          :ok <- authorize_manage_entry(entry, opts),
          {:ok, normalized_grants, normalized_revocations} <-
            normalize_permission_changes(grants, revocations, opts),
          {:ok, _direct} <-
            permissions(opts).mutate(
-             storage_resource(file_id),
+             storage_resource(entry.id),
              normalized_grants,
              normalized_revocations,
              opts
            ) do
-      affected_ids = [file_id | Enum.map(catalog.descendants(file_id), & &1.id)]
-      {:ok, %{status: "updated", file_id: file_id, affected_file_ids: affected_ids}}
+      affected_ids = [entry.id | Enum.map(catalog.descendants(entry.id), & &1.id)]
+      {:ok, %{status: "updated", file_id: entry.id, affected_file_ids: affected_ids}}
     end
   end
 
@@ -276,13 +374,15 @@ defmodule Zaq.Storage do
   @doc "Reports mounted storage volume counts."
   @spec volume_stats() :: {:ok, map()}
   def volume_stats(opts \\ []) do
-    with {:ok, opts} <- disk_config_opts(%{}, opts) do
+    with {:ok, opts} <- disk_config_opts(%{}, opts),
+         {:ok, root_volumes} <- existing_volume_roots(opts),
+         {:ok, roots} <- catalog_roots(root_volumes, opts) do
       volumes = list_volumes(opts)
 
       entries =
         Enum.flat_map(volumes, fn {volume, _root} -> search_volume(volume, ".", "", opts) end)
 
-      principal_resources = principal_count_resources(volumes, entries, opts)
+      principal_resources = principal_count_resources(Enum.map(roots, &elem(&1, 1)), entries)
 
       {:ok,
        %{
@@ -294,10 +394,7 @@ defmodule Zaq.Storage do
     end
   end
 
-  defp principal_count_resources(volumes, entries, opts) do
-    root_resources =
-      Enum.map(volumes, fn {volume, _root} -> catalog_volume_root(volume, opts) end)
-
+  defp principal_count_resources(root_resources, entries) do
     (root_resources ++ entries)
     |> Enum.flat_map(fn
       %{id: id, parent_id: parent_id} -> [id, parent_id]
@@ -310,14 +407,18 @@ defmodule Zaq.Storage do
   end
 
   defp list_volume_roots(params, opts) do
-    with {:ok, volumes} <- existing_volume_roots(opts) do
+    with {:ok, volumes} <- existing_volume_roots(opts),
+         {:ok, roots} <- catalog_roots(volumes, opts) do
+      stats = Map.new(volumes)
+
       entries =
-        Enum.map(volumes, fn {volume, stat} ->
-          catalog_entry = catalog_volume_root(volume, opts)
+        Enum.map(roots, fn {volume, catalog_entry} ->
+          stat = Map.fetch!(stats, volume)
 
           %Entry{
             id: catalog_entry.id,
             parent_id: catalog_entry.parent_id,
+            mount_id: catalog_entry.mount_id,
             name: volume,
             type: :directory,
             size: stat.size,
@@ -373,13 +474,25 @@ defmodule Zaq.Storage do
   end
 
   defp catalog_volume_root(volume, opts) do
-    case entry_catalog(opts).ensure(volume, ".", :directory) do
-      {:ok, entry} -> entry
-      {:error, _reason} -> %{id: nil, parent_id: nil}
+    with {:ok, mount} <- FileExplorer.resolve_mount(volume, opts),
+         {:ok, entry} <- entry_catalog(opts).ensure(mount, volume, ".", :directory) do
+      entry
+    else
+      {:error, reason} -> {:error, {:catalog_unavailable, reason}}
     end
   end
 
+  defp catalog_roots(volumes, opts) do
+    Enum.reduce_while(volumes, {:ok, []}, fn {volume, _root}, {:ok, entries} ->
+      case catalog_volume_root(volume, opts) do
+        %EntryCatalog{} = entry -> {:cont, {:ok, [{volume, entry} | entries]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
   defp list_directory_entries({nil, _path}, _params, _opts), do: {:error, :volume_required}
+  defp list_directory_entries({:error, reason}, _params, _opts), do: {:error, reason}
 
   defp list_directory_entries({volume_name, path}, params, opts) do
     with {:ok, entries} <- list_entries(volume_name, path, opts) do
@@ -457,7 +570,7 @@ defmodule Zaq.Storage do
   defp maybe_put_permissions(page, _permission_data, _include_permissions?, _opts), do: page
 
   defp listing_permission_data(entries, include_permissions?, opts) do
-    entries_with_ids = Enum.filter(entries, &is_binary(&1.id))
+    entries_with_ids = Enum.filter(entries, &mounted_entry?/1)
 
     if Keyword.get(opts, :skip_permissions, false) do
       %{ancestors_by_id: %{}, grants_by_id: %{}}
@@ -609,18 +722,16 @@ defmodule Zaq.Storage do
   end
 
   defp entry_from_source(source, opts) do
-    with {:ok, {volume_name, path}} <- resolve_entry_ref(source, opts),
-         {:ok, %Entry{} = entry} <- file_info(volume_name, path, opts),
+    with {:ok, %Entry{} = entry} <- entry_for_ref(source, opts),
          :ok <- authorize_entry(entry, :read, opts) do
       {:ok, entry}
     end
   end
 
   defp materialize_source(source, request, opts) do
-    with {:ok, {volume_name, path}} <- resolve_entry_ref(source, opts),
-         {:ok, %Entry{} = entry} <- file_info(volume_name, path, opts),
+    with {:ok, %Entry{} = entry} <- entry_for_ref(source, opts),
          :ok <- authorize_entry(entry, :read, opts),
-         {:ok, absolute_path} <- resolve_path(volume_name, entry.relative_path, opts),
+         {:ok, absolute_path} <- FileExplorer.resolve_entry_path(entry, opts),
          {:ok, binary} <-
            read_document(
              absolute_path,
@@ -656,10 +767,22 @@ defmodule Zaq.Storage do
         end
 
       true ->
-        with {:ok, config} <- fetch_single_enabled_disk_config(),
-             {:ok, storage_opts} <- VolumeConfig.opts_for_channel_config(config, opts) do
+        default_disk_config_opts(opts)
+    end
+  end
+
+  defp default_disk_config_opts(opts) do
+    case fetch_single_enabled_disk_config() do
+      {:ok, config} ->
+        with {:ok, storage_opts} <- VolumeConfig.opts_for_channel_config(config, opts) do
           {:ok, Keyword.merge(opts, storage_opts)}
         end
+
+      {:error, :disk_channel_config_not_found} = error ->
+        if volumes_configured?(opts), do: {:ok, opts}, else: error
+
+      error ->
+        error
     end
   end
 
@@ -697,19 +820,56 @@ defmodule Zaq.Storage do
   defp parse_config_id(_id), do: {:error, :invalid_disk_channel_config_id}
 
   defp resolve_entry_ref(ref, opts) when is_binary(ref) do
-    {:ok, catalog_entry_ref(ref, opts) || SourcePath.split_source(ref, nil, nil, opts)}
-  end
-
-  defp catalog_entry_ref(ref, opts) when is_binary(ref) and byte_size(ref) == 36 do
-    with {:ok, uuid} <- Ecto.UUID.cast(ref),
-         %EntryCatalog{volume: volume, relative_path: path} <- entry_catalog(opts).by_id(uuid) do
-      {volume, path}
+    if dashed_uuid?(ref) do
+      with {:ok, uuid} <- Ecto.UUID.cast(ref),
+           %EntryCatalog{mount_id: mount_id} = entry when not is_nil(mount_id) <-
+             entry_catalog(opts).by_id(uuid) do
+        volume_for_entry(entry, opts)
+      else
+        _ -> {:error, :not_found}
+      end
     else
-      _ -> nil
+      {:ok, SourcePath.split_source(ref, nil, nil, opts)}
     end
   end
 
-  defp catalog_entry_ref(_ref, _opts), do: nil
+  defp volume_for_entry(entry, opts) do
+    list_volumes(opts)
+    |> Enum.sort_by(fn {volume, _root} -> volume != entry.volume end)
+    |> Enum.reduce_while({:error, :not_found}, fn {volume, _root}, error ->
+      case FileExplorer.resolve_mount(volume, opts) do
+        {:ok, %{id: id}} when id == entry.mount_id ->
+          {:halt, {:ok, {volume, entry.relative_path}}}
+
+        _ ->
+          {:cont, error}
+      end
+    end)
+  end
+
+  defp entry_for_ref(ref, opts) do
+    with {:ok, {volume, path}} <- resolve_entry_ref(ref, opts),
+         {:ok, %Entry{} = entry} <- file_info(volume, path, opts) do
+      cond do
+        not mounted_entry?(entry) -> {:error, :unauthorized}
+        dashed_uuid?(ref) and ref != entry.id -> {:error, :not_found}
+        true -> {:ok, entry}
+      end
+    end
+  end
+
+  defp permission_entry(id, opts) do
+    if dashed_uuid?(id), do: entry_for_ref(id, opts), else: {:error, :not_found}
+  end
+
+  defp dashed_uuid?(ref) when is_binary(ref),
+    do:
+      String.match?(
+        ref,
+        ~r/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+      )
+
+  defp dashed_uuid?(_ref), do: false
 
   defp content_answer(%Entry{} = entry, binary, request, opts) do
     mime_type = mime(opts).from_path(entry.name)
@@ -734,16 +894,21 @@ defmodule Zaq.Storage do
 
   defp textual_mime?(_), do: false
 
-  defp write_content(volume_name, path, request, opts) do
+  defp prepare_content(request) do
     case MapUtils.present_value(request, "content") do
       nil ->
-        :ok
+        {:ok, :unchanged}
 
       _content ->
-        with {:ok, content} <- decode_content(request),
-             {:ok, _absolute_path} <- save_file(volume_name, path, content, opts) do
-          :ok
-        end
+        decode_content(request)
+    end
+  end
+
+  defp write_content(_volume, _path, :unchanged, _opts), do: :ok
+
+  defp write_content(volume, path, content, opts) do
+    with {:ok, _absolute_path} <- save_file(volume, path, content, opts) do
+      :ok
     end
   end
 
@@ -771,17 +936,20 @@ defmodule Zaq.Storage do
   defp move_parent_directory(volume, volume, _opts), do: {:ok, "."}
 
   defp move_parent_directory(volume, parent_id, opts) do
-    case catalog_entry_ref(parent_id, opts) do
-      {^volume, dir} ->
-        {:ok, dir}
+    cond do
+      dashed_uuid?(parent_id) ->
+        with {:ok, {owner_volume, dir}} <- resolve_entry_ref(parent_id, opts),
+             {:ok, owner} <- FileExplorer.resolve_mount(owner_volume, opts),
+             {:ok, target} <- FileExplorer.resolve_mount(volume, opts),
+             true <- owner.id == target.id || {:error, :cross_volume_move_unsupported} do
+          {:ok, dir}
+        end
 
-      {_volume, _dir} ->
+      Map.has_key?(list_volumes(opts), parent_id) ->
         {:error, :cross_volume_move_unsupported}
 
-      nil ->
-        if Map.has_key?(list_volumes(opts), parent_id),
-          do: {:error, :cross_volume_move_unsupported},
-          else: {:error, :not_found}
+      true ->
+        {:error, :not_found}
     end
   end
 
@@ -792,6 +960,7 @@ defmodule Zaq.Storage do
 
       new_path ->
         case split_parent(new_path, opts) do
+          {:error, reason} -> {:error, reason}
           {^volume_name, dir} -> {:ok, dir |> Path.join(name) |> SourcePath.normalize_relative()}
           {nil, dir} -> {:ok, dir |> Path.join(name) |> SourcePath.normalize_relative()}
           {_other_volume, _dir} -> {:error, :cross_volume_move_unsupported}
@@ -815,8 +984,11 @@ defmodule Zaq.Storage do
 
   defp storage_resource(file_id), do: %StorageEntry{id: file_id}
 
-  defp can_read_entry?(%Entry{id: id}, permission_data, opts) do
+  defp can_read_entry?(%Entry{id: id} = entry, permission_data, opts) do
     cond do
+      not mounted_entry?(entry) ->
+        false
+
       Keyword.get(opts, :skip_permissions, false) ->
         true
 
@@ -835,6 +1007,9 @@ defmodule Zaq.Storage do
     resource = storage_resource(id)
 
     cond do
+      not mounted_entry?(entry) ->
+        {:error, :unauthorized}
+
       Keyword.get(opts, :skip_permissions, false) ->
         :ok
 
@@ -898,7 +1073,7 @@ defmodule Zaq.Storage do
     end
   end
 
-  defp authorize_manage_entry(%EntryCatalog{id: id}, opts) do
+  defp authorize_manage_entry(%{id: id}, opts) do
     cond do
       Keyword.get(opts, :skip_permissions, false) ->
         :ok
@@ -914,6 +1089,10 @@ defmodule Zaq.Storage do
       true ->
         {:error, :unauthorized}
     end
+  end
+
+  defp mounted_entry?(%Entry{id: id, mount_id: mount_id}) do
+    match?({:ok, _}, Ecto.UUID.cast(id)) and match?({:ok, _}, Ecto.UUID.cast(mount_id))
   end
 
   defp person_from_opts(opts) do
@@ -1114,6 +1293,9 @@ defmodule Zaq.Storage do
     path = path |> SourcePath.normalize_relative() |> String.trim_trailing("/")
 
     case split_parent(path, opts) do
+      {:error, reason} ->
+        {:error, reason}
+
       {nil, _relative_path} ->
         {:error, :volume_required}
 
@@ -1145,6 +1327,7 @@ defmodule Zaq.Storage do
     path = MapUtils.present_value(request, "path") || "."
 
     case split_parent(path, opts) do
+      {:error, reason} -> {:error, reason}
       {nil, dir} -> default_destination(dir, opts)
       {volume_name, dir} -> {:ok, {volume_name, dir}}
     end
@@ -1172,7 +1355,10 @@ defmodule Zaq.Storage do
       {:ok, {volume, path}} when is_binary(volume) ->
         {volume, path}
 
-      _ ->
+      {:error, reason} ->
+        {:error, reason}
+
+      {:ok, _unqualified} ->
         volumes = list_volumes(opts)
 
         if Map.has_key?(volumes, parent) do

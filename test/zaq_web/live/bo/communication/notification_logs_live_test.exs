@@ -8,6 +8,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLiveTest do
   setup :verify_on_exit!
 
   alias Zaq.Engine.Notifications.NotificationLog
+  alias Zaq.Event
   alias Zaq.Repo
 
   # ---------------------------------------------------------------------------
@@ -26,9 +27,18 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLiveTest do
 
   defp authed_conn(conn) do
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :channels@localhost end)
+    stub_engine_reads()
     user = user_fixture()
     {:ok, user} = Zaq.Accounts.change_password(user, %{password: "StrongPass1!"})
     init_test_session(conn, %{user_id: user.id})
+  end
+
+  defp stub_engine_reads do
+    stub(Zaq.NodeRouterMock, :dispatch, fn %Event{next_hop: %{destination: :engine}, opts: opts} =
+                                             event ->
+      true = Keyword.fetch!(opts, :action) in [:list_notification_logs, :get_notification_log]
+      Zaq.NodeRouter.dispatch(event)
+    end)
   end
 
   # ---------------------------------------------------------------------------
@@ -47,16 +57,51 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLiveTest do
                live(conn, ~p"/bo/channels/notifications/logs")
     end
 
-    test "renders service unavailable page when channels role is missing", %{conn: conn} do
-      stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> nil end)
+    test "renders saved logs and details with Engine available and Channels missing", %{
+      conn: conn
+    } do
+      engine = Map.fetch!(Zaq.NodeRouter.supervisor_map(), :engine)
+
+      stub(Zaq.NodeRouterMock, :find_node, fn supervisor ->
+        if supervisor == engine, do: node()
+      end)
+
+      stub_engine_reads()
+
+      log =
+        log_fixture(%{
+          recipient_name: "Saved recipient",
+          payload: %{"subject" => "Undelivered report", "body" => "Complete saved report"}
+        })
+
       user = user_fixture()
       {:ok, user} = Zaq.Accounts.change_password(user, %{password: "StrongPass1!"})
       conn = init_test_session(conn, %{user_id: user.id})
 
-      {:ok, _view, html} = live(conn, ~p"/bo/channels/notifications/logs")
+      {:ok, view, html} = live(conn, ~p"/bo/channels/notifications/logs")
 
+      refute html =~ "Service Unavailable"
+      assert html =~ "Saved recipient"
+      html = view |> element("button[phx-value-id='#{log.id}']") |> render_click()
+      assert html =~ "Undelivered report"
+      assert html =~ "Complete saved report"
+    end
+
+    test "renders service unavailable when Engine is missing even if Channels is available", %{
+      conn: conn
+    } do
+      channels = Map.fetch!(Zaq.NodeRouter.supervisor_map(), :channels)
+
+      stub(Zaq.NodeRouterMock, :find_node, fn supervisor ->
+        if supervisor == channels, do: node()
+      end)
+
+      user = user_fixture()
+      {:ok, user} = Zaq.Accounts.change_password(user, %{password: "StrongPass1!"})
+      conn = init_test_session(conn, %{user_id: user.id})
+      {:ok, _view, html} = live(conn, ~p"/bo/channels/notifications/logs")
       assert html =~ "Service Unavailable"
-      assert html =~ "Channels"
+      assert html =~ "Engine"
     end
   end
 
@@ -65,6 +110,123 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLiveTest do
       conn = authed_conn(conn)
       {:ok, _view, html} = live(conn, ~p"/bo/channels/notifications/logs")
       assert html =~ "No notifications sent yet"
+    end
+  end
+
+  describe "read failures" do
+    test "an oversized filter reports an input error without pretending Engine is down", %{
+      conn: conn
+    } do
+      log_fixture(%{recipient_name: "Current recipient"})
+      {:ok, view, _html} = live(authed_conn(conn), ~p"/bo/channels/notifications/logs")
+
+      html =
+        view
+        |> element("input[phx-keyup='filter_recipient']")
+        |> render_keyup(%{"value" => String.duplicate("a", 257)})
+
+      assert html =~ "Invalid notification log filters or page"
+      assert html =~ "Current recipient"
+      refute html =~ "Service Unavailable"
+    end
+
+    test "malformed and deleted modal IDs do not crash the page", %{conn: conn} do
+      log = log_fixture()
+      {:ok, view, _html} = live(authed_conn(conn), ~p"/bo/channels/notifications/logs")
+      html = render_click(view, "view_log", %{"id" => "not-an-id"})
+      assert html =~ "Notification log is no longer available"
+      Repo.delete!(log)
+      html = render_click(view, "view_log", %{"id" => to_string(log.id)})
+      assert html =~ "Notification log is no longer available"
+      refute html =~ "Service Unavailable"
+    end
+
+    test "an Engine RPC failure after mount hides stale list and modal content", %{conn: conn} do
+      log =
+        log_fixture(%{
+          payload: %{"subject" => "Selected report", "body" => "Stale report details"}
+        })
+
+      {:ok, view, _html} = live(authed_conn(conn), ~p"/bo/channels/notifications/logs")
+      html = view |> element("button[phx-value-id='#{log.id}']") |> render_click()
+      assert html =~ "Stale report details"
+      stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> nil end)
+      owner = self()
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn %Event{
+                                                 next_hop: %{destination: :engine},
+                                                 opts: opts
+                                               } = event ->
+        send(owner, {:engine_read_options, opts})
+
+        Zaq.NodeRouter.dispatch(event, %{
+          whereis_fn: fn _supervisor -> nil end,
+          node_list_fn: fn -> [:unavailable_engine@localhost] end,
+          rpc_call_with_timeout_fn: fn _node, _module, _function, _args, _timeout ->
+            send(owner, :engine_rpc_disconnected)
+            exit(:noconnection)
+          end
+        })
+      end)
+
+      html =
+        view
+        |> element("input[phx-keyup='filter_recipient']")
+        |> render_keyup(%{"value" => "changed"})
+
+      assert html =~ "Service Unavailable"
+      assert html =~ "Engine"
+      refute html =~ "Stale report details"
+      assert_received :engine_rpc_disconnected
+      assert_received {:engine_read_options, opts}
+      assert opts[:action] == :list_notification_logs
+      assert opts[:confidential] == true
+    end
+
+    test "a failed detail read hides previously selected report content", %{conn: conn} do
+      log =
+        log_fixture(%{payload: %{"subject" => "Report", "body" => "Previously selected content"}})
+
+      {:ok, view, _html} = live(authed_conn(conn), ~p"/bo/channels/notifications/logs")
+
+      assert view |> element("button[phx-value-id='#{log.id}']") |> render_click() =~
+               "Previously selected content"
+
+      stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> nil end)
+      owner = self()
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn %Event{
+                                                 next_hop: %{destination: :engine},
+                                                 request: %{id: id}
+                                               } = event ->
+        send(owner, {:requested_log, id, event.opts[:action]})
+        Zaq.NodeRouter.dispatch(event, %{whereis_fn: fn _ -> nil end, node_list_fn: fn -> [] end})
+      end)
+
+      html = view |> element("button[phx-value-id='#{log.id}']") |> render_click()
+      assert html =~ "Service Unavailable"
+      refute html =~ "Previously selected content"
+      expected_id = to_string(log.id)
+      assert_received {:requested_log, ^expected_id, :get_notification_log}
+    end
+
+    test "an account deleted after mount cannot retain access through cached BO identity", %{
+      conn: conn
+    } do
+      conn = authed_conn(conn)
+      user = Zaq.Accounts.get_user!(get_session(conn, :user_id))
+      log_fixture(%{recipient_name: "Protected saved recipient"})
+      {:ok, view, html} = live(conn, ~p"/bo/channels/notifications/logs")
+      assert html =~ "Protected saved recipient"
+      assert {:ok, _} = Zaq.Accounts.delete_user(user)
+
+      html =
+        view
+        |> element("input[phx-keyup='filter_recipient']")
+        |> render_keyup(%{"value" => "saved"})
+
+      assert html =~ "Service Unavailable"
+      refute html =~ "Protected saved recipient"
     end
   end
 
@@ -317,6 +479,17 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationLogsLiveTest do
   end
 
   describe "pagination" do
+    test "previous page reloads the first page after advancing", %{conn: conn} do
+      Enum.each(1..21, fn i -> log_fixture(%{sender: "return-page-#{i}"}) end)
+      {:ok, view, _html} = live(authed_conn(conn), ~p"/bo/channels/notifications/logs")
+
+      assert view |> element("button", "Next →") |> render_click() =~ "Page 2 of 2"
+      html = view |> element("button", "← Prev") |> render_click()
+      assert html =~ "Page 1 of 2"
+      assert html =~ "21 total"
+      refute html =~ "Service Unavailable"
+    end
+
     test "shows total count", %{conn: conn} do
       Enum.each(1..3, fn i ->
         log_fixture(%{sender: "sender_#{i}"})

@@ -17,7 +17,8 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     ChunkRefreshSource,
     Document,
     DocumentConversion,
-    ExternalSource
+    ExternalSource,
+    SourceBinding
   }
 
   alias Zaq.Repo
@@ -169,18 +170,25 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   defp start_refresh(id, identity, markdown, user, context, reservation_id) do
     config = configuration(context)
 
+    context =
+      if match?(%{role: %{name: "super_admin"}}, user),
+        do: Map.put(context, :skip_permissions, true),
+        else: context
+
+    initialize = &initialize_refresh(identity, markdown, context, &1)
+
     Repo.transaction(fn ->
       lock_source(identity.source)
 
       case {Repo.get(__MODULE__, id), reservation_id} do
         {nil, nil} ->
-          start_standalone(id, identity, markdown, user, config)
+          start_standalone(id, identity, user, config, initialize)
 
         {nil, _reservation_id} ->
           Repo.rollback(:invalid_refresh_reservation)
 
         {%__MODULE__{} = attempt, reservation_id} ->
-          start_existing(attempt, identity, markdown, user, config, reservation_id)
+          start_existing(attempt, identity, user, config, reservation_id, initialize)
       end
     end)
     |> case do
@@ -196,8 +204,8 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   defp invalidate_index_cache(%{defer_index_cache_invalidation: true}), do: :ok
   defp invalidate_index_cache(_context), do: ChunkLanguages.invalidate()
 
-  defp start_standalone(id, identity, markdown, user, config) do
-    initialize_refresh(identity, markdown, fn document ->
+  defp start_standalone(id, identity, user, config, initialize) do
+    initialize.(fn document ->
       insert_attempt(id, identity.source, user, config, %{
         document_id: document.id,
         initialized: true
@@ -208,23 +216,23 @@ defmodule Zaq.Ingestion.ChunkRefresh do
   defp start_existing(
          %__MODULE__{initialized: true} = attempt,
          identity,
-         _markdown,
          user,
          config,
-         reservation_id
+         reservation_id,
+         _initialize
        ) do
     unwrap(check_supplied_reservation(reservation_id, attempt, user.id, identity.source, config))
     document = unwrap(current_document(attempt, user.id, identity.source, config))
     {document, 0}
   end
 
-  defp start_existing(_attempt, _identity, _markdown, _user, _config, nil),
+  defp start_existing(_attempt, _identity, _user, _config, nil, _initialize),
     do: Repo.rollback(:reservation_required)
 
-  defp start_existing(attempt, identity, markdown, user, config, _reservation_id) do
+  defp start_existing(attempt, identity, user, config, _reservation_id, initialize) do
     unwrap(check_reservation(attempt, user.id, identity.source, config))
 
-    initialize_refresh(identity, markdown, fn document ->
+    initialize.(fn document ->
       check_reserved_document!(attempt, document)
       attempt |> change(%{initialized: true, document_id: document.id}) |> Repo.update!()
     end)
@@ -234,8 +242,9 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     if Chunk.table_exists?(), do: :ok, else: {:error, :index_not_configured}
   end
 
-  defp initialize_refresh(identity, markdown, persist_attempt) do
+  defp initialize_refresh(identity, markdown, context, persist_attempt) do
     unwrap(ensure_index())
+    {binding, record} = unwrap(refresh_identity(identity, context))
 
     existing =
       unwrap(Document.insert_new(%{source: identity.source}, sync_permissions?: true))
@@ -243,8 +252,27 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     document = lock_document(existing.id) || Repo.rollback(:stale_refresh)
 
     attempt = persist_attempt.(document)
-    initialize(attempt, document, identity, markdown)
+    initialize(attempt, document, record, binding, markdown)
   end
+
+  defp refresh_identity(identity, context) do
+    if SourceBinding.supported?(identity.source) do
+      with {:ok, binding, record} <- SourceBinding.refresh(identity.source, context),
+           {:ok, _owner} <-
+             ChunkRefreshSource.owner(refresh_watch_record(context, record), identity.source) do
+        {:ok,
+         {binding,
+          %{identity.record | parent_id: record.parent_id, parent_ids: record.parent_ids}}}
+      end
+    else
+      {:ok, {nil, identity.record}}
+    end
+  end
+
+  defp refresh_watch_record(%{watch_record: _} = context, record),
+    do: %{context | watch_record: record}
+
+  defp refresh_watch_record(context, _record), do: context
 
   defp insert_attempt(id, source, user, config, attrs) do
     fields = %{
@@ -275,17 +303,22 @@ defmodule Zaq.Ingestion.ChunkRefresh do
     if replaced? or superseded?, do: Repo.rollback(:stale_refresh)
   end
 
-  defp initialize(attempt, document, identity, markdown) do
-    document =
+  defp initialize(attempt, document, record, binding, markdown) do
+    changeset =
       document
       |> Document.changeset(%{
-        title: identity.record.name,
+        title: record.name,
         content: markdown,
         content_type: "markdown",
-        metadata: ExternalSource.metadata(identity.record)
+        metadata: ExternalSource.metadata(record)
       })
       |> put_change(:chunk_refresh_id, attempt.id)
       |> put_change(:chunk_refresh_started_at, attempt.reserved_at || DateTime.utc_now())
+
+    document =
+      changeset
+      |> SourceBinding.put_changes(binding)
+      |> unwrap()
       |> Repo.update()
       |> unwrap(:invalid_document)
 

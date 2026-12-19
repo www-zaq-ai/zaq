@@ -157,11 +157,15 @@ defmodule Zaq.Engine.DataSources do
   def process_watch_changes(%{watch_channel_id: id} = request) do
     with %WatchChannel{} = watch_channel <-
            Repo.get(WatchChannel, id) || {:error, :watch_channel_not_found},
+         :ok <- validate_ingestion_watch(watch_channel),
          :ok <- maybe_validate_checkpoint(watch_channel, request),
          {:ok, result} <- dispatch_ingestion_changes(watch_channel, request),
          {:ok, _watch_channel} <- maybe_update_checkpoint(watch_channel, request) do
       {:ok, result}
     else
+      {:error, :watch_source_unavailable} = error ->
+        error
+
       {:error, reason} = error ->
         _ = mark_watch_channel_error(id, reason)
         error
@@ -169,6 +173,24 @@ defmodule Zaq.Engine.DataSources do
   end
 
   def process_watch_changes(_request), do: {:error, :missing_watch_channel_id}
+
+  defp validate_ingestion_watch(%WatchChannel{} = watch) do
+    config = Repo.get(ChannelConfig, watch.config_id)
+
+    if watch.status in ["active", "error"] and
+         (is_nil(watch.expiration_at) or
+            DateTime.compare(watch.expiration_at, DateTime.utc_now()) == :gt) and
+         match?(%ChannelConfig{kind: "data_source", enabled: true, archived_at: nil}, config) and
+         config.provider == watch.provider and
+         String.starts_with?(
+           watch.target_source || "",
+           "data_source/#{watch.provider}/#{watch.config_id}/"
+         ) do
+      :ok
+    else
+      {:error, :watch_source_unavailable}
+    end
+  end
 
   @doc "Marks a watch channel stopped after provider teardown succeeds."
   def mark_watch_channel_stopped(id) do
@@ -505,7 +527,7 @@ defmodule Zaq.Engine.DataSources do
       Event.new(
         ingestion_changes_request(watch_channel, request),
         :ingestion,
-        opts: [action: :process_data_source_changes]
+        opts: [action: :process_data_source_changes, skip_permissions: true, confidential: true]
       )
 
     event |> node_router_module().dispatch() |> normalize_ingestion_response()

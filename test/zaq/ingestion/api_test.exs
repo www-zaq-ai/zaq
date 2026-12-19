@@ -2,9 +2,13 @@ defmodule Zaq.Ingestion.ApiTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
   alias Zaq.Ingestion.Api
   alias Zaq.Ingestion.Document
+  alias Zaq.Ingestion.IndexRequest
+  alias Zaq.Ingestion.IngestJob
+  alias Zaq.Repo
 
   defmodule StubIngestion do
     def list_document_sources(query), do: [{:source, query}]
@@ -79,6 +83,88 @@ defmodule Zaq.Ingestion.ApiTest do
     assert result.request == event.request
     assert result.next_hop == event.next_hop
     assert result.opts == event.opts
+  end
+
+  test "ingest event uses only the envelope actor, never request actor or skip flags" do
+    {:ok, record} =
+      Provenance.seal(%Record{
+        id: "api-watch-#{Ecto.UUID.generate()}",
+        kind: :file,
+        attributes: %{"provider" => "google_drive", "config_id" => "1"}
+      })
+
+    event =
+      Event.new(
+        %{
+          record: record,
+          attempt_id: Ecto.UUID.generate(),
+          actor: %{person_id: 999, skip_permissions: true},
+          skip_permissions: true
+        },
+        :ingestion,
+        actor: %{person_id: 42},
+        opts: [action: :enqueue_index_document, back_office: true, confidential: true]
+      )
+
+    assert %Event{response: {:error, reason}} =
+             Api.handle_event(event, :enqueue_index_document, nil)
+
+    assert reason in [:unauthorized, :invalid_index_document_input]
+    refute Repo.get(IngestJob, event.request.attempt_id)
+  end
+
+  test "queued BO authority is derived from the current user, not actor bypass fields" do
+    for {factory, privileged?} <- [super_admin_fixture: true, staff_fixture: false] do
+      user = apply(Zaq.AccountsFixtures, factory, [])
+      {:ok, user} = Zaq.Accounts.change_password(user, %{password: "StrongPass1!"})
+
+      {:ok, record} =
+        Provenance.seal(%Record{
+          id: "bo-admission-#{Ecto.UUID.generate()}",
+          kind: :file,
+          attributes: %{"provider" => "google_drive", "config_id" => "1"}
+        })
+
+      attempt = Ecto.UUID.generate()
+
+      event =
+        Event.new(%{record: record, attempt_id: attempt}, :ingestion,
+          actor: %{user_id: user.id, skip_permissions: true, person_id: 2_147_483_647},
+          opts: [action: :enqueue_index_document, back_office: true, confidential: true]
+        )
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert %Event{response: {:ok, %{root_job_id: root_id}}} =
+                 Api.handle_event(event, :enqueue_index_document, nil)
+
+        assert %IngestJob{root_job_id: ^root_id} = job = Repo.get!(IngestJob, attempt)
+        assert {:ok, context} = IndexRequest.worker_context(job)
+        assert context.actor.user_id == user.id
+        refute Map.has_key?(context.actor, :person_id)
+        assert context.skip_permissions == privileged?
+        refute Map.has_key?(context.actor, :skip_permissions)
+      end)
+    end
+  end
+
+  test "a password-blocked BO user cannot queue an ingestion using cached authority" do
+    user = Zaq.AccountsFixtures.super_admin_fixture()
+
+    {:ok, record} =
+      Provenance.seal(%Record{
+        id: "blocked-admission",
+        kind: :file,
+        attributes: %{"provider" => "google_drive", "config_id" => "1"}
+      })
+
+    event =
+      Event.new(%{record: record, attempt_id: Ecto.UUID.generate()}, :ingestion,
+        actor: %{user_id: user.id, skip_permissions: true},
+        opts: [action: :enqueue_index_document, back_office: true, confidential: true]
+      )
+
+    assert %Event{response: {:error, :unauthorized}} =
+             Api.handle_event(event, :enqueue_index_document, nil)
   end
 
   test "lists document sources through the ingestion boundary" do

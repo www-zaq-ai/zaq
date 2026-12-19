@@ -2,8 +2,9 @@ defmodule Zaq.Engine.Notifications.NotificationLog do
   @moduledoc """
   Ecto schema for notification audit logs.
 
-  Each `notify/1` call creates one log record. The payload (subject + body) is
-  stored here — Oban job args carry only the `log_id`.
+  Notifications with recipient channels create a log; explicit maintenance reports
+  also create one without delivery channels. The payload (subject + body) is stored
+  here. A report's unique typed-user log is its durable publication receipt.
 
   ## Status lifecycle
 
@@ -40,9 +41,12 @@ defmodule Zaq.Engine.Notifications.NotificationLog do
     field :status, :string, default: "pending"
     field :threading, :map
     field :thread_key, :string
+    field :admin_report_id, :id
 
     timestamps(type: :utc_datetime, updated_at: false)
   end
+
+  @type t :: %__MODULE__{}
 
   @doc """
   Creates a new notification log record. Status defaults to `"pending"`.
@@ -54,6 +58,68 @@ defmodule Zaq.Engine.Notifications.NotificationLog do
     %__MODULE__{}
     |> changeset(attrs_with_defaults)
     |> Repo.insert()
+  end
+
+  @doc "Returns table summaries and their filtered count; callers own BO authorization."
+  @spec list_page(pos_integer(), pos_integer(), String.t()) :: map()
+  def list_page(page, per_page, recipient_filter) do
+    query =
+      if recipient_filter == "" do
+        from(l in __MODULE__)
+      else
+        pattern = "%#{recipient_filter}%"
+        from(l in __MODULE__, where: ilike(l.recipient_name, ^pattern))
+      end
+
+    total = Repo.aggregate(query, :count)
+
+    logs =
+      Repo.all(
+        from(l in query,
+          select: map(l, [:id, :sender, :recipient_name, :channels_tried, :status, :inserted_at]),
+          order_by: [desc: l.inserted_at],
+          limit: ^per_page,
+          offset: ^((page - 1) * per_page)
+        )
+      )
+
+    %{logs: logs, total: total}
+  end
+
+  @doc "Reads a saved audit log by its validated ID; callers own BO authorization."
+  @spec get(pos_integer()) :: %__MODULE__{} | nil
+  def get(id), do: Repo.get(__MODULE__, id)
+
+  @doc "Creates or returns the unique user receipt for a persisted maintenance report."
+  @spec create_report_log(pos_integer(), map()) ::
+          {:ok, %__MODULE__{}} | {:error, Ecto.Changeset.t()}
+  def create_report_log(report_id, attrs) do
+    changeset =
+      %__MODULE__{}
+      |> changeset(Map.put_new(attrs, :channels_tried, []))
+      |> put_change(:admin_report_id, report_id)
+      |> validate_required([:admin_report_id, :recipient_ref_type, :recipient_ref_id])
+      |> validate_inclusion(:recipient_ref_type, ["user"])
+      |> validate_number(:recipient_ref_id, greater_than: 0)
+      |> foreign_key_constraint(:admin_report_id)
+      |> unique_constraint([:admin_report_id, :recipient_ref_type, :recipient_ref_id],
+        name: :notification_admin_report_recipient
+      )
+
+    with {:ok, _inserted} <-
+           Repo.insert(changeset,
+             on_conflict: :nothing,
+             conflict_target:
+               {:unsafe_fragment,
+                "(admin_report_id, recipient_ref_type, recipient_ref_id) WHERE admin_report_id IS NOT NULL"}
+           ) do
+      {:ok,
+       Repo.get_by!(__MODULE__,
+         admin_report_id: report_id,
+         recipient_ref_type: "user",
+         recipient_ref_id: get_field(changeset, :recipient_ref_id)
+       )}
+    end
   end
 
   @doc "Updates a log's typed recipient reference without modifying its audit payload or delivery status."

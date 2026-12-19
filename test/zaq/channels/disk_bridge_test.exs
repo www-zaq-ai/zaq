@@ -392,6 +392,8 @@ defmodule Zaq.Channels.DiskBridgeTest do
                DiskBridge.get_file(config(), %{"file_id" => "42"})
 
       assert_received {:dispatch, :storage, :describe_document, %{file_id: "42"}}
+      assert_received {:dispatch_opts, :storage, :describe_document, opts}
+      refute opts[:confidential]
     end
 
     test "stringifies an integer file_id" do
@@ -667,6 +669,29 @@ defmodule Zaq.Channels.DiskBridgeTest do
                DiskBridge.download_document(config(), %{"file_id" => "42"})
 
       assert_received {:dispatch, :storage, :describe_document, %{file_id: "42"}}
+      assert_received {:dispatch_opts, :storage, :describe_document, opts}
+      assert opts[:confidential] == true
+      refute_received {:dispatch, :storage, _action, _request}
+    end
+
+    test "confidential download carries the same option into the permission read" do
+      Process.put(:stub_responses, [
+        {:ok, entry("42")},
+        {:ok, %{effective_permissions: [grant("7")]}}
+      ])
+
+      assert {:ok, %{record: %Record{permissions: [%Record{}]}}} =
+               DiskBridge.download_document(config(), %{
+                 "file_id" => "42",
+                 "include_permissions" => true
+               })
+
+      assert_received {:dispatch_opts, :storage, :describe_document, describe_opts}
+      assert_received {:dispatch_opts, :storage, :list_document_grants, permission_opts}
+      assert_received {:dispatch, :storage, :describe_document, %{file_id: "42"}}
+      assert_received {:dispatch, :storage, :list_document_grants, %{file_id: "42"}}
+      assert describe_opts[:confidential] == true
+      assert permission_opts[:confidential] == true
       refute_received {:dispatch, :storage, _action, _request}
     end
 

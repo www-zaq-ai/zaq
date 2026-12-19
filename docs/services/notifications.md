@@ -75,10 +75,70 @@ Empty `recipient_channels` is valid.
 
 `recipient_ref` type: `{:user, integer()} | {:person, integer()} | nil`
 
+### Durable maintenance reports
+
+`Notifications.record_admin_report/3` records version-one report text and a pending
+publication intent under a stable producer key. Exact key/text retries return the
+same record; changing the text returns `:report_key_conflict`. The producing domain
+owns structured report data and renders the complete subject/body. Engine treats
+that text as opaque and does not truncate it or interpret source identities.
+
+This API requires explicit trusted `skip_permissions: true` options. It performs
+no delivery and can participate in the coordinated maintenance transaction that
+writes the producer's report and cleanup results. The Disk upgrade producer and
+its atomic cleanup remain tracked under `zaq-w2e.48`.
+
+After commit, `publish_admin_report/2` creates ordinary notification logs for current
+BO users whose persisted role is `admin`. The Engine `:publish_admin_report` event
+accepts a persisted `report_id`; authorization comes only from top-level trusted
+event options, never request/actor role, recipient or bypass fields. Runtime
+cross-role calls use NodeRouter. Publishing inside a caller transaction returns
+`:report_not_committed`; no eligible admins returns `:no_admin_recipients` and
+leaves an unpublished report pending.
+
+The report-row lock, receipt insertion and published transition share a transaction.
+A database-unique report/user key on `notification_logs` makes those logs the
+durable receipts. Logs are persisted even for users without recipient addresses;
+ordinary empty-recipient `notify/2` calls still skip without a log. Publication
+means BO-visible receipts exist, not that external delivery succeeded. Existing
+shared authenticated BO log visibility is unchanged.
+
+`deliver: false` persists BO-only receipts. A later call resumes pending logs through
+the existing notification delivery pipeline, reloading each recipient's current
+role/address first. Deleted or demoted users receive no outbound attempt. Each
+attempt locks its saved log in a separate delivery transaction, outside the
+producer's transaction. Terminal logs are not resent. Channels absence, RPC exits
+or transport failure cannot erase committed report text or receipts. A crash after
+an external send but before its status commits can repeat external delivery;
+receipt uniqueness is not an exactly-once transport guarantee.
+
+### BO audit-log reads
+
+`Notifications.list_logs/2` and `get_log/2` revalidate the current authenticated BO
+actor before reading shared logs. The Engine `:list_notification_logs` and
+`:get_notification_log` events take that identity from `event.actor`, never request
+fields or a permission-bypass option. Browsing is not restricted to admins or to a
+log's recipient; outbound recipient selection is a separate contract.
+
+The BO log page dispatches confidential Engine events and requires only Engine,
+not Channels. Neither query invokes a delivery bridge. Pagination, trimmed
+case-insensitive recipient filtering, full payload detail and threading display
+retain their existing behavior. List replies carry table summaries; complete bodies
+and threading are loaded only for detail, not copied into every paginated reply.
+Pages have 1–100 rows, offsets at most 1,000,000,
+and valid UTF8 filters at most 256 graphemes/1024 bytes; SQL wildcard semantics are
+preserved. Invalid queries return `:invalid_notification_log_query`; invalid or
+deleted detail IDs return `:not_found` rather than a cast exception.
+
+If Engine fails after mount, the page hides cached rows and selected detail behind
+its service-unavailable state. Missing details and invalid filters use the existing
+BO error flash. Delivery failure, absent connectors and missing Channels do not
+prevent reading an already-saved log or its complete maintenance-report body.
+
 ### `Zaq.Engine.Notifications.NotificationLog` — Ecto schema
 
-Audit log for every notification that has recipient channels. The full payload
-(subject + body) lives here.
+Audit log for notifications with recipient channels and explicit durable maintenance
+reports. The full payload (subject + body) lives here.
 
 Status lifecycle: `pending → sent | skipped | failed`
 

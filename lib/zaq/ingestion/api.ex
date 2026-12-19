@@ -5,7 +5,8 @@ defmodule Zaq.Ingestion.Api do
 
   @behaviour Zaq.InternalBoundaries
 
-  alias Zaq.Accounts.People
+  alias Zaq.Accounts.{BOActor, People}
+  alias Zaq.Contracts.Record
   alias Zaq.Event
   alias Zaq.Events.TrustedContext
   alias Zaq.Ingestion
@@ -79,7 +80,24 @@ defmodule Zaq.Ingestion.Api do
 
   def handle_event(%Event{request: request} = event, :process_data_source_changes, _context)
       when is_map(request) do
-    %{event | response: Ingestion.process_data_source_changes(request)}
+    response =
+      cond do
+        event.opts[:skip_permissions] == true and event.opts[:confidential] == true ->
+          context = event |> TrustedContext.from_event() |> Map.from_struct()
+          Ingestion.process_data_source_changes(request, context)
+
+        removal_notification?(request) ->
+          with {:ok, _user} <- BOActor.current_user(event.actor) do
+            Ingestion.process_data_source_changes(
+              Map.take(request, [:provider, :config_id, :force_delete, :signals])
+            )
+          end
+
+        true ->
+          {:error, :unauthorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :list_index_batch_expansions, _context) do
@@ -233,4 +251,12 @@ defmodule Zaq.Ingestion.Api do
 
   def handle_event(%Event{} = event, action, _context),
     do: InternalBoundaries.default_handle_event(event, action)
+
+  defp removal_notification?(%{
+         force_delete: true,
+         signals: [%{removed: true, record: %Record{}}]
+       }),
+       do: true
+
+  defp removal_notification?(_request), do: false
 end

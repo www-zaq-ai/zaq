@@ -146,6 +146,12 @@ defmodule Zaq.Contracts.Record do
       kind: Zoi.string(description: "Canonical record kind.", coerce: true),
       parent_id:
         Zoi.string(description: "Canonical parent id; null for a root record.") |> Zoi.nullable(),
+      parent_ids:
+        Zoi.list(Zoi.string(),
+          description: "Direct parents bound by provenance v2; copy unchanged when present."
+        )
+        |> Zoi.nullable()
+        |> Zoi.optional(),
       permissions:
         Zoi.list(Zoi.any(), description: "Permission projection covered by provenance.")
         |> Zoi.nullable(),
@@ -154,12 +160,27 @@ defmodule Zaq.Contracts.Record do
           %{
             provider_record_id:
               Zoi.string(description: "Provider identity covered by provenance.")
+              |> Zoi.optional(),
+            parent_revision:
+              Zoi.any(
+                description: "Opaque source-owner parent revision; copy unchanged when present."
+              )
               |> Zoi.optional()
           },
           unrecognized_keys: :preserve,
           coerce: true
         ),
-      provenance_ref: Zoi.string(description: "Signed ZAQ record provenance reference.")
+      materialization_handle:
+        Zoi.string(
+          description: "Opaque handle bound by provenance v2; copy unchanged when present."
+        )
+        |> Zoi.nullable()
+        |> Zoi.optional(),
+      provenance_ref:
+        Zoi.string(
+          description:
+            "Signed ZAQ record reference; preserve all returned signed fields unchanged."
+        )
     }
   end
 
@@ -167,7 +188,7 @@ defmodule Zaq.Contracts.Record do
   def zoi_record_from_map(%__MODULE__{} = record, _args, _opts), do: {:ok, record}
 
   def zoi_record_from_map(%{} = map, allow_handle_only?, _opts) do
-    case restore_public_record(map, allow_handle_only?) do
+    case restore_public_record(map, allow_handle_only?, false) do
       {:ok, record} -> {:ok, record}
       {:error, reason} -> {:error, "invalid Record provenance: #{inspect(reason)}"}
     end
@@ -204,14 +225,14 @@ defmodule Zaq.Contracts.Record do
   @spec from_trusted_snapshot(map()) :: {:ok, t()} | {:error, :invalid_record}
   def from_trusted_snapshot(%{} = snapshot), do: build_from_map(snapshot)
 
-  defp restore_public_record(map, allow_handle_only?) do
-    with {:ok, record} <- build_from_map(map),
+  defp restore_public_record(map, allow_handle_only?, restore_signed_parents? \\ true) do
+    with {:ok, record} <- build_from_map(map, restore_signed_parents?),
          {:ok, _} <- verify_serialized_record(record, allow_handle_only?) do
       {:ok, record}
     end
   end
 
-  defp build_from_map(%{} = map) do
+  defp build_from_map(%{} = map, restore_signed_parents? \\ true) do
     with id when is_binary(id) <- public_value(map, "id"),
          kind when not is_nil(kind) <- public_value(map, "kind"),
          {:ok, permissions} <- public_permissions(public_value(map, "permissions")) do
@@ -222,7 +243,7 @@ defmodule Zaq.Contracts.Record do
          content: public_value(map, "content"),
          name: public_value(map, "name"),
          parent_id: public_value(map, "parent_id"),
-         parent_ids: public_parent_ids(map),
+         parent_ids: public_parent_ids(map, restore_signed_parents?),
          mime_type: public_value(map, "mime_type"),
          path: public_value(map, "path"),
          url: public_value(map, "url"),
@@ -245,11 +266,12 @@ defmodule Zaq.Contracts.Record do
     end
   end
 
-  defp public_parent_ids(map) do
+  defp public_parent_ids(map, restore_signed_parents?) do
     if Map.has_key?(map, "parent_ids") or Map.has_key?(map, :parent_ids) do
       public_value(map, "parent_ids") || []
     else
       case __MODULE__.Provenance.verify_ref(public_value(map, "provenance_ref")) do
+        {:ok, %{"source" => _source}} when not restore_signed_parents? -> []
         {:ok, %{"parent_ids" => parent_ids}} -> parent_ids
         _ -> []
       end

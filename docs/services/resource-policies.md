@@ -2,9 +2,10 @@
 
 ## Foundation status
 
-This increment adds internal persistence, identity and policy-authorization
-primitives. Confidentiality enforcement, routed policy-management Actions,
-folder/team level resolution and BO policy editing are not active.
+This increment provides internal persistence, identity, policy authorization,
+read-only Person/Team resolution, and current-owner source resolution. Source
+bindings and inheritance are internal primitives; confidentiality enforcement,
+routed policy-management Actions and BO policy editing are not active.
 `Zaq.ResourcePolicies.ready?/0` returns `false` with no configuration
 override. Follow Beadwork epic `zaq-w2e` for delivery, not this guide as a plan.
 
@@ -27,8 +28,8 @@ A policy row is identified by `{"resource_policy", policy.id}`; its
 `resource_type`/`resource_id` identify the governed resource instead. Neither
 grants on that row nor grants on its target authorize policy administration.
 
-`Zaq.ResourcePolicies.ResourceRef` validates registered coordinates using existing
-ACL type names, not the aliases in `resources.query`. Validation does not establish
+`Zaq.ResourcePolicies.ResourceRef` validates registered coordinates, retaining
+existing ACL type names rather than the aliases in `resources.query`. Validation does not establish
 that a target exists or authorize its use. The explicitly registered `default`
 agent/provider identities are not a fallback for an invalid configured ID.
 
@@ -41,6 +42,16 @@ catalog_uuid}`. File/folder kind and verified ancestry remain Storage-owned; a
 separate policy-only `source_file`/`source_folder` encoding is not used. Paths and
 display names are not identity, and ancestry is not stored on the policy row.
 
+Current Disk ancestry comes from the owner-routed `data_source_ancestry` read, not
+an ingestion row or a parsed materialization handle. The Storage-verified response
+uses the same `storage_entry` UUID targets as source ACLs and returns complete
+nearest-parent-first ancestors plus a parent-edge revision. Same-parent rename
+preserves that revision; an ancestor move invalidates it. A previously signed
+Record can remain signature-valid while its ancestry is stale, so resolution must
+refresh or compare with the current owner response. See the
+[Disk ancestry contract](channels.md#verified-disk-source-ancestry). This read does
+not implement folder-policy inheritance or authorize policy mutations.
+
 `Zaq.Ingestion.Document` holds derived content. Its existing `{"document", row_id}`
 ACL coordinate is unchanged, but it is **not** an independently editable
 confidentiality target. Neither indexing, reingestion, nor an ingestion permission
@@ -51,16 +62,36 @@ The assigned PR-02 source resolver will bind ingestion-document references to th
 verified originating source permission target. External providers must retain
 provider + configuration + stable source record scoping through their owner's
 verified mapping; an ingestion source string or unsigned metadata is not proof.
-This foundation does not invent or implement those external mappings. Until that
-resolver exists, ingestion-document references return `{:error, :unresolved_source}`.
+`ResourceRef.data_source/3` represents that same native permission target as
+`{"data_source", encoded_id}`. The versioned, reversible ID uses byte-length-prefixed
+provider, canonical configuration ID and exact native ID; it introduces no generated
+identity or policy-only entity. Native IDs retain their UTF-8 bytes, including slashes,
+delimiters and whitespace, up to 2,048 bytes. `decode_data_source/1` recovers the scope;
+validation does not prove provider availability, current ownership or read access.
+Disk cannot use this encoding: its target remains the `storage_entry` UUID.
 
-Both fields will resolve independently: explicit **source-file** override > nearest
+Google Drive supplies a [fresh owner graph](channels.md#verified-google-drive-source-ancestry);
+SharePoint remains unsupported. `ResourceRef` still rejects an ingestion row as an
+independently editable target. `SourceResolver` can instead follow its durable
+verified binding; absent or malformed bindings return `:unresolved_source`, never
+a guess from an existing source string or metadata.
+
+Both fields resolve independently: explicit **source-file** override > nearest
 explicit ancestor-folder override > default. An unset classification may inherit
 while clearance remains explicit, or vice versa. For genuine multiple-parent
 sources, resolve the nearest explicit value per branch, then take the maximum;
-an explicit file field wins. Ingestion rows and indexed chunks/extracts derive the
-same effective source values; none has a separately editable override or authority
-to weaken its source. Hierarchy resolution remains a subsequent increment.
+an explicit file field wins. An unset branch does not raise another branch's explicit
+value to the default: the default applies only when no branch contributes an explicit
+value for that field. Ingestion rows and indexed chunks/extracts have no separately
+editable override or authority to weaken their source. Lifecycle and enforcement
+integration remain separate delivery gates.
+
+Version-2 Record provenance binds source scope, kind, direct parents/revision and
+the opaque materialization handle. `Provenance.verify_source/2` returns only these
+source facts; it does not resolve policy or prove current source existence. Before
+policy use, the owner must refresh or verify the current identity and revision.
+Version-1 signatures always require that refresh, even when unsigned metadata or
+extra signed claims resemble v2. See [signed source identity](ingestion.md#signed-source-identity).
 
 ## Internal lookup and defaults
 
@@ -79,6 +110,64 @@ initially resolve to zero; malformed persisted values return an error. This
 read uses a required schemaless Ecto changeset with the same integer bounds;
 unlike policy overrides, a persisted null default is invalid. This increment
 adds no default-writing or activation API.
+
+## Internal source resolution
+
+`SourceResolver.resolve/2` and `resolve_many/2` refresh each distinct source route
+through the confidential Channels ancestry operation before reading policies.
+Inputs may be a complete signed source Record, an external native coordinate, a
+`SourceBinding`, or an indexed Document. Documents are reloaded by ID; supplied
+struct fields do not override persisted bindings. A binding is a locator, not
+current ownership proof or a permission grant.
+
+A bare `storage_entry` UUID returns `:source_route_required`: its policy identity
+does not select a connector configuration. Supply an owner-issued Record or a
+binding with its verified route. The resolver never chooses a default Disk
+configuration, parses a materialization handle, or uses cached catalog facts as
+current ancestry. Disabled or unavailable origin routes fail rather than borrowing
+another alias. V1 or incomplete signed Record inputs require owner refresh first.
+
+Ordinary callers retain current source-read authorization. A trusted server context
+may explicitly bypass source ACL checks, but never source identity, root or graph
+validation. Validated target and ancestor policies are read in bounded batches,
+and both System defaults are read once per request. Missing policies may inherit;
+missing proof, malformed defaults and database failures are errors, not defaults.
+
+`SourceInheritance` validates complete rooted graphs and calculates each field
+without I/O. `SourceResolver` results contain the canonical source resource, effective levels,
+stable tied contributor coordinates and the owner's parent revision. Revisions
+attest snapshots only; later security decisions must refresh again. Contributor
+coordinates are internal provenance, not authorized policy-row disclosure.
+
+## Internal Person and Team resolution
+
+`Zaq.ResourcePolicies.Resolver.resolve/1` resolves a Person or Team struct or
+registered coordinate. `resolve_many/1` shares identity, team, policy and default
+reads across a batch; results are keyed by normalized requested coordinates.
+Merged Person coordinates resolve to the surviving Person and its current policy.
+The result's `resource` identifies that canonical subject.
+
+Classification and clearance are computed independently. Each is the maximum of
+the Person's own explicit-or-default contribution and those of their current
+persisted Teams. Teams resolve only their own explicit-or-default contribution;
+there is no nested-team inheritance or synthetic Everyone membership. Explicit
+zero remains an override, not a value raised to the global default. An unset
+field on any contributing subject uses the current default for that field.
+
+Resolution reloads membership rather than trusting a supplied Person's `team_ids`.
+A confirmed deleted membership Team contributes nothing; a missing requested
+Person or Team fails the batch with `:not_found`. Database failures propagate,
+and malformed defaults return `:invalid_confidentiality_defaults`. No result is
+cached across calls. Membership and policy mutation guards remain separate work;
+this read operation grants neither administrative authority nor content access.
+
+Results contain the two effective levels and a `sources` map listing all tied
+contributor coordinates per field, with duplicates removed and stable ordering.
+These coordinates identify contributing subjects, including subjects using a
+default; they are not public policy records or authorized source descriptions.
+Names and source metadata are not included. Routed consumers must authorize source
+visibility before exposing provenance. This internal resolver does not activate
+confidentiality enforcement or a user-facing policy-management surface.
 
 ## Internal administration
 

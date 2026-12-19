@@ -4,9 +4,10 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
   alias Jido.AI.Turn
   alias Jido.RuntimeStore
+  alias Plug.Crypto.{KeyGenerator, MessageVerifier}
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
-  alias Zaq.Agent.{Factory, OpaqueAliases}
+  alias Zaq.Agent.{Factory, OpaqueAliases, RecordResultTransformer}
 
   alias Zaq.Agent.Tools.DataSource.{
     DeleteDocument,
@@ -280,6 +281,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       }
       |> Provenance.seal()
 
+    output_record = legacy_provenance(output_record)
     provenance = output_record.provenance_ref
 
     assert {:ok,
@@ -327,6 +329,65 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
     assert {:ok, %{record: %Record{provenance_ref: ^provenance}}} =
              Zoi.parse(DeleteDocument.schema(), arguments)
+  end
+
+  test "v2 source parents survive aliasing and model projection and remain mandatory", %{
+    scope: scope
+  } do
+    {:ok, record} =
+      %{
+        record("source-1", nil, nil)
+        | parent_id: "parent-1",
+          parent_ids: ["parent-1"],
+          attributes: %{"provider_record_id" => "source-1", "parent_revision" => "revision-1"}
+      }
+      |> Provenance.seal()
+
+    {:ok, aliased} =
+      OpaqueAliases.alias_tool_result(
+        %{action_module: SearchDocuments},
+        {:ok, %RecordPage{resource_type: :item, records: [record]}, []},
+        %{opaque_alias_scope: scope}
+      )
+
+    {:ok, projected} = RecordResultTransformer.project_tool_result(%{}, aliased, %{})
+
+    model =
+      projected
+      |> Turn.format_tool_result_content()
+      |> Jason.decode!()
+      |> get_in(["result", "records", Access.at(0)])
+
+    assert model["parent_ids"] == record.parent_ids
+    assert model["attributes"]["parent_revision"] == "revision-1"
+
+    {:ok, %{arguments: arguments}} =
+      OpaqueAliases.expand_tool_call(
+        %{arguments: %{record: model}, action_module: DeleteDocument},
+        %{opaque_alias_scope: scope}
+      )
+
+    assert {:ok, %{record: rebuilt}} = Zoi.parse(DeleteDocument.schema(), arguments)
+    assert Provenance.verify(rebuilt) == Provenance.verify(record)
+
+    assert {:error, _errors} =
+             Zoi.parse(
+               DeleteDocument.schema(),
+               update_in(arguments[:record], &Map.delete(&1, "parent_ids"))
+             )
+
+    assert {:error, _errors} =
+             Zoi.parse(
+               DeleteDocument.schema(),
+               put_in(arguments[:record]["attributes"]["parent_revision"], "forged")
+             )
+  end
+
+  defp legacy_provenance(record) do
+    {:ok, claims} = Provenance.verify(record)
+    key = KeyGenerator.generate(ZaqWeb.Endpoint.config(:secret_key_base), "zaq.record.provenance")
+    payload = Jason.encode!(%{"v" => 1, "claims" => Map.delete(claims, "source")})
+    %{record | provenance_ref: MessageVerifier.sign(payload, key)}
   end
 
   test "propagates missing alias scope errors through the Factory interceptor" do

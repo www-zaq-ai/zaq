@@ -61,7 +61,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
     {:ok, record} =
       Provenance.seal(
         %Record{id: "bad-attempt", kind: :file, content: "private"},
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     before_record = private_index_state()
@@ -89,7 +89,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
       {:ok, signed} =
         Provenance.seal(
           %Record{id: "roundtrip", kind: :file, content: content},
-          %{"provider" => "disk", "config_id" => "fixture"}
+          %{"provider" => "fixture", "config_id" => "fixture"}
         )
 
       payload = %{
@@ -163,7 +163,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
     {:ok, second} =
       Provenance.seal(
         %Record{id: "large-b", kind: :file, content: :binary.copy("b", 14 * 1024 * 1024 + 1)},
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     first = %{first | content: :binary.copy("a", 14 * 1024 * 1024)}
@@ -264,7 +264,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
           name: "source.md",
           mime_type: "text/markdown"
         },
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     params = %{attempt_id: attempt, record: record}
@@ -335,7 +335,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
     {:ok, record} =
       Provenance.seal(
         %Record{id: id, kind: :file, content: content, name: "#{id}.md"},
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     {context, record}
@@ -391,7 +391,7 @@ defmodule Zaq.Ingestion.IndexRequestTest do
           name: "large.md",
           mime_type: "text/markdown"
         },
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     params = %{attempt_id: Ecto.UUID.generate(), record: record}

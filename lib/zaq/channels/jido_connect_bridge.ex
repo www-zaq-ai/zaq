@@ -58,6 +58,8 @@ defmodule Zaq.Channels.JidoConnectBridge do
   alias Zaq.Channels.Bridge
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Channels.JidoConnectBridge.FieldNormalization
+  alias Zaq.Channels.JidoConnectBridge.GoogleDriveAncestry
+  alias Zaq.Channels.JidoConnectBridge.GoogleDrivePermissions
   alias Zaq.Channels.JidoConnectBridge.RuntimeMapper
   alias Zaq.Channels.JidoConnectBridge.WebhookWorker
   alias Zaq.Channels.Materializers.DataSourceDocument
@@ -196,6 +198,77 @@ defmodule Zaq.Channels.JidoConnectBridge do
       put_provider_param(params, :fields, projection)
     else
       params
+    end
+  end
+
+  @impl true
+  @spec source_ancestry(map(), map(), map()) :: {:ok, map()} | {:error, term()}
+  def source_ancestry(%{provider: "google_drive", id: config_id} = config, params, context)
+      when is_map(params) and is_map(context) do
+    requested_id = Map.get(params, "file_id") || Map.get(params, :file_id)
+
+    include_permissions = Map.get(params, "include_permissions") == true
+
+    initial_params = %{
+      "file_id" => requested_id,
+      "fields" => "id,name,mimeType,parents,trashed,driveId",
+      "supports_all_drives" => true,
+      "include_permissions" => include_permissions
+    }
+
+    with true <- valid_google_drive_id?(requested_id),
+         {:ok, %{record: %{id: native_id} = record}} <-
+           get_file(config, initial_params, context),
+         true <- native_id == requested_id or requested_id == "root",
+         {:ok, proof} <-
+           GoogleDriveAncestry.resolve(
+             config_id,
+             record,
+             google_drive_metadata_reader(config, context, native_id, include_permissions)
+           ),
+         {:ok, permissions} <-
+           source_permissions(config, proof.record.id, context, include_permissions) do
+      {:ok, %{proof | record: %{proof.record | permissions: permissions}}}
+    else
+      {:error, :hierarchy_limit} ->
+        {:error, :hierarchy_limit}
+
+      {:error, reason}
+      when reason in [:source_permissions_limit, :source_permissions_unavailable] ->
+        {:error, reason}
+
+      _ ->
+        {:error, :hierarchy_unavailable}
+    end
+  end
+
+  def source_ancestry(_config, _params, _context), do: {:error, :unsupported}
+
+  defp valid_google_drive_id?(id),
+    do:
+      is_binary(id) and byte_size(id) in 1..2048 and String.valid?(id) and
+        not String.contains?(id, <<0>>)
+
+  defp google_drive_metadata_reader(config, context, target_id, include_permissions) do
+    fn metadata_params ->
+      file_id = Map.fetch!(metadata_params, "file_id")
+
+      metadata_params
+      |> Map.put("include_permissions", include_permissions and file_id == target_id)
+      |> then(&get_file(config, &1, context))
+    end
+  end
+
+  defp source_permissions(_config, _native_id, _context, false), do: {:ok, nil}
+
+  defp source_permissions(config, native_id, context, true) do
+    GoogleDrivePermissions.collect(native_id, &source_permission_page(config, &1, context))
+  end
+
+  defp source_permission_page(config, params, _context) do
+    with {:ok, payload} <- invoke_intent(config, :list_principals, params),
+         :ok <- validate_permission_page(config, payload) do
+      permission_page(payload, config, params)
     end
   end
 
@@ -486,27 +559,48 @@ defmodule Zaq.Channels.JidoConnectBridge do
   @impl true
   def list_permissions(config, params, _context \\ %{}) when is_map(config) and is_map(params) do
     with {:ok, payload} <- invoke_intent(config, :list_principals, params) do
-      {permissions, complete?} = permission_entries(payload)
-      next_cursor = read_stringish(payload, [:next_page_token, "next_page_token"])
-      page_size = map_get_integer(params, :page_size)
-
-      {:ok,
-       %RecordPage{
-         resource_type: :permission,
-         records: Enum.map(permissions, &map_native_permission/1),
-         pagination: %{
-           cursor: next_cursor,
-           has_more?: is_binary(next_cursor) and next_cursor != "",
-           page_size: page_size,
-           pages_loaded: 1,
-           truncated?: false
-         },
-         stats: %{scanned: length(permissions), returned: length(permissions)},
-         filters: listing_filters(params),
-         metadata: if(complete?, do: %{}, else: %{incomplete_permission_projection?: true})
-       }}
+      permission_page(payload, config, params)
     end
   end
+
+  defp permission_page(payload, config, params) do
+    {permissions, complete?} = permission_entries(payload)
+    next_cursor = read_stringish(payload, [:next_page_token, "next_page_token"])
+    page_size = map_get_integer(params, :page_size)
+
+    {:ok,
+     %RecordPage{
+       resource_type: :permission,
+       records: Enum.map(permissions, &map_native_permission(&1, config.provider)),
+       pagination: %{
+         cursor: next_cursor,
+         has_more?: is_binary(next_cursor) and next_cursor != "",
+         page_size: page_size,
+         pages_loaded: 1,
+         truncated?: false
+       },
+       stats: %{scanned: length(permissions), returned: length(permissions)},
+       filters: listing_filters(params),
+       metadata: if(complete?, do: %{}, else: %{incomplete_permission_projection?: true})
+     }}
+  end
+
+  defp validate_permission_page(%{provider: "google_drive"}, payload) when is_map(payload) do
+    permissions = read_any(payload, [:permissions, "permissions"])
+    token = read_any(payload, [:next_page_token, "next_page_token"])
+
+    if is_list(permissions) and Enum.all?(permissions, &valid_permission_entry?/1) and
+         (is_nil(token) or (is_binary(token) and token != "")) do
+      :ok
+    else
+      {:error, :source_permissions_unavailable}
+    end
+  end
+
+  defp validate_permission_page(%{provider: "google_drive"}, _),
+    do: {:error, :source_permissions_unavailable}
+
+  defp validate_permission_page(_, _), do: :ok
 
   defp map_file_from_payload(payload, config \\ nil, params \\ %{})
 
@@ -2047,12 +2141,12 @@ defmodule Zaq.Channels.JidoConnectBridge do
                              email principal_type type domain role inherited inherited? origin_resource_id
                              permissionDetails.fileId channel principal_channel channel_identifier
                              principal_key access_rights)a
-  defp map_native_permission(raw) do
+  defp map_native_permission(raw, provider \\ nil) do
     fields = atom_keys(raw, @native_permission_keys, :string)
-    %{map_permission_record(fields) | raw: raw}
+    %{map_permission_record(fields, provider) | raw: raw}
   end
 
-  defp map_permission_record(raw) when is_map(raw) do
+  defp map_permission_record(raw, provider \\ nil) when is_map(raw) do
     id = fetch_required_string!(raw, [:id, :permission_id], "permission")
 
     %Record{
@@ -2074,15 +2168,19 @@ defmodule Zaq.Channels.JidoConnectBridge do
       change_type: nil,
       lifecycle_state: :active,
       deleted_at: nil,
-      attributes: permission_attributes(raw),
+      attributes: permission_attributes(raw, provider),
       raw: raw
     }
   end
 
-  defp permission_attributes(raw) when is_map(raw) do
+  defp permission_attributes(raw, provider) when is_map(raw) do
+    native_type = read_stringish(raw, [:principal_type, :type])
+    public? = provider == "google_drive" and native_type == "anyone"
+
     %{
       "permission_id" => read_stringish(raw, [:id, :permission_id]),
-      "principal_type" => read_stringish(raw, [:principal_type, :type]),
+      "principal_type" => if(public?, do: "public", else: native_type),
+      "type" => if(public?, do: "public"),
       "principal" => permission_principal(raw),
       "principal_key" =>
         read_stringish(raw, [:emailAddress, :email_address, :email, :domain, :id, :permission_id]),

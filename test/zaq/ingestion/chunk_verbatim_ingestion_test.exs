@@ -470,7 +470,7 @@ defmodule Zaq.Ingestion.ChunkVerbatimIngestionTest do
             mime_type: "text/markdown",
             content: markdown
           },
-          %{"provider" => "disk", "config_id" => "fixtures"}
+          %{"provider" => "fixture", "config_id" => "fixtures"}
         )
 
       assert {:ok, _} =

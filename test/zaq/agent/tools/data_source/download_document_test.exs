@@ -158,23 +158,28 @@ defmodule Zaq.Agent.Tools.DataSource.DownloadDocumentTest do
                "config_id" => "config-1"
              })
 
-    provenance_ref = sealed_record.provenance_ref
+    assert {:ok, provenance_ref} =
+             Provenance.without_materialization_handle(sealed_record.provenance_ref)
+
     payload = sealed_record |> Jason.encode!() |> Jason.decode!()
 
     assert {:ok,
             %{
-              record: %Record{
-                kind: :file,
-                id: "f1",
-                content: "abc",
-                name: "Quarterly report",
-                parent_id: "folder-1",
-                parent_ids: ["folder-1"],
-                materialization_handle: nil,
-                provenance_ref: ^provenance_ref
-              }
+              record:
+                %Record{
+                  kind: :file,
+                  id: "f1",
+                  content: "abc",
+                  name: "Quarterly report",
+                  parent_id: "folder-1",
+                  parent_ids: ["folder-1"],
+                  materialization_handle: nil,
+                  provenance_ref: ^provenance_ref
+                } = downloaded
             }} =
              DownloadDocument.run(%{"record" => payload}, %{node_router: StubNodeRouter})
+
+    assert {:ok, _claims} = Provenance.verify(downloaded)
 
     assert_received {:dispatch, :channels, :data_source_download_document,
                      %{"config_id" => "config-1", "file_id" => "f1"}}

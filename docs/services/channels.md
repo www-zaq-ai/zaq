@@ -707,6 +707,91 @@ configuration. Explicit unresolved scopes fail rather than broadening the search
 volume-boundary traversal is rejected. Scoped results still undergo the same
 Storage read-permission checks as unscoped searches.
 
+Storage's mount-scoped catalog uses `(mount_id, relative_path)` for active identity
+lookup and constrains bound parent links to the same mount. Entry UUIDs remain the
+`storage_entry` permission keys. `Storage.Mount` records a trusted absolute root
+descriptor; `Storage.FileExplorer` verifies the physical root, follows bounded
+root symlinks and rejects paths escaping that mount. Display aliases for the same
+physical root reuse its namespace. Volume-only catalog calls address unresolved
+entries separately; runtime discovery does not adopt their UUIDs or grants.
+
+Disk source reads, grant operations, updates, deletes and materialization check
+UUID membership against the selected current mount before ACL evaluation or file
+mutation, including explicit permission-bypass calls. Unknown, deleted, unresolved
+and wrong-mount UUIDs return `:not_found` rather than becoming path locators. Scoped
+path inputs remain available for live source selection. Catalog failure cannot
+issue a path-based canonical Record, and a file/directory type change cannot reuse
+the previous kind's granted identity. Mounted rename conflicts fail before file
+rename or content replacement. Automatic legacy binding/ambiguous-grant cleanup
+and upgrade reporting remain pending under `zaq-w2e.48`.
+
+`Storage.MountUpgrade.Classifier` classifies a complete legacy snapshot without
+filesystem, database or permission effects. The inventory caller supplies verified
+physical roots through the read-only `FileExplorer.resolve_root/2` boundary.
+Within a tree's owner-resolved candidates, identical physical roots are one owner
+regardless of config multiplicity; multiple, missing or unresolved owners are
+ambiguous. Active UUID/path collisions mark the
+complete affected legacy tree ambiguous rather than merging its authority into a
+mounted identity. Tombstones remain in the tree but do not cause active-path
+collisions. Already-bound identities keep mount scope across display aliases.
+
+Classification refuses incomplete or inconsistent parent graphs rather than
+truncating them. It checks directory parents, matching source scope, direct parent
+paths and tombstone consistency; strictly decreasing parent-path depth prevents
+cycles. Limits are 256 path segments, 100,000 catalog rows/mounts/orphan UUIDs and
+10,000 root descriptors. Oversized input is refused, not partially processed.
+Dangling canonical UUIDs remain explicit diagnostics; malformed orphan targets
+cannot be silently certified clean. Current root evidence cannot prove historical
+remaps absent from the legacy schema.
+
+`Storage.MountUpgrade.PathInventory` checks every otherwise-clean legacy path using
+`FileExplorer.inspect_root_path/3`, which shares the mounted runtime's containment,
+Unicode spelling and symlink resolver without registering mounts or catalog rows.
+Escapes, loops, changed roots/canonical relative paths and live kind mismatches
+refuse the entire snapshot rather than silently reparenting an identity. Missing
+paths remain explicit, and tombstones do not assert the current filesystem kind.
+Ambiguous trees and already-bound identities produce no new binding evidence.
+These reads do not freeze filesystem writers.
+
+`Storage.MountUpgrade.Snapshot` collects all persisted Disk config evidence,
+including disabled and archived configs, using only volume-related JSON fields.
+It reads no connector tokens, arbitrary settings or content. Complete catalog and
+mount rows include tombstones; storage grants include all principals/source keys.
+Limits are 100,000 rows per catalog/mount/storage-grant table and 10,000 configs or
+root descriptors. Excess input is refused rather than truncated.
+
+Indexed associations reuse Ingestion's inventory. Supported historical coordinates
+are exact `SourcePath`-qualified sources, their `data_source/disk/config/...` forms,
+and provider-global UUID references across missing/disabled configs. A missing UUID
+is an explicit orphan identity, not an invented catalog row. Bound path references
+require current matching root evidence; display labels alone are insufficient.
+Unqualified or unmatched paths, malformed metadata and conflicting references refuse
+the snapshot, including diagnostics attached to otherwise-affected indexed rows.
+
+`Storage.MountUpgrade.Report` builds JSON-only facts, a deterministic fingerprint
+and complete affected-entry/grant text with separate counts. It excludes content,
+opaque handles and arbitrary config fields. `Storage.MountUpgrade.Run` persists
+immutable version-one facts under `storage-mount-identity/v1`, correlated to Engine's
+existing AdminReport intent. Exact retries reuse the saved rows; changed facts
+cannot replace the original. Clean runs have no warning intent. Run reads and writes
+require explicit trusted maintenance context; recording performs no delivery.
+The schema migration performs no filesystem work and refuses rollback that would
+discard recorded facts, including when a migration prefix is used.
+
+`Storage.MountUpgrade.Executor` applies the reviewed fingerprint under shared
+`CutoverTransaction` writer exclusion. It binds complete clean trees through the
+catalog owner, revokes every affected source/indexed grant through Permissions,
+and records facts plus intent in the same transaction. Exact retries read the saved
+run first. Confidential Engine publication follows only the outermost commit;
+publication failure leaves intent pending rather than repeating cleanup.
+
+The Repo-only `mix storage.upgrade_mounts` task refuses live application invocation
+and requires explicit offline, writer-stop and backup confirmations. SQL locks do
+not prove filesystem or old-node quiescence. Follow the mandatory
+[offline runbook](../operations/storage-mount-upgrade.md), including report retry
+and coordinated rollback. Integrated stale-job/recovery validation remains a
+deployment gate under `zaq-w2e.48.4`; recorded cutover facts alone do not prove it.
+
 Unmaterialized data-source file records carry a signed `materialization_handle` of type
 `data_source_document`. The handle survives agent/tool JSON serialization and is redeemed
 through `Zaq.Materialization`; the Channels materializer validates the locator and dispatches
@@ -718,6 +803,69 @@ Unmaterialized communication-media records carry a signed `materialization_handl
 of type `communication_media`. The handle is redeemed through the same
 `Zaq.Materialization` registry and dispatches the generic `:materialize_record`
 Channels action after locator and actor validation.
+
+### Verified Disk source ancestry
+
+The internal `data_source_ancestry` Channels action calls the data-source-specific
+optional `source_ancestry/3` capability. Disk delegates to Storage's UUID-only
+`source_ancestry/2`; unrelated communication bridges gain no callback. Providers
+without that capability return `{:error, :unsupported}` rather than inventing
+parents from paths or handles. This operation is not an agent tool.
+
+Storage verifies the current configured physical root, persisted mount namespace,
+canonical existing path/kind and complete active catalog graph before source-read
+authorization. Neither registration nor catalog repair is a side effect. Strict
+ancestry is separate from the existing permissive grant lookup: one bounded query
+requires same-mount directory parents, direct-path coherence and a terminal root.
+Missing/deleted/cyclic/cross-scope/non-directory graphs refuse; traversal never
+returns truncated success. Limits are 256 path segments and ancestor links.
+
+The result contains the canonical `storage_entry` target and nearest-parent-first
+ancestor targets, plus an owner-mapped Record. Its v2 source claim binds the actual
+provider/config, UUID, kind, direct parent IDs, parent revision and unchanged opaque
+handle. Storage's revision hashes mount/target/ancestor IDs, kinds and parent edges,
+not display labels, paths or second-precision timestamps. Same-parent rename keeps
+it; moving an ancestor changes descendants' revisions without changing UUIDs.
+
+A signature proves a snapshot, not freshness. Consumers needing current ancestry
+must compare against this owner read; ordinary listing metadata without a verified
+revision is insufficient. V1 inputs require owner refresh. Handles stay opaque and
+do not become policy proof. Source ACL bypass cannot bypass root/graph checks, and
+source read authority does not confer BO policy administration or activate readiness.
+
+### Verified Google Drive source ancestry
+
+Google Drive implements the same optional source operation through
+`JidoConnectBridge.GoogleDriveAncestry`. It reads fresh metadata for every direct
+parent branch and revalidates the target, collected parents and personal-root alias
+before returning a complete graph. Traversal is limited to 1,000 nodes, 256 direct
+parents per node and 256 ancestor links; inaccessible, deleted, cyclic, incomplete
+or changing graphs refuse rather than returning shortened ancestry.
+
+An empty parent list alone cannot certify a root: the connector normalizes missing
+parents to an empty list. My Drive roots must match the canonical folder ID returned
+by a fresh `file.get("root")`; a shared-drive root must be a parentless folder whose
+native ID equals its `drive_id`. Display paths and configured folder labels are not
+root evidence. Metadata reads do not download content or interpret handles.
+
+The result identifies the existing permission target by provider, configuration and
+native file ID, and returns explicit direct-edge nodes rather than an ordered ancestor
+chain. Its scoped graph revision ignores names and timestamps. Source authorization
+and v2 sealing precede confidential projection of sanitized last-known facts into
+the [Engine catalog](engine.md#source-resource-catalog-zaqenginedatasourcesresourcecatalog).
+Projection failure is an error, not permission to use cached ancestry. A successful
+read does not activate policy inheritance, enforcement or readiness.
+
+When a complete permission projection is requested, the owner uses the existing
+`permissions.list` operation rather than trusting file metadata's default empty
+list. It follows at most 100 pages of 100 permissions, rejecting failed, truncated,
+conflicting or cyclic pagination instead of returning a partial ACL. Deleted and
+expired permissions do not contribute grants. A completed empty result is distinct
+from an unrequested projection, which remains `nil`. Generic Record authorization
+is unchanged; this does not add a provider-specific public-read shortcut.
+
+SharePoint remains explicitly unsupported until its source connector supplies a
+verified metadata and permission contract (`zaq-w2e.54`).
 
 ### Data source required capabilities
 
@@ -758,6 +906,7 @@ Channels action after locator and actor validation.
 - `:data_source_list_files`
 - `:data_source_create_file`
 - `:data_source_get_file` — returns a signed metadata Record.
+- `:data_source_ancestry` — owner-verified Disk ancestry or a complete Google Drive parent graph; unsupported providers fail closed.
 - `:data_source_update_file` — accepts `%{record: %Zaq.Contracts.Record{}, params: map()}`; Channels verifies record provenance, derives provider/config/file identity from signed claims, and forwards only update fields to the provider bridge. The agent-facing `update_document` tool requires mutations under `changes` (`name`, `content`, `path`, `parent_id`, `mime_type`); `path` means destination parent path and must be omitted for content-only edits and renames.
 - `:data_source_delete_file` — accepts `%{record: %Zaq.Contracts.Record{}}`; Channels translates the record to provider parameters at the data-source bridge boundary.
 - `:data_source_search_files`

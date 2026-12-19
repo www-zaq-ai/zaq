@@ -837,7 +837,7 @@ defmodule Zaq.Storage.FileExplorerTest do
   end
 
   describe "volume catalog integration" do
-    test "does not replace a filesystem entry when a blank volume cannot be cataloged" do
+    test "rejects a blank volume instead of issuing a path-based canonical identity" do
       vol = Path.join(@test_base, "blank_volume")
       File.mkdir_p!(vol)
       File.write!(Path.join(vol, "regular.txt"), "content")
@@ -846,16 +846,11 @@ defmodule Zaq.Storage.FileExplorerTest do
       assert_raise BadMapError, fn -> EntryCatalog.ensure("", "regular.txt", :file) end
       assert EntryCatalog.get_active("", "regular.txt") == nil
 
-      assert {:ok, [%Entry{} = entry]} = FileExplorer.list("", ".")
-      assert entry.name == "regular.txt"
-      assert entry.relative_path == "regular.txt"
-      assert entry.source == "regular.txt"
-      assert entry.id == entry.source
-      assert entry.parent_id == nil
-      assert entry.volume == ""
+      assert {:error, :invalid_volume} = FileExplorer.list("", ".")
+      assert File.read!(Path.join(vol, "regular.txt")) == "content"
     end
 
-    test "tolerates a catalog rename conflict after the filesystem rename" do
+    test "rejects a catalog rename conflict before the filesystem rename" do
       vol = Path.join(@test_base, "rename_conflict")
       File.mkdir_p!(vol)
       File.write!(Path.join(vol, "old.txt"), "old")
@@ -869,8 +864,9 @@ defmodule Zaq.Storage.FileExplorerTest do
 
       File.rm!(Path.join(vol, "target.txt"))
 
-      assert :ok = FileExplorer.rename("docs", "old.txt", "target.txt")
-      assert File.read!(Path.join(vol, "target.txt")) == "old"
+      assert {:error, :catalog_conflict} = FileExplorer.rename("docs", "old.txt", "target.txt")
+      assert File.read!(Path.join(vol, "old.txt")) == "old"
+      refute File.exists?(Path.join(vol, "target.txt"))
       assert Repo.get!(EntryCatalog, old.id).relative_path == "old.txt"
       assert Repo.get!(EntryCatalog, target.id).relative_path == "target.txt"
     end

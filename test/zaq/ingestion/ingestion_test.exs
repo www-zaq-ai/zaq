@@ -36,6 +36,8 @@ defmodule Zaq.IngestionTest do
   alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   defmodule ExternalDataSourceBridgeStub do
+    alias Zaq.Channels.Materializers.DataSourceDocument
+
     def get_file(provider, params, context) do
       if Process.get(:private_source) == params["file_id"] and not context.skip_permissions do
         {:error, :unauthorized}
@@ -44,9 +46,29 @@ defmodule Zaq.IngestionTest do
       end
     end
 
+    def source_ancestry(provider, params, context) do
+      with {:ok, %{record: record}} <- get_file(provider, params, context) do
+        {:ok,
+         %{
+           record: record,
+           parent_revision: record.attributes["parent_revision"],
+           resource: %{
+             provider: provider,
+             config_id: params["config_id"],
+             provider_record_id: params["file_id"]
+           }
+         }}
+      end
+    end
+
     defp source_record(provider, params) do
       id = params["file_id"]
-      attrs = %{"provider" => provider, "config_id" => params["config_id"]}
+
+      attrs = %{
+        "provider" => provider,
+        "config_id" => params["config_id"],
+        "parent_revision" => "fixture-revision"
+      }
 
       record =
         if id == "pdf-123" do
@@ -73,7 +95,13 @@ defmodule Zaq.IngestionTest do
           }
         end
 
-      {:ok, record} = Provenance.seal(record, attrs)
+      {:ok, handle} =
+        DataSourceDocument.issue(provider, id, %{
+          "config_id" => params["config_id"],
+          "document_mime_type" => record.mime_type
+        })
+
+      {:ok, record} = Provenance.seal(%{record | materialization_handle: handle}, attrs)
       {:ok, %{record: record}}
     end
 
@@ -422,6 +450,43 @@ defmodule Zaq.IngestionTest do
       assert {:ok, %{root_job_id: nil, removed: 0}} =
                Ingestion.process_data_source_changes(request)
     end)
+  end
+
+  test "sparse removals cannot use another connector's documents or watch state" do
+    metadata = %{"provider_parent_ids" => ["missing-parent"]}
+
+    {:ok, local_child} =
+      Document.insert_new(%{source: "data_source/google_drive/42/local", metadata: metadata})
+
+    {:ok, foreign_child} =
+      Document.insert_new(%{source: "data_source/google_drive/420/foreign", metadata: metadata})
+
+    {:ok, _foreign_folder} =
+      Document.insert_new(%{
+        source: "data_source/google_drive/420/watched-parent",
+        metadata: %{"entry_type" => "folder"},
+        watch_status: "watched"
+      })
+
+    {:ok, unwatched} =
+      Document.insert_new(%{
+        source: "data_source/google_drive/42/unwatched",
+        metadata: %{"provider_parent_ids" => ["watched-parent"]}
+      })
+
+    assert {:ok, %{removed: 1, root_job_id: nil}} =
+             Ingestion.process_data_source_changes(%{
+               provider: "google_drive",
+               config_id: 42,
+               signals: [
+                 %{provider_record_id: "missing-parent", removed: true},
+                 %{provider_record_id: "unwatched", removed: true}
+               ]
+             })
+
+    refute Document.get(local_child.id)
+    assert Document.get(foreign_child.id)
+    assert Document.get(unwatched.id)
   end
 
   test "process_data_source_changes builds removed records from provider_record_id only" do

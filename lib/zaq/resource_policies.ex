@@ -5,7 +5,8 @@ defmodule Zaq.ResourcePolicies do
   This foundation is not an activated confidentiality system. It exposes no
   routed management API, default editor, or readiness override. Routed consumers must
   authorize policy visibility before exposing a row; an internal lookup is not
-  an access grant. Resolution and enforcement are delivered in later increments.
+  an access grant. Person/Team resolution belongs to ResourcePolicies.Resolver;
+  source hierarchy resolution and runtime enforcement are subsequent increments.
 
   Administration requires the current BO User's role capabilities. People and
   Teams are policy subjects, never administrators; their portal/content grants
