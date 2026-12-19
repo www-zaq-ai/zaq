@@ -134,6 +134,24 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       assert {:ok, %{passed: true, input: %{"status" => "open"}}} = StepRunner.run(params, %{})
     end
 
+    test "Condition persists a resolution failure instead of emitting a routing result" do
+      run = create_run()
+
+      params =
+        Map.merge(wp(run, Condition, "check_status", 0), %{
+          "input" => "start.count",
+          "on_fail" => "continue",
+          "__cascade__" => %{"start" => %{"count" => 2}}
+        })
+
+      assert {:error, _} = StepRunner.run(params, %{})
+
+      assert [%{status: "failed", errors: %{"reason" => reason}}] =
+               Workflows.list_step_runs(run.id)
+
+      assert reason =~ "Condition input must resolve to a map or string"
+    end
+
     test "ToUtcDateTime accepts a delay read from JSONB" do
       run = create_run()
 

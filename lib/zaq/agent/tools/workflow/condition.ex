@@ -22,6 +22,9 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   `on_fail` may be given as an atom (`:halt` / `:continue`) or, when authored in a
   persisted workflow, as the equivalent string (`"halt"` / `"continue"`).
 
+  A dotted `input` reference must resolve to a map or string. Unresolved
+  references are treated as literal strings.
+
   ## Condition format
 
   Each condition is a map with a `"key"` and `"value"` entry, plus an optional
@@ -55,53 +58,52 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
       → %{passed: true, input: %{active: true, flagged: false, name: "John"}}
   """
 
+  @input_types [Zoi.map(), Zoi.string()]
+  @resolved_input_schema Zoi.union(@input_types)
+
   use Zaq.Engine.Workflows.Action,
     name: "condition",
     description: "Checks that all key/value conditions hold on an input map.",
-    schema: [
-      input: [
-        type: {:or, [{:map, :any, :any}, :string]},
-        required: true,
-        doc:
-          "Map to evaluate conditions against. Normally delivered by the upstream node " <>
-            "or by Batch/Iterate (this is the batch delivery field). May also be a dotted " <>
-            "reference string (e.g. \"build_history.metadata\") resolved against the run " <>
-            "cascade — useful because node params are not engine-resolved and a Condition " <>
-            "must keep its own `input` to fire. When absent — e.g. a Condition that is the " <>
-            "first node off a trigger — `run/2` falls back to the incoming fact at root; " <>
-            "`start.<field>` dotted keys reach the trigger payload."
-      ],
-      conditions: [
-        type: {:list, {:map, :any, :any}},
-        required: false,
-        default: [],
-        doc:
-          ~s|List of conditions. Each must have "key" and "value"; optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. Optional "type" ("date"/"datetime") compares chronologically; "value" then accepts an ISO8601 string, "today"/"now", or a relative map like %{"from" => "now", "days" => -7}.|
-      ],
-      on_fail: [
-        type: {:in, [:halt, :continue]},
-        required: false,
-        default: :halt,
-        doc:
-          ":halt returns an error (stops the workflow); :continue returns ok with passed: false."
-      ]
-    ],
-    output_schema: [
-      passed: [type: :boolean, required: true, doc: "true if all conditions matched."],
-      input: [
-        type: {:or, [{:map, :any, :any}, :string]},
-        required: false,
-        doc:
-          "The original input map, passed through — present only in :halt mode. In :continue " <>
-            "(routing) mode it is omitted so it cannot clobber a downstream node's own `input` " <>
-            "param; the data stays reachable via cascade (`<node>.input.*`)."
-      ],
-      failed_conditions: [
-        type: {:list, :any},
-        required: false,
-        doc: "Conditions that did not match. Present only when passed: false (continue mode)."
-      ]
-    ]
+    schema:
+      Zoi.object(%{
+        input:
+          Zoi.union(@input_types,
+            description:
+              "Map to evaluate, normally supplied by an upstream node or Batch/Iterate. " <>
+                "A dotted string such as \"build_history.metadata\" resolves against the run " <>
+                "cascade. If omitted on a workflow step, Condition uses the incoming root fact. " <>
+                "Use \"start.<field>\" to refer to the trigger payload."
+          ),
+        conditions:
+          Zoi.list(Zoi.map(),
+            description:
+              ~s|Rules with "key" and "value". The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
+          )
+          |> Zoi.optional(),
+        on_fail:
+          Zoi.enum([:halt, :continue],
+            description:
+              "Defaults to halt, which stops the workflow on a failed condition. " <>
+                "Use continue to return a routing result with passed: false."
+          )
+          |> Zoi.optional()
+      }),
+    output_schema:
+      Zoi.object(%{
+        passed: Zoi.boolean(description: "True if all conditions matched."),
+        input:
+          Zoi.union(@input_types,
+            description:
+              "Resolved input, passed through in halt mode. Continue mode omits it so " <>
+                "it cannot overwrite a downstream node's input."
+          )
+          |> Zoi.optional(),
+        failed_conditions:
+          Zoi.list(Zoi.map(),
+            description: "Rules that did not match. Present only when passed is false."
+          )
+          |> Zoi.optional()
+      })
 
   alias Zaq.Engine.Workflows.EdgeCondition
   alias Zaq.Engine.Workflows.FactLookup
@@ -115,9 +117,16 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
 
   @impl Jido.Action
   def run(params, context) do
+    case Zoi.parse(@resolved_input_schema, resolve_input(params, context)) do
+      {:ok, input} -> evaluate(input, params, context)
+      {:error, _} -> {:error, "Condition input must resolve to a map or string"}
+    end
+  end
+
+  defp evaluate(input, params, context) do
+    # Keep these defaults here: Zoi defaults mark fields as required for Batch delivery.
     conditions = Map.get(params, :conditions, [])
     on_fail = normalize_on_fail(Map.get(params, :on_fail))
-    input = resolve_input(params, context)
     eval_map = eval_map(input, context)
 
     failed = Enum.reject(conditions, &condition_passes?(&1, eval_map, context[:config]))
