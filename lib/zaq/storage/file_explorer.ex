@@ -11,9 +11,13 @@ defmodule Zaq.Storage.FileExplorer do
   require Logger
 
   alias Zaq.Config
+  alias Zaq.Repo
   alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.FileExplorer.Entry
+  alias Zaq.Storage.Mount
   alias Zaq.Storage.SourcePath
+
+  @max_symlink_hops 40
 
   @doc """
   Returns the configured base path for ingestion files.
@@ -34,6 +38,146 @@ defmodule Zaq.Storage.FileExplorer do
       Map.new(volumes, fn {k, v} -> {k, Path.expand(v)} end)
     else
       %{"default" => Path.expand(base_path(opts))}
+    end
+  end
+
+  @doc "Resolves a configured volume's physical directory and its persistent mount namespace."
+  def resolve_mount(volume, opts \\ [])
+
+  def resolve_mount(volume, opts) when is_binary(volume) and volume != "" do
+    with {:ok, physical_root} <- resolve_root(volume, opts) do
+      Mount.ensure(physical_root)
+    end
+  end
+
+  def resolve_mount(_volume, _opts), do: {:error, :invalid_volume}
+
+  @doc "Verifies a configured physical root without registering mounts or adopting catalog rows."
+  @spec resolve_root(term(), keyword()) :: {:ok, String.t()} | {:error, term()}
+  def resolve_root(volume, opts \\ [])
+
+  def resolve_root(volume, opts) when is_binary(volume) and volume != "" do
+    with {:ok, root} <- Map.fetch(list_volumes(opts), volume),
+         {:ok, physical_root} <- physical_path(root, @max_symlink_hops),
+         {:ok, stat} <- File.stat(physical_root),
+         true <- stat.type == :directory do
+      {:ok, physical_root}
+    else
+      :error -> {:error, :unknown_volume}
+      false -> {:error, :not_a_directory}
+      error -> error
+    end
+  end
+
+  def resolve_root(_volume, _opts), do: {:error, :invalid_volume}
+
+  @doc """
+  Inspects a path under a verified physical root without catalog or mount writes.
+
+  Returns the root, normalized physical relative path and current kind (`:file`,
+  `:directory`, `:missing` or another filesystem type). Missing paths are explicit;
+  containment, Unicode-spelling and symlink errors are not treated as absence.
+  This read-only observation does not freeze filesystem writers.
+  """
+  @spec inspect_root_path(term(), term(), keyword()) :: {:ok, map()} | {:error, term()}
+  def inspect_root_path(volume, path, opts \\ [])
+
+  def inspect_root_path(volume, path, opts) when is_binary(path) do
+    if String.valid?(path) and not String.contains?(path, <<0>>) do
+      with {:ok, root} <- resolve_root(volume, opts),
+           {:ok, physical} <- path_within_root(root, path),
+           {:ok, kind} <- path_kind(physical) do
+        {:ok,
+         %{
+           root_path: root,
+           relative_path: physical |> Path.relative_to(root) |> SourcePath.normalize_relative(),
+           kind: kind
+         }}
+      end
+    else
+      {:error, :invalid_path}
+    end
+  end
+
+  def inspect_root_path(_volume, _path, _opts), do: {:error, :invalid_path}
+
+  defp path_kind(path) do
+    case File.stat(path) do
+      {:ok, %{type: :regular}} -> {:ok, :file}
+      {:ok, %{type: kind}} -> {:ok, kind}
+      {:error, :enoent} -> {:ok, :missing}
+      error -> error
+    end
+  end
+
+  @doc "Resolves bytes only while an entry still belongs to the selected configured mount."
+  def resolve_entry_path(%Entry{} = entry, opts \\ []) do
+    with {:ok, mount, path} <- resolve_mounted_path(entry.volume, entry.relative_path, opts),
+         true <- mount.id == entry.mount_id do
+      {:ok, path}
+    else
+      false -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  @doc "Resolves a path to its physical location inside the configured mount."
+  def resolve_mounted_path(volume, path, opts) do
+    with {:ok, mount} <- resolve_mount(volume, opts),
+         true <- Keyword.get(opts, :expected_mount_id, mount.id) == mount.id,
+         {:ok, full_path} <- path_within_mount(mount, path) do
+      {:ok, mount, full_path}
+    else
+      false -> {:error, :not_found}
+      error -> error
+    end
+  end
+
+  defp path_within_mount(mount, path) do
+    path_within_root(mount.root_path, path)
+  end
+
+  defp path_within_root(root, path) do
+    full = Path.expand(Path.join(root, path))
+
+    with true <- inside_path?(full, root),
+         {:ok, spelling} <- resolve_filesystem_spelling(root, full),
+         {:ok, physical} <- physical_path(spelling, @max_symlink_hops),
+         true <- inside_path?(physical, root) do
+      {:ok, physical}
+    else
+      false -> {:error, :path_traversal}
+      error -> error
+    end
+  end
+
+  defp physical_path(_path, remaining_links) when remaining_links < 0, do: {:error, :eloop}
+
+  defp physical_path(path, remaining_links) do
+    [root | parts] = Path.split(Path.expand(path))
+    physical_segments(root, parts, remaining_links)
+  end
+
+  defp physical_segments(current, [], _remaining_links), do: {:ok, current}
+
+  defp physical_segments(current, [part | rest], remaining_links) do
+    candidate = Path.join(current, part)
+
+    case File.lstat(candidate) do
+      {:ok, %{type: :symlink}} ->
+        with {:ok, target} <- File.read_link(candidate) do
+          target = Path.expand(target, current)
+          physical_path(Path.join([target | rest]), remaining_links - 1)
+        end
+
+      {:ok, _stat} ->
+        physical_segments(candidate, rest, remaining_links)
+
+      {:error, :enoent} ->
+        {:ok, Path.join([candidate | rest])}
+
+      error ->
+        error
     end
   end
 
@@ -168,7 +312,7 @@ defmodule Zaq.Storage.FileExplorer do
   def list(relative_path, opts) when is_list(opts) do
     with {:ok, full_path} <- resolve_path(relative_path, opts),
          true <- File.dir?(full_path) do
-      {:ok, list_entries(full_path, nil, relative_path, opts)}
+      list_entries(full_path, nil, relative_path, opts)
     else
       false -> {:error, :not_a_directory}
       error -> error
@@ -182,9 +326,15 @@ defmodule Zaq.Storage.FileExplorer do
     do: list(volume_name, relative_path, [])
 
   def list(volume_name, relative_path, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, relative_path, opts),
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts),
          true <- File.dir?(full_path) do
-      {:ok, list_entries(full_path, volume_name, relative_path, opts)}
+      list_entries(
+        full_path,
+        volume_name,
+        Path.relative_to(full_path, mount.root_path),
+        opts,
+        mount
+      )
     else
       false -> {:error, :not_a_directory}
       error -> error
@@ -199,7 +349,7 @@ defmodule Zaq.Storage.FileExplorer do
   def file_info(relative_path, opts) when is_list(opts) do
     with {:ok, full_path} <- resolve_path(relative_path, opts),
          {:ok, stat} <- File.stat(full_path, time: :posix) do
-      {:ok, Path.basename(full_path) |> build_entry(stat, nil, relative_path) |> attach_catalog()}
+      {:ok, Path.basename(full_path) |> build_entry(stat, nil, relative_path)}
     end
   end
 
@@ -210,12 +360,11 @@ defmodule Zaq.Storage.FileExplorer do
     do: file_info(volume_name, relative_path, [])
 
   def file_info(volume_name, relative_path, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, relative_path, opts),
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts),
          {:ok, stat} <- File.stat(full_path, time: :posix) do
-      {:ok,
-       Path.basename(full_path)
-       |> build_entry(stat, volume_name, relative_path)
-       |> attach_catalog()}
+      Path.basename(full_path)
+      |> build_entry(stat, volume_name, Path.relative_to(full_path, mount.root_path))
+      |> attach_catalog(mount)
     end
   end
 
@@ -239,10 +388,10 @@ defmodule Zaq.Storage.FileExplorer do
     do: upload(volume_name, filename, binary, [])
 
   def upload(volume_name, filename, binary, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, filename, opts),
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, filename, opts),
          :ok <- full_path |> Path.dirname() |> File.mkdir_p(),
          :ok <- File.write(full_path, binary) do
-      {:ok, full_path}
+      {:ok, display_path(volume_name, mount, full_path, opts)}
     end
   end
 
@@ -273,15 +422,20 @@ defmodule Zaq.Storage.FileExplorer do
       do: upload_unique(volume_name, filename, binary, [])
 
   def upload_unique(volume_name, filename, binary, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, filename, opts),
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, filename, opts),
          :ok <- full_path |> Path.dirname() |> File.mkdir_p() do
       unique = deduplicate_path(full_path)
 
       case File.write(unique, binary) do
-        :ok -> {:ok, unique}
+        :ok -> {:ok, display_path(volume_name, mount, unique, opts)}
         error -> error
       end
     end
+  end
+
+  defp display_path(volume, mount, physical_path, opts) do
+    root = Map.fetch!(list_volumes(opts), volume)
+    Path.join(root, Path.relative_to(physical_path, mount.root_path))
   end
 
   @doc """
@@ -302,10 +456,8 @@ defmodule Zaq.Storage.FileExplorer do
     do: delete(volume_name, relative_path, [])
 
   def delete(volume_name, relative_path, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, relative_path, opts) do
-      with :ok <- File.rm(full_path) do
-        EntryCatalog.tombstone(volume_name, relative_path)
-      end
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts) do
+      delete_mounted(mount, full_path, &File.rm/1)
     end
   end
 
@@ -332,16 +484,31 @@ defmodule Zaq.Storage.FileExplorer do
     do: delete_directory(volume_name, relative_path, [])
 
   def delete_directory(volume_name, relative_path, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, relative_path, opts),
+    with {:ok, mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts),
          true <- File.dir?(full_path) do
-      File.rm_rf(full_path)
-      EntryCatalog.tombstone(volume_name, relative_path)
-      :ok
+      delete_mounted(mount, full_path, &File.rm_rf/1)
     else
       false -> {:error, :not_a_directory}
       error -> error
     end
   end
+
+  defp delete_mounted(mount, full_path, delete) do
+    Repo.transact(fn ->
+      with :ok <- EntryCatalog.tombstone(mount, Path.relative_to(full_path, mount.root_path)) do
+        full_path |> delete.() |> delete_result()
+      end
+    end)
+    |> case do
+      {:ok, :ok} -> :ok
+      error -> error
+    end
+  end
+
+  defp delete_result(:ok), do: {:ok, :ok}
+  defp delete_result({:ok, _paths}), do: {:ok, :ok}
+  defp delete_result({:error, reason, _path}), do: {:error, reason}
+  defp delete_result(error), do: error
 
   @doc """
   Renames (moves) a file or directory. Both paths are relative to base path.
@@ -351,9 +518,7 @@ defmodule Zaq.Storage.FileExplorer do
   def rename(old_relative, new_relative, opts) when is_list(opts) do
     with {:ok, old_full} <- resolve_path(old_relative, opts),
          {:ok, new_full} <- resolve_path(new_relative, opts) do
-      with :ok <- File.rename(old_full, new_full) do
-        rename_catalog(nil, old_relative, new_relative)
-      end
+      File.rename(old_full, new_full)
     end
   end
 
@@ -365,11 +530,42 @@ defmodule Zaq.Storage.FileExplorer do
       do: rename(volume_name, old_relative, new_relative, [])
 
   def rename(volume_name, old_relative, new_relative, opts) when is_binary(volume_name) do
-    with {:ok, old_full} <- resolve_path(volume_name, old_relative, opts),
-         {:ok, new_full} <- resolve_path(volume_name, new_relative, opts) do
-      with :ok <- File.rename(old_full, new_full) do
-        rename_catalog(volume_name, old_relative, new_relative)
-      end
+    with {:ok, mount, old_full} <- resolve_mounted_path(volume_name, old_relative, opts),
+         {:ok, new_full} <- path_within_mount(mount, new_relative),
+         :ok <- available_move_destination(old_full, new_full),
+         {:ok, _entry} <- file_info(volume_name, old_relative, opts) do
+      mounted_rename(mount, old_full, new_full)
+    end
+  end
+
+  defp available_move_destination(path, path), do: :ok
+
+  defp available_move_destination(_old_path, new_path) do
+    case File.lstat(new_path) do
+      {:error, :enoent} -> :ok
+      {:ok, _stat} -> {:error, :catalog_conflict}
+      error -> error
+    end
+  end
+
+  defp mounted_rename(mount, old_full, new_full) do
+    result =
+      Repo.transaction(fn ->
+        old_path = Path.relative_to(old_full, mount.root_path)
+        new_path = Path.relative_to(new_full, mount.root_path)
+
+        with {:ok, _entry} <- EntryCatalog.rename(mount, old_path, new_path),
+             :ok <- File.rename(old_full, new_full) do
+          :ok
+        else
+          {:error, %Ecto.Changeset{}} -> Repo.rollback(:catalog_conflict)
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    case result do
+      {:ok, :ok} -> :ok
+      error -> error
     end
   end
 
@@ -391,7 +587,7 @@ defmodule Zaq.Storage.FileExplorer do
     do: create_directory(volume_name, relative_path, [])
 
   def create_directory(volume_name, relative_path, opts) when is_binary(volume_name) do
-    with {:ok, full_path} <- resolve_path(volume_name, relative_path, opts) do
+    with {:ok, _mount, full_path} <- resolve_mounted_path(volume_name, relative_path, opts) do
       File.mkdir_p(full_path)
     end
   end
@@ -443,16 +639,21 @@ defmodule Zaq.Storage.FileExplorer do
     end
   end
 
-  defp list_entries(full_path, volume_name, relative_path, opts) do
+  defp list_entries(full_path, volume_name, relative_path, opts, mount \\ nil) do
     full_path
     |> File.ls!()
     |> Enum.sort()
     |> Task.async_stream(
       fn name ->
-        entry_path = Path.join(full_path, name)
+        entry_path = listed_entry_path(full_path, name, mount)
         stat = File.stat!(entry_path, time: :posix)
 
-        build_entry(name, stat, volume_name, child_path(relative_path, name))
+        path =
+          if mount,
+            do: Path.relative_to(entry_path, mount.root_path),
+            else: child_path(relative_path, name)
+
+        build_entry(name, stat, volume_name, path)
       end,
       max_concurrency: file_stats_concurrency(opts),
       ordered: true,
@@ -469,7 +670,25 @@ defmodule Zaq.Storage.FileExplorer do
 
         []
     end)
-    |> Enum.map(&attach_catalog/1)
+    |> Enum.reduce_while({:ok, []}, fn entry, {:ok, entries} ->
+      case attach_catalog(entry, mount) do
+        {:ok, entry} -> {:cont, {:ok, [entry | entries]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, entries} -> {:ok, Enum.reverse(entries)}
+      error -> error
+    end
+  end
+
+  defp listed_entry_path(full_path, name, nil), do: Path.join(full_path, name)
+
+  defp listed_entry_path(full_path, name, mount) do
+    case path_within_mount(mount, Path.relative_to(Path.join(full_path, name), mount.root_path)) do
+      {:ok, path} -> path
+      {:error, reason} -> exit(reason)
+    end
   end
 
   defp file_stats_concurrency(opts) do
@@ -521,27 +740,19 @@ defmodule Zaq.Storage.FileExplorer do
     }
   end
 
-  defp attach_catalog(%Entry{volume: nil} = entry), do: entry
+  defp attach_catalog(%Entry{volume: nil} = entry, nil), do: {:ok, entry}
 
-  defp attach_catalog(%Entry{volume: volume, relative_path: path, type: type} = entry) do
-    case EntryCatalog.ensure(volume, path, type) do
+  defp attach_catalog(%Entry{volume: volume, relative_path: path, type: type} = entry, mount) do
+    case EntryCatalog.ensure(mount, volume, path, type) do
       {:ok, %EntryCatalog{} = catalog_entry} ->
-        %{entry | id: catalog_entry.id, parent_id: catalog_entry.parent_id}
+        {:ok,
+         %{entry | id: catalog_entry.id, parent_id: catalog_entry.parent_id, mount_id: mount.id}}
 
-      _failure ->
-        entry
-    end
-  rescue
-    _error -> entry
-  end
+      {:error, :source_type_changed} = error ->
+        error
 
-  defp rename_catalog(nil, _old_relative, _new_relative), do: :ok
-
-  defp rename_catalog(volume_name, old_relative, new_relative) do
-    case EntryCatalog.rename(volume_name, old_relative, new_relative) do
-      {:ok, _entry} -> :ok
-      {:error, :not_found} -> :ok
-      {:error, _reason} -> :ok
+      {:error, reason} ->
+        {:error, {:catalog_unavailable, reason}}
     end
   end
 

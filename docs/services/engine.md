@@ -2072,6 +2072,22 @@ extension does not expose another agent tool.
   - Returns a structured sent/skipped/failed result with final channel details on success.
 - `bridge_available?/1` — returns true if a bridge is configured for the given platform.
 
+Maintenance reporting uses `record_admin_report/3` to persist complete text and intent
+without delivery, then `publish_admin_report/2` after commit to create unique BO-user
+log receipts. Both require explicit trusted options; request/actor fields cannot
+authorize publication or choose recipients. Current persisted `admin` roles determine
+recipients, and delivery revalidates them. Logs survive missing recipient addresses,
+Channels unavailability and transport failure without changing ordinary empty-channel
+defaults. See [durable maintenance reports](notifications.md#durable-maintenance-reports)
+for transaction, retry and at-least-once delivery guarantees.
+
+Notification audit reads use the supported `:list_notification_logs` and
+`:get_notification_log` Engine events. Notifications revalidates the current BO
+actor and delegates bounded persistence queries to NotificationLog. The BO page
+uses NodeRouter rather than Repo or direct Engine calls, and its service gate
+requires Engine only. Browsing retains the existing shared BO audience; Channels
+availability and outbound admin-recipient selection do not restrict log reads.
+
 `NotifyPerson` forwards the receipt's `message_id`, `thread_id`, and opaque
 `thread_metadata` through Jido output validation. Metadata must be a map (omission
 defaults to `%{}`; explicit `nil` is invalid), with arbitrary keys and nested values
@@ -2170,6 +2186,36 @@ don't resolve, starting a fresh chain.
 - Resolves webhook deliveries by provider `channel_id`/`resource_id`, or resolves provider setup/teardown by config and target source.
 - Dispatches metadata-only provider deltas to Ingestion through `NodeRouter.dispatch/1`; checkpoint advancement happens only after Ingestion succeeds.
 - Stores provider runtime status (`active`, `error`, `stopped`) separately from user-facing document watch status in Ingestion.
+
+Before issuing watch-driven ingestion, Engine checks that the persisted watch is
+unexpired, is active or retrying a delivery error, and has a matching enabled,
+non-archived data-source configuration. Watches with no expiration do not expire.
+Only this validated path adds the existing trusted `skip_permissions: true` context
+tag to a confidential Ingestion event; nil identity alone confers no authority.
+
+Ingestion checks each privileged job's signed provider, configuration and native
+ID, including folder-expanded children, before persisting the server context.
+Provider payloads, Record attributes and request-body bypass flags cannot mint
+that context. Sparse removals match indexed rows only within the watch's connector.
+Retries retain the admitted scope and refresh current owner identity and ancestry.
+Permission synchronization reads current grants separately.
+
+### Source Resource Catalog (`Zaq.Engine.DataSources.ResourceCatalog`)
+
+Stores last-known external resource facts under the composite provider, configuration
+and native resource ID. Rows contain kind, direct parents, root/completeness flags,
+revision and optional tombstone; they contain no content, credentials, handles,
+grants or policy levels. Unknown parents remain `nil`, not an empty-root proof.
+
+Trusted internal reads and atomic batch upserts require an enabled, non-archived,
+matching data-source configuration. Channels projects verified facts only after
+source-read authorization and provenance sealing, using the confidential
+`:project_data_source_resources` Engine event. The event requires explicit trusted
+permission bypass; request payloads cannot supply that authority.
+
+These rows are not current authorization. Decisions must refresh through the source
+owner; a failed refresh or projection never falls back to cached facts or defaults.
+The migration refuses rollback while its own schema contains recorded facts.
 
 ### Watch Channel Renewal (`Zaq.Engine.DataSources.WatchChannelRenewalWorker`)
 

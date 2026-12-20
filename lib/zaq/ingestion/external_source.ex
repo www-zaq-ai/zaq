@@ -73,7 +73,7 @@ defmodule Zaq.Ingestion.ExternalSource do
     |> Helper.build_and_dispatch_invoke_event(
       request,
       :data_source_get_file,
-      TrustedContext.event_builder_opts(context)
+      TrustedContext.event_builder_opts(context, event_opts: [confidential: true])
     )
     |> Map.fetch!(:response)
     |> case do
@@ -98,6 +98,20 @@ defmodule Zaq.Ingestion.ExternalSource do
       _ -> {:error, :not_found}
     end
   end
+
+  @doc "Reads persisted provider coordinates, preserving slashes in the native file identity."
+  @spec parse_source(term()) :: {:ok, map()} | {:error, atom()}
+  def parse_source(@prefix <> "/" <> _ = source) do
+    case coordinates(source) do
+      {:ok, {provider, config_id, file_id}} ->
+        {:ok, %{provider: provider, config_id: config_id, file_id: file_id}}
+
+      :error ->
+        {:error, :invalid_source_reference}
+    end
+  end
+
+  def parse_source(_source), do: {:error, :not_external_source}
 
   @spec metadata(Record.t()) :: map()
   def metadata(%Record{} = record) do

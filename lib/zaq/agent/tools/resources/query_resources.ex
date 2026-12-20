@@ -112,6 +112,7 @@ defmodule Zaq.Agent.Tools.Resources.QueryResources do
     Omit fields to return all allowlisted output fields. Specify fields only when you need specific columns and know their names.
     List data source connectors: {"resource_type":"channel_config","filters":{"kind":"data_source"}}
     Use mode=describe for field lists and access policy. Private reads require permissions or explicit skip_permissions.
+    Policy reads require a separate visibility grant. If policy search exceeds its verification budget, narrow by resource_type and resource_id.
 
     Supported fields by resource:
     #{@field_guidance}

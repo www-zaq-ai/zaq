@@ -12,6 +12,7 @@ defmodule Zaq.System do
 
   import Ecto.Query
 
+  alias Zaq.Accounts.BOAuthorization
   alias Zaq.Agent.ProviderModels
   alias Zaq.Agent.ProviderSpec
   alias Zaq.Engine.ChannelConfig
@@ -57,6 +58,13 @@ defmodule Zaq.System do
   @system_language_key "system.global.language"
   @system_timezone_key "system.global.timezone"
   @grpc_max_message_bytes_key "system.global.grpc_max_message_bytes"
+  @confidentiality_levels [:classification_level, :clearance_level]
+  @confidentiality_types %{
+    classification_level: :integer,
+    clearance_level: :integer,
+    version: :integer
+  }
+  @max_confidentiality_version 9_223_372_036_854_775_807
   @outbound_http_policy_fields ~w(
     enabled
     block_loopback
@@ -95,22 +103,92 @@ defmodule Zaq.System do
   @doc """
   Reads independent confidentiality defaults, initially zero when absent.
 
-  Malformed persisted values are errors, never permissive fallbacks. This does
-  not activate policy administration or expose a new settings-write boundary.
+  Malformed persisted values are errors, never permissive fallbacks.
   """
   @spec get_confidentiality_defaults() ::
           {:ok, %{classification_level: non_neg_integer(), clearance_level: non_neg_integer()}}
           | {:error, :invalid_confidentiality_defaults}
   def get_confidentiality_defaults do
-    fields = [:classification_level, :clearance_level]
-    keys = Enum.map(fields, &"system.confidentiality.#{&1}")
+    with {:ok, defaults} <- versioned_confidentiality_defaults() do
+      {:ok, Map.take(defaults, @confidentiality_levels)}
+    end
+  end
+
+  @doc "Reads the committed defaults and their version under Back Office view authority."
+  def read_confidentiality_defaults(actor) do
+    with {:ok, _user} <- BOAuthorization.authorize(actor, :view_resource_policies) do
+      versioned_confidentiality_defaults()
+    end
+  end
+
+  @doc "Atomically replaces both defaults under Back Office authority at the expected version."
+  def update_confidentiality_defaults(actor, expected_version, attrs)
+      when is_integer(expected_version) and is_map(attrs) and not is_struct(attrs) do
+    with {:ok, user} <- BOAuthorization.authorize(actor, :manage_confidentiality_defaults) do
+      Repo.transact(fn -> write_confidentiality_defaults(user.id, expected_version, attrs) end)
+    end
+  end
+
+  def update_confidentiality_defaults(_, _, _), do: {:error, :invalid_request}
+
+  defp write_confidentiality_defaults(actor_id, expected_version, attrs) do
+    # The lock also serializes first writes when no defaults rows exist yet.
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "system.confidentiality"
+    ])
+
+    with {:ok, previous} <- versioned_confidentiality_defaults(),
+         true <- previous.version == expected_version || {:error, :conflict},
+         {:ok, defaults} <-
+           validate_confidentiality_defaults(Map.put(attrs, :version, previous.version + 1)),
+         {:ok, _} <-
+           set_config(confidentiality_key(:classification_level), defaults.classification_level),
+         {:ok, _} <- set_config(confidentiality_key(:clearance_level), defaults.clearance_level),
+         {:ok, _} <- set_config(confidentiality_key(:version), defaults.version),
+         {:ok, _} <- insert_confidentiality_audit(actor_id, previous, defaults) do
+      {:ok, defaults}
+    end
+  end
+
+  defp insert_confidentiality_audit(actor_id, previous, defaults) do
+    with {:ok, value} <-
+           Jason.encode(%{
+             actor_id: actor_id,
+             target: "system.confidentiality",
+             before: previous,
+             after: defaults
+           }) do
+      %Config{}
+      |> Config.changeset(%{
+        key: "system.confidentiality.audit.#{defaults.version}",
+        value: value
+      })
+      |> Repo.insert()
+      |> case do
+        {:ok, _} = result -> result
+        {:error, _} -> {:error, :resource_policies_unavailable}
+      end
+    end
+  end
+
+  defp versioned_confidentiality_defaults do
+    fields = [:version | @confidentiality_levels]
+    keys = Enum.map(fields, &confidentiality_key/1)
     rows = Repo.all(from c in Config, where: c.key in ^keys, select: {c.key, c.value})
     values = Map.new(rows)
 
-    params = Map.new(fields, &{&1, Map.get(values, "system.confidentiality.#{&1}", 0)})
+    fields
+    |> Map.new(&{&1, Map.get(values, confidentiality_key(&1), 0)})
+    |> validate_confidentiality_defaults()
+  end
+
+  defp confidentiality_key(field), do: "system.confidentiality.#{field}"
+
+  defp validate_confidentiality_defaults(params) do
+    fields = [:version | @confidentiality_levels]
 
     changeset =
-      {%{}, %{classification_level: :integer, clearance_level: :integer}}
+      {%{}, @confidentiality_types}
       |> Ecto.Changeset.cast(params, fields, empty_values: [])
       |> Ecto.Changeset.validate_required(fields)
       |> Ecto.Changeset.validate_number(:classification_level,
@@ -120,6 +198,10 @@ defmodule Zaq.System do
       |> Ecto.Changeset.validate_number(:clearance_level,
         greater_than_or_equal_to: 0,
         less_than_or_equal_to: 2_147_483_647
+      )
+      |> Ecto.Changeset.validate_number(:version,
+        greater_than_or_equal_to: 0,
+        less_than_or_equal_to: @max_confidentiality_version
       )
 
     case Ecto.Changeset.apply_action(changeset, :validate) do

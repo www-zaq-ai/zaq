@@ -18,10 +18,10 @@ defmodule Zaq.Channels.DiskBridge do
   straight to storage rather than back through here — which is why `materialize_document`
   answers with the bytes alone rather than a record.
 
-  A file is named by its source — volume plus relative path — which is the id `list_files/3`
-  returns and `get_file/3`, `update_file/3`, and `delete_file/3` accept. It is deliberately
-  not the `documents.id`: any file on a mounted volume is reachable whether or not it was
-  ever ingested, so identity cannot depend on a document row existing.
+  Canonical records use Storage's mount-bound entry UUID, not `documents.id`.
+  Qualified paths remain live selection inputs, not proof of an old identity.
+  Explicit permission projections reuse Storage's effective-grant operation;
+  byte materialization alone does not refresh identity or permission snapshots.
   """
 
   @behaviour Zaq.Channels.Bridge
@@ -153,23 +153,42 @@ defmodule Zaq.Channels.DiskBridge do
   @impl true
   def get_file(config, params, context \\ %{})
       when is_map(config) and is_map(params) and is_map(context) do
+    read_file(config, params, context, [])
+  end
+
+  defp read_file(config, params, context, event_opts) do
     file_id = params |> scoped_params() |> fetch("file_id") |> to_string()
 
     with {:ok, %Entry{} = entry} <-
-           dispatch(:describe_document, %{file_id: file_id}, config, context),
-         {:ok, permissions} <- describe_permissions(entry, params, config, context) do
+           dispatch(:describe_document, %{file_id: file_id}, config, context, event_opts),
+         {:ok, permissions} <- file_permissions(entry, config, params, context, event_opts) do
       {:ok, %{record: map_entry(entry, permissions, config)}}
     end
   end
 
-  defp describe_permissions(entry, params, config, context) do
+  defp file_permissions(entry, config, params, context, event_opts) do
     if fetch(params, "include_permissions") == true do
       with {:ok, %RecordPage{records: records}} <-
-             list_permissions(config, %{"file_id" => entry.id}, context) do
+             read_permissions(config, %{"file_id" => entry.id}, context, event_opts) do
         {:ok, records}
       end
     else
       {:ok, nil}
+    end
+  end
+
+  @doc "Returns a Storage-verified source Record, ancestor targets and current parent revision."
+  @impl true
+  def source_ancestry(config, params, context \\ %{})
+      when is_map(config) and is_map(params) and is_map(context) do
+    file_id = fetch(params, "file_id")
+
+    with {:ok, %{entry: entry} = proof} <-
+           dispatch(:source_ancestry, %{file_id: file_id}, config, context, confidential: true),
+         {:ok, permissions} <-
+           file_permissions(entry, config, params, context, confidential: true) do
+      {:ok,
+       proof |> Map.delete(:entry) |> Map.put(:record, map_entry(entry, permissions, config))}
     end
   end
 
@@ -247,17 +266,21 @@ defmodule Zaq.Channels.DiskBridge do
 
   def download_document(config, params, context)
       when is_map(config) and is_map(params) and is_map(context) do
-    get_file(config, params, context)
+    read_file(config, params, context, confidential: true)
   end
 
   @doc "Lists who can read the given document — one record per person or team grant."
   @impl true
   def list_permissions(config, params, context \\ %{})
       when is_map(config) and is_map(params) and is_map(context) do
+    read_permissions(config, params, context, [])
+  end
+
+  defp read_permissions(config, params, context, event_opts) do
     file_id = to_string(fetch(params, "file_id"))
 
     with {:ok, grants} <-
-           dispatch(:list_document_grants, %{file_id: file_id}, config, context) do
+           dispatch(:list_document_grants, %{file_id: file_id}, config, context, event_opts) do
       {:ok, permission_page(grants)}
     end
   end
@@ -311,17 +334,24 @@ defmodule Zaq.Channels.DiskBridge do
       permissions: permissions,
       size: entry.size,
       modified_at: entry.modified_at,
-      attributes: %{
-        "provider" => @provider,
-        "config_id" => config_id(config),
-        "provider_record_id" => entry.id,
-        "volume" => entry.volume,
-        "relative_path" => entry.relative_path,
-        "source" => entry.source
-      },
+      attributes:
+        %{
+          "provider" => @provider,
+          "config_id" => config_id(config),
+          "provider_record_id" => entry.id,
+          "volume" => entry.volume,
+          "relative_path" => entry.relative_path,
+          "source" => entry.source
+        }
+        |> put_parent_revision(entry.parent_revision),
       raw: %{local_entry: entry}
     }
   end
+
+  defp put_parent_revision(attributes, nil), do: attributes
+
+  defp put_parent_revision(attributes, revision),
+    do: Map.put(attributes, "parent_revision", revision)
 
   defp kind(:directory), do: :folder
   defp kind(_type), do: :file
@@ -512,7 +542,7 @@ defmodule Zaq.Channels.DiskBridge do
   # role boundary. The router is read off `config`, never off `params`: `params` is
   # caller-supplied data that reaches here verbatim from agent tools, and choosing the dispatch
   # target from it would make what runs a function of what the caller sent.
-  defp dispatch(action, request, config, context) do
+  defp dispatch(action, request, config, context, event_opts \\ []) do
     node_router = fetch(config, "node_router") || NodeRouter
     config_id = config_id(config)
 
@@ -520,7 +550,7 @@ defmodule Zaq.Channels.DiskBridge do
       TrustedContext.event_builder_opts(context,
         node_router: node_router,
         config: fetch(config, "config"),
-        event_opts: maybe_put([], :config_id, config_id)
+        event_opts: maybe_put(event_opts, :config_id, config_id)
       )
 
     Events.build_and_dispatch_event(action, request, event_builder_opts)

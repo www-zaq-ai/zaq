@@ -536,6 +536,14 @@ After a successful bridge write, Channels notifies Ingestion to refresh indexed-
 permission projections. Inherited and unmentioned direct grants are preserved; provider bridges
 without safe permission mutation support return `:unsupported`.
 
+`RecordResultTransformer` keeps the model-facing Record projection shallow and
+retains its signed source bindings, including nonempty direct parent sets, opaque
+materialization handles and present parent revisions. `Record.zoi_type/1` advertises
+these fields without changing the legacy required-field set. Models must copy
+signed fields unchanged when passing a Record to a later tool; dropping or altering
+a v2 binding fails provenance verification before authorization. Provider internals
+outside the allowlisted projection remain omitted.
+
 ### Built-in Agent Tools (`Zaq.Agent.Tools.SearchKnowledgeBase`, `Zaq.Agent.Tools.GetKnowledgeBaseChunks`)
 - Tool implementations exposed to configured agents through `Tools.Registry`
 - Availability remains controlled by enabled tool keys and provider capabilities

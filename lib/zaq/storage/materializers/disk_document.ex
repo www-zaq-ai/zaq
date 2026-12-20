@@ -2,9 +2,10 @@ defmodule Zaq.Storage.Materializers.DiskDocument do
   @moduledoc """
   Materializes documents held on storage volumes through the Storage role.
 
-  The locator names the file by its source — volume plus relative path — which is the id
-  `Zaq.Channels.DiskBridge` puts on every record it returns. No document row is read, so a
-  file that was never ingested materializes exactly like one that was.
+  DiskBridge issues locators carrying the Storage catalog UUID and connector scope.
+  Storage checks the UUID against the current physical mount before reading bytes.
+  No document row is read, so never-ingested files use the same source boundary as
+  indexed files. Legacy path locators are live selection inputs, not ancestry proof.
   """
 
   @behaviour Zaq.Materialization.Handler
@@ -55,7 +56,7 @@ defmodule Zaq.Storage.Materializers.DiskDocument do
       request
       |> Map.merge(Map.take(context, [:materialization_max_bytes]))
       |> Events.build_and_dispatch_materialize_document_event(
-        TrustedContext.event_builder_opts(context)
+        TrustedContext.event_builder_opts(context, event_opts: [confidential: true])
       )
       |> Map.fetch!(:response)
     end

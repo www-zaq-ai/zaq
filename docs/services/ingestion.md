@@ -317,8 +317,95 @@ source provenance.
 - `list_folder_permissions/2` — unique set of person/team permissions across all documents under a folder
 - `set_document_permission/4` — upsert a manual permission record for `type \in [:person, :team]`, without overwriting a provider-sourced row
 - `delete_document_permission/1` — remove a permission by ID
+
+`inventory_source_permissions/1` is a maintenance read for the mount upgrade. Its
+snapshot names the provider scope and already-classified source entries, including
+explicit historical source coordinates. It propagates that ownership classification
+to indexed references without refetching source grants or guessing by filename.
+The result lists affected document IDs and all their permission rows, including
+manual, provider-derived and Everyone grants. It includes zero-grant documents and
+returns unresolved or conflicting references separately; indexed content and opaque
+handles are not included. `source_fingerprint` hashes persisted source IDs and
+parsed source/metadata coordinates across the scan, including clean sources;
+content and opaque metadata do not affect it. An empty catalog does not hide
+references to missing sources. The coordinated upgrade must freeze writers, revalidate this inventory,
+and commit grant removal, the complete report and notification intent together.
+That cleanup remains tracked under `zaq-w2e.48`; the inventory itself changes no
+permissions or content. Confidentiality-policy data is outside this upgrade.
+
+Before materializing a signed Disk or Google Drive file, `RecordSource` refreshes
+its owner identity, complete ancestry, permissions and handle. A legacy signature
+does not promote unsigned scope into binding evidence. Provider/configuration/native
+identity must remain the same; a changed identity fails terminally before processing
+or grant import. Direct v1 capability reads remain unchanged, and unsigned persisted
+Records remain invalid.
 - `list_documents_under_folder/2` — list docs under a folder path
 - `delete_folder_target_permission/3` — remove one permission record when pruning folder-level grants
+
+### Signed source identity
+
+`Zaq.Contracts.Record.Provenance` issues version-2 signatures binding the Record's
+identity and permission projection plus a separate `source` claim. Source facts
+contain provider/configuration scope, the native record ID and kind, direct parent
+IDs, an owner-issued `parent_revision`, and the opaque materialization handle.
+Parent order and duplicates do not change the claim. Channels stamps document
+provider/configuration scope from the resolved connector before signing; adapter
+attributes cannot select a different connector. Raw provider data and unrelated
+attributes are not copied into source claims.
+
+`verify/2` validates both v1 and v2 signatures using their respective contracts.
+`verify_source/2` requires complete v2 source facts and returns only that projection.
+Legacy signatures or missing scope/revision return `:source_refresh_required`;
+malformed facts return `:invalid_source_provenance`. Copied v2 fields cannot promote
+a v1 signature. Source owners must refresh or compare current identity and parent
+revision before policy decisions: a valid signature attests a snapshot, not current
+existence, hierarchy, confidentiality levels or permission authority. Unsigned or
+copied classification/clearance attributes do not become policy values.
+
+All issuing and consuming roles must support the same signature schema; older
+verifiers reject v2 Records rather than treating them as v1. Existing v1 Records
+remain usable under their original permission contract, but not as complete policy
+source evidence. The pure Record struct does not dispatch or refresh sources.
+
+Record tool schemas advertise parent sets, opaque handles and parent revisions as
+optional fields for legacy compatibility. A v2 Record must retain the signed
+bindings it carries; copying only the legacy minimum can invalidate its signature.
+`Agent.RecordResultTransformer` preserves nonempty parent sets and present parent
+revisions in its model-facing projection without exposing unrelated provider
+attributes. Tool conversion preserves opaque revision values; source verification,
+not the schema or model projection, decides whether they are usable source facts.
+
+### Verified indexed-source binding
+
+`SourceBinding` stores the canonical policy coordinate separately from its exact
+provider/configuration/native route. Disk retains its `storage_entry` UUID; mount
+scope stays in Storage's catalog. The nullable Document columns contain no handle,
+parent graph or copied policy levels. Existing rows are not backfilled from source
+strings or metadata. Reading a binding reloads the Document and rejects absent,
+partial or malformed coordinates.
+
+For Disk and Google Drive, tracked ingestion workers refresh the owner before
+acquiring content. `ChunkRefresh` checks the current owner again when it first
+initializes an index refresh. The binding, content and refresh fence commit
+together; a conflicting or malformed saved binding aborts the write. A completed
+refresh can still replay without clearing its chunks. Providers without
+verified ancestry keep their existing unbound indexing behavior.
+
+Tracked job input removes the opaque download handle from both the Record and
+its signed reference. Workers acquire a fresh handle from Channels; the stored
+reference still identifies the requested source and signed ancestry.
+
+`SyncSourcePermissionsWorker` reconciles grants independently. It reloads a
+complete owner projection, maps source editing rights to document `read` and
+`write`, and replaces the projection in a transaction. An incomplete read or
+failed write preserves the previous grants. The binding migration refuses
+rollback while binding columns are populated. Source bindings do not activate
+confidentiality enforcement.
+
+BO ingestion admission reloads the authenticated envelope user and current role
+before issuing queued execution context. Only a current super administrator gets
+the existing content-permission bypass. Actor-carried bypass bits and request-body
+actors cannot issue it; password-blocked or missing BO users are rejected.
 
 ### NodeRouter Boundary (`Zaq.Ingestion.Api`)
 - Ingestion role boundary used by `Zaq.NodeRouter.dispatch/1`

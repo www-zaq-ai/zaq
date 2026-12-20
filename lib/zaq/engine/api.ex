@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
+  alias Zaq.Engine.Actions.ResourcePolicies, as: PolicyActions
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
@@ -28,6 +29,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Conversations.MessageAuthor
   alias Zaq.Engine.Conversations.MessageDelivery
   alias Zaq.Engine.DataSources
+  alias Zaq.Engine.DataSources.ResourceCatalog
   alias Zaq.Engine.EmailConnectorSettings
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Actions, as: ExtensionActions
@@ -54,10 +56,21 @@ defmodule Zaq.Engine.Api do
   alias Zaq.People.IdentityResolver
   alias Zaq.Permissions
   alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
+  alias Zaq.ResourcePolicies
   alias Zaq.System
 
   require ResourceEvents
 
+  @policy_actions %{
+    read_resource_policies: PolicyActions.Read,
+    create_resource_policy: PolicyActions.Create,
+    update_resource_policy: PolicyActions.Update,
+    read_confidentiality_defaults: PolicyActions.ReadDefaults,
+    update_confidentiality_defaults: PolicyActions.UpdateDefaults,
+    list_resource_policy_visibility: PolicyActions.ListVisibilityGrants,
+    grant_resource_policy_visibility: PolicyActions.GrantVisibility,
+    revoke_resource_policy_visibility: PolicyActions.RevokeVisibility
+  }
   @impl true
   def handle_event(%Event{} = event, action, _context) when ResourceEvents.is_action(action),
     do: ResourceLifecycle.handle_event(event, action)
@@ -133,6 +146,17 @@ defmodule Zaq.Engine.Api do
       end
 
     %{event | response: response}
+  end
+
+  def handle_event(%Event{} = event, action, _context) when is_map_key(@policy_actions, action) do
+    response =
+      if event.opts[:confidential] == true do
+        dispatch_policy_action(&ResourcePolicies.ready?/0, @policy_actions[action], event)
+      else
+        {:error, :unauthorized}
+      end
+
+    %{event | request: nil, response: response}
   end
 
   def handle_event(%Event{} = event, :resolve_live_update_policy, _context) do
@@ -530,10 +554,29 @@ defmodule Zaq.Engine.Api do
     %{event | response: ActionSchedules.schedule_action(request, event.actor)}
   end
 
+  def handle_event(
+        %Event{request: %{mode: "query", resource_type: "resource_policy"}} = event,
+        :query_resources,
+        _context
+      ) do
+    run_policy_query(event, %{actor: event.actor}, &ResourcePolicies.ready?/0)
+  end
+
   def handle_event(%Event{request: request} = event, :query_resources, _context) do
     context = %{actor: event.actor, skip_permissions: event.opts[:skip_permissions] == true}
     %{event | response: ResourcesQuery.execute(request, context)}
   end
+
+  def handle_event(
+        %Event{request: %{mode: "query", resource_type: "resource_policy"}} = event,
+        :query_resource_policies,
+        _context
+      ) do
+    run_policy_query(event, %{policy_bo_actor: event.actor}, &ResourcePolicies.ready?/0)
+  end
+
+  def handle_event(%Event{} = event, :query_resource_policies, _context),
+    do: %{event | response: {:error, :invalid_resource_query}}
 
   def handle_event(%Event{request: binding} = event, :load_agent_history, _context) do
     %{event | response: Conversations.list_agent_history(binding)}
@@ -650,6 +693,28 @@ defmodule Zaq.Engine.Api do
     end
   end
 
+  def handle_event(%Event{} = event, :list_notification_logs, _context) do
+    %{event | response: Notifications.list_logs(event.request, event.actor)}
+  end
+
+  def handle_event(%Event{} = event, :get_notification_log, _context) do
+    case event.request do
+      %{id: id} -> %{event | response: Notifications.get_log(id, event.actor)}
+      _ -> %{event | response: {:error, :invalid_request}}
+    end
+  end
+
+  def handle_event(%Event{} = event, :publish_admin_report, _context) do
+    case event.request do
+      %{report_id: report_id} ->
+        opts = Keyword.take(event.opts, [:skip_permissions, :deliver, :node_router, :config])
+        %{event | response: Notifications.publish_admin_report(report_id, opts)}
+
+      _ ->
+        %{event | response: {:error, :invalid_request}}
+    end
+  end
+
   def handle_event(%Event{} = event, :notify_users, _context) do
     case event.request do
       %{user_ids: user_ids, subject: subject, message: message} when is_list(user_ids) ->
@@ -685,6 +750,44 @@ defmodule Zaq.Engine.Api do
       other ->
         %{event | response: {:error, {:invalid_request, other}}}
     end
+  end
+
+  def handle_event(%Event{} = event, :project_data_source_resources, _context) do
+    response =
+      case event do
+        %Event{
+          request: %{provider: provider, config_id: config_id, nodes: nodes} = request,
+          opts: opts
+        }
+        when map_size(request) == 3 and is_binary(provider) and is_list(nodes) and
+               is_list(opts) ->
+          if Keyword.get(opts, :skip_permissions) == true and
+               Keyword.get(opts, :confidential) == true do
+            ResourceCatalog.upsert_nodes(provider, config_id, nodes, skip_permissions: true)
+          else
+            {:error, :unauthorized}
+          end
+
+        _ ->
+          {:error, :invalid_request}
+      end
+
+    %{event | response: response}
+  end
+
+  def handle_event(
+        %Event{request: %{provider: provider, config_id: config_id, changes: changes}} = event,
+        :invalidate_data_source_resources,
+        _context
+      ) do
+    response =
+      if event.opts[:skip_permissions] == true and event.opts[:confidential] == true do
+        ResourceCatalog.invalidate_nodes(provider, config_id, changes, skip_permissions: true)
+      else
+        {:error, :unauthorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :upsert_data_source_watch_channel, _context) do
@@ -1443,6 +1546,30 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
   end
+
+  defp run_policy_query(event, context, ready?) do
+    response =
+      cond do
+        event.opts[:confidential] != true -> {:error, :unauthorized}
+        not ready?.() -> {:error, :resource_policies_unavailable}
+        true -> ResourcesQuery.execute(event.request, context)
+      end
+
+    %{event | response: response}
+  end
+
+  defp dispatch_policy_action(ready?, action, event) do
+    if ready?.() do
+      action
+      |> Jido.Exec.run(event.request, %{actor: event.actor})
+      |> policy_action_result()
+    else
+      {:error, :resource_policies_unavailable}
+    end
+  end
+
+  defp policy_action_result({:ok, _} = result), do: result
+  defp policy_action_result({:error, reason}), do: PolicyActions.Contract.error(reason)
 
   defp channel_conversation_request(%{operation: :initialize} = scope) do
     with {:ok, person} <- IdentityResolver.resolve_channel_sender(scope),

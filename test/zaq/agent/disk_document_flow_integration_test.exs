@@ -22,13 +22,14 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
   alias Zaq.Agent.Tools.General.GetJobStatus
   alias Zaq.Agent.Tools.Ingestion.{ConvertDocumentToMarkdown, IndexDocument}
   alias Zaq.Agent.Tools.Workflow.RunAgent
+  alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
   alias Zaq.Event
   alias Zaq.Ingestion
   alias Zaq.Ingestion.{Chunk, Document, DocumentIngestionSummary, DocumentProcessor, FTSBackend}
   alias Zaq.Storage
-  alias Zaq.Storage.EntryCatalog
   alias Zaq.Storage.Materializers.DiskDocument
   alias Zaq.Storage.VolumeConfig
   alias Zaq.SystemConfigFixtures
@@ -68,15 +69,16 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     File.write!(Path.join(neighbor, "source.md"), "Unrelated document; leave unchanged.")
 
     {:ok, person} = People.create_person(%{full_name: "Reader #{directory}"})
-    {:ok, folder} = EntryCatalog.ensure(volume, namespace, "directory")
-    {:ok, workspace} = EntryCatalog.ensure(volume, directory, "directory")
-    {:ok, source} = EntryCatalog.ensure(volume, "#{directory}/source.md", "file")
-    {:ok, _neighbor} = EntryCatalog.ensure(volume, "#{namespace}/neighbor/source.md", "file")
+    {:ok, folder} = Storage.file_info(volume, namespace, storage_opts)
+    {:ok, workspace} = Storage.file_info(volume, directory, storage_opts)
+    {:ok, source} = Storage.file_info(volume, "#{directory}/source.md", storage_opts)
+    {:ok, _neighbor} = Storage.file_info(volume, "#{namespace}/neighbor/source.md", storage_opts)
 
     {:ok, _grant} =
       Storage.grant_document_access(
         folder.id,
-        %{person_id: person.id, access_rights: ["read", "write"]}
+        %{person_id: person.id, access_rights: ["read", "write"]},
+        storage_opts
       )
 
     scope = %{
@@ -84,6 +86,7 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       path: path,
       absolute_dir: absolute_dir,
       neighbor: neighbor,
+      storage_opts: storage_opts,
       workspace_id: workspace.id,
       config_id: to_string(disk_config.id),
       person: person,
@@ -277,7 +280,9 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     assert %{results: %{"record" => downloaded}} =
              Workflows.get_step_run_by_name(run_id, "download")
 
-    assert downloaded["provenance_ref"] == source["provenance_ref"]
+    assert {:ok, ref} = Provenance.without_materialization_handle(source["provenance_ref"])
+    assert downloaded["provenance_ref"] == ref
+    assert {:ok, _record} = Record.from_map(downloaded)
     assert downloaded["parent_ids"] == source["parent_ids"]
     assert downloaded["name"] == "source.md"
     assert downloaded["content"] == @source_content
@@ -377,12 +382,14 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
 
     {:ok, other_handle} = DiskDocument.issue("other-file", %{"config_id" => context.config_id})
 
-    assert {:error, %{details: %{reason: :download_source_mismatch}}} =
+    assert {:error, %Jido.Action.Error.InvalidInputError{message: message}} =
              ActionContract.execute(
                DownloadDocument,
                %{record: %{source | materialization_handle: other_handle}},
                %{actor: actor, node_router: Zaq.NodeRouter}
              )
+
+    assert message =~ "record_provenance_mismatch"
   end
 
   test "converts a large PDF relayed unchanged through the model transport",
@@ -394,7 +401,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     File.write!(Path.join(context.absolute_dir, "handoff.pdf"), pdf)
 
     {:ok, source} =
-      EntryCatalog.ensure(context.source.volume, "#{context.directory}/handoff.pdf", "file")
+      Storage.file_info(
+        context.source.volume,
+        "#{context.directory}/handoff.pdf",
+        context.storage_opts
+      )
 
     on_exit(fn -> OpaqueAliases.clear_scope(context.directory) end)
 
@@ -543,13 +554,22 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
       "# Nested\n\nSearchable text."
     )
 
-    {:ok, folder} = EntryCatalog.ensure(context.source.volume, context.directory, "directory")
+    {:ok, folder} =
+      Storage.file_info(context.source.volume, context.directory, context.storage_opts)
 
     {:ok, _nested} =
-      EntryCatalog.ensure(context.source.volume, "#{context.directory}/nested", "directory")
+      Storage.file_info(
+        context.source.volume,
+        "#{context.directory}/nested",
+        context.storage_opts
+      )
 
     {:ok, extra} =
-      EntryCatalog.ensure(context.source.volume, "#{context.directory}/nested/extra.md", "file")
+      Storage.file_info(
+        context.source.volume,
+        "#{context.directory}/nested/extra.md",
+        context.storage_opts
+      )
 
     records =
       for entry <- [folder, context.source] do
@@ -663,7 +683,11 @@ defmodule Zaq.Agent.DiskDocumentFlowIntegrationTest do
     File.cp!(@pdf, Path.join(context.absolute_dir, "atlas.pdf"))
 
     {:ok, source} =
-      EntryCatalog.ensure(context.source.volume, "#{context.directory}/atlas.pdf", "file")
+      Storage.file_info(
+        context.source.volume,
+        "#{context.directory}/atlas.pdf",
+        context.storage_opts
+      )
 
     admin = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
     actor = %{user_id: admin.id, person_id: context.person.id}

@@ -3,11 +3,19 @@ defmodule Zaq.Ingestion.RecordSourceTest do
   use ExUnitProperties
 
   alias Zaq.Contracts.Record
-  alias Zaq.Ingestion.{DocumentConversion, RecordSource}
+  alias Zaq.Contracts.Record.Provenance
+  alias Zaq.Ingestion.{DocumentConversion, IndexRequest, RecordSource}
 
   @docx "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
   @xlsx "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   @pptx "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+  test "a signed non-file without a source route is not promoted into a downloadable source" do
+    assert {:ok, record} = Provenance.seal(%Record{id: "unsupported-folder", kind: :folder})
+    assert {:ok, _claims} = Provenance.verify(record)
+
+    assert {:error, :invalid_source_record} = IndexRequest.validate_record(record)
+  end
 
   for {label, original_name, original_mime, downloaded_name, downloaded_mime, extension} <- [
         {"Google Doc export", "Budget", "application/vnd.google-apps.document", "Budget", @docx,

@@ -12,6 +12,10 @@ defmodule Zaq.Ingestion.Document do
   metadata so provider delete/tombstone signals can remove moved or deleted
   watched descendants even when the signal is sparse.
 
+  Verified source coordinates locate the owner of indexed content. They are
+  written only after a current owner read; neither these columns nor metadata
+  independently grant access or prove current ancestry.
+
   Replaces the legacy `dubai_health_files` table from zaq_agent.
   """
 
@@ -22,8 +26,6 @@ defmodule Zaq.Ingestion.Document do
   alias Zaq.Ingestion.{Chunk, SyncSourcePermissionsWorker}
   alias Zaq.Permissions.DocumentPermission, as: Permission
   alias Zaq.Repo
-
-  @type t :: %__MODULE__{}
 
   schema "documents" do
     field :title, :string
@@ -37,12 +39,20 @@ defmodule Zaq.Ingestion.Document do
     field :watch_requested_at, :utc_datetime
     field :watch_updated_at, :utc_datetime
     field :watch_error, :string
+    field :source_policy_type, :string
+    field :source_policy_id, :string
+    field :source_kind, :string
+    field :source_provider, :string
+    field :source_config_id, :string
+    field :source_native_id, :string
 
     has_many :chunks, Chunk
     has_many :permissions, Permission, foreign_key: :resource_id, references: :id
 
     timestamps(type: :utc_datetime)
   end
+
+  @type t :: %__MODULE__{}
 
   @required_fields ~w(source)a
   @watch_statuses ~w(unwatched pending watched error)

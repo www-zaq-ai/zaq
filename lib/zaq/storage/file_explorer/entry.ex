@@ -2,9 +2,10 @@ defmodule Zaq.Storage.FileExplorer.Entry do
   @moduledoc """
   One file or folder on a mounted storage volume, as read from disk.
 
-  `id` is the entry's `source` — volume plus normalized relative path — so a file is named
-  without consulting the `documents` table and a file that was never ingested is addressable
-  exactly like one that was.
+  Mounted entries carry a catalog UUID and the verified mount namespace. `source`
+  is their display locator, not their permission identity. Files that were never
+  ingested use the same catalog as indexed files. Filesystem-only calls without a
+  volume keep their path locator and do not claim a mounted identity.
 
   `type` is `:directory`, not `:folder`. Callers pattern-match `%{type: :directory}` to
   branch on it; `Zaq.Contracts.Record`'s `:folder` naming is applied by the data-source
@@ -15,6 +16,9 @@ defmodule Zaq.Storage.FileExplorer.Entry do
   defstruct [
     :id,
     :parent_id,
+    :parent_revision,
+    :ancestor_ids,
+    :mount_id,
     :name,
     :type,
     :size,
@@ -27,6 +31,9 @@ defmodule Zaq.Storage.FileExplorer.Entry do
   @type t :: %__MODULE__{
           id: String.t() | nil,
           parent_id: String.t() | nil,
+          parent_revision: String.t() | nil,
+          ancestor_ids: [String.t()] | nil,
+          mount_id: String.t() | nil,
           name: String.t(),
           type: :file | :directory,
           size: non_neg_integer() | nil,

@@ -33,6 +33,12 @@ defmodule Zaq.Engine.Resources.Registry do
       module: Zaq.Engine.IncomingMessageRoutingRule,
       public?: false,
       default_sort: :id
+    },
+    "resource_policy" => %{
+      module: Zaq.Permissions.ResourcePolicy,
+      public?: false,
+      default_sort: :resource_type,
+      max_limit: 50
     }
   }
 
@@ -50,7 +56,7 @@ defmodule Zaq.Engine.Resources.Registry do
   defp bind(fields) do
     fields
     |> Map.merge(Map.fetch!(@bindings, fields.key))
-    |> Map.put(:max_limit, 100)
+    |> Map.put_new(:max_limit, 100)
   end
 
   @spec describe_all() :: [map()]

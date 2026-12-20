@@ -28,12 +28,12 @@ defmodule Zaq.Agent.Tools.Ingestion.StoreEmbeddedChunksTest do
       kind: :file,
       name: "source.pdf",
       permissions: [],
-      attributes: %{"provider" => "google_drive", "config_id" => "42"}
+      attributes: %{"provider" => "fixture", "config_id" => "42"}
     }
 
     {:ok, record} =
       Provenance.seal(record, %{
-        "provider" => "google_drive",
+        "provider" => "fixture",
         "config_id" => 42,
         "source_metadata" => %{"name" => record.name}
       })

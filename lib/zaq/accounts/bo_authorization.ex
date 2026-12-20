@@ -18,6 +18,7 @@ defmodule Zaq.Accounts.BOAuthorization do
     :view_resource_policies,
     :add_resource_policies,
     :edit_resource_policies,
+    :manage_resource_policy_visibility,
     :manage_confidentiality_defaults,
     :skip_actor_clearance
   ]

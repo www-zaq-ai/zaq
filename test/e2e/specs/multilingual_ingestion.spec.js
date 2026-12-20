@@ -34,6 +34,12 @@ test.describe("Multilingual ingestion details", () => {
     await row.getByRole("checkbox").check()
     await expect(page.locator("#ingest-selected-button")).toContainText("(1)")
     await page.locator("#ingest-selected-button").click()
+
+    const drawer = page.locator("#ingestion-jobs-drawer")
+    const job = drawer.locator(".zaq-card-default").filter({ hasText: name }).first()
+    await expect(job.getByText("completed", { exact: true })).toBeVisible()
+    await drawer.getByRole("button", { name: /close drawer/i }).click()
+    await expect(drawer).toBeHidden()
     await expect(row).toContainText("ingested", { timeout: 60_000 })
 
     async function setSummary(phase) {

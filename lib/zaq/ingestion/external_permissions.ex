@@ -7,9 +7,11 @@ defmodule Zaq.Ingestion.ExternalPermissions do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Permissions
-  alias Zaq.Permissions.ResourcePermission
+  alias Zaq.Repo
 
   require Logger
+
+  @document_rights ~w(read write update delete)
 
   @doc """
   Replaces indexed grants using a complete projection read from the owning source.
@@ -18,19 +20,25 @@ defmodule Zaq.Ingestion.ExternalPermissions do
   """
   @spec replace_from_source(struct(), String.t(), String.t(), [Record.t()]) ::
           {:ok, list()} | {:error, term()}
-  def replace_from_source(document, provider, file_id, permissions) do
+  def replace_from_source(document, provider, file_id, permissions) when is_list(permissions) do
     record = %Record{id: file_id, kind: :file, attributes: %{"provider" => provider}}
-    %{"entries" => entries} = Provenance.permission_projection(permissions)
-    principals = Enum.map(entries, &signed_principal(&1, provider))
 
-    grants =
-      Enum.map(desired_permissions(record, principals), fn
-        {:person, id, rights} -> %{person_id: id, access_rights: rights}
-        {:team, id, rights} -> %{team_id: id, access_rights: rights}
-      end)
+    Repo.transact(fn ->
+      %{"entries" => entries} = Provenance.permission_projection(permissions)
+      principals = Enum.map(entries, &signed_principal(&1, provider))
 
-    Permissions.replace(document, grants)
+      grants =
+        Enum.map(desired_permissions(record, principals), fn
+          {:person, id, rights} -> %{person_id: id, access_rights: rights}
+          {:team, id, rights} -> %{team_id: id, access_rights: rights}
+        end)
+
+      Permissions.replace(document, grants)
+    end)
   end
+
+  def replace_from_source(_document, _provider, _file_id, _permissions),
+    do: {:error, :incomplete_permission_projection}
 
   defp signed_principal(entry, "disk") do
     principal = entry["principal"] || %{}
@@ -54,8 +62,11 @@ defmodule Zaq.Ingestion.ExternalPermissions do
   end
 
   defp signed_rights(entry) do
-    supported = ResourcePermission.valid_rights()
-    Enum.filter(entry["rights"] || [], &(&1 in supported))
+    rights = entry["rights"] || []
+
+    if "edit" in rights,
+      do: ["read", "write"],
+      else: Enum.filter(rights, &(&1 in @document_rights))
   end
 
   defp desired_permissions(record, principals) do

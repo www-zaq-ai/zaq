@@ -26,7 +26,7 @@ defmodule Zaq.TestSupport.IndexingFixtures do
     {:ok, record} =
       Provenance.seal(
         download,
-        %{"provider" => "disk", "config_id" => "fixtures"}
+        %{"provider" => "fixture", "config_id" => "fixtures"}
       )
 
     {:ok, _} =

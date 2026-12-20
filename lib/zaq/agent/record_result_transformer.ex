@@ -1,12 +1,12 @@
 defmodule Zaq.Agent.RecordResultTransformer do
   @moduledoc """
-  Projects signed Records into the minimum model-facing shape declared by
+  Projects signed Records into the model-facing shape declared by
   `Zaq.Contracts.Record.zoi_type/1`.
 
   This happens after tool output validation and opaque aliasing. Keeping the
   projection shallow prevents the bounded transport sanitizer from replacing
   nested permission data with summaries. Provenance is the authority for signed
-  claims; the visible fields give the model context.
+  claims. The projection retains source parents and revisions for Record verification.
   """
 
   alias ReqLLM.ToolResult
@@ -70,8 +70,10 @@ defmodule Zaq.Agent.RecordResultTransformer do
 
     %{"provider_record_id" => provider_record_id(record)}
     |> put_visible("encoding", Map.get(attrs, "encoding") || Map.get(attrs, :encoding))
-    |> put_visible("provider", Map.get(attrs, "provider") || Map.get(attrs, :provider))
-    |> put_visible("config_id", Map.get(attrs, "config_id") || Map.get(attrs, :config_id))
+    |> put_visible(
+      "parent_revision",
+      Map.get(attrs, "parent_revision", Map.get(attrs, :parent_revision))
+    )
   end
 
   defp put_visible(map, _key, value) when value in [nil, []], do: map

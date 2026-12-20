@@ -3,7 +3,7 @@ defmodule Zaq.TestSupport.PeopleSourceFixture do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Repo
   alias Zaq.Storage
-  alias Zaq.Storage.{EntryCatalog, VolumeConfig}
+  alias Zaq.Storage.VolumeConfig
 
   def create(person, content, name \\ "source.md") do
     namespace = "people-source-#{Ecto.UUID.generate()}"
@@ -14,10 +14,14 @@ defmodule Zaq.TestSupport.PeopleSourceFixture do
     ExUnit.Callbacks.on_exit(fn -> File.rm_rf!(root) end)
     File.write!(Path.join(root, name), content)
 
-    {:ok, entry} = EntryCatalog.ensure(namespace, name, "file")
+    {:ok, entry} = Storage.file_info(namespace, name, storage_opts)
 
     {:ok, grant} =
-      Storage.grant_document_access(entry.id, %{person_id: person.id, access_rights: ["read"]})
+      Storage.grant_document_access(
+        entry.id,
+        %{person_id: person.id, access_rights: ["read"]},
+        storage_opts
+      )
 
     %{
       source: "data_source/disk/#{config.id}/#{entry.id}",

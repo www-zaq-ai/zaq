@@ -41,6 +41,14 @@
 - Context functions: `create_user_with_password/1`, `update_user/2`, `delete_user/1`, `update_role/2`, `delete_role/1`
 - JSON meta parsing for roles (string → map)
 
+### Shared notification audit logs
+
+All current authenticated BO users can browse the shared notification log, even
+when they are not a notification recipient. The Engine read boundary revalidates
+the BO actor; admin-role selection for outbound maintenance reports does not narrow
+this audience. Channels is a delivery dependency, not a viewing requirement. See
+the [notification read contract](notifications.md#bo-audit-log-reads).
+
 ### Guarded role mutations and policy capabilities
 
 BO role creation/editing/deletion and assigning a role to a new/existing User

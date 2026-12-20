@@ -6,6 +6,7 @@ defmodule Zaq.Ingestion.IndexRequest do
   alias Zaq.Agent.Tools.DataSource.DownloadDocument
   alias Zaq.Channels.Materializers.DataSourceDocument
   alias Zaq.Contracts.{DocumentSelection, Record}
+  alias Zaq.Contracts.Record.Provenance
 
   alias Zaq.Ingestion.{
     ChunkRefresh,
@@ -17,7 +18,8 @@ defmodule Zaq.Ingestion.IndexRequest do
     IngestJobInput,
     IngestWorker,
     ProcessingActions,
-    RecordSource
+    RecordSource,
+    SourceBinding
   }
 
   alias Zaq.Oban.JobTracking
@@ -115,10 +117,36 @@ defmodule Zaq.Ingestion.IndexRequest do
 
   @doc "Reloads a lazy file through Channels using the current worker authority."
   def fetch_lazy(source, context) do
-    with {:ok, record} <- RecordSource.fetch_source(source, context),
+    with {:ok, record} <- fetch_index_source(source, context),
          context = refresh_context(context, record),
          {:ok, _owner} <- ChunkRefreshSource.owner(context, source) do
       {:ok, record, context}
+    end
+  end
+
+  defp fetch_index_source(source, context) do
+    if SourceBinding.supported?(source) do
+      with {:ok, _binding, record} <- SourceBinding.refresh(source, context), do: {:ok, record}
+    else
+      RecordSource.fetch_source(source, context)
+    end
+  end
+
+  @doc "Rechecks the owner of queued bytes before using them as source-backed input."
+  def authorize_materialized(%Record{} = record, source, context) do
+    case {ChunkRefreshSource.source_key(record), SourceBinding.supported?(source)} do
+      {{:ok, ^source}, true} ->
+        with {:ok, _fresh, fresh_context} <- fetch_lazy(source, context),
+             do: {:ok, record, fresh_context}
+
+      {{:ok, ^source}, false} ->
+        {:ok, record, context}
+
+      {{:ok, _different}, _} ->
+        {:error, :source_identity_changed}
+
+      {{:error, _reason} = error, _} ->
+        error
     end
   end
 
@@ -128,26 +156,38 @@ defmodule Zaq.Ingestion.IndexRequest do
       do: {:ok, record}
 
   def download(%Record{} = record, context) do
-    with {:ok, handle} <- download_handle(record),
+    with {:ok, record} <- download_record(record),
          {:ok, %{record: downloaded}} <-
            ProcessingActions.execute(
              DownloadDocument,
-             %{record: %{record | materialization_handle: handle}},
+             %{record: record},
              RecordSource.channels_context(context)
            ) do
       {:ok, downloaded}
     end
   end
 
-  defp download_handle(%Record{materialization_handle: handle}) when is_binary(handle),
-    do: {:ok, handle}
+  defp download_record(%Record{materialization_handle: handle} = record) when is_binary(handle),
+    do: {:ok, record}
 
-  defp download_handle(record) do
-    DataSourceDocument.issue(ExternalSource.provider(record), ExternalSource.file_id(record), %{
-      "config_id" => ExternalSource.config_id(record),
-      "document_mime_type" => record.mime_type
-    })
+  defp download_record(record) do
+    with {:ok, claims} <- Provenance.verify(record),
+         {:ok, source} <- ChunkRefreshSource.source_key(record),
+         {:ok, %{provider: provider, config_id: config_id, file_id: file_id}} <-
+           ExternalSource.parse_source(source),
+         {:ok, handle} <-
+           DataSourceDocument.issue(provider, file_id, %{
+             "config_id" => config_id,
+             "document_mime_type" => record.mime_type
+           }) do
+      bind_download_handle(%{record | materialization_handle: handle}, claims)
+    end
   end
+
+  defp bind_download_handle(record, %{"source" => _} = claims),
+    do: Provenance.seal(record, claims)
+
+  defp bind_download_handle(record, _legacy_claims), do: {:ok, record}
 
   @doc "Rehydrates the materialized input on the worker, where the stored bytes are private."
   def record(%{"record" => record, "content" => nil}), do: Record.from_map(record)
@@ -254,13 +294,18 @@ defmodule Zaq.Ingestion.IndexRequest do
   end
 
   @doc "Projects a Record for persistence without bytes or a transient download handle."
-  def input_metadata(record),
-    do:
-      record
-      |> Map.put(:content, nil)
-      |> Map.put(:materialization_handle, nil)
-      |> Record.to_public_map()
-      |> Map.drop([:content, :materialization_handle, :parent_ids, :lifecycle_state])
+  def input_metadata(record) do
+    ref =
+      case Provenance.without_materialization_handle(record.provenance_ref) do
+        {:ok, ref} -> ref
+        {:error, _reason} -> nil
+      end
+
+    record
+    |> Map.put(:provenance_ref, ref)
+    |> Record.to_public_map()
+    |> Map.drop([:content, :materialization_handle, :parent_ids, :lifecycle_state])
+  end
 
   defp fingerprint(record, mode) do
     content_hash = if is_binary(record.content), do: :crypto.hash(:sha256, record.content)
@@ -354,8 +399,8 @@ defmodule Zaq.Ingestion.IndexRequest do
   def batch_context(%{"watch" => true}),
     do: {:ok, %{watch_delivery: true, skip_permissions: true}}
 
-  def batch_context(%{"back_office" => true, "owner_id" => user_id} = input) do
-    actor = %{user_id: user_id, person_id: input["person_id"]}
+  def batch_context(%{"back_office" => true, "owner_id" => user_id}) do
+    actor = %{user_id: user_id}
     context = %{actor: actor, back_office: true}
 
     with {:ok, user} <- ChunkRefreshSource.owner(context),
@@ -428,14 +473,11 @@ defmodule Zaq.Ingestion.IndexRequest do
   defp queued_record(record, _context), do: DocumentConversion.normalize_rows(record)
 
   defp stored_authority(owner_id, context, fingerprint) do
-    actor = context[:actor] || %{}
-
     %{
       "owner_id" => owner_id,
       "fingerprint" => fingerprint,
       "watch" => context[:watch_delivery] == true,
-      "back_office" => context[:back_office] == true,
-      "person_id" => actor[:person_id] || actor["person_id"]
+      "back_office" => context[:back_office] == true
     }
   end
 

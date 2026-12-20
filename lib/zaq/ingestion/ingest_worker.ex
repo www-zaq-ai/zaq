@@ -105,6 +105,8 @@ defmodule Zaq.Ingestion.IngestWorker do
 
   defp worker_record(job, input, context) do
     with {:ok, record} <- IndexRequest.record(input),
+         {:ok, record, context} <-
+           IndexRequest.authorize_materialized(record, job.file_path, context),
          {:ok, _id} <- ChunkRefresh.reserve(job.id, record, context) do
       {:ok, record, context}
     end
@@ -232,6 +234,7 @@ defmodule Zaq.Ingestion.IngestWorker do
   defp structural_error?(reason) do
     reason in [
       :stale_refresh,
+      :source_identity_changed,
       :watch_no_longer_active,
       :dimension_mismatch,
       :no_searchable_content,

@@ -595,6 +595,35 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
     assert empty_claims["permissions"] == %{"state" => "loaded", "entries" => []}
   end
 
+  test "source sealing takes connector scope from the resolved config, not adapter attributes" do
+    config = insert_data_source_config(:google_drive)
+
+    record = %Record{
+      id: "scoped-source",
+      kind: :file,
+      parent_id: nil,
+      parent_ids: [],
+      attributes: %{
+        "provider" => "forged-string-provider",
+        "config_id" => 999,
+        :provider => "forged-atom-provider",
+        :config_id => 998,
+        "provider_record_id" => "native-source-id",
+        "parent_revision" => "source-revision"
+      }
+    }
+
+    assert {:ok, sealed} = DataSourceBridge.seal_response({:ok, record}, config)
+    assert sealed.attributes["provider"] == config.provider
+    assert sealed.attributes["config_id"] == to_string(config.id)
+    refute Map.has_key?(sealed.attributes, :provider)
+    refute Map.has_key?(sealed.attributes, :config_id)
+    assert {:ok, source} = Provenance.verify_source(sealed)
+    assert source["provider"] == config.provider
+    assert source["config_id"] == to_string(config.id)
+    assert source["provider_record_id"] == "native-source-id"
+  end
+
   test "globally filters and denies provider records by normalized permissions" do
     original_channels = Application.get_env(:zaq, :channels)
 

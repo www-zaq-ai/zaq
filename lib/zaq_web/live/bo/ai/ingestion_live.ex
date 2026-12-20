@@ -1527,7 +1527,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
         dispatch_data_source_delete(record, socket)
 
       if delete_success?(result) do
-        dispatch_data_source_removed(record)
+        dispatch_data_source_removed(record, socket)
       end
 
       result
@@ -1569,7 +1569,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     end
   end
 
-  defp dispatch_data_source_removed(record) do
+  defp dispatch_data_source_removed(record, socket) do
     request = %{
       provider: ExternalSource.provider(record),
       config_id: ExternalSource.config_id(record),
@@ -1577,7 +1577,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       signals: [%{removed: true, record: record}]
     }
 
-    Event.new(request, :ingestion, opts: [action: :process_data_source_changes])
+    Event.new(request, :ingestion,
+      actor: BOActor.build(socket.assigns.current_user),
+      opts: [action: :process_data_source_changes, confidential: true]
+    )
     |> NodeRouter.dispatch()
   end
 
@@ -2220,7 +2223,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       record
       |> Map.get(:attributes, %{})
       |> Map.put("provider", socket.assigns.provider)
-      |> put_present("config_id", socket.assigns.provider_config_id)
+      |> put_present("config_id", canonical_config_id(socket.assigns.provider_config_id))
       |> Map.put_new("config_id", Map.get(record.attributes || %{}, "config_id"))
       |> Map.put_new("provider_record_id", record.id)
       |> Map.put("provider_url", record.url)
@@ -2228,6 +2231,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
     %{record | attributes: attrs}
   end
+
+  defp canonical_config_id(nil), do: nil
+  defp canonical_config_id(id), do: to_string(id)
 
   defp put_present(map, _key, nil), do: map
   defp put_present(map, key, value), do: Map.put(map, key, value)

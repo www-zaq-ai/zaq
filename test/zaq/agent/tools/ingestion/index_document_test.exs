@@ -232,7 +232,7 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
 
     {:ok, signed} =
       Provenance.seal(%{input.record | parent_ids: ["trusted-parent"]}, %{
-        "provider" => "disk",
+        "provider" => "fixture",
         "config_id" => "test"
       })
 
@@ -515,12 +515,12 @@ defmodule Zaq.Agent.Tools.Ingestion.IndexDocumentTest do
       name: name,
       mime_type: MIME.from_path(name),
       content: content,
-      attributes: %{"provider" => "disk", "config_id" => "test", "encoding" => encoding}
+      attributes: %{"provider" => "fixture", "config_id" => "test", "encoding" => encoding}
     }
 
     {:ok, record} =
       Provenance.seal(record, %{
-        "provider" => "disk",
+        "provider" => "fixture",
         "config_id" => "test",
         "source_metadata" => %{"name" => record.name}
       })

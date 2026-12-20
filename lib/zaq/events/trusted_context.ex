@@ -23,7 +23,7 @@ defmodule Zaq.Events.TrustedContext do
   alias Zaq.MapUtils
 
   @enforce_keys []
-  defstruct actor: nil, skip_permissions: false, skip_actor_clearance: false
+  defstruct actor: nil, skip_permissions: false, skip_actor_clearance: false, confidential: false
 
   @trusted_event_opt_keys [
     :bridge_module,
@@ -36,7 +36,8 @@ defmodule Zaq.Events.TrustedContext do
   @type t :: %__MODULE__{
           actor: map() | nil,
           skip_permissions: boolean(),
-          skip_actor_clearance: boolean()
+          skip_actor_clearance: boolean(),
+          confidential: boolean()
         }
 
   @doc """
@@ -87,7 +88,8 @@ defmodule Zaq.Events.TrustedContext do
       actor: event.actor,
       skip_permissions:
         Keyword.get(event.opts, :skip_permissions) == true or actor_skip_permissions?(event.actor),
-      skip_actor_clearance: Keyword.get(event.opts, :skip_actor_clearance) == true
+      skip_actor_clearance: Keyword.get(event.opts, :skip_actor_clearance) == true,
+      confidential: Keyword.get(event.opts, :confidential) == true
     }
   end
 
@@ -120,7 +122,7 @@ defmodule Zaq.Events.TrustedContext do
   defp trusted_event_opts(_opts), do: []
 
   defp event_opts(%__MODULE__{} = context, opts) do
-    Enum.reduce([:skip_permissions, :skip_actor_clearance], opts, fn field, acc ->
+    Enum.reduce([:skip_permissions, :skip_actor_clearance, :confidential], opts, fn field, acc ->
       if Map.fetch!(context, field), do: Keyword.put(acc, field, true), else: acc
     end)
   end

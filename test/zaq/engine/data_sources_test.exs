@@ -143,7 +143,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionOkNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: :ok}
     end
@@ -152,7 +160,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionErrorNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: {:error, :ingestion_failed}}
     end
@@ -161,7 +177,15 @@ defmodule Zaq.Engine.DataSourcesTest do
   end
 
   defmodule StubIngestionUnexpectedNodeRouter do
-    def dispatch(%{opts: [action: :process_data_source_changes]} = event) do
+    def dispatch(
+          %{
+            opts: [
+              action: :process_data_source_changes,
+              skip_permissions: true,
+              confidential: true
+            ]
+          } = event
+        ) do
       send(self(), {:ingestion_process_data_source_changes, event.request})
       %{event | response: :unexpected_ingestion_response}
     end
@@ -812,6 +836,109 @@ defmodule Zaq.Engine.DataSourcesTest do
     assert updated.metadata["watch"]["checkpoint"] == "checkpoint-2"
   end
 
+  test "Drive watch observations invalidate only known ancestry in the persisted connector" do
+    config = insert_data_source_config()
+    other = insert_data_source_config()
+
+    {:ok, watch} =
+      DataSources.upsert_watch_channel(watch_attrs(config, %{target_kind: "collection"}))
+
+    catalog = Zaq.Engine.DataSources.ResourceCatalog
+    context = [skip_permissions: true]
+
+    nodes =
+      for id <- ["moved", "removed", "untouched"] do
+        %{
+          native_id: id,
+          kind: "file",
+          parent_ids: ["original-parent"],
+          complete: true,
+          root: false,
+          revision: "verified"
+        }
+      end
+
+    for connector <- [config, other] do
+      assert {:ok, _} = catalog.upsert_nodes("google_drive", connector.id, nodes, context)
+    end
+
+    request = %{
+      watch_channel_id: watch.id,
+      checkpoint: watch.checkpoint,
+      resource_changes: %{"moved" => false, "removed" => true, "unknown" => true}
+    }
+
+    assert {:ok, _} = DataSources.process_watch_changes(request)
+
+    assert {:ok, [moved, removed, untouched]} =
+             catalog.lookup_nodes(
+               "google_drive",
+               config.id,
+               Map.keys(request.resource_changes) ++ ["untouched"],
+               context
+             )
+
+    refute moved.complete
+    assert moved.parent_ids == ["original-parent"]
+    assert is_nil(moved.deleted_at)
+    refute removed.complete
+    assert %DateTime{} = removed.deleted_at
+    assert untouched.complete
+
+    assert {:ok, [other_moved, other_removed]} =
+             catalog.lookup_nodes("google_drive", other.id, ["moved", "removed"], context)
+
+    assert other_moved.complete and other_removed.complete
+    assert is_nil(other_removed.deleted_at)
+
+    assert {:ok, _} =
+             DataSources.process_watch_changes(%{
+               request
+               | resource_changes: %{"removed" => false}
+             })
+
+    assert {:ok, [still_removed]} =
+             catalog.lookup_nodes("google_drive", config.id, ["removed"], context)
+
+    assert still_removed == removed
+  end
+
+  test "watch bypass admission refuses stopped, expired and disabled connector scopes" do
+    config = insert_data_source_config()
+    {:ok, watch} = DataSources.upsert_watch_channel(watch_attrs(config))
+
+    for {status, expiration, enabled, archived, provider} <- [
+          {"stopped", nil, true, nil, "google_drive"},
+          {"active", DateTime.utc_now(:second) |> DateTime.add(-60, :second), true, nil,
+           "google_drive"},
+          {"active", nil, false, nil, "google_drive"},
+          {"active", nil, false, DateTime.utc_now(:second), "google_drive"},
+          {"active", nil, true, nil, "sharepoint"}
+        ] do
+      Repo.update!(
+        Ecto.Changeset.change(watch,
+          status: status,
+          expiration_at: expiration,
+          provider: provider
+        )
+      )
+
+      Repo.update!(Ecto.Changeset.change(config, enabled: enabled, archived_at: archived))
+
+      assert {:error, _reason} =
+               DataSources.process_watch_changes(%{
+                 watch_channel_id: watch.id,
+                 checkpoint: "checkpoint-1",
+                 next_checkpoint: "checkpoint-2"
+               })
+
+      assert Repo.get!(WatchChannel, watch.id).checkpoint == "checkpoint-1"
+    end
+
+    assert {:error, :watch_channel_not_found} =
+             DataSources.process_watch_changes(%{watch_channel_id: -1})
+  end
+
   test "resolve_watch_channel returns not found for unknown provider or channel" do
     config = insert_data_source_config()
     {:ok, _watch_channel} = DataSources.upsert_watch_channel(watch_attrs(config))
@@ -1005,6 +1132,9 @@ defmodule Zaq.Engine.DataSourcesTest do
                DataSources.process_watch_changes(%{
                  watch_channel_id: watch_channel.id,
                  checkpoint: "checkpoint-1",
+                 provider: "sharepoint",
+                 config_id: -1,
+                 target_source: "data_source/sharepoint/forged",
                  signals: [%{"kind" => "signal"}],
                  records: [%{"id" => "record-1"}],
                  delivery: %{attempt: 1},
@@ -1078,6 +1208,9 @@ defmodule Zaq.Engine.DataSourcesTest do
                DataSources.process_watch_changes(%{
                  watch_channel_id: watch_channel.id,
                  checkpoint: "checkpoint-1",
+                 provider: "sharepoint",
+                 config_id: -1,
+                 target_source: "data_source/sharepoint/forged",
                  signals: [%{"kind" => "signal"}],
                  records: [%{"id" => "record-1"}],
                  delivery: %{attempt: 1},

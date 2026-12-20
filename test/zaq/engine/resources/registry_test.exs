@@ -3,7 +3,7 @@ defmodule Zaq.Engine.Resources.RegistryTest do
 
   alias Zaq.Engine.Resources.Registry
 
-  @expected_keys ~w(agent mcp skill user person ai_provider channel_config incoming_message_routing_rule)
+  @expected_keys ~w(agent mcp skill user person ai_provider channel_config incoming_message_routing_rule resource_policy)
   @required_descriptor_keys [
     :key,
     :module,

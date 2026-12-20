@@ -213,6 +213,15 @@ defmodule Zaq.Materialization do
     })
   end
 
+  defp clear_handle(%Record{materialization_handle: handle} = record) when is_binary(handle) do
+    with {:ok, _claims} <- Provenance.verify(record),
+         {:ok, ref} <- Provenance.without_materialization_handle(record.provenance_ref) do
+      %{record | materialization_handle: nil, provenance_ref: ref}
+    else
+      _ -> %{record | materialization_handle: nil}
+    end
+  end
+
   defp clear_handle(%Record{} = record), do: %{record | materialization_handle: nil}
 
   defp put_encoding(%Record{} = record, payload) do

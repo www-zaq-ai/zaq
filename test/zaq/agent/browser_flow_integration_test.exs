@@ -16,7 +16,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
   alias Zaq.NodeRouter
   alias Zaq.ResourceLifecycle.Events
   alias Zaq.Storage
-  alias Zaq.Storage.{EntryCatalog, VolumeConfig}
+  alias Zaq.Storage.{EntryCatalog, FileExplorer, VolumeConfig}
   alias Zaq.System.Command
   alias Zaq.TestSupport.{BrowserFlowSite, IntegrationAgent, MultiAgentOpenAIStub, OpenAIStub}
   alias Zaq.TestSupport.DiskConfigFixture
@@ -132,15 +132,20 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
     {:ok, owned_root} = Storage.resolve_path(volume, namespace, storage_opts)
     File.mkdir_p!(owned_root)
     on_exit(fn -> File.rm_rf!(owned_root) end)
+    {:ok, mount} = FileExplorer.resolve_mount(volume, storage_opts)
 
     {:ok, person} = People.create_person(%{full_name: "Screenshot #{namespace}"})
-    {:ok, destination} = EntryCatalog.ensure(volume, namespace, "directory")
+    {:ok, destination} = Storage.file_info(volume, namespace, storage_opts)
 
     assert {:ok, _} =
-             Storage.grant_document_access(destination.id, %{
-               person_id: person.id,
-               access_rights: ["read", "write"]
-             })
+             Storage.grant_document_access(
+               destination.id,
+               %{
+                 person_id: person.id,
+                 access_rights: ["read", "write"]
+               },
+               storage_opts
+             )
 
     assert {:ok, _} =
              Zaq.System.save_web_browsing_config(%{
@@ -156,6 +161,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
       |> Map.merge(%{
         person: person,
         disk_volume: volume,
+        disk_mount: mount,
         disk_namespace: namespace,
         disk_root: owned_root
       })
@@ -217,14 +223,14 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
 
     assert %{id: folder_id, kind: "directory"} =
              EntryCatalog.get_active(
-               context.disk_volume,
+               context.disk_mount,
                "#{context.disk_namespace}/#{context.fixture_host}"
              )
 
     assert record["parent_id"] == folder_id
 
     assert %{id: stored_id, kind: "file"} =
-             EntryCatalog.get_active(context.disk_volume, relative_path)
+             EntryCatalog.get_active(context.disk_mount, relative_path)
 
     assert record["id"] == stored_id
 
@@ -242,17 +248,8 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
                %{opaque_alias_scope: scope}
              )
 
-    assert {:ok, _claims} =
-             Provenance.verify(%Record{
-               id: signed["id"],
-               kind: :file,
-               name: name,
-               parent_id: signed["parent_id"],
-               parent_ids: signed["parent_ids"],
-               attributes: signed["attributes"] || %{},
-               permissions: signed["permissions"],
-               provenance_ref: signed["provenance_ref"]
-             })
+    assert {:ok, rebuilt} = Record.from_map(signed)
+    assert {:ok, _claims} = Provenance.verify(rebuilt)
 
     assert [_, stamp, suffix] =
              Regex.run(~r/^form--(\d{8}T\d{9}Z)--([0-9a-f]{24})\.png$/, name)

@@ -14,6 +14,36 @@ defmodule Zaq.Ingestion.ExternalPermissionsTest do
     %{document: document}
   end
 
+  test "projects editing rights without granting source management", %{document: document} do
+    {:ok, person} = People.create_person(%{full_name: "Source editor"})
+    grants = [disk_grant("person", person.id, ["read", "edit", "move", "delete"])]
+
+    assert {:ok, [%{access_rights: ["read", "write"]}]} =
+             ExternalPermissions.replace_from_source(document, "disk", "file", grants)
+  end
+
+  test "a failed replacement retains the previous projection", %{document: document} do
+    {:ok, person} = People.create_person(%{full_name: "Retained reader"})
+    {:ok, edit} = People.create_person(%{full_name: "Attempted editor"})
+    grants = [disk_grant("person", person.id, ["read"])]
+
+    assert {:ok, [retained]} =
+             ExternalPermissions.replace_from_source(document, "disk", "file", grants)
+
+    invalid = [
+      disk_grant("person", edit.id, ["edit"]),
+      disk_grant("person", 2_147_483_647, ["read"])
+    ]
+
+    assert {:error, %Ecto.Changeset{}} =
+             ExternalPermissions.replace_from_source(document, "disk", "file", invalid)
+
+    assert [%{id: retained_id, person_id: person_id, access_rights: ["read"]}] =
+             Permissions.list_direct(document)
+
+    assert {retained_id, person_id} == {retained.id, person.id}
+  end
+
   test "replaces Disk grants with canonical person and team targets", %{document: document} do
     {:ok, person} = People.create_person(%{full_name: "Disk reader"})
     {:ok, team} = People.create_team(%{name: "Disk editors"})

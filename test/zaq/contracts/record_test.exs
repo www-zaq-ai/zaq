@@ -188,6 +188,8 @@ defmodule Zaq.Contracts.RecordTest do
       {:ok, sealed} =
         record(%{
           parent_id: "parent-1",
+          parent_ids: [],
+          materialization_handle: nil,
           permissions: [permission],
           attributes: %{"provider_record_id" => "provider-42"},
           provenance_ref: nil
@@ -213,6 +215,19 @@ defmodule Zaq.Contracts.RecordTest do
 
       for required <- ~w(id kind parent_id permissions attributes provenance_ref) do
         assert {:error, _errors} = Zoi.parse(Record.zoi_type(), Map.delete(minimal, required))
+      end
+    end
+
+    test "v2 JSON cannot omit bound parent IDs or a materialization handle" do
+      {:ok, sealed} =
+        record(%{parent_id: "parent-1", parent_ids: ["parent-1"], provenance_ref: nil})
+        |> Provenance.seal()
+
+      decoded = sealed |> Jason.encode!() |> Jason.decode!()
+      assert {:ok, %Record{}} = Zoi.parse(Record.zoi_type(), decoded)
+
+      for bound <- ~w(parent_ids materialization_handle) do
+        assert {:error, _errors} = Zoi.parse(Record.zoi_type(), Map.delete(decoded, bound))
       end
     end
 
@@ -356,7 +371,7 @@ defmodule Zaq.Contracts.RecordTest do
                Provenance.verify(
                  %{
                    record()
-                   | provenance_ref: sign_provenance_payload(%{"v" => 2, "claims" => %{}})
+                   | provenance_ref: sign_provenance_payload(%{"v" => 3, "claims" => %{}})
                  },
                  secret_key_base: @secret_key_base
                )
@@ -503,13 +518,29 @@ defmodule Zaq.Contracts.RecordTest do
 
         expected = claims |> Jason.encode!() |> Jason.decode!() |> current_provenance_values()
 
+        source_config_id =
+          case expected["config_id"] do
+            id when is_integer(id) -> Integer.to_string(id)
+            value -> value
+          end
+
         assert Map.merge(expected, %{
                  "record_id" => "42",
                  "provider_record_id" => "42",
+                 "provider" => "disk",
                  "kind" => "file",
                  "parent_id" => "nil",
                  "parent_ids" => ["folder", "root"],
-                 "permissions" => %{"state" => "not_loaded", "entries" => nil}
+                 "permissions" => %{"state" => "not_loaded", "entries" => nil},
+                 "source" => %{
+                   "provider" => "disk",
+                   "config_id" => source_config_id,
+                   "provider_record_id" => "42",
+                   "kind" => "file",
+                   "parent_ids" => ["folder", "root"],
+                   "parent_revision" => nil,
+                   "materialization_handle" => "signed-handle"
+                 }
                }) == verified
       end
     end
@@ -588,14 +619,15 @@ defmodule Zaq.Contracts.RecordTest do
                Provenance.verify_ref(legacy, secret_key_base: @secret_key_base)
     end
 
-    test "seals parent_ids while leaving modified_at mutable" do
-      {:ok, sealed} =
+    test "v2 binds parent IDs while legacy parents and modified timestamps remain metadata" do
+      source =
         record(%{
           parent_ids: ["parent-a"],
           modified_at: ~U[2026-08-27 10:19:18Z],
           provenance_ref: nil
         })
-        |> Provenance.seal(%{}, secret_key_base: @secret_key_base)
+
+      {:ok, sealed} = Provenance.seal(source, %{}, secret_key_base: @secret_key_base)
 
       changed = %{
         sealed
@@ -612,6 +644,16 @@ defmodule Zaq.Contracts.RecordTest do
 
       assert {:error, :record_provenance_mismatch} =
                Provenance.verify(%{changed | parent_ids: []}, secret_key_base: @secret_key_base)
+
+      legacy_claims =
+        source |> Provenance.canonical_claims() |> Map.drop(["source", "parent_ids"])
+
+      legacy = %{
+        changed
+        | provenance_ref: sign_provenance_payload(%{"v" => 1, "claims" => legacy_claims})
+      }
+
+      assert {:ok, _claims} = Provenance.verify(legacy, secret_key_base: @secret_key_base)
     end
   end
 

@@ -79,12 +79,17 @@ defmodule Zaq.Storage.Api do
         _context
       )
       when is_binary(volume) and is_binary(old_path) and is_binary(new_path) do
-    %{event | response: Storage.rename_entry(volume, old_path, new_path, event.opts)}
+    opts = Keyword.put(event.opts, :actor, event.actor)
+    %{event | response: Storage.rename_entry(volume, old_path, new_path, opts)}
   end
 
   def handle_event(%Event{request: %{file_id: file_id}} = event, :describe_document, _context)
       when is_binary(file_id) do
     %{event | response: Storage.describe_document(file_id, opts(event))}
+  end
+
+  def handle_event(%Event{request: %{file_id: file_id}} = event, :source_ancestry, _context) do
+    %{event | response: Storage.source_ancestry(file_id, opts(event))}
   end
 
   def handle_event(%Event{request: %{params: params}} = event, :list_documents, _context)

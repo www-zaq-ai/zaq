@@ -36,6 +36,38 @@ defmodule Zaq.Events.TrustedContextTest do
              %TrustedContext{actor: actor, skip_permissions: true}
   end
 
+  test "trusted event confidentiality survives nested builders without allowing a downgrade" do
+    event =
+      Event.new(%{"confidential" => false, "skip_permissions" => false}, :channels,
+        actor: %{person_id: 7},
+        opts: [confidential: true, skip_permissions: true, unrelated: :discard]
+      )
+
+    trusted = TrustedContext.from_event(event)
+    assert trusted.confidential
+    assert trusted.skip_permissions
+    assert trusted.actor == %{person_id: 7}
+
+    nested = TrustedContext.event_builder_opts(trusted, event_opts: [confidential: false])
+    assert nested[:event_opts][:confidential] == true
+    assert nested[:event_opts][:skip_permissions] == true
+    refute Keyword.has_key?(nested[:event_opts], :unrelated)
+  end
+
+  test "request and raw context fields cannot mint confidential child options" do
+    event = Event.new(%{confidential: true, event_opts: [confidential: true]}, :channels)
+    refute TrustedContext.from_event(event).confidential
+    refute TrustedContext.normalize(%{confidential: true}).confidential
+
+    opts =
+      TrustedContext.event_builder_opts(%{confidential: true, event_opts: [confidential: true]})
+
+    refute Keyword.has_key?(opts[:event_opts], :confidential)
+
+    normal = TrustedContext.event_builder_opts(TrustedContext.from_event(event))
+    refute Keyword.has_key?(normal[:event_opts], :confidential)
+  end
+
   test "from_event trusts a string-keyed actor permission bypass" do
     actor = %{"person_id" => 7, "skip_permissions" => true}
     event = Event.new(%{}, :channels, actor: actor)

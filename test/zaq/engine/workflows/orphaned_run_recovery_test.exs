@@ -176,10 +176,9 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
   # brief release window makes DBConnection treat it as a client that died
   # mid-checkout and disconnect the shared connection — which permanently breaks
   # Sandbox ownership for the rest of the test, so both the poll below *and*
-  # RunWatcher's own recovery write then fail (the flake). Waiting for the driver
-  # to reach `Process.sleep` (`:current_function == {Process, :sleep, 1}`) plus a
-  # short settle guarantees the connection is fully back in the pool before we
-  # simulate the crash, so the kill severs only the driver — never the DB.
+  # RunWatcher's own recovery write then fail (the flake). Wait for `Process.sleep`
+  # and complete a query on the shared connection before killing the driver. This
+  # orders the kill after its asynchronous check-in without relying on a delay.
   defp await_driver_parked_in_sleep(pid, deadline_ms \\ 1_000) do
     t0 = System.monotonic_time(:millisecond)
     do_await_parked(pid, t0, deadline_ms)
@@ -194,8 +193,8 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
 
     cond do
       parked? ->
-        # Settle window for Ecto's async check-in of the "running" write.
-        Process.sleep(50)
+        # A query on the shared connection completes only after the driver's check-in.
+        Zaq.Repo.query!("SELECT 1")
         :ok
 
       System.monotonic_time(:millisecond) - t0 > deadline_ms ->
@@ -271,6 +270,8 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
 
       assert :ok = wait_until_running(run.id, "sleep_step", 1_000)
 
+      assert :ok = await_driver_parked_in_sleep(pid)
+
       assert {:ok, cancelled} = Workflows.cancel_run(Workflows.get_run!(run.id))
       assert cancelled.status == "cancelled"
 
@@ -295,6 +296,8 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
       ref = Process.monitor(pid)
 
       assert :ok = wait_until_running(run.id, "sleep_step", 1_000)
+
+      assert :ok = await_driver_parked_in_sleep(pid)
 
       assert {:ok, paused} = Workflows.pause_run(Workflows.get_run!(run.id))
       assert paused.status == "paused"

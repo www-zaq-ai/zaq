@@ -11,6 +11,8 @@ defmodule Zaq.Ingestion.IngestWorkerCoverageTest do
   alias Zaq.TestSupport.IndexingFixtures
 
   defmodule ChannelsStub do
+    alias Zaq.Channels.Materializers.DataSourceDocument
+
     def get_file(provider, %{"file_id" => id, "config_id" => config}, context) do
       case Process.get(:ingest_worker_get_file_callback) do
         callback when is_function(callback, 3) ->
@@ -30,6 +32,8 @@ defmodule Zaq.Ingestion.IngestWorkerCoverageTest do
       do: {:ok, %{resource_type: :file, records: [], pagination: %{has_more?: false}}}
 
     def signed_file(id, provider, config) do
+      {:ok, handle} = DataSourceDocument.issue(provider, id, %{"config_id" => config})
+
       {:ok, record} =
         Provenance.seal(
           %Record{
@@ -39,6 +43,7 @@ defmodule Zaq.Ingestion.IngestWorkerCoverageTest do
             mime_type: "text/markdown",
             parent_id: "folder",
             parent_ids: ["folder"],
+            materialization_handle: handle,
             attributes: %{"provider" => provider, "config_id" => config}
           },
           %{"provider" => provider, "config_id" => config}
@@ -239,7 +244,7 @@ defmodule Zaq.Ingestion.IngestWorkerCoverageTest do
   end
 
   defp lazy_job do
-    provider = "google_drive"
+    provider = "fixture_drive"
     config_id = "worker-coverage"
     file_id = Ecto.UUID.generate()
     source = "data_source/#{provider}/#{config_id}/"

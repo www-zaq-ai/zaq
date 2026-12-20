@@ -41,7 +41,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
 
     assert {:cancel, :stale_refresh} = perform(child)
     assert Repo.get!(IngestJob, attempt).status == "failed"
-    refute Document.get_by_source("data_source/disk/fixture/file")
+    refute Document.get_by_source("data_source/fixture/fixture/file")
   end
 
   test "returns the rate-limit delay and retains the pending chunk", %{context: context} do
@@ -92,7 +92,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
     end)
 
     assert {:cancel, :job_terminal} = perform(child)
-    refute Document.get_by_source("data_source/disk/fixture/file")
+    refute Document.get_by_source("data_source/fixture/fixture/file")
     assert Repo.get!(Oban.Job, child.id).state == "cancelled"
   end
 
@@ -214,7 +214,7 @@ defmodule Zaq.Ingestion.IngestChunkWorkerTest do
           mime_type: "text/markdown",
           content: "# Topic\n\nA searchable document."
         },
-        %{"provider" => "disk", "config_id" => "fixture"}
+        %{"provider" => "fixture", "config_id" => "fixture"}
       )
 
     attempt = Ecto.UUID.generate()

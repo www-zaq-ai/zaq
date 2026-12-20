@@ -2,8 +2,9 @@ defmodule Zaq.Ingestion.RecordSource do
   @moduledoc """
   Resolves canonical data-source records into content sources usable by ingestion.
 
-  Ingestion receives records from Channels bridges and materializes them through
-  signed handles. It does not resolve provider-specific paths or mounted volumes.
+  Ingestion receives records from Channels. These helpers fetch metadata and
+  child pages, and decode downloaded bytes within the input limit. Channels and
+  Storage retain ownership of provider routes and mounted volumes.
 
   Binary downloads use a safe, lowercase downloaded filename suffix when compatible
   with the downloaded MIME type, or when that MIME is missing, blank, octet-stream
@@ -107,7 +108,7 @@ defmodule Zaq.Ingestion.RecordSource do
       }
       |> Map.merge(params)
 
-    opts = data_source_opts(:data_source_list_files)
+    opts = data_source_opts(:data_source_list_files) |> Keyword.put(:confidential, true)
 
     opts =
       if context[:skip_permissions], do: Keyword.put(opts, :skip_permissions, true), else: opts
