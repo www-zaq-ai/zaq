@@ -1,7 +1,7 @@
 defmodule Zaq.Engine.Connect.MutationEventConfigTest do
   use ExUnit.Case, async: true
 
-  test "dev and production configs consume credential notifications under every role" do
+  test "dev and production configs consume credential notifications and schedule grant refresh under every role" do
     # Evaluate real configs in an isolated VM: synthetic production secrets and
     # role overrides never mutate this test VM or the user's environment.
     script = """
@@ -19,6 +19,10 @@ defmodule Zaq.Engine.Connect.MutationEventConfigTest do
         elem(entry, 1) == Zaq.Engine.Connect.SecretReconciliationWorker, do: entry
       unless schedules == [{"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker}],
         do: raise("exactly one maintenance schedule required")
+      refresh_schedules = for {Zaq.Oban.DynamicCron, opts} <- oban[:plugins], entry <- opts[:crontab],
+        elem(entry, 1) == Zaq.Engine.Connect.GrantRefreshSchedulerWorker, do: entry
+      unless refresh_schedules == [{"*/5 * * * *", Zaq.Engine.Connect.GrantRefreshSchedulerWorker}],
+        do: raise("exactly one OAuth grant refresh schedule required for \#{env}/\#{role}")
       if Enum.any?(oban[:plugins] || [], fn plugin ->
         module = if is_tuple(plugin), do: elem(plugin, 0), else: plugin
         module == Oban.Plugins.Pruner
