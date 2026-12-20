@@ -196,6 +196,7 @@ if config_env() == :prod do
          {"* * * * *", Zaq.Engine.Telemetry.Workers.AggregateRollupsWorker},
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PushRollupsWorker},
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PullBenchmarksWorker},
+         {"*/5 * * * *", Zaq.Engine.Connect.GrantRefreshSchedulerWorker},
          {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
          {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
          {"*/5 * * * *", Zaq.Ingestion.ReconcileJobsWorker},
