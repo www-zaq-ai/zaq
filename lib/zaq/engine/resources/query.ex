@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Resources.Query do
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.Resources.Fields
+  alias Zaq.Engine.Resources.PolicyQuery
   alias Zaq.Engine.Resources.Registry
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
   alias Zaq.Permissions
@@ -66,6 +67,8 @@ defmodule Zaq.Engine.Resources.Query do
   authorization enforced by `resources.query`.
   """
   @spec authorized_query(map(), map()) :: {:ok, Ecto.Query.t()} | {:error, term()}
+  def authorized_query(%{key: "resource_policy"}, _context), do: {:error, :unauthorized}
+
   def authorized_query(%{public?: true, module: module}, _context),
     do: {:ok, from(row in module)}
 
@@ -109,6 +112,15 @@ defmodule Zaq.Engine.Resources.Query do
     do: dynamic([perm], perm.person_id == ^person_id or perm.team_id in ^team_ids)
 
   @spec run(map(), map(), map()) :: query_result()
+  def run(%{key: "resource_policy"} = descriptor, params, context) do
+    with {:ok, audience} <- PolicyQuery.audience(context),
+         descriptor = PolicyQuery.projection(descriptor, audience),
+         :ok <- Fields.validate(descriptor, params),
+         {:ok, verified} <- verified_policies(descriptor, params, audience) do
+      {:ok, policy_response(descriptor, params, verified)}
+    end
+  end
+
   def run(descriptor, params, context) do
     with :ok <- Fields.validate(descriptor, params) do
       if present?(Map.get(params, :id)) do
@@ -118,6 +130,72 @@ defmodule Zaq.Engine.Resources.Query do
       end
     end
   end
+
+  defp verified_policies(descriptor, params, audience) do
+    query = PolicyQuery.candidates(audience)
+
+    if present?(Map.get(params, :id)) do
+      case PolicyQuery.policy_id(params.id) do
+        {:ok, id} ->
+          query |> where([row], row.id == ^id) |> PolicyQuery.verified_rows(audience, nil)
+
+        :error ->
+          {:error, :invalid_resource_query}
+      end
+    else
+      list_verified_policies(query, descriptor, params, audience)
+    end
+  end
+
+  defp list_verified_policies(query, descriptor, params, audience) do
+    case PolicyQuery.alias_filter(Map.get(params, :filters)) do
+      {:ok, filters, alias_id} ->
+        query
+        |> apply_search(descriptor, Map.get(params, :query))
+        |> apply_filters(descriptor, filters)
+        |> apply_sort(descriptor, params)
+        |> order_by([row], asc: row.id)
+        |> PolicyQuery.verified_rows(audience, alias_id)
+
+      :unresolved ->
+        {:ok, []}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp policy_response(descriptor, params, verified) do
+    fields = requested_fields(descriptor, params)
+
+    if present?(Map.get(params, :id)) do
+      policy_get_response(descriptor, params, fields, verified)
+    else
+      rows =
+        verified
+        |> Enum.slice(page_offset(params), page_limit(params, descriptor))
+        |> Enum.map(&serialize(&1, descriptor, fields))
+
+      base_response(descriptor, params, %{
+        resources: rows,
+        found: rows != [],
+        count: length(rows),
+        total_count: length(verified)
+      })
+    end
+  end
+
+  defp policy_get_response(descriptor, params, fields, [row]) do
+    base_response(descriptor, params, %{
+      resource: serialize(row, descriptor, fields),
+      found: true,
+      count: 1,
+      total_count: 1
+    })
+  end
+
+  defp policy_get_response(descriptor, params, _fields, []),
+    do: base_response(descriptor, params, %{})
 
   defp get_resource(descriptor, params, context) do
     id = Map.get(params, :id)

@@ -5,6 +5,7 @@ defmodule Zaq.Engine.ResourcePolicyActionsTest do
   alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
   alias Zaq.Engine.Actions.ResourcePolicies.{Contract, Create, Read, Update}
+  alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Events
   alias Zaq.Event
   alias Zaq.NodeRouter
@@ -121,6 +122,39 @@ defmodule Zaq.Engine.ResourcePolicyActionsTest do
              )
   end
 
+  test "channel clearance is independent per config and uses current BO authority", ctx do
+    first = config_target("Disk one")
+    second = config_target("Disk two")
+    execution = %{actor: ctx.actor}
+    request = %{target: first, classification_level: 3, clearance_level: 0}
+
+    assert {:error, rejected} = Jido.Exec.run(Create, request, %{skip_permissions: true})
+    assert {:error, :unauthorized} = Contract.error(rejected)
+
+    missing = %{first | resource_id: "9223372036854775807"}
+
+    assert {:error, missing_error} =
+             Jido.Exec.run(Create, %{request | target: missing}, execution)
+
+    assert {:error, :not_found} = Contract.error(missing_error)
+
+    assert {:ok, %{policy: %{clearance_level: 0}}} = Jido.Exec.run(Create, request, execution)
+
+    assert {:ok, %{policy: %{clearance_level: 5}}} =
+             Jido.Exec.run(Create, %{target: second, clearance_level: 5}, execution)
+
+    assert {:ok, %{policy: %{classification_level: 3, clearance_level: nil, lock_version: 2}}} =
+             Jido.Exec.run(
+               Update,
+               %{target: first, expected_version: 1, clearance_level: nil},
+               execution
+             )
+
+    assert {:ok,
+            %{policies: [%{target: ^second, policy: %{clearance_level: 5, lock_version: 1}}]}} =
+             Jido.Exec.run(Read, %{targets: [second]}, execution)
+  end
+
   test "confidential Engine routes stay closed until deployment readiness", ctx do
     refute ResourcePolicies.ready?()
 
@@ -130,5 +164,19 @@ defmodule Zaq.Engine.ResourcePolicyActionsTest do
       assert %Event{request: nil, response: {:error, :resource_policies_unavailable}} =
                NodeRouter.dispatch(event)
     end
+  end
+
+  defp config_target(name) do
+    config =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: name,
+        provider: "disk",
+        kind: "data_source",
+        settings: %{"volumes" => [%{"name" => "docs", "path" => "docs"}]}
+      })
+      |> Repo.insert!()
+
+    %{resource_type: "channel_config", resource_id: to_string(config.id)}
   end
 end

@@ -8,8 +8,9 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
   alias Zaq.Engine.Actions.ResourcePolicies.{Create, Read, Update}
   alias Zaq.Engine.{ChannelConfig, Connect, DataSources}
   alias Zaq.Engine.DataSources.ResourceCatalog
+  alias Zaq.Engine.Resources.Query
   alias Zaq.Permissions.ResourcePolicy
-  alias Zaq.ResourcePolicies.{ResourceRef, SourceResolver}
+  alias Zaq.ResourcePolicies.{ResourceRef, SourceResolver, VisibilityGrant}
   alias Zaq.System, as: SystemConfig
 
   defmodule MetadataConnector do
@@ -187,6 +188,36 @@ defmodule Zaq.ResourcePolicies.GoogleDriveSourceResolutionTest do
     assert match?({:error, _}, SourceResolver.resolve(other, context))
     {:ok, sharepoint} = ResourceRef.data_source("sharepoint", config.id, "document")
     assert match?({:error, _}, SourceResolver.resolve(sharepoint, context))
+  end
+
+  test "type-wide policy visibility counts only the owner-verified Drive kind", %{config: config} do
+    {:ok, file_ref} = ResourceRef.data_source("google_drive", config.id, "document")
+    {:ok, folder_ref} = ResourceRef.data_source("google_drive", config.id, "folder")
+    policy(file_ref, 6, 9)
+    policy(folder_ref, 7, nil)
+    {:ok, team} = People.create_team(%{name: "Drive file policy viewers"})
+    {:ok, viewer} = People.create_person(%{full_name: "Drive policy viewer", team_ids: [team.id]})
+
+    %VisibilityGrant{}
+    |> VisibilityGrant.changeset(%{
+      scope: :resource_type,
+      resource_type: "source_file",
+      team_id: team.id
+    })
+    |> Repo.insert!()
+
+    params = %{mode: "query", resource_type: "resource_policy", limit: 1}
+    context = %{actor: %{person: %{id: viewer.id}}}
+    {type, id} = file_ref
+    expected = %{resource_type: type, resource_id: id, classification_level: 6}
+    assert {:ok, %{total_count: 1, resources: [^expected]}} = Query.execute(params, context)
+
+    assert {:ok, %{total_count: 1, resources: []}} =
+             Query.execute(Map.put(params, :offset, 1), context)
+
+    files = Process.get({MetadataConnector, :files})
+    Process.put({MetadataConnector, :files}, Map.delete(files, "folder"))
+    assert {:error, :policy_query_unavailable} = Query.execute(params, context)
   end
 
   test "an enabled SharePoint route is explicitly unsupported, never defaulted", %{

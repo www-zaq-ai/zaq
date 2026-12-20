@@ -78,6 +78,13 @@ defmodule Zaq.Engine.Resources.Fields do
       filter_fields:
         ~w(person_id channel_config_id retrieval_channel_id configured_agent_id topic_id routing_mode)a,
       sort_fields: ~w(id inserted_at updated_at)a
+    },
+    %{
+      key: "resource_policy",
+      fields: ~w(resource_type resource_id classification_level)a,
+      search_fields: ~w(resource_type resource_id)a,
+      filter_fields: ~w(resource_type resource_id)a,
+      sort_fields: ~w(resource_type resource_id classification_level)a
     }
   ]
 

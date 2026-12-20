@@ -74,13 +74,13 @@ defmodule Zaq.ResourcePolicies.ResourceRefTest do
     end
   end
 
-  test "only the five clearance-bearing types support overrides" do
-    for type <- ~w(person team ai_provider_credential endpoint agent_tool) do
+  test "only the six clearance-bearing types support overrides" do
+    for type <- ~w(person team ai_provider_credential endpoint agent_tool channel_config) do
       assert ResourceRef.clearance_eligible?({type, "id"})
     end
 
     for type <-
-          ~w(configured_agent channel_config retrieval_channel storage_entry data_source workflow resource_policy) do
+          ~w(configured_agent retrieval_channel storage_entry data_source workflow resource_policy) do
       refute ResourceRef.clearance_eligible?({type, "id"})
     end
   end

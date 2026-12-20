@@ -3,15 +3,18 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
 
   alias Ecto.Adapters.SQL
   alias Plug.Crypto.{KeyGenerator, MessageVerifier}
+  alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Actions.ResourcePolicies.{Contract, Create, Read, Update}
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Engine.Resources.Query
   alias Zaq.Ingestion.{Document, SourceBinding}
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePolicy
   alias Zaq.ResourcePolicies
   alias Zaq.ResourcePolicies.SourceResolver
+  alias Zaq.ResourcePolicies.VisibilityGrant
   alias Zaq.Storage
   alias Zaq.Storage.StorageEntry
   alias Zaq.Storage.VolumeConfig
@@ -105,6 +108,50 @@ defmodule Zaq.ResourcePolicies.SourceResolverTest do
 
     assert {:error, _} =
              ResourcePolicies.verify_visibility_target(%{target | disk_config_id: second.id})
+  end
+
+  test "policy queries count only the verified Disk target across an indexed alias and omit tombstones",
+       %{first: first, source_file: source, other: other, opts: opts} do
+    binding = binding(first, source.id)
+    {type, source_id} = binding.resource
+    policy(binding.resource, 6, 9)
+    policy({"storage_entry", other.id}, 7, nil)
+    {:ok, viewer} = People.create_person(%{full_name: "Disk policy viewer"})
+
+    %VisibilityGrant{}
+    |> VisibilityGrant.changeset(%{
+      scope: :resource,
+      resource_type: type,
+      resource_id: source_id,
+      person_id: viewer.id
+    })
+    |> Repo.insert!()
+
+    params = %{mode: "query", resource_type: "resource_policy"}
+    context = %{actor: %{person: %{id: viewer.id}}}
+    expected = %{resource_type: type, resource_id: source_id, classification_level: 6}
+    assert {:ok, %{total_count: 1, resources: [^expected]}} = Query.execute(params, context)
+
+    {:ok, document} = Document.insert_new(%{source: "data_source/disk/#{first.id}/#{source.id}"})
+    {:ok, changeset} = document |> Document.changeset(%{}) |> SourceBinding.put_changes(binding)
+    Repo.update!(changeset)
+
+    alias_params =
+      Map.put(params, :filters, %{
+        "resource_type" => "document",
+        "resource_id" => to_string(document.id)
+      })
+
+    assert {:ok, %{total_count: 1, resources: [^expected]}} = Query.execute(alias_params, context)
+
+    assert {:ok, _} =
+             Storage.delete_document(
+               %{"file_id" => source.id},
+               Keyword.put(opts, :skip_permissions, true)
+             )
+
+    assert {:ok, %{total_count: 0, resources: []}} = Query.execute(params, context)
+    assert {:ok, %{total_count: 0, resources: []}} = Query.execute(alias_params, context)
   end
 
   test "unindexed folder and root resolve from signed owner records", %{

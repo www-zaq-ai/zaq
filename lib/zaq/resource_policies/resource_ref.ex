@@ -27,7 +27,7 @@ defmodule Zaq.ResourcePolicies.ResourceRef do
     Zaq.Permissions.ResourcePolicy => "resource_policy"
   }
   @types Map.values(@modules)
-  @clearance_types ~w(person team ai_provider_credential endpoint agent_tool)
+  @clearance_types ~w(person team ai_provider_credential endpoint agent_tool channel_config)
   @tool_key_length 128
   @max_id 9_223_372_036_854_775_807
   @source_providers ~w(google_drive sharepoint)

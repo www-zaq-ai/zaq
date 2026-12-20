@@ -142,7 +142,9 @@ persisted binding; responses identify the canonical source and its policy.
 The owner verifies current existence, including for files that are not indexed.
 
 Clearance overrides are configurable only for People, Teams, AI providers, MCP
-endpoints, and Agent Tools. Tool targets use `agent_tool` and the exact stable key
+endpoints, Agent Tools, and communication or data-source channel configurations.
+Channel clearance belongs to the exact `channel_config` ID, not a provider or
+retrieval subchannel. Tool targets use `agent_tool` and the exact stable key
 from the Agent tool registry. An Agent has no configurable clearance. Requests that
 supply clearance for an ineligible target return `:unsupported_clearance`; editing
 classification never clears a retained value. Existing source policy resolution
@@ -173,6 +175,18 @@ existing ID; revocation checks the addressed grant ID so it cannot remove a
 replacement grant. Each committed change writes an audit row in the same
 transaction. The list is bounded to one exact resource or explicit resource
 type and returns a cursor when more grants are available.
+
+`resources.query` exposes a `resource_policy` descriptor. A trusted Person with
+an explicit grant sees the canonical target and its classification override.
+The confidential BO policy-query event requires current `view_resource_policies`
+and can also return the policy ID, clearance override and version. The Agent
+query does not inherit BO authority or honor a permission-bypass flag.
+
+Counts and offset pages use only currently verified, visible targets. An exact
+indexed-document filter resolves to the same canonical source target. If a
+search exceeds the budget for candidate rows or live source checks, it returns
+`:policy_query_scope_too_broad` without a count or partial page. Narrow the
+search by target type or ID. Policy query results remain gated on readiness.
 
 ## Internal source resolution
 

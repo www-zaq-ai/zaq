@@ -24,6 +24,16 @@ defmodule Zaq.Engine.Events do
     Event.new(request, :engine, actor: actor, opts: [action: action, confidential: true])
   end
 
+  @doc "Builds the server-side Back Office policy query with a trusted BO actor."
+  def build_resource_policy_query_event(request, actor) when is_map(request) do
+    request = Map.merge(request, %{mode: "query", resource_type: "resource_policy"})
+
+    Event.new(request, :engine,
+      actor: actor,
+      opts: [action: :query_resource_policies, confidential: true]
+    )
+  end
+
   @doc "Reads one authorized canonical message through the existing conversation boundary."
   @spec build_and_dispatch_canonical_message_event(String.t(), String.t(), keyword()) :: Event.t()
   def build_and_dispatch_canonical_message_event(transcript_id, message_id, opts \\ []) do

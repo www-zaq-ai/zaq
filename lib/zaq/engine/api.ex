@@ -554,10 +554,29 @@ defmodule Zaq.Engine.Api do
     %{event | response: ActionSchedules.schedule_action(request, event.actor)}
   end
 
+  def handle_event(
+        %Event{request: %{mode: "query", resource_type: "resource_policy"}} = event,
+        :query_resources,
+        _context
+      ) do
+    run_policy_query(event, %{actor: event.actor}, &ResourcePolicies.ready?/0)
+  end
+
   def handle_event(%Event{request: request} = event, :query_resources, _context) do
     context = %{actor: event.actor, skip_permissions: event.opts[:skip_permissions] == true}
     %{event | response: ResourcesQuery.execute(request, context)}
   end
+
+  def handle_event(
+        %Event{request: %{mode: "query", resource_type: "resource_policy"}} = event,
+        :query_resource_policies,
+        _context
+      ) do
+    run_policy_query(event, %{policy_bo_actor: event.actor}, &ResourcePolicies.ready?/0)
+  end
+
+  def handle_event(%Event{} = event, :query_resource_policies, _context),
+    do: %{event | response: {:error, :invalid_resource_query}}
 
   def handle_event(%Event{request: binding} = event, :load_agent_history, _context) do
     %{event | response: Conversations.list_agent_history(binding)}
@@ -1526,6 +1545,17 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
+  end
+
+  defp run_policy_query(event, context, ready?) do
+    response =
+      cond do
+        event.opts[:confidential] != true -> {:error, :unauthorized}
+        not ready?.() -> {:error, :resource_policies_unavailable}
+        true -> ResourcesQuery.execute(event.request, context)
+      end
+
+    %{event | response: response}
   end
 
   defp dispatch_policy_action(ready?, action, event) do
