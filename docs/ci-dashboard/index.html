@@ -68,6 +68,8 @@
       <section id="review">
         <h2>Rollout review</h2>
         <p id="readiness"></p>
+        <p id="selection-coverage" hidden></p>
+        <ul id="fallback-reasons" hidden></ul>
         <p>Review coverage by impact category and investigate failures before enabling selective execution. A failed job is a review signal; it is not automatically a confirmed regression.</p>
         <div class="table-scroll">
           <table>
@@ -90,7 +92,7 @@
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th scope="col">GitHub run</th><th scope="col">Workflow</th><th scope="col">Created (UTC)</th><th scope="col">Mode</th><th scope="col">Impact</th><th scope="col">Elapsed</th></tr></thead>
+            <thead><tr><th scope="col">GitHub run</th><th scope="col">Workflow</th><th scope="col">Created (UTC)</th><th scope="col">Mode</th><th scope="col">Selection</th><th scope="col">Elapsed</th></tr></thead>
             <tbody id="run-rows"></tbody>
           </table>
         </div>

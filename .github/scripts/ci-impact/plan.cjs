@@ -1,14 +1,27 @@
 const { execFileSync } = require("node:child_process");
 const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
+const { isReleasePathSet, isReleaseMetadataChange } = require("./release-metadata.cjs");
 
+const policyVersion = 1;
+const baseHistoryLimit = 256;
 const checks = ["protobuf", "format", "credo", "native", "paradedb", "docs"];
 const browsers = ["chromium", "firefox", "webkit"];
-const checkGroups = {
-  docs: ["docs"],
-  css: ["format", "native", "paradedb"],
-  application: ["format", "credo", "native", "paradedb", "docs"],
-  migration: checks,
-  journeys: [],
+const applicationChecks = ["format", "credo", "native", "paradedb", "docs"];
+const allWorkers = { checks, browsers: true };
+const coverage = {
+  docs: { checks: ["docs"], browsers: false },
+  css: { checks: ["format", "native", "paradedb"], browsers: true },
+  application: { checks: applicationChecks, browsers: true },
+  backend: { checks: applicationChecks, browsers: true },
+  ingestion: { checks: applicationChecks, browsers: true },
+  frontend: { checks: ["format", "credo", "native", "docs"], browsers: true },
+  test_only: { checks: ["format", "credo", "native"], browsers: false },
+  journeys: { checks: [], browsers: true },
+  build_config: allWorkers,
+  ci_infrastructure: allWorkers,
+  generated_bindings: allWorkers,
+  migration: allWorkers,
+  shared_tests: allWorkers,
 };
 
 function impactOf(path) {
@@ -16,8 +29,26 @@ function impactOf(path) {
     return "docs";
   }
   if (path === "DESIGN.md" || /^assets\/css\/.+\.css$/.test(path)) return "css";
-  if (path.endsWith(".pb.ex")) return "unknown";
-  if (/^lib\/(zaq\/.+\.ex|zaq_web\/.+\.(ex|heex))$/.test(path)) return "application";
+  if (path.endsWith(".pb.ex")) return "generated_bindings";
+  if (
+    /^(mix\.(exs|lock)|\.release-please-manifest\.json|release-please-config\.json)$/.test(path) ||
+    /^(config|lib\/mix)\/.+\.exs?$/.test(path)
+  ) return "build_config";
+  if (/^\.github\/(workflows|scripts)\//.test(path)) return "ci_infrastructure";
+  if (/^test\/(support|fixtures|tooling|mix)\//.test(path)) return "shared_tests";
+  if (/^(lib|test)\/zaq\/ingestion\//.test(path) || /^priv\/python\//.test(path)) return "ingestion";
+  if (/^lib\/zaq_web\/components\/design_system\/.+\.(ex|heex)$/.test(path)) return "frontend";
+  if (/^lib\/zaq\/(accounts|channels|people|utils)\/.+\.ex$/.test(path)) return "backend";
+  if (/^test\/(zaq\/(accounts|channels|people|utils)|zaq_web\/components)\/.+_test\.exs$/.test(path)) {
+    return "test_only";
+  }
+  if (/^test\/e2e\/support\/[^/]+-browser\.cjs$/.test(path)) return "journeys";
+  if (
+    path === "lib/zaq.ex" ||
+    /^lib\/(zaq\/.+\.ex|zaq_web\/.+\.(ex|heex))$/.test(path) ||
+    /^test\/(zaq|zaq_web)\/.+_test\.exs$/.test(path) ||
+    /^storybook\/(.+\.story\.exs|(.+\/)?\.index\.exs)$/.test(path)
+  ) return "application";
   if (/^priv\/[^/]+\/migrations\/.+\.exs$/.test(path)) return "migration";
   if (/^test\/e2e\/specs\/[^/]+\.spec\.js$/.test(path)) return "journeys";
   return "unknown";
@@ -25,40 +56,68 @@ function impactOf(path) {
 
 function parseDiff(buffer) {
   if (buffer.length === 0) return [];
-  const fields = new TextDecoder("utf-8", { fatal: true }).decode(buffer).split("\0");
-  if (fields.pop() !== "") throw new Error("truncated git diff");
+  let fields;
+  try {
+    fields = new TextDecoder("utf-8", { fatal: true }).decode(buffer).split("\0");
+  } catch {
+    throw diffFailure("malformed_diff", "git diff contains invalid UTF-8");
+  }
+  if (fields.pop() !== "") throw diffFailure("malformed_diff", "truncated git diff");
 
   const paths = [];
   for (let index = 0; index < fields.length;) {
     const status = fields[index++];
     if (/^R[0-9]{1,3}$/.test(status) && fields[index] && fields[index + 1]) {
       paths.push(fields[index++], fields[index++]);
-    } else if (["A", "M"].includes(status) && fields[index]) {
+    } else if (["A", "M", "D"].includes(status) && fields[index]) {
       paths.push(fields[index++]);
     } else {
-      throw new Error("deletion, unsupported change, or missing path in git diff");
+      throw diffFailure("unsupported_diff", "unsupported change or missing path in git diff");
     }
   }
   return paths;
 }
 
-function pullRequestPaths(pr, mergeSha, git) {
+function diffFailure(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+function pullRequestChanges(pr, mergeSha, git) {
   const { base, head } = pr ?? {};
   const sha = /^[a-f0-9]{40}$/;
   if (![base?.sha, head?.sha, mergeSha].every(value => sha.test(value))) {
-    throw new Error("missing pull request commit information");
+    throw diffFailure("missing_commits", "missing pull request commit information");
   }
-  const parents = git("show", "-s", "--format=%P", mergeSha).toString().trim();
-  if (parents !== `${base.sha} ${head.sha}`) {
-    throw new Error("checkout does not match the event's tested merge");
+  const parents = git("show", "-s", "--format=%P", mergeSha).toString().trim().split(/\s+/);
+  const [testedBase, testedHead] = parents;
+  if (parents.length !== 2 || !sha.test(testedBase) || testedHead !== head.sha) {
+    throw diffFailure("merge_mismatch", "checkout does not match the event's tested merge");
   }
-  const mergeBase = git("merge-base", "--all", base.sha, head.sha).toString().trim();
-  if (!sha.test(mergeBase)) throw new Error("no unique merge base");
-  // Include changes introduced by the actual merge as well as by the PR branch.
-  const comparisons = [[mergeBase, head.sha], [base.sha, mergeSha]];
-  return [...new Set(comparisons.flatMap(([from, to]) =>
-    parseDiff(git("diff", "--name-status", "-z", "--find-renames", from, to))
-  ))];
+
+  const bases = [...new Set([base.sha, testedBase])];
+  if (bases.length === 2) {
+    // GitHub can regenerate a synthetic merge when the target branch advances.
+    // A merge through a side branch does not put both bases on the same target history.
+    const firstParentIncludes = (tip, ancestor) =>
+      git("rev-list", "--first-parent", `--max-count=${baseHistoryLimit}`, tip)
+        .toString().trim().split("\n").includes(ancestor);
+    if (!firstParentIncludes(testedBase, base.sha) && !firstParentIncludes(base.sha, testedBase)) {
+      throw diffFailure("base_mismatch", "event base and tested merge base have no verified first-parent relationship");
+    }
+  }
+
+  const branchPoints = new Set(bases.map(baseSha => {
+    const branchPoint = git("merge-base", "--all", baseSha, head.sha).toString().trim();
+    if (!sha.test(branchPoint)) throw diffFailure("ambiguous_ancestry", "no unique merge base");
+    return branchPoint;
+  }));
+  // Keep the PR changes relative to both bases, plus changes visible only in the tested merge.
+  const ranges = [...Array.from(branchPoints, point => [point, head.sha]), [testedBase, mergeSha]];
+  const comparisons = ranges.map(([from, to]) => ({
+    from, to, paths: parseDiff(git("diff", "--name-status", "-z", "--no-ext-diff", "--find-renames", from, to)),
+  }));
+  const paths = [...new Set(comparisons.flatMap(comparison => comparison.paths))];
+  return { paths, releaseMetadata: isReleasePathSet(paths) && isReleaseMetadataChange(comparisons, git) };
 }
 
 function execution(event, selectedChecks, profile) {
@@ -66,19 +125,24 @@ function execution(event, selectedChecks, profile) {
     check, selectedChecks.includes(check),
   ]));
   const browserRuns = Object.fromEntries(browsers.map(browser => {
-    if (profile === "skip" || (event === "merge_group" && browser !== "chromium")) {
+    if (profile === "skip" || ((profile === "chromium" || event === "merge_group") && browser !== "chromium")) {
       return [browser, "skip"];
     }
-    return [browser, profile === "parity" && browser === "chromium" ? "full" : profile];
+    const chromiumFull = browser === "chromium" && ["parity", "chromium"].includes(profile);
+    return [browser, chromiumFull ? "full" : profile];
   }));
   return { checks: checkRuns, browsers: browserRuns };
 }
 
-function makePlan({ event, paths, diffError, requestedMode, manualProfile, requestedPrProfile }) {
+function makePlan({
+  event, paths = [], releaseMetadata, diffError, diffFailureCode, requestedMode, manualProfile, requestedPrProfile,
+}) {
   const mode = ["full", "impact"].includes(requestedMode) ? requestedMode : "shadow";
   const prProfile = requestedPrProfile === "full" ? "full" : "parity";
-  const impacts = [...new Set((paths || []).map(impactOf))].sort();
+  const release = event === "pull_request" && !diffError && releaseMetadata && isReleasePathSet(paths);
+  const impacts = release ? ["release_metadata"] : [...new Set(paths.map(impactOf))].sort();
   let fallback = null;
+  let fullValidation = false;
   let selectedChecks = checks;
   let profile = "full";
   let reason = "No path-based selection for this event";
@@ -86,12 +150,21 @@ function makePlan({ event, paths, diffError, requestedMode, manualProfile, reque
   switch (event) {
     case "pull_request":
       profile = prProfile;
-      if (diffError || impacts.length === 0 || impacts.includes("unknown")) {
-        fallback = diffError ? "diff_unverified" : impacts.length ? "unmapped_paths" : "empty_diff";
-        reason = diffError || "Empty diff or unclassified paths; run full validation";
+      if (diffError || impacts.length === 0) {
+        fallback = diffError ? "diff_unverified" : "empty_diff";
+        reason = diffError || "Empty diff; run full validation";
+      } else if (release) {
+        profile = prProfile === "full" ? "full" : "chromium";
+        reason = "Verified release metadata: retain Elixir checks and at least Chromium";
+      } else if (impacts.some(impact => coverage[impact] === allWorkers)) {
+        fullValidation = true;
+        reason = `Full validation required for: ${impacts.filter(impact => coverage[impact] === allWorkers).join(", ")}`;
+      } else if (impacts.includes("unknown")) {
+        fallback = "unmapped_paths";
+        reason = "Unclassified paths; run full validation";
       } else {
-        selectedChecks = [...new Set(impacts.flatMap(impact => checkGroups[impact]))];
-        if (impacts.every(impact => impact === "docs")) profile = "skip";
+        selectedChecks = [...new Set(impacts.flatMap(impact => coverage[impact].checks))];
+        if (!impacts.some(impact => coverage[impact].browsers)) profile = "skip";
         reason = `Cumulative PR impact: ${impacts.join(", ")}`;
       }
       break;
@@ -116,7 +189,11 @@ function makePlan({ event, paths, diffError, requestedMode, manualProfile, reque
   const run = event === "pull_request" && mode !== "impact"
     ? execution(event, checks, prProfile)
     : candidate;
-  return { event, mode, prProfile, impacts, fallback, reason, candidate, run };
+  return {
+    event, mode, prProfile, policyVersion, impacts, fallback, fullValidation,
+    diffFailure: fallback === "diff_unverified" ? diffFailureCode : undefined,
+    reason, candidate, run,
+  };
 }
 
 function summary(plan) {
@@ -133,22 +210,30 @@ function summary(plan) {
 if (require.main === module) {
   const { env } = process;
   const payload = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, "utf8"));
-  let paths;
+  let changes;
   let diffError;
+  let diffFailureCode;
   if (env.GITHUB_EVENT_NAME === "pull_request") {
+    const git = (...args) => execFileSync("git", ["--no-replace-objects", ...args], {
+      maxBuffer: 8 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     try {
-      paths = pullRequestPaths(payload.pull_request, env.GITHUB_SHA, (...args) =>
-        execFileSync("git", args, { maxBuffer: 8 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
-      );
+      if (git("rev-parse", "--verify", "HEAD").toString().trim() !== env.GITHUB_SHA) {
+        throw diffFailure("merge_mismatch", "checkout does not match the event's tested merge");
+      }
+      changes = pullRequestChanges(payload.pull_request, env.GITHUB_SHA, git);
     } catch (error) {
       console.warn(error.message);
       diffError = "Could not verify the cumulative PR diff; run full validation";
+      diffFailureCode = typeof error.code === "string" ? error.code : "git_error";
     }
   }
   const plan = makePlan({
     event: env.GITHUB_EVENT_NAME,
-    paths,
+    ...changes,
     diffError,
+    diffFailureCode,
     requestedMode: env.CI_VALIDATION_MODE,
     requestedPrProfile: env.CI_PR_BROWSER_PROFILE,
     manualProfile: payload.inputs?.profile,
@@ -166,10 +251,10 @@ if (require.main === module) {
       headSha: payload.pull_request?.head?.sha,
       baseSha: payload.pull_request?.base?.sha,
       mergeSha: env.GITHUB_SHA,
-      paths: paths ?? [],
+      paths: changes?.paths ?? [],
       plan,
     }));
   }
 }
 
-module.exports = { browsers, checks, execution, makePlan, parseDiff, pullRequestPaths };
+module.exports = { browsers, checks, execution, makePlan, parseDiff, policyVersion, pullRequestChanges };
