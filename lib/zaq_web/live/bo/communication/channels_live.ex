@@ -386,9 +386,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     config_id =
       if socket.assigns[:modal] == :edit, do: socket.assigns.changeset.data.id, else: nil
 
+    request = CapabilitySnapshot.request(socket.assigns.provider, config_id)
+
     socket =
       if socket.assigns[:capabilities_error] != false or
-           socket.assigns[:capabilities_scope] != capability_scope(socket, config_id) or
+           socket.assigns[:capabilities_scope] != request or
            not is_map(socket.assigns[:capabilities_snapshot]),
          do: load_capabilities(socket, config_id),
          else: socket
@@ -1740,14 +1742,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
     socket
     |> CapabilitySnapshot.load(request)
-    |> assign(:capabilities_scope, capability_scope(socket, config_id))
+    |> assign(:capabilities_scope, request)
   end
-
-  defp capability_scope(socket, config_id) when config_id in [nil, :provider],
-    do: {:provider, socket.assigns.provider}
-
-  defp capability_scope(socket, config_id),
-    do: {:configuration, socket.assigns.provider, config_id}
 
   defp invalidate_capabilities(socket) do
     assign(socket,

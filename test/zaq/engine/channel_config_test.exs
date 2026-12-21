@@ -19,8 +19,20 @@ defmodule Zaq.Engine.ChannelConfigTest do
            transfer_mode: :upload_then_publish,
            supports_attachment_edits: false,
            limits: %{
-             max_attachment_bytes: %{value: :unresolved, configurable: true, required: true},
-             max_encoded_message_bytes: %{value: 25_000_000, configurable: true, required: false}
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               value: :unresolved,
+               configurable: true,
+               required: true
+             },
+             max_encoded_message_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               value: 25_000_000,
+               configurable: true,
+               required: false
+             }
            }
          }
        }}
@@ -46,6 +58,7 @@ defmodule Zaq.Engine.ChannelConfigTest do
        %{
          resolved: %{text: :native, file: :native},
          file_delivery: %{
+           supports_attachment_edits: false,
            transfer_mode: :upload_then_publish,
            limits: %{
              max_attachment_bytes: %{
@@ -56,7 +69,13 @@ defmodule Zaq.Engine.ChannelConfigTest do
                unit: :bytes,
                validation: %{greater_than: 0}
              },
-             max_attachments_per_message: %{value: 10, configurable: false, required: true}
+             max_attachments_per_message: %{
+               type: :integer,
+               unit: :count,
+               value: 10,
+               configurable: false,
+               required: true
+             }
            }
          }
        }}

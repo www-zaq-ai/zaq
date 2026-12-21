@@ -1430,10 +1430,10 @@ communication-specific metadata; the generic bridge delegates by channel kind.
 Data-source snapshots and connections cannot enable message file delivery.
 The metadata contains a
 declared `transfer_mode`, explicit `supports_attachment_edits`, and `limits` keyed
-by the existing `TransportRequirements` limit fields. Each limit has a `value`
-(positive integer, `:unresolved`, or `:not_applicable`), `configurable`, and
-`required`. Optional configuration metadata uses `type: :integer`, `unit: :bytes`
-(or `:count` for `max_attachments_per_message`), and a `validation` map. Supported
+by the existing `TransportRequirements` limit fields. Each declared limit requires
+`type: :integer`, `unit: :bytes` (or `:count` for `max_attachments_per_message`),
+`value` (positive integer, `:unresolved`, or `:not_applicable`), and boolean
+`configurable` and `required` fields. The `validation` map is optional. Supported
 rules are `greater_than`, `greater_than_or_equal_to`, `less_than`, and
 `less_than_or_equal_to`, with nonnegative integer bounds. For example:
 
@@ -1448,9 +1448,9 @@ max_attachment_bytes: %{
 }
 ```
 
-Legacy declarations without optional metadata retain positive integer semantics.
-Unknown types, mismatched units and unsupported rules reject the snapshot;
-adapters cannot supply executable validators. Unrelated metadata and ZAQ failure
+Incomplete declarations, unknown types, mismatched units and unsupported rules
+reject the snapshot. Undeclared limits remain unresolved and non-configurable.
+Adapters cannot supply executable validators. Unrelated metadata and ZAQ failure
 policy are excluded from this projection. Existing
 delivery statuses and ingress-mode meanings remain unchanged. `scope: :configuration`
 with `config_id` inspects an exact unarchived connection, including disabled ones;
@@ -1490,8 +1490,10 @@ Channel, SMTP and applicable widget Advanced controls reuse FileDeliverySettings
 and ConnectionSettings. Inputs project declared bounds in exact MB/count units;
 fixed, unresolved and inapplicable states remain distinct. Required help describes
 effective input requirements without hidden native validation blocking Save.
-Failed lookups show retry feedback and retain drafts; successful empty snapshots
-stay successful. Validate handlers use cached assigns only. Engine checks the
+Failed lookups show retry feedback and a read-only summary of known file settings,
+including submitted edits and clears. The editors retain drafts so Save can submit
+them during an outage. Successful empty snapshots stay successful. Validate handlers
+use cached assigns only. Engine checks the
 effective proposed configuration at Save, so cached facts cannot veto a valid
 proposal or authorize an invalid one.
 

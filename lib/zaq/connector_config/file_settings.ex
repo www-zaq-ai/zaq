@@ -24,7 +24,7 @@ defmodule Zaq.ConnectorConfig.FileSettings do
   }
   @stored_fields Enum.map(@limit_fields, &to_string/1)
   @validation_rules [:greater_than, :greater_than_or_equal_to, :less_than, :less_than_or_equal_to]
-  @metadata_fields [:type, :unit, :validation]
+  @metadata_fields [:type, :unit, :value, :configurable, :required, :validation]
   @types Map.new(@limit_fields, &{&1, :integer}) |> Map.put(:send_on_file_failure, :boolean)
   @setting_keys Map.new(Map.keys(@types), &{to_string(&1), &1})
 
@@ -143,7 +143,7 @@ defmodule Zaq.ConnectorConfig.FileSettings do
 
   def form_values(_), do: %{"send_on_file_failure" => true}
 
-  @doc "Returns declared metadata, independently of completed file sending support."
+  @doc "Returns normalized, complete file capability declarations or nil for absent or invalid metadata."
   @spec metadata(term()) :: map() | nil
   def metadata(%{kind: kind}) when kind in [:data_source, "data_source"], do: nil
 
@@ -188,14 +188,8 @@ defmodule Zaq.ConnectorConfig.FileSettings do
   @doc "Returns a limit definition; an absent declaration is fixed and unresolved."
   @spec limit(term(), atom()) :: map()
   def limit(snapshot, key) when key in @limit_fields do
-    definition = get_in(metadata(snapshot) || %{}, [:limits, key]) || %{}
-
-    %{
-      value: Map.get(definition, :value, :unresolved),
-      configurable: Map.get(definition, :configurable, false),
-      required: Map.get(definition, :required, false)
-    }
-    |> Map.merge(Map.take(definition, @metadata_fields))
+    get_in(metadata(snapshot) || %{}, [:limits, key]) ||
+      %{value: :unresolved, configurable: false, required: false}
   end
 
   @doc "Validates stored configuration using the same declarations as forms and the resolver."
@@ -307,55 +301,67 @@ defmodule Zaq.ConnectorConfig.FileSettings do
   defp effective_limit(settings, snapshot, field),
     do: Map.get(settings, to_string(field), limit(snapshot, field).value)
 
-  defp valid_metadata?(metadata) do
-    Map.get(metadata, :transfer_mode, :unresolved) in [
+  defp valid_metadata?(%{
+         transfer_mode: transfer_mode,
+         supports_attachment_edits: edits,
+         limits: limits
+       }) do
+    transfer_mode in [
       :upload_then_publish,
       :send_with_attachments,
       :unresolved
     ] and
-      is_boolean(Map.get(metadata, :supports_attachment_edits, false)) and
-      Enum.all?(metadata.limits, fn
-        {key, definition} when key in @limit_fields and is_map(definition) ->
-          value = Map.get(definition, :value, :unresolved)
-
-          (positive?(value) or value in [:unresolved, :not_applicable]) and
-            is_boolean(Map.get(definition, :configurable, false)) and
-            is_boolean(Map.get(definition, :required, false)) and
-            valid_limit_metadata?(key, definition)
+      is_boolean(edits) and
+      Enum.all?(limits, fn
+        {key, definition} when key in @limit_fields ->
+          valid_limit_metadata?(key, definition)
 
         _ ->
           false
       end)
   end
 
-  defp valid_limit_metadata?(key, definition) do
-    unit = if key == :max_attachments_per_message, do: :count, else: :bytes
-    rules = Map.get(definition, :validation, %{})
+  defp valid_metadata?(_), do: false
 
-    Map.get(definition, :type, :integer) == :integer and
-      Map.get(definition, :unit, unit) == unit and
-      is_map(rules) and
-      Enum.all?(rules, fn {rule, bound} ->
-        rule in @validation_rules and is_integer(bound) and bound >= 0
-      end)
+  defp valid_limit_metadata?(
+         key,
+         %{
+           type: :integer,
+           unit: unit,
+           value: value,
+           configurable: configurable,
+           required: required
+         } = definition
+       ) do
+    expected_unit = if key == :max_attachments_per_message, do: :count, else: :bytes
+
+    unit == expected_unit and
+      (positive?(value) or value in [:unresolved, :not_applicable]) and
+      is_boolean(configurable) and
+      is_boolean(required) and
+      valid_validation_rules?(Map.get(definition, :validation, %{}))
   end
+
+  defp valid_limit_metadata?(_, _), do: false
+
+  defp valid_validation_rules?(rules) when is_map(rules) do
+    Enum.all?(rules, fn {rule, bound} ->
+      rule in @validation_rules and is_integer(bound) and bound >= 0
+    end)
+  end
+
+  defp valid_validation_rules?(_), do: false
 
   defp normalize_metadata(metadata) do
     limits =
       Map.new(metadata.limits, fn {key, definition} ->
-        {key,
-         %{
-           value: Map.get(definition, :value, :unresolved),
-           configurable: Map.get(definition, :configurable, false),
-           required: Map.get(definition, :required, false)
-         }
-         |> Map.merge(Map.take(definition, @metadata_fields))}
+        {key, Map.take(definition, @metadata_fields)}
       end)
 
     %{
       limits: limits,
-      transfer_mode: Map.get(metadata, :transfer_mode, :unresolved),
-      supports_attachment_edits: Map.get(metadata, :supports_attachment_edits, false)
+      transfer_mode: metadata.transfer_mode,
+      supports_attachment_edits: metadata.supports_attachment_edits
     }
   end
 

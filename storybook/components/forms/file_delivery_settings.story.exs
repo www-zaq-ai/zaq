@@ -14,11 +14,31 @@ defmodule Storybook.Components.Forms.FileDeliverySettings do
           snapshot: %{
             resolved: %{file: :native},
             file_delivery: %{
+              transfer_mode: :unresolved,
+              supports_attachment_edits: false,
               limits: %{
-                max_attachment_bytes: %{value: 5_000_000, configurable: false},
-                max_upload_request_bytes: %{value: :not_applicable, configurable: false},
+                max_attachment_bytes: %{
+                  type: :integer,
+                  unit: :bytes,
+                  value: 5_000_000,
+                  configurable: false,
+                  required: false
+                },
+                max_upload_request_bytes: %{
+                  type: :integer,
+                  unit: :bytes,
+                  value: :not_applicable,
+                  configurable: false,
+                  required: false
+                },
                 max_encoded_message_bytes: %{value: :unresolved, configurable: true, required: true, type: :integer, unit: :bytes, validation: %{greater_than: 0, less_than_or_equal_to: 25_000_000}},
-                max_attachments_per_message: %{value: 10, configurable: true}
+                max_attachments_per_message: %{
+                  type: :integer,
+                  unit: :count,
+                  value: 10,
+                  configurable: true,
+                  required: false
+                }
               }
             }
           },
@@ -31,10 +51,31 @@ defmodule Storybook.Components.Forms.FileDeliverySettings do
         attributes: %{
           id: "smtp-declarations",
           name: "email_config[file_delivery]",
-          snapshot: %{resolved: %{text: :native}, file_delivery: %{limits: %{
-            max_encoded_message_bytes: %{value: :unresolved, configurable: true, required: true, type: :integer, unit: :bytes, validation: %{greater_than: 0}},
-            max_attachments_per_message: %{value: :unresolved, configurable: true, required: true, type: :integer, unit: :count, validation: %{greater_than: 0}}
-          }}},
+          snapshot: %{
+            resolved: %{text: :native},
+            file_delivery: %{
+              transfer_mode: :unresolved,
+              supports_attachment_edits: false,
+              limits: %{
+                max_encoded_message_bytes: %{
+                  value: :unresolved,
+                  configurable: true,
+                  required: true,
+                  type: :integer,
+                  unit: :bytes,
+                  validation: %{greater_than: 0}
+                },
+                max_attachments_per_message: %{
+                  value: :unresolved,
+                  configurable: true,
+                  required: true,
+                  type: :integer,
+                  unit: :count,
+                  validation: %{greater_than: 0}
+                }
+              }
+            }
+          },
           settings: %{"send_on_file_failure" => false}
         }
       },
@@ -51,6 +92,30 @@ defmodule Storybook.Components.Forms.FileDeliverySettings do
       %Variation{
         id: :lookup_failure,
         attributes: %{id: "unavailable-files", name: "files", unavailable: true}
+      },
+      %Variation{
+        id: :lookup_failure_with_draft,
+        attributes: %{
+          id: "unavailable-file-draft",
+          name: "files",
+          unavailable: true,
+          stored_settings: %{
+            "max_attachment_bytes" => 4_000_000,
+            "max_attachments_per_message" => 3,
+            "send_on_file_failure" => true
+          },
+          params: %{"max_attachment_mb" => "2.5", "send_on_file_failure" => "false"}
+        }
+      },
+      %Variation{
+        id: :lookup_failure_with_clear,
+        attributes: %{
+          id: "unavailable-file-clear",
+          name: "files",
+          unavailable: true,
+          stored_settings: %{"max_attachment_bytes" => 4_000_000},
+          params: %{"clear_stored" => "true"}
+        }
       },
       %Variation{
         id: :unresolved_transport,

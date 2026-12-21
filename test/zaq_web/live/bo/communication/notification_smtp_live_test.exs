@@ -97,6 +97,8 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
 
       {:ok,
        put_in(snapshot, [:file_delivery, :limits, :max_attachments_per_message], %{
+         type: :integer,
+         unit: :count,
          value: 2,
          configurable: false,
          required: false
@@ -123,6 +125,8 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
        |> put_in([:resolved, :file], :native)
        |> put_in([:file_delivery, :limits, :max_encoded_message_bytes, :required], false)
        |> put_in([:file_delivery, :limits, :max_attachments_per_message], %{
+         type: :integer,
+         unit: :count,
          value: :unresolved,
          configurable: true,
          required: true
@@ -255,7 +259,9 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     channels = remove_capability_bridge(:email)
     {:ok, view, _} = live(conn, "/bo/channels/retrieval/email/smtp")
     assert has_element?(view, "#smtp-file-delivery button", "Retry capabilities")
+    assert has_element?(view, "#smtp-file-delivery-summary-send_on_file_failure", "No")
     refute has_element?(view, "#smtp-file-delivery-clear-stored")
+    refute has_element?(view, "#smtp-file-delivery input")
     assert Repo.reload!(config).settings == config.settings
 
     unavailable_channels = Application.fetch_env!(:zaq, :channels)
@@ -271,10 +277,13 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationSmtpLiveTest do
     view |> form("#smtp-config-form") |> render_submit()
     assert has_element?(view, "#smtp-file-delivery-unavailable")
     refute has_element?(view, "#smtp-file-delivery-max_attachment_mb")
+    assert has_element?(view, "#smtp-file-delivery-summary-max_attachment_mb", "2 MB")
 
     view
     |> form("#smtp-config-form", email_config: %{relay: "retry.example.com"})
     |> render_change()
+
+    assert has_element?(view, "#smtp-file-delivery-summary-max_attachment_mb", "2 MB")
 
     Application.put_env(:zaq, :channels, channels)
     view |> element("#smtp-file-delivery button", "Retry capabilities") |> render_click()

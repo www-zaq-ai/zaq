@@ -68,15 +68,19 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
             name <- string(:alphanumeric, max_length: 30),
             selected_id <- positive_integer(),
             snapshot <- member_of([%{}, %{resolved: %{text: :native}}]),
+            modal <- member_of([nil, :new, :edit]),
             max_runs: 25
           ) do
+      config_id = if modal == :edit, do: selected_id
+
       socket = %Phoenix.LiveView.Socket{
         assigns: %{
           __changed__: %{},
           provider: "mattermost",
-          modal: nil,
+          modal: modal,
+          changeset: %{data: %{id: selected_id}},
           capabilities_snapshot: snapshot,
-          capabilities_scope: {:provider, "mattermost"},
+          capabilities_scope: CapabilitySnapshot.request("mattermost", config_id),
           capabilities_error: false,
           capability_modal_open: false,
           selected_config_id: selected_id,
@@ -91,5 +95,34 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelCapabilityRecoveryTest do
     end
 
     assert capability_lookup_count() == 0
+  end
+
+  test "scope mismatch, missing snapshot and failed lookup each refresh the cached request" do
+    observe_capability_lookups()
+    request = CapabilitySnapshot.request("mattermost", :provider)
+
+    for {scope, snapshot, error} <- [
+          {CapabilitySnapshot.request("mattermost", 42), %{}, false},
+          {request, nil, false},
+          {request, %{}, true}
+        ] do
+      socket = %Phoenix.LiveView.Socket{
+        assigns: %{
+          __changed__: %{},
+          provider: "mattermost",
+          modal: nil,
+          capabilities_snapshot: snapshot,
+          capabilities_scope: scope,
+          capabilities_error: error,
+          capability_modal_open: false
+        }
+      }
+
+      before = capability_lookup_count()
+      assert {:noreply, opened} = ChannelsLive.handle_event("open_capabilities", %{}, socket)
+      assert opened.assigns.capability_modal_open
+      assert opened.assigns.capabilities_scope == request
+      assert capability_lookup_count() == before + 1
+    end
   end
 end

@@ -91,7 +91,11 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
 
   def section(assigns) do
     params = if is_map(assigns.params), do: assigns.params, else: %{}
-    stored_values = FileSettings.form_values(assigns.stored_settings || assigns.settings)
+    stored = assigns.stored_settings || assigns.settings
+    stored_values = FileSettings.form_values(stored)
+
+    {summary_clear?, summary_rows} =
+      if assigns.unavailable, do: unavailable_summary(stored, params), else: {false, []}
 
     assigns =
       assigns
@@ -103,6 +107,8 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
       |> assign(:fields, fields(assigns.snapshot, stored_values))
       |> assign(:values, Map.merge(FileSettings.form_values(assigns.settings), params))
       |> assign(:stored_values, stored_values)
+      |> assign(:summary_clear?, summary_clear?)
+      |> assign(:summary_rows, summary_rows)
       |> assign(
         :required_errors,
         case FileSettings.validate(%{}, assigns.snapshot) do
@@ -122,6 +128,26 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
           auto_dismiss={false}
           dismissible={false}
         />
+        <div
+          :if={@summary_clear? || @summary_rows != []}
+          id={@id <> "-summary"}
+          class="zaq-layout-stack-tight"
+        >
+          <p class="zaq-text-body-sm"><strong>Known file settings (read-only)</strong></p>
+          <p :if={@summary_clear?} class="zaq-text-body-sm">
+            All stored file settings marked for clearing.
+          </p>
+          <dl :if={not @summary_clear?} class="zaq-layout-stack-tight">
+            <div
+              :for={row <- @summary_rows}
+              id={@id <> "-summary-" <> row.input}
+              class="zaq-layout-row zaq-text-body-sm"
+            >
+              <dt>{row.label}:</dt>
+              <dd><strong>{row.value}</strong></dd>
+            </div>
+          </dl>
+        </div>
         <Button.button variant={:secondary} phx-click="open_capabilities">Retry capabilities</Button.button>
       <% else %>
         <%= if @clear_only? do %>
@@ -225,6 +251,56 @@ defmodule ZaqWeb.Components.FileDeliverySettings do
     </section>
     """
   end
+
+  defp unavailable_summary(stored, params) do
+    stored_values = known_form_values(stored)
+    values = Map.merge(stored_values, known_form_values(params))
+
+    if FileSettings.clear_stored?(values),
+      do: {true, []},
+      else: {false, summary_rows(values, stored_values)}
+  end
+
+  defp known_form_values(settings) do
+    values = FileSettings.form_values(settings)
+
+    if is_map(settings) and Map.has_key?(settings, "send_on_file_failure"),
+      do: values,
+      else: Map.delete(values, "send_on_file_failure")
+  end
+
+  defp summary_rows(values, stored_values) do
+    rows =
+      for field <- @fields ++ @additional_fields,
+          {:ok, value} <- [Map.fetch(values, field.input)],
+          text = summary_limit(value, field, Map.has_key?(stored_values, field.input)),
+          do: %{input: field.input, label: field.label, value: text}
+
+    case Map.get(values, "send_on_file_failure") do
+      policy when policy in [true, "true", false, "false"] ->
+        rows ++
+          [
+            %{
+              input: "send_on_file_failure",
+              label: "Send message if files fail",
+              value: if(policy in [true, "true"], do: "Yes", else: "No")
+            }
+          ]
+
+      _ ->
+        rows
+    end
+  end
+
+  defp summary_limit(nil, _field, stored?), do: if(stored?, do: "Cleared")
+
+  defp summary_limit(value, field, stored?) when is_binary(value) or is_integer(value) do
+    if String.trim(to_string(value)) == "",
+      do: if(stored?, do: "Cleared"),
+      else: to_string(value) <> if(field.bytes?, do: " MB", else: "")
+  end
+
+  defp summary_limit(_, _, _), do: nil
 
   defp fields(snapshot, stored_values) do
     limits = (FileSettings.metadata(snapshot) || %{limits: %{}}).limits

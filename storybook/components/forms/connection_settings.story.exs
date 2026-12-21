@@ -56,9 +56,22 @@ defmodule Storybook.Components.Forms.ConnectionSettings do
     <:advanced id="#{prefix}-file-section" label="File delivery">
       <ZaqWeb.Components.FileDeliverySettings.section
         id="#{prefix}-file-fields" name="connection[file_delivery]" heading={false}
-        snapshot={%{resolved: %{file: :native}, file_delivery: %{limits: %{
-          max_attachment_bytes: %{value: 5_000_000, configurable: true}
-        }}}}
+        snapshot={%{
+          resolved: %{file: :native},
+          file_delivery: %{
+            transfer_mode: :unresolved,
+            supports_attachment_edits: false,
+            limits: %{
+              max_attachment_bytes: %{
+                type: :integer,
+                unit: :bytes,
+                value: 5_000_000,
+                configurable: true,
+                required: false
+              }
+            }
+          }
+        }}
         settings={%{"max_attachment_bytes" => 1_000_001, "send_on_file_failure" => false}} />
     </:advanced>
     """

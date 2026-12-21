@@ -26,8 +26,16 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
       snapshot = %{
         resolved: %{file: :native},
         file_delivery: %{
+          transfer_mode: :unresolved,
+          supports_attachment_edits: false,
           limits: %{
-            max_attachment_bytes: %{value: :unresolved, configurable: true, required: true}
+            max_attachment_bytes: %{
+              type: :integer,
+              unit: :bytes,
+              value: :unresolved,
+              configurable: true,
+              required: true
+            }
           }
         }
       }
@@ -82,8 +90,16 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
           kind: :communication,
           resolved: %{key => true},
           file_delivery: %{
+            transfer_mode: :unresolved,
+            supports_attachment_edits: false,
             limits: %{
-              max_attachment_bytes: %{value: :unresolved, configurable: true, required: true}
+              max_attachment_bytes: %{
+                type: :integer,
+                unit: :bytes,
+                value: :unresolved,
+                configurable: true,
+                required: true
+              }
             }
           }
         }
@@ -112,6 +128,8 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
       snapshot = %{
         resolved: %{file: :native},
         file_delivery: %{
+          transfer_mode: :unresolved,
+          supports_attachment_edits: false,
           limits: %{
             max_attachment_bytes: %{
               value: :unresolved,
@@ -148,8 +166,12 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
         snapshot = %{
           resolved: %{file: :native},
           file_delivery: %{
+            transfer_mode: :unresolved,
+            supports_attachment_edits: false,
             limits: %{
               max_attachment_bytes: %{
+                type: :integer,
+                unit: :bytes,
                 value: :unresolved,
                 configurable: true,
                 required: false,
@@ -176,7 +198,14 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
         validation: %{greater_than: 0, less_than_or_equal_to: 5_000_000}
       }
 
-      snapshot = %{file_delivery: %{limits: %{max_attachment_bytes: definition}}}
+      snapshot = %{
+        file_delivery: %{
+          transfer_mode: :unresolved,
+          supports_attachment_edits: false,
+          limits: %{max_attachment_bytes: definition}
+        }
+      }
+
       assert FileSettings.metadata(snapshot).limits.max_attachment_bytes == definition
       assert FileSettings.limit(snapshot, :max_attachment_bytes) == definition
       refute FileSettings.supported?(snapshot, :file)
@@ -200,10 +229,38 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
       end
     end
 
+    test "undeclared limits retain the safe fallback when metadata is present or absent" do
+      fallback = %{value: :unresolved, configurable: false, required: false}
+
+      definition = %{
+        type: :integer,
+        unit: :bytes,
+        value: 1_000,
+        configurable: false,
+        required: true
+      }
+
+      metadata = %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
+        limits: %{max_attachment_bytes: definition}
+      }
+
+      assert FileSettings.metadata(%{}) == nil
+      assert FileSettings.limit(%{}, :max_attachment_bytes) == fallback
+      assert FileSettings.metadata(%{file_delivery: metadata}) == metadata
+      assert FileSettings.limit(%{file_delivery: metadata}, :max_attachment_bytes) == definition
+
+      assert FileSettings.limit(%{file_delivery: metadata}, :max_attachments_per_message) ==
+               fallback
+    end
+
     property "normalizing declared numeric bounds is idempotent" do
       check all(ceiling <- integer(1..100_000_000)) do
         snapshot = %{
           file_delivery: %{
+            transfer_mode: :unresolved,
+            supports_attachment_edits: false,
             limits: %{
               max_attachment_bytes: %{
                 value: ceiling,
@@ -228,7 +285,19 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
         snapshot = %{
           kind: kind,
           resolved: %{file: :native},
-          file_delivery: %{limits: %{max_attachment_bytes: %{value: 1000, configurable: true}}}
+          file_delivery: %{
+            transfer_mode: :unresolved,
+            supports_attachment_edits: false,
+            limits: %{
+              max_attachment_bytes: %{
+                type: :integer,
+                unit: :bytes,
+                required: false,
+                value: 1000,
+                configurable: true
+              }
+            }
+          }
         }
 
         refute FileSettings.visible?(snapshot)

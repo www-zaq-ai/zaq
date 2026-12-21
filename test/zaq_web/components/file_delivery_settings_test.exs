@@ -94,7 +94,19 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
   test "fixed Clear submits the stored value when unchecked and a later blank when checked" do
     snapshot = %{
       resolved: %{file: :native},
-      file_delivery: %{limits: %{max_attachments_per_message: %{value: 2, configurable: false}}}
+      file_delivery: %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
+        limits: %{
+          max_attachments_per_message: %{
+            type: :integer,
+            unit: :count,
+            required: false,
+            value: 2,
+            configurable: false
+          }
+        }
+      }
     }
 
     html =
@@ -160,7 +172,11 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
 
     snapshot = %{
       resolved: %{file: :native},
-      file_delivery: %{limits: %{max_attachment_bytes: definition}}
+      file_delivery: %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
+        limits: %{max_attachment_bytes: definition}
+      }
     }
 
     html = render_settings(snapshot, id: "typed")
@@ -191,6 +207,7 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
     assert html =~ "Retry capabilities"
     refute html =~ ~s(type="number")
     refute html =~ "send_on_file_failure"
+    refute html =~ "Known file settings"
 
     assert render_settings(%{}, id: "empty") == ""
 
@@ -198,6 +215,66 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
 
     refute html =~ "<h3"
     assert html =~ "Send message if files fail"
+  end
+
+  test "unavailable capabilities show known draft and stored values without input controls" do
+    stored = %{
+      "max_attachment_bytes" => 1_000_001,
+      "max_upload_request_bytes" => 4_000_000,
+      "max_attachments_per_message" => 3,
+      "send_on_file_failure" => true
+    }
+
+    params = %{
+      "max_attachment_mb" => "2.5",
+      "max_attachment_total_mb" => "6",
+      "max_upload_request_mb" => "",
+      "max_encoded_message_mb" => "",
+      "send_on_file_failure" => "false"
+    }
+
+    html = render_settings(nil, unavailable: true, stored_settings: stored, params: params)
+    tree = LazyHTML.from_fragment(html)
+
+    assert LazyHTML.query(tree, "#file-settings-summary-max_attachment_mb") |> LazyHTML.text() =~
+             "2.5 MB"
+
+    assert LazyHTML.query(tree, "#file-settings-summary-max_attachment_total_mb")
+           |> LazyHTML.text() =~ "6 MB"
+
+    assert LazyHTML.query(tree, "#file-settings-summary-max_attachments_per_message")
+           |> LazyHTML.text() =~ "3"
+
+    assert LazyHTML.query(tree, "#file-settings-summary-max_upload_request_mb") |> LazyHTML.text() =~
+             "Cleared"
+
+    assert LazyHTML.query(tree, "#file-settings-summary-send_on_file_failure") |> LazyHTML.text() =~
+             "No"
+
+    refute html =~ "1.000001"
+    refute html =~ "Unresolved"
+    refute html =~ "file-settings-summary-max_encoded_message_mb"
+    refute html =~ "<input"
+    assert html =~ "Known file settings (read-only)"
+
+    cleared =
+      render_settings(nil,
+        unavailable: true,
+        stored_settings: stored,
+        params: Map.put(params, "clear_stored", "true")
+      )
+
+    assert cleared =~ "All stored file settings marked for clearing"
+    refute cleared =~ "2.5 MB"
+    refute cleared =~ "<input"
+
+    only_limit =
+      render_settings(nil,
+        unavailable: true,
+        stored_settings: Map.delete(stored, "send_on_file_failure")
+      )
+
+    refute only_limit =~ "Send message if files fail"
   end
 
   test "form params strip only known LiveView usage markers without creating omitted file settings" do
@@ -229,16 +306,44 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
     snapshot = %{
       resolved: %{file: :fallback},
       file_delivery: %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
         limits: %{
-          max_attachment_bytes: %{value: 5_000_000, configurable: false, required: false},
+          max_attachment_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            value: 5_000_000,
+            configurable: false,
+            required: false
+          },
           max_attachment_bytes_per_message: %{
+            type: :integer,
+            unit: :bytes,
             value: 20_000_000,
             configurable: true,
             required: false
           },
-          max_upload_request_bytes: %{value: 8_000_000, configurable: false, required: false},
-          max_encoded_message_bytes: %{value: :unresolved, configurable: true, required: true},
-          max_attachments_per_message: %{value: 10, configurable: true, required: false}
+          max_upload_request_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            value: 8_000_000,
+            configurable: false,
+            required: false
+          },
+          max_encoded_message_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            value: :unresolved,
+            configurable: true,
+            required: true
+          },
+          max_attachments_per_message: %{
+            type: :integer,
+            unit: :count,
+            value: 10,
+            configurable: true,
+            required: false
+          }
         }
       }
     }
@@ -291,7 +396,17 @@ defmodule ZaqWeb.Components.FileDeliverySettingsTest do
             kind: :data_source,
             resolved: %{file: :native},
             file_delivery: %{
-              limits: %{max_attachment_bytes: %{value: 1000, configurable: true}}
+              transfer_mode: :unresolved,
+              supports_attachment_edits: false,
+              limits: %{
+                max_attachment_bytes: %{
+                  type: :integer,
+                  unit: :bytes,
+                  required: false,
+                  value: 1000,
+                  configurable: true
+                }
+              }
             }
           }
         ] do

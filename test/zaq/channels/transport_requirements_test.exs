@@ -92,14 +92,34 @@ defmodule Zaq.Channels.TransportRequirementsTest do
         transfer_mode: :upload_then_publish,
         supports_attachment_edits: false,
         limits: %{
-          max_attachment_bytes: %{value: 5_000_000, configurable: true, required: false},
+          max_attachment_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            value: 5_000_000,
+            configurable: true,
+            required: false
+          },
           max_encoded_message_bytes: %{
+            type: :integer,
+            unit: :bytes,
             value: :not_applicable,
             configurable: false,
             required: false
           },
-          max_upload_request_bytes: %{value: :unresolved, configurable: false, required: false},
-          max_attachments_per_message: %{value: 10, configurable: true, required: true}
+          max_upload_request_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            value: :unresolved,
+            configurable: false,
+            required: false
+          },
+          max_attachments_per_message: %{
+            type: :integer,
+            unit: :count,
+            value: 10,
+            configurable: true,
+            required: true
+          }
         }
       }
     }
@@ -141,6 +161,8 @@ defmodule Zaq.Channels.TransportRequirementsTest do
   test "string and atom capability keys resolve the same transport requirements" do
     caps =
       put_in(snapshot(true), [:file_delivery, :limits, :max_attachment_bytes], %{
+        type: :integer,
+        unit: :bytes,
         value: :unresolved,
         configurable: true,
         required: true
@@ -251,11 +273,13 @@ defmodule Zaq.Channels.TransportRequirementsTest do
   end
 
   test "malformed transport declarations fail closed instead of crashing or becoming unlimited" do
+    metadata = snapshot().file_delivery
+
     for metadata <- [
-          %{limits: %{max_attachment_bytes: "invalid"}},
-          %{limits: %{max_attachment_bytes: %{value: 0, configurable: true}}},
-          %{limits: %{max_attachment_bytes: %{value: 100, configurable: "yes"}}},
-          %{limits: %{}, supports_attachment_edits: "yes"}
+          put_in(metadata.limits.max_attachment_bytes, "invalid"),
+          put_in(metadata.limits.max_attachment_bytes.value, 0),
+          put_in(metadata.limits.max_attachment_bytes.configurable, "yes"),
+          %{metadata | limits: %{}, supports_attachment_edits: "yes"}
         ] do
       assert {:error, :capabilities_unavailable} =
                TransportRequirements.resolve(

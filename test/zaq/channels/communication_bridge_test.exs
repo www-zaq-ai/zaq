@@ -249,6 +249,7 @@ defmodule Zaq.Channels.CommunicationBridgeTest do
       defdelegate dispatch_provider_runtime_sync(bridge, config), to: Zaq.Channels.BridgeBase
       defdelegate dispatch_provider_runtime_sync(bridge, target, opts), to: Zaq.Channels.BridgeBase
       defdelegate capability_snapshot(provider), to: Zaq.Channels.BridgeBase
+      defdelegate capability_snapshot(provider, request), to: Zaq.Channels.BridgeBase
       defdelegate sync_config_runtime(before_config, after_config), to: Zaq.Channels.BridgeBase
       defdelegate sync_provider_runtime(provider), to: Zaq.Channels.BridgeBase
       defdelegate sync_provider_runtime(target, opts), to: Zaq.Channels.BridgeBase
@@ -356,12 +357,22 @@ defmodule Zaq.Channels.CommunicationBridgeTest do
       end
     end
 
-    test "normalizes optional metadata without changing delivery support or accepting policy" do
+    test "normalizes explicit metadata without changing delivery support or accepting policy" do
       snapshot = %{kind: :communication, resolved: %{text: :native}, unsupported: [:file]}
+
+      definition = %{
+        type: :integer,
+        unit: :bytes,
+        value: 1000,
+        configurable: true,
+        required: false
+      }
 
       raw = %{
         file_delivery: %{
-          limits: %{max_attachment_bytes: %{value: 1000, configurable: true}},
+          transfer_mode: :unresolved,
+          supports_attachment_edits: false,
+          limits: %{max_attachment_bytes: Map.put(definition, :failure_policy, :abort)},
           failure_policy: :abort,
           token: "not capability metadata"
         }
@@ -371,21 +382,74 @@ defmodule Zaq.Channels.CommunicationBridgeTest do
       assert normalized.resolved == snapshot.resolved
       assert normalized.unsupported == [:file]
 
-      assert normalized.file_delivery.limits.max_attachment_bytes == %{
-               value: 1000,
-               configurable: true,
-               required: false
+      assert normalized.file_delivery == %{
+               transfer_mode: :unresolved,
+               supports_attachment_edits: false,
+               limits: %{max_attachment_bytes: definition}
              }
+
+      assert FileSettings.limit(normalized, :max_attachment_bytes) == definition
 
       refute Map.has_key?(normalized.file_delivery, :failure_policy)
       refute Map.has_key?(normalized.file_delivery, :token)
+    end
+
+    test "rejects each missing file capability field" do
+      snapshot = %{kind: :communication, resolved: %{file: :native}}
+
+      definition = %{
+        type: :integer,
+        unit: :count,
+        value: :unresolved,
+        configurable: true,
+        required: false
+      }
+
+      metadata = %{
+        transfer_mode: :send_with_attachments,
+        supports_attachment_edits: false,
+        limits: %{max_attachments_per_message: definition}
+      }
+
+      for field <- [:type, :unit, :value, :configurable, :required] do
+        incomplete =
+          put_in(metadata.limits.max_attachments_per_message, Map.delete(definition, field))
+
+        assert {:error, :invalid_file_delivery_capabilities} =
+                 CommunicationBridge.normalize_capability_snapshot(
+                   %{file_delivery: incomplete},
+                   snapshot
+                 )
+      end
+
+      for field <- [:limits, :transfer_mode, :supports_attachment_edits] do
+        assert {:error, :invalid_file_delivery_capabilities} =
+                 CommunicationBridge.normalize_capability_snapshot(
+                   %{file_delivery: Map.delete(metadata, field)},
+                   snapshot
+                 )
+      end
     end
 
     test "preserves absent metadata and rejects malformed metadata and other channel kinds" do
       snapshot = %{kind: :communication, resolved: %{file: :native}}
       assert {:ok, ^snapshot} = CommunicationBridge.normalize_capability_snapshot(%{}, snapshot)
 
-      for metadata <- [nil, "invalid", %{limits: %{max_attachment_bytes: %{value: 0}}}] do
+      invalid_value = %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
+        limits: %{
+          max_attachment_bytes: %{
+            type: :integer,
+            unit: :bytes,
+            configurable: false,
+            required: false,
+            value: 0
+          }
+        }
+      }
+
+      for metadata <- [nil, "invalid", invalid_value] do
         assert {:error, :invalid_file_delivery_capabilities} =
                  CommunicationBridge.normalize_capability_snapshot(
                    %{file_delivery: metadata},

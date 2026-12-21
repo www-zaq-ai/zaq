@@ -13,7 +13,6 @@ defmodule ZaqWeb.Components.ConnectionSettings do
 
   attr :id, :string, required: true
   attr :active_tab, :atom, default: :main
-  attr :event, :string, default: "switch_settings_tab"
   attr :errors, :map, default: %{}
   slot :main, required: true
 
@@ -34,7 +33,7 @@ defmodule ZaqWeb.Components.ConnectionSettings do
       <div :if={@advanced != []} id={@id <> "-selector"} role="group" aria-label="Connection settings">
         <Toggle.toggle
           value={Atom.to_string(@active_tab)}
-          event={@event}
+          event="switch_settings_tab"
           value_param="tab"
           choices={@choices}
         />

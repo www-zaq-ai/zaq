@@ -99,8 +99,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
          labels: %{file: "Files per message: #{count}"},
          resolved: %{file: :native},
          file_delivery: %{
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
            limits: %{
-             max_attachments_per_message: %{value: count, configurable: true, required: false}
+             max_attachments_per_message: %{
+               type: :integer,
+               unit: :count,
+               value: count,
+               configurable: true,
+               required: false
+             }
            }
          }
        }}
@@ -357,8 +365,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
            limits: %{
-             max_attachment_bytes: %{value: 5_000_000, configurable: true, required: false}
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               value: 5_000_000,
+               configurable: true,
+               required: false
+             }
            }
          }
        }}
@@ -376,7 +392,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
-           limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: true}}
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
+           limits: %{
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               required: false,
+               value: 1_000_000,
+               configurable: true
+             }
+           }
          }
        }}
     )
@@ -470,7 +496,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     {:ok, view, _} = live(conn, "/bo/channels/retrieval/mattermost")
     view |> element("#edit-config-#{config.id}") |> render_click()
     assert has_element?(view, "#channel-file-delivery button", "Retry capabilities")
+    assert has_element?(view, "#channel-file-delivery-summary-send_on_file_failure", "No")
     refute has_element?(view, "#channel-file-delivery-clear-stored")
+    refute has_element?(view, "#channel-file-delivery input")
     assert Repo.reload!(config).settings == config.settings
   end
 
@@ -483,9 +511,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
            limits: %{
-             max_upload_request_bytes: %{value: 8_000_000, configurable: true},
-             max_attachment_bytes_per_message: %{value: 8_000_000, configurable: true}
+             max_upload_request_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               required: false,
+               value: 8_000_000,
+               configurable: true
+             },
+             max_attachment_bytes_per_message: %{
+               type: :integer,
+               unit: :bytes,
+               required: false,
+               value: 8_000_000,
+               configurable: true
+             }
            }
          }
        }}
@@ -551,7 +593,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
-           limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: false}}
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
+           limits: %{
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               required: false,
+               value: 1_000_000,
+               configurable: false
+             }
+           }
          }
        }}
     )
@@ -673,7 +725,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
-           limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: false}}
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
+           limits: %{
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               required: false,
+               value: 1_000_000,
+               configurable: false
+             }
+           }
          }
        }}
     )
@@ -717,7 +779,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     view |> form("#config-form") |> render_submit()
     assert has_element?(view, "#channel-file-delivery-unavailable")
     refute has_element?(view, "#channel-file-delivery-max_attachment_mb")
+    assert has_element?(view, "#channel-file-delivery-summary-max_attachment_mb", "2 MB")
     view |> form("#config-form", form: %{name: "Retry draft"}) |> render_change()
+    assert has_element?(view, "#channel-file-delivery-summary-max_attachment_mb", "2 MB")
 
     file_tab_capabilities()
     view |> element("#channel-file-delivery button", "Retry capabilities") |> render_click()
@@ -835,12 +899,32 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   test "file ceilings are shared by validate and persistence, including stale capability errors",
        %{conn: conn} do
     metadata = %{
+      transfer_mode: :unresolved,
+      supports_attachment_edits: false,
       password: "not capability metadata",
       failure_policy: :abort,
       limits: %{
-        max_attachment_bytes: %{value: 5_000_000, configurable: true, required: false},
-        max_encoded_message_bytes: %{value: :not_applicable, configurable: false, required: false},
-        max_attachments_per_message: %{value: 10, configurable: false, required: true}
+        max_attachment_bytes: %{
+          type: :integer,
+          unit: :bytes,
+          value: 5_000_000,
+          configurable: true,
+          required: false
+        },
+        max_encoded_message_bytes: %{
+          type: :integer,
+          unit: :bytes,
+          value: :not_applicable,
+          configurable: false,
+          required: false
+        },
+        max_attachments_per_message: %{
+          type: :integer,
+          unit: :count,
+          value: 10,
+          configurable: false,
+          required: true
+        }
       }
     }
 
@@ -908,11 +992,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   test "a rejected save replaces fixed file controls with current required controls", %{
     conn: conn
   } do
-    fixed = %{value: 5_000_000, configurable: false, required: false}
+    fixed = %{
+      type: :integer,
+      unit: :bytes,
+      value: 5_000_000,
+      configurable: false,
+      required: false
+    }
 
     snapshot = %{
       resolved: %{file: :native},
-      file_delivery: %{limits: %{max_attachment_bytes: fixed}}
+      file_delivery: %{
+        transfer_mode: :unresolved,
+        supports_attachment_edits: false,
+        limits: %{max_attachment_bytes: fixed}
+      }
     }
 
     BridgeFake.put(:capability_snapshot, {:ok, snapshot})
@@ -921,7 +1015,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     render_click(view, "open_modal", %{"action" => "edit", "id" => to_string(config.id)})
     refute has_element?(view, "#channel-file-delivery-max_attachment_mb")
 
-    required = %{value: :unresolved, configurable: true, required: true}
+    required = %{
+      type: :integer,
+      unit: :bytes,
+      value: :unresolved,
+      configurable: true,
+      required: true
+    }
 
     BridgeFake.put(
       :capability_snapshot,
@@ -1349,8 +1449,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
        %{
          resolved: %{file: :native},
          file_delivery: %{
+           transfer_mode: :unresolved,
+           supports_attachment_edits: false,
            limits: %{
-             max_attachment_bytes: %{value: 1_000_000, configurable: true, required: false}
+             max_attachment_bytes: %{
+               type: :integer,
+               unit: :bytes,
+               value: 1_000_000,
+               configurable: true,
+               required: false
+             }
            }
          }
        }}
@@ -1396,7 +1504,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
              %{
                resolved: %{file: :native},
                file_delivery: %{
-                 limits: %{max_attachment_bytes: %{value: 1_000_000, configurable: true}}
+                 transfer_mode: :unresolved,
+                 supports_attachment_edits: false,
+                 limits: %{
+                   max_attachment_bytes: %{
+                     type: :integer,
+                     unit: :bytes,
+                     required: false,
+                     value: 1_000_000,
+                     configurable: true
+                   }
+                 }
                }
              }}
 

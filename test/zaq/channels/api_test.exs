@@ -76,8 +76,8 @@ defmodule Zaq.Channels.ApiTest do
       :ok
     end
 
-    def capability_snapshot(provider) do
-      send(self(), {:bridge_capability_snapshot, provider})
+    def capability_snapshot(provider, request) do
+      send(self(), {:bridge_capability_snapshot, provider, request})
 
       {:ok,
        %{
@@ -2572,24 +2572,52 @@ defmodule Zaq.Channels.ApiTest do
   end
 
   test "handles channel_capability_snapshot" do
-    event =
-      Event.new(%{provider: "mattermost"}, :channels,
-        opts: [action: :channel_capability_snapshot, bridge_module: StubCommunicationBridge]
-      )
+    proposal = %ChannelConfig{id: 42, provider: "mattermost", kind: "retrieval"}
 
-    result = Api.handle_event(event, :channel_capability_snapshot, nil)
+    requests = [
+      %{provider: "mattermost"},
+      %{provider: "mattermost", scope: :provider},
+      %{provider: "mattermost", scope: :configuration, config_id: 42},
+      %{"config_id" => 42, provider: "google_drive"},
+      %{provider: "mattermost", scope: :proposal, proposed_config: proposal}
+    ]
 
-    assert result.response ==
-             {:ok,
-              %{
-                kind: :communication,
-                required: [:text],
-                resolved: %{text: true},
-                unsupported: [],
-                labels: %{text: "Text"}
-              }}
+    for request <- requests do
+      event =
+        Event.new(request, :channels,
+          opts: [
+            action: :channel_capability_snapshot,
+            bridge_module: StubCommunicationBridge,
+            confidential: Map.has_key?(request, :proposed_config)
+          ]
+        )
 
-    assert_received {:bridge_capability_snapshot, "mattermost"}
+      result = Api.handle_event(event, :channel_capability_snapshot, nil)
+
+      assert result.response ==
+               {:ok,
+                %{
+                  kind: :communication,
+                  required: [:text],
+                  resolved: %{text: true},
+                  unsupported: [],
+                  labels: %{text: "Text"}
+                }}
+
+      provider = request.provider
+      assert_received {:bridge_capability_snapshot, ^provider, ^request}
+    end
+  end
+
+  test "rejects non-confidential capability proposals before dispatching to the bridge" do
+    proposal = %ChannelConfig{id: 42, provider: "mattermost", kind: "retrieval"}
+    request = %{provider: "mattermost", scope: :proposal, proposed_config: proposal}
+    event = Event.new(request, :channels, opts: [bridge_module: StubCommunicationBridge])
+
+    assert Api.handle_event(event, :channel_capability_snapshot, nil).response ==
+             {:error, :confidential_event_required}
+
+    refute_received {:bridge_capability_snapshot, _, _}
   end
 
   test "test_connection returns unsupported when callback missing" do

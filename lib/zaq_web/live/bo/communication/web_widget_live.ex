@@ -39,6 +39,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       |> assign(:authentication_key, nil)
       |> assign(:errors, %{})
       |> assign(:file_errors, %{})
+      |> assign(:file_draft, nil)
       |> assign(:settings_tab, :main)
       |> assign(:recovery_message, nil)
       |> assign(:ingress_statuses, %{})
@@ -115,7 +116,8 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
        capability_modal_open: false,
        capabilities_snapshot: %{},
        capabilities_scope: nil,
-       capabilities_error: true
+       capabilities_error: true,
+       file_draft: nil
      )}
   end
 
@@ -134,6 +136,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   def handle_event("validate", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    {socket, _retained_params} = capture_file_draft(socket, params)
     params = widget_draft_params(socket.assigns.form, params)
 
     changed =
@@ -157,11 +160,11 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   def handle_event("save", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    {socket, retained_params} = capture_file_draft(socket, params)
     draft = widget_draft_params(socket.assigns.form, params)
     socket = assign(socket, :form, to_form(draft, as: :widget))
-    params = FileDeliverySettings.form_params(params, ["file_delivery"])
 
-    case widget_routing_params(params, socket) do
+    case widget_routing_params(retained_params, socket) do
       {:ok, params} ->
         params = preserve_legacy_settings(params, socket)
 
@@ -391,6 +394,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     |> assign(:adapter, snapshot.adapter)
     |> assign(:errors, %{})
     |> assign(:file_errors, %{})
+    |> assign(:file_draft, nil)
     |> assign(:settings_tab, :main)
     |> assign(:recovery_message, nil)
     |> assign(:form, to_form(form_params(snapshot.selected), as: :widget))
@@ -534,6 +538,21 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   defp widget_draft_params(form, params) do
     draft = FileDeliverySettings.draft_params(params, ["file_delivery"], {:partial, form})
     Map.merge(form.params, draft)
+  end
+
+  defp capture_file_draft(socket, params) do
+    params = FileDeliverySettings.form_params(params, ["file_delivery"])
+
+    case Map.fetch(params, "file_delivery") do
+      {:ok, submitted} ->
+        {assign(socket, :file_draft, submitted), params}
+
+      :error when socket.assigns.capabilities_error and is_map(socket.assigns.file_draft) ->
+        {socket, Map.put(params, "file_delivery", socket.assigns.file_draft)}
+
+      :error ->
+        {socket, params}
+    end
   end
 
   defp split_origins(value) when is_binary(value),
