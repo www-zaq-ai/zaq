@@ -1,8 +1,9 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const { test } = require("node:test");
-const { makePlan, parseDiff, pullRequestPaths } = require("./plan.cjs");
-const { verifyResults } = require("./result.cjs");
+const { makePlan, parseDiff, pullRequestChanges } = require("./plan.cjs");
+const { isReleaseMetadataChange } = require("./release-metadata.cjs");
+const { validatePlan, verifyResults } = require("./result.cjs");
 
 for (const [label, paths, checks, profiles] of [
   ["docs", ["docs/e2e-testing.md"], ["docs"], ["skip", "skip", "skip"]],
@@ -46,6 +47,103 @@ test("incomplete or empty diffs select all suites even when selection is enabled
   }
 });
 
+test("classifies application tests and stories without narrowing shadow execution", () => {
+  const plan = makePlan({ event: "pull_request", paths: [
+    "test/zaq/agent/example_test.exs",
+    "test/zaq_web/live/example_test.exs",
+    "storybook/components/example.story.exs",
+  ] });
+  assert.deepEqual(plan.impacts, ["application"]);
+  assert.equal(plan.fallback, null);
+  assert.equal(plan.candidate.checks.protobuf, false);
+  assert.equal(plan.run.checks.protobuf, true);
+  assert.deepEqual(plan.candidate.browsers, plan.run.browsers);
+});
+
+test("v1 unions worker coverage for isolated ExUnit tests, ingestion and browser helpers", () => {
+  const testPath = "test/zaq_web/components/bo_layout_test.exs";
+  const helper = "test/e2e/support/workflow-editing-browser.cjs";
+  const input = { event: "pull_request" };
+  const testOnly = makePlan({ ...input, paths: [testPath] });
+  assert.equal(testOnly.policyVersion, 1);
+  assert.deepEqual(Object.keys(testOnly.candidate.checks).filter(check => testOnly.candidate.checks[check]),
+    ["format", "credo", "native"]);
+  assert.equal(testOnly.candidate.browsers.chromium, "skip");
+  assert.ok(Object.values(testOnly.run.checks).every(Boolean));
+  assert.equal(testOnly.run.browsers.chromium, "full");
+
+  const helperOnly = makePlan({ ...input, paths: [helper] });
+  assert.equal(helperOnly.fallback, null);
+  assert.equal(helperOnly.candidate.browsers.webkit, "parity");
+  assert.equal(helperOnly.candidate.checks.native, false);
+
+  const mixed = makePlan({ ...input, paths: [testPath, helper, "lib/zaq/ingestion/api.ex"] });
+  assert.equal(mixed.candidate.checks.paradedb, true);
+  assert.equal(mixed.candidate.browsers.chromium, "full");
+  assert.equal(mixed.candidate.checks.protobuf, false);
+
+  const rendered = makePlan({ ...input, paths: ["lib/zaq_web/components/design_system/button.ex"] });
+  assert.equal(rendered.candidate.checks.paradedb, false);
+  assert.equal(rendered.candidate.browsers.webkit, "parity");
+});
+
+test("release metadata requires matching version-only Git blobs across every comparison", () => {
+  const paths = ["mix.exs", ".release-please-manifest.json", "CHANGELOG.md"];
+  const comparison = { from: "before", to: "after", paths };
+  const project = (version, dependency = ":old") =>
+    `  def project do\n    [\n      app: :zaq,\n      version: "${version}",\n      deps: [${dependency}]\n    ]\n  end\n`;
+  const verify = ({ mixAfter = project("0.20.0"), manifestAfter = "0.20.0", mode = "100644", ranges = [comparison] } = {}) => {
+    const git = (command, ...args) => {
+      if (command === "ls-tree") {
+        return Buffer.from(paths.map(path => `${mode} blob abc\t${path}`).join("\0") + "\0");
+      }
+      assert.equal(command, "cat-file");
+      const [commit, path] = args[1].split(":");
+      if (path === "mix.exs") return Buffer.from(commit === "before" ? project("0.19.2") : mixAfter);
+      return Buffer.from(JSON.stringify({ ".": commit === "before" ? "0.19.2" : manifestAfter }));
+    };
+    return isReleaseMetadataChange(ranges, git);
+  };
+  assert.equal(verify(), true);
+  assert.equal(verify({ mixAfter: project("0.20.0", ":new") }), false);
+  assert.equal(verify({ manifestAfter: "0.21.0" }), false);
+  assert.equal(verify({ mode: "100755" }), false);
+  assert.equal(verify({ ranges: [{ ...comparison, paths: [...paths, "mix.lock"] }] }), false);
+});
+
+test("only verified release metadata can propose Chromium alone and the full profile remains available", () => {
+  const paths = ["mix.exs", ".release-please-manifest.json", "CHANGELOG.md"];
+  const plan = makePlan({ event: "pull_request", paths, releaseMetadata: true });
+  assert.deepEqual(plan.impacts, ["release_metadata"]);
+  assert.deepEqual(Object.values(plan.candidate.browsers), ["full", "skip", "skip"]);
+  assert.deepEqual(Object.values(plan.run.browsers), ["full", "parity", "parity"]);
+  assert.ok(Object.values(plan.candidate.checks).every(Boolean));
+  assert.doesNotThrow(() => validatePlan(plan, "pull_request"));
+  assert.throws(() => validatePlan({ ...plan, impacts: ["build_config"] }, "pull_request"),
+    /Invalid CI browser scope/);
+
+  const full = makePlan({ event: "pull_request", paths, releaseMetadata: true, requestedPrProfile: "full" });
+  assert.deepEqual(Object.values(full.candidate.browsers), ["full", "full", "full"]);
+  const unverified = makePlan({ event: "pull_request", paths });
+  assert.equal(unverified.fullValidation, true);
+  assert.deepEqual(unverified.candidate.browsers, unverified.run.browsers);
+});
+
+test("mixed changes keep intentional full validation distinct from unknown paths", () => {
+  const paths = ["README.md", "unknown", "test/zaq/example_test.exs"];
+  const unknown = makePlan({ event: "pull_request", paths });
+  assert.equal(unknown.fallback, "unmapped_paths");
+  assert.equal(unknown.fullValidation, false);
+
+  for (const fullPath of ["mix.lock", ".github/workflows/pages.yml", "test/support/factory.ex"]) {
+    const full = makePlan({ event: "pull_request", paths: [...paths, fullPath] });
+    assert.equal(full.fallback, null);
+    assert.equal(full.fullValidation, true);
+    assert.equal(full.impacts.includes("unknown"), true);
+    assert.ok(Object.values(full.candidate.checks).every(Boolean));
+  }
+});
+
 test("PR browser rollback leaves suite selection in shadow mode", () => {
   const plan = makePlan({ event: "pull_request", paths: ["README.md"], requestedPrProfile: "full" });
   assert.equal(plan.mode, "shadow");
@@ -53,12 +151,17 @@ test("PR browser rollback leaves suite selection in shadow mode", () => {
   assert.deepEqual(Object.values(plan.run.browsers), ["full", "full", "full"]);
 });
 
-test("rename covers both paths; deletions, type changes and incomplete records fail closed", () => {
+test("renames cover both paths and deletions retain their old path", () => {
   assert.deepEqual(
-    parseDiff(Buffer.from("R100\0docs/old.md\0assets/css/new.css\0M\0README.md\0")),
-    ["docs/old.md", "assets/css/new.css", "README.md"],
+    parseDiff(Buffer.from("R100\0docs/old.md\0assets/css/new.css\0M\0README.md\0D\0docs/obsolete.md\0")),
+    ["docs/old.md", "assets/css/new.css", "README.md", "docs/obsolete.md"],
   );
-  for (const diff of ["D\0docs/old.md\0", "R100\0old\0", "M\0README.md", "T\0README.md\0"]) {
+  const paths = parseDiff(Buffer.from("D\0docs/obsolete.md\0"));
+  const plan = makePlan({ event: "pull_request", paths });
+  assert.equal(plan.fallback, null);
+  assert.equal(plan.candidate.browsers.chromium, "skip");
+  assert.equal(plan.run.browsers.chromium, "full");
+  for (const diff of ["D\0", "R100\0old\0", "M\0README.md", "T\0README.md\0"]) {
     assert.throws(() => parseDiff(Buffer.from(diff)));
   }
 });
@@ -80,9 +183,50 @@ test("pull request selection verifies both checkout parents and includes the act
     }
     throw new Error(`Unexpected git command: ${command}`);
   };
-  assert.deepEqual(pullRequestPaths(pr, merge, git), ["README.md", "mix.lock"]);
-  assert.throws(() => pullRequestPaths(pr, merge, () => Buffer.from(`${base} ${merge}`)),
+  assert.deepEqual(pullRequestChanges(pr, merge, git).paths, ["README.md", "mix.lock"]);
+  assert.throws(() => pullRequestChanges(pr, merge, () => Buffer.from(`${base} ${merge}`)),
     /does not match/);
+});
+
+test("base changes must stay on the same first-parent history and preserve both branch diffs", () => {
+  const [older, newer, head, merge, root, divergent] = ["1", "2", "3", "4", "5", "6"]
+    .map(char => char.repeat(40));
+  const history = {
+    [older]: [older, root],
+    [newer]: [newer, older, root],
+    [divergent]: [divergent, root],
+  };
+  for (const [eventBase, testedBase] of [[older, newer], [newer, older], [divergent, newer]]) {
+    const pr = { base: { sha: eventBase }, head: { sha: head } };
+    const git = (command, ...args) => {
+      switch (command) {
+        case "show":
+          return Buffer.from(`${testedBase} ${head}`);
+        case "rev-list":
+          assert.ok(args.includes("--first-parent"));
+          return Buffer.from(history[args.at(-1)].join("\n"));
+        case "merge-base":
+          assert.equal(args.at(-1), head);
+          return Buffer.from(args.at(-2) === older ? root : older);
+        case "diff": {
+          const [from, to] = args.slice(-2);
+          if (to === merge) {
+            assert.equal(from, testedBase);
+            return Buffer.from("D\0docs/merge.md\0");
+          }
+          assert.equal(to, head);
+          return Buffer.from(from === root ? "M\0docs/original.md\0" : "M\0docs/newer.md\0");
+        }
+      }
+      throw new Error(`Unexpected git command: ${command}`);
+    };
+    if (eventBase === divergent) {
+      assert.throws(() => pullRequestChanges(pr, merge, git), { code: "base_mismatch" });
+    } else {
+      assert.deepEqual(pullRequestChanges(pr, merge, git).paths.sort(),
+        ["docs/merge.md", "docs/newer.md", "docs/original.md"]);
+    }
+  }
 });
 
 test("merge queue stays Chromium-only; scheduled and default manual runs use all engines", () => {
