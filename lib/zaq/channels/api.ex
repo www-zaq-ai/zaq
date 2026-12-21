@@ -912,10 +912,10 @@ defmodule Zaq.Channels.Api do
     bridge_module = bridge_module(event)
 
     response =
-      if function_exported?(bridge_module, :capability_snapshot, 2) do
-        bridge_module.capability_snapshot(provider, request)
+      if Map.has_key?(request, :proposed_config) and event.opts[:confidential] != true do
+        {:error, :confidential_event_required}
       else
-        bridge_module.capability_snapshot(provider)
+        bridge_module.capability_snapshot(provider, request)
       end
 
     %{event | response: response}

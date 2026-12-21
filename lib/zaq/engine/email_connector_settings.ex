@@ -10,13 +10,16 @@ defmodule Zaq.Engine.EmailConnectorSettings do
   not reload the connector or authorize the BO actor in this runtime path.
   """
 
+  import Ecto.Query, only: [from: 2, lock: 2]
   import Zaq.Helpers, only: [blank?: 1]
 
+  alias Zaq.ConnectorConfig.FileSettings
   alias Zaq.ConnectorConfig.ImapSettings, as: ImapConfigHelpers
   alias Zaq.ConnectorConfig.SmtpSettings, as: SmtpHelpers
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Event
   alias Zaq.NodeRouter
+  alias Zaq.Repo
   alias Zaq.System.{EmailConfig, ImapConfig}
   alias Zaq.Types.EncryptedString
   alias Zaq.Utils.ParseUtils
@@ -58,8 +61,7 @@ defmodule Zaq.Engine.EmailConnectorSettings do
   @doc "Persists one exact connector and reports post-save runtime state."
   def save(%{provider: provider, selected_config_id: selected_id, params: params}, opts)
       when provider in @providers and is_map(params) and is_list(opts) do
-    with {:ok, channel} <- selected_config(provider, selected_id),
-         {:ok, saved} <- persist(provider, channel, params),
+    with {:ok, saved} <- persist_selected(provider, selected_id, params),
          runtime <- sync_runtime(saved, opts),
          {:ok, snapshot} <- snapshot(provider, saved.id) do
       {:ok, %{selected_config_id: saved.id, snapshot: snapshot, runtime: runtime}}
@@ -77,6 +79,19 @@ defmodule Zaq.Engine.EmailConnectorSettings do
     else
       _ -> {:error, :invalid_smtp_connector}
     end
+  end
+
+  defp persist_selected(@smtp_provider, id, params)
+       when id not in [:new, nil] and params in [%{"enabled" => false}, %{"enabled" => "false"}] do
+    Repo.transact(fn ->
+      with {:ok, channel} <- selected_config(@smtp_provider, id, lock: true) do
+        channel |> ChannelConfig.disable_changeset() |> Repo.update()
+      end
+    end)
+  end
+
+  defp persist_selected(provider, id, params) do
+    with {:ok, channel} <- selected_config(provider, id), do: persist(provider, channel, params)
   end
 
   defp persist(@smtp_provider, channel, params) do
@@ -103,11 +118,17 @@ defmodule Zaq.Engine.EmailConnectorSettings do
             "username" => blank_to_nil(value.username),
             "password" => password,
             "from_email" => value.from_email,
-            "from_name" => value.from_name
+            "from_name" => value.from_name,
+            "file_delivery" => Map.get(params, "file_delivery", value.file_delivery)
           }
         }
 
-        channel |> ChannelConfig.changeset(attrs) |> Zaq.Repo.insert_or_update()
+        attrs = %{attrs | settings: Map.merge(channel.settings || %{}, attrs.settings)}
+
+        channel
+        |> ChannelConfig.changeset(attrs)
+        |> Zaq.Repo.insert_or_update()
+        |> smtp_persistence_result(changeset)
       end
     else
       {:error, changeset}
@@ -153,20 +174,32 @@ defmodule Zaq.Engine.EmailConnectorSettings do
     end
   end
 
-  defp selected_config(provider, :new),
+  defp selected_config(provider, id, opts \\ [])
+
+  defp selected_config(provider, :new, _opts),
     do:
       {:ok, %ChannelConfig{provider: provider, kind: "retrieval", enabled: false, settings: %{}}}
 
-  defp selected_config(_provider, nil), do: {:error, :selection_required}
+  defp selected_config(_provider, nil, _opts), do: {:error, :selection_required}
 
-  defp selected_config(provider, id) do
+  defp selected_config(provider, id, opts) do
     with {:ok, id} <- cast_id(id),
-         %ChannelConfig{provider: ^provider, kind: "retrieval", archived_at: nil} = config <-
-           ChannelConfig.get(id) do
+         %ChannelConfig{} = config <- Repo.one(selected_query(provider, id, opts)) do
       {:ok, config}
     else
       _ -> {:error, :connector_mismatch}
     end
+  end
+
+  defp selected_query(provider, id, opts) do
+    query =
+      from(config in ChannelConfig,
+        where:
+          config.id == ^id and config.provider == ^provider and config.kind == "retrieval" and
+            is_nil(config.archived_at)
+      )
+
+    if opts[:lock], do: lock(query, "FOR UPDATE"), else: query
   end
 
   defp snapshot_selected(_provider, nil), do: {:ok, nil}
@@ -192,7 +225,8 @@ defmodule Zaq.Engine.EmailConnectorSettings do
       username: map_get(settings, "username"),
       password: decrypt(map_get(settings, "password")),
       from_email: map_get(settings, "from_email") || "noreply@zaq.local",
-      from_name: map_get(settings, "from_name") || "ZAQ"
+      from_name: map_get(settings, "from_name") || "ZAQ",
+      file_delivery: FileSettings.from_connection(channel)
     }
   end
 
@@ -303,4 +337,29 @@ defmodule Zaq.Engine.EmailConnectorSettings do
   defp parse_int(value, default), do: ParseUtils.parse_int(value, default)
   defp blank_to_nil(value), do: if(blank?(value), do: nil, else: value)
   defp map_get(map, key), do: SmtpHelpers.map_get(map, key)
+
+  defp smtp_persistence_result({:error, %Ecto.Changeset{} = persisted}, form) do
+    form =
+      FileSettings.add_errors(form, :file_delivery, FileSettings.errors(persisted),
+        capabilities: FileSettings.validation_capabilities(persisted)
+      )
+
+    form =
+      persisted.errors
+      |> Enum.reject(fn {_field, {_message, options}} -> options[:file_field] end)
+      |> Enum.reduce(form, fn {field, {message, options}}, form ->
+        field =
+          case field do
+            :name -> :connector_name
+            field when is_map_key(form.types, field) -> field
+            _ -> :base
+          end
+
+        Ecto.Changeset.add_error(form, field, message, options)
+      end)
+
+    {:error, form}
+  end
+
+  defp smtp_persistence_result(result, _form), do: result
 end

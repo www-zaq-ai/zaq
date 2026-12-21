@@ -176,7 +176,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
     def list_source_scopes(_provider, _params),
       do: Application.get_env(:zaq, :provider_browser_scopes_response, {:ok, []})
 
-    def capability_snapshot(_provider) do
+    def capability_snapshot(provider, request) do
+      if pid = Application.get_env(:zaq, :ingestion_provider_browser_test_pid) do
+        send(pid, {:capability_snapshot, provider, request})
+      end
+
       case Application.get_env(
              :zaq,
              :provider_browser_capability_snapshot,
@@ -257,7 +261,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
   defmodule ProviderBrowserErrorBridgeStub do
     def list_source_scopes(_provider, _params), do: {:ok, []}
 
-    def capability_snapshot(_provider), do: {:ok, %{resolved: %{list_items: true}}}
+    def capability_snapshot(_provider, _request), do: {:ok, %{resolved: %{list_items: true}}}
 
     def list_files(provider, params, _context) do
       if pid = Application.get_env(:zaq, :ingestion_provider_browser_test_pid) do
@@ -273,7 +277,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
 
     def list_source_scopes(_provider, _params), do: {:ok, []}
 
-    def capability_snapshot(_provider), do: {:ok, %{resolved: %{list_items: true}}}
+    def capability_snapshot(_provider, _request), do: {:ok, %{resolved: %{list_items: true}}}
 
     def list_permissions(_provider, _params, _context),
       do:
@@ -532,6 +536,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLiveTest do
                        context}
 
       assert is_integer(config_id)
+      request = %{"config_id" => config_id, provider: "google_drive"}
+      assert_received {:capability_snapshot, "google_drive", ^request}
       assert context.actor.provider == "bo"
       assert context.skip_permissions == true
       assert has_element?(view, "button", "Project Docs")

@@ -6,13 +6,14 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
-  alias Zaq.ConnectorConfig.WidgetSettings
+  alias Zaq.ConnectorConfig.{FileSettings, WidgetSettings}
   alias Zaq.Event
   alias Zaq.NodeRouter
-  alias ZaqWeb.Components.LiveUpdateSettings
+  alias ZaqWeb.Components.{ConnectionSettings, FileDeliverySettings, LiveUpdateSettings}
   alias ZaqWeb.Helpers.DateFormat
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
+  alias ZaqWeb.Live.BO.Communication.CapabilitySnapshot
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
 
   @health_refresh_ms 15_000
@@ -25,6 +26,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       |> assign(:current_path, "/bo/channels/retrieval/web_widget")
       |> assign(:page_title, ChannelProvider.label("web_widget"))
       |> assign(:capabilities_snapshot, %{})
+      |> assign(:capabilities_scope, nil)
       |> assign(:capabilities_error, true)
       |> assign(:capability_modal_open, false)
       |> assign(:configs, [])
@@ -36,6 +38,9 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       |> assign(:snippet, {:error, :selection_required})
       |> assign(:authentication_key, nil)
       |> assign(:errors, %{})
+      |> assign(:file_errors, %{})
+      |> assign(:file_draft, nil)
+      |> assign(:settings_tab, :main)
       |> assign(:recovery_message, nil)
       |> assign(:ingress_statuses, %{})
       |> assign(:changed_settings, MapSet.new())
@@ -69,15 +74,20 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   @impl true
   def handle_event("open_capabilities", _params, socket) do
-    socket =
-      if socket.assigns[:capabilities_error] do
-        capabilities =
-          dispatch(socket, :channels, :channel_capability_snapshot, %{
-            provider: "web_widget",
-            scope: :provider
-          })
+    config_id =
+      case {socket.assigns[:modal_open], socket.assigns[:selected]} do
+        {true, %{id: id}} -> id
+        _ -> nil
+      end
 
-        apply_capabilities(socket, capabilities)
+    request = CapabilitySnapshot.request("web_widget", config_id)
+
+    socket =
+      if socket.assigns[:capabilities_error] != false or
+           socket.assigns[:capabilities_scope] != request or
+           not is_map(socket.assigns[:capabilities_snapshot]) do
+        capabilities = dispatch(socket, :channels, :channel_capability_snapshot, request)
+        assign_capabilities(socket, capabilities, request)
       else
         socket
       end
@@ -88,14 +98,28 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   def handle_event("close_capabilities", _params, socket),
     do: {:noreply, assign(socket, :capability_modal_open, false)}
 
+  def handle_event("switch_settings_tab", params, socket),
+    do: ConnectionSettings.switch_settings_tab(params, socket)
+
   def handle_event("new_connector", _params, socket),
     do: {:noreply, socket |> reload(:new) |> assign(:modal_open, true)}
 
   def handle_event("select_connector", %{"id" => id}, socket),
     do: {:noreply, socket |> reload(id) |> assign(:modal_open, true)}
 
-  def handle_event("close_modal", _params, socket),
-    do: {:noreply, socket |> clear_key() |> assign(:modal_open, false)}
+  def handle_event("close_modal", _params, socket) do
+    {:noreply,
+     socket
+     |> clear_key()
+     |> assign(
+       modal_open: false,
+       capability_modal_open: false,
+       capabilities_snapshot: %{},
+       capabilities_scope: nil,
+       capabilities_error: true,
+       file_draft: nil
+     )}
+  end
 
   def handle_event("open_installation", %{"id" => id}, socket) do
     case Enum.find(socket.assigns.configs, &(to_string(&1.id) == id)) do
@@ -112,6 +136,8 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   def handle_event("validate", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    {socket, _retained_params} = capture_file_draft(socket, params)
+    params = widget_draft_params(socket.assigns.form, params)
 
     changed =
       case Map.get(event, "_target") do
@@ -122,23 +148,23 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
           socket.assigns.changed_settings
       end
 
-    params = Map.merge(socket.assigns.form.params, params)
     target = event |> Map.get("_target", []) |> List.last()
     socket = assign(socket, :changed_settings, changed)
 
     {:noreply,
      socket
+     |> assign(:file_errors, file_draft_errors(params, socket))
      |> assign(:errors, update_validation_errors(socket.assigns.errors, target, params, socket))
      |> assign(:form, to_form(params, as: :widget))}
   end
 
   def handle_event("save", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
+    {socket, retained_params} = capture_file_draft(socket, params)
+    draft = widget_draft_params(socket.assigns.form, params)
+    socket = assign(socket, :form, to_form(draft, as: :widget))
 
-    socket =
-      assign(socket, :form, to_form(Map.merge(socket.assigns.form.params, params), as: :widget))
-
-    case widget_routing_params(params, socket) do
+    case widget_routing_params(retained_params, socket) do
       {:ok, params} ->
         params = preserve_legacy_settings(params, socket)
 
@@ -268,17 +294,98 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
         saved(socket, result, message)
 
       {:error, {:validation, errors}} ->
-        socket |> clear_key() |> assign(:errors, errors)
+        show_validation_errors(socket, errors, request.id)
 
       {:error, reason} ->
         failure(socket, reason)
     end
   end
 
+  defp show_validation_errors(
+         %{assigns: %{modal_open: false, selected: config}} = socket,
+         errors,
+         _id
+       ) do
+    {file_errors, field_errors} = Map.pop(errors, :file_delivery, %{})
+    fields = Map.delete(field_errors, :capabilities)
+
+    messages =
+      for value <- Map.values(file_errors) ++ Map.values(fields),
+          message <- List.wrap(value),
+          is_binary(message),
+          String.trim(message) != "",
+          do: message
+
+    guidance =
+      if file_errors == %{},
+        do: "Open Edit to review the configuration.",
+        else: "Open Edit and review Advanced → File delivery."
+
+    name = if config, do: config.name, else: "widget configuration"
+
+    put_flash(
+      socket,
+      :error,
+      Enum.join(["Could not update #{name}." | messages] ++ [guidance], " ")
+    )
+  end
+
+  defp show_validation_errors(socket, errors, id) do
+    socket = recover_capabilities(socket, errors, id)
+    file_errors = Map.get(errors, :file_delivery, %{})
+
+    errors =
+      errors
+      |> Map.drop([:file_delivery, :capabilities])
+      |> Map.drop(Map.keys(socket.assigns.live_update_errors))
+
+    advanced? =
+      file_settings_visible?(
+        socket.assigns.capabilities_snapshot,
+        socket.assigns.selected,
+        socket.assigns.capabilities_error
+      )
+
+    policy_errors? = socket.assigns.live_update_errors != %{}
+
+    socket
+    |> clear_key()
+    |> assign(:errors, errors)
+    |> assign(:file_errors, file_errors)
+    |> assign(
+      :settings_tab,
+      ConnectionSettings.tab_for_errors(socket.assigns.settings_tab, %{
+        main: errors != %{} || (!advanced? && policy_errors?),
+        advanced: file_errors != %{} || (advanced? && policy_errors?)
+      })
+    )
+  end
+
+  defp file_settings_visible?(snapshot, selected, capabilities_error) do
+    stored_settings = if selected, do: selected.file_delivery, else: %{}
+    FileSettings.visible?(snapshot, stored_settings) || capabilities_error
+  end
+
+  defp assign_capabilities(socket, capabilities, scope) do
+    socket
+    |> CapabilitySnapshot.apply_result(capabilities)
+    |> assign(:capabilities_scope, scope)
+  end
+
+  defp recover_capabilities(socket, errors, id) do
+    case FileSettings.validation_capabilities(errors) do
+      nil ->
+        socket
+
+      capabilities ->
+        assign_capabilities(socket, capabilities, CapabilitySnapshot.request("web_widget", id))
+    end
+  end
+
   defp apply_snapshot(socket, snapshot) do
     socket
     |> clear_key()
-    |> apply_capabilities(snapshot.capabilities)
+    |> assign_capabilities(snapshot.capabilities, snapshot.capabilities_scope)
     |> assign(:configs, snapshot.configs)
     |> assign(:selected, snapshot.selected)
     |> assign(:live_update_policy, snapshot.selected && snapshot.selected.live_updates)
@@ -286,6 +393,9 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     |> assign(:base_url, snapshot.base_url)
     |> assign(:adapter, snapshot.adapter)
     |> assign(:errors, %{})
+    |> assign(:file_errors, %{})
+    |> assign(:file_draft, nil)
+    |> assign(:settings_tab, :main)
     |> assign(:recovery_message, nil)
     |> assign(:form, to_form(form_params(snapshot.selected), as: :widget))
     |> assign(:installation_config, nil)
@@ -420,8 +530,29 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       "enabled" => selected.enabled,
       "identity_issuer" => selected.identity_issuer || "",
       "identity_audience" => selected.identity_audience || "",
-      "same_site" => selected.same_site || ""
+      "same_site" => selected.same_site || "",
+      "file_delivery" => FileSettings.form_values(selected.file_delivery)
     }
+  end
+
+  defp widget_draft_params(form, params) do
+    draft = FileDeliverySettings.draft_params(params, ["file_delivery"], {:partial, form})
+    Map.merge(form.params, draft)
+  end
+
+  defp capture_file_draft(socket, params) do
+    params = FileDeliverySettings.form_params(params, ["file_delivery"])
+
+    case Map.fetch(params, "file_delivery") do
+      {:ok, submitted} ->
+        {assign(socket, :file_draft, submitted), params}
+
+      :error when socket.assigns.capabilities_error and is_map(socket.assigns.file_draft) ->
+        {socket, Map.put(params, "file_delivery", socket.assigns.file_draft)}
+
+      :error ->
+        {socket, params}
+    end
   end
 
   defp split_origins(value) when is_binary(value),
@@ -440,6 +571,20 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     |> Map.take(["allowed_domains", "identity_issuer", "identity_audience", "same_site"])
     |> Map.update("allowed_domains", [], &split_origins/1)
     |> WidgetSettings.validation_errors()
+  end
+
+  defp file_draft_errors(params, socket) do
+    if FileSettings.visible?(socket.assigns.capabilities_snapshot) or
+         Map.has_key?(params, "file_delivery") do
+      with {:ok, settings} <- FileSettings.normalize_form(Map.get(params, "file_delivery", %{})),
+           :ok <- FileSettings.validate(settings, socket.assigns.capabilities_snapshot) do
+        %{}
+      else
+        {:error, errors} -> errors
+      end
+    else
+      %{}
+    end
   end
 
   defp update_validation_errors(errors, field, params, socket) when is_binary(field) do
@@ -528,13 +673,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   defp settings(socket, request),
     do: dispatch(socket, :engine, :widget_connector_settings, request)
-
-  defp apply_capabilities(socket, {:ok, snapshot}) when is_map(snapshot) do
-    assign(socket, capabilities_snapshot: snapshot, capabilities_error: false)
-  end
-
-  defp apply_capabilities(socket, {:error, _reason}),
-    do: assign(socket, capabilities_snapshot: %{}, capabilities_error: true)
 
   defp dispatch(socket, role, action, request) do
     dispatch_user(socket.assigns.current_user, role, action, request)

@@ -76,8 +76,8 @@ defmodule Zaq.Channels.ApiTest do
       :ok
     end
 
-    def capability_snapshot(provider) do
-      send(self(), {:bridge_capability_snapshot, provider})
+    def capability_snapshot(provider, request) do
+      send(self(), {:bridge_capability_snapshot, provider, request})
 
       {:ok,
        %{
@@ -2410,6 +2410,81 @@ defmodule Zaq.Channels.ApiTest do
   end
 
   describe "email capability snapshots" do
+    test "proposed snapshots require confidentiality and preserve selected identity" do
+      proposal = %ChannelConfig{
+        provider: "email:smtp",
+        kind: "retrieval",
+        enabled: false,
+        settings: %{}
+      }
+
+      request = %{provider: "email:smtp", scope: :proposal, proposed_config: proposal}
+      event = Event.new(request, :channels, actor: %{id: 123}, opts: [bridge_module: Bridge])
+
+      assert Api.handle_event(event, :channel_capability_snapshot, nil).response ==
+               {:error, :confidential_event_required}
+
+      confidential = %{event | opts: [bridge_module: Bridge, confidential: true]}
+      result = Api.handle_event(confidential, :channel_capability_snapshot, nil)
+      assert result.actor == event.actor
+      assert {:ok, snapshot} = result.response
+      assert snapshot.file_delivery.limits.max_encoded_message_bytes.type == :integer
+      assert :file in snapshot.unsupported
+
+      config = insert_config("email:smtp", %{enabled: false})
+
+      assert {:ok, _} =
+               Bridge.capability_snapshot("email:smtp", %{request | proposed_config: config})
+
+      for invalid <- [
+            %{config | provider: "email:imap"},
+            %{config | kind: "data_source"},
+            %{config | archived_at: DateTime.utc_now(:second)}
+          ] do
+        assert {:error, _} =
+                 Bridge.capability_snapshot("email:smtp", %{request | proposed_config: invalid})
+      end
+    end
+
+    test "configuration inspection includes a disabled exact connector without changing runtime lookup" do
+      config =
+        %ChannelConfig{}
+        |> ChannelConfig.changeset(%{
+          name: "Disabled file settings",
+          url: "smtp://configured-in-settings",
+          token: "smtp-unused",
+          provider: "email:smtp",
+          kind: "retrieval",
+          enabled: false,
+          settings: %{"relay" => "smtp.example.com"}
+        })
+        |> Repo.insert!()
+
+      assert {:error, _} = Bridge.capability_snapshot("email:smtp", %{config_id: config.id})
+
+      assert {:ok, snapshot} =
+               Bridge.capability_snapshot("email:smtp", %{
+                 scope: :configuration,
+                 config_id: config.id
+               })
+
+      assert snapshot.file_delivery.limits.max_encoded_message_bytes.configurable
+
+      assert {:error, _} =
+               Bridge.capability_snapshot("email:imap", %{
+                 scope: :configuration,
+                 config_id: config.id
+               })
+
+      config |> ChannelConfig.changeset(%{kind: "data_source"}) |> Repo.update!()
+
+      assert {:error, _} =
+               Bridge.capability_snapshot("email:smtp", %{
+                 scope: :configuration,
+                 config_id: config.id
+               })
+    end
+
     for {provider, mode, unsupported} <- [
           {"email:smtp", "none",
            [:image, :audio, :video, :file, :streaming, :reactions, :typing, :edit_messages]},
@@ -2428,6 +2503,26 @@ defmodule Zaq.Channels.ApiTest do
         assert snapshot.resolved.mode == unquote(mode)
         assert snapshot.labels.text == "Text"
         assert snapshot.labels.threads == "Threads"
+        refute Map.has_key?(snapshot.resolved, :file)
+
+        if unquote(provider) == "email:smtp" do
+          assert :file in snapshot.unsupported
+          assert snapshot.file_delivery.transfer_mode == :unresolved
+
+          assert snapshot.file_delivery.limits.max_encoded_message_bytes == %{
+                   value: :unresolved,
+                   configurable: true,
+                   required: true,
+                   type: :integer,
+                   unit: :bytes,
+                   validation: %{greater_than: 0}
+                 }
+
+          assert snapshot.file_delivery.limits.max_attachments_per_message.required
+        else
+          refute Map.has_key?(snapshot, :file_delivery)
+        end
+
         refute Map.has_key?(snapshot, :settings)
         refute Map.has_key?(snapshot, :token)
       end
@@ -2500,24 +2595,52 @@ defmodule Zaq.Channels.ApiTest do
   end
 
   test "handles channel_capability_snapshot" do
-    event =
-      Event.new(%{provider: "mattermost"}, :channels,
-        opts: [action: :channel_capability_snapshot, bridge_module: StubCommunicationBridge]
-      )
+    proposal = %ChannelConfig{id: 42, provider: "mattermost", kind: "retrieval"}
 
-    result = Api.handle_event(event, :channel_capability_snapshot, nil)
+    requests = [
+      %{provider: "mattermost"},
+      %{provider: "mattermost", scope: :provider},
+      %{provider: "mattermost", scope: :configuration, config_id: 42},
+      %{"config_id" => 42, provider: "google_drive"},
+      %{provider: "mattermost", scope: :proposal, proposed_config: proposal}
+    ]
 
-    assert result.response ==
-             {:ok,
-              %{
-                kind: :communication,
-                required: [:text],
-                resolved: %{text: true},
-                unsupported: [],
-                labels: %{text: "Text"}
-              }}
+    for request <- requests do
+      event =
+        Event.new(request, :channels,
+          opts: [
+            action: :channel_capability_snapshot,
+            bridge_module: StubCommunicationBridge,
+            confidential: Map.has_key?(request, :proposed_config)
+          ]
+        )
 
-    assert_received {:bridge_capability_snapshot, "mattermost"}
+      result = Api.handle_event(event, :channel_capability_snapshot, nil)
+
+      assert result.response ==
+               {:ok,
+                %{
+                  kind: :communication,
+                  required: [:text],
+                  resolved: %{text: true},
+                  unsupported: [],
+                  labels: %{text: "Text"}
+                }}
+
+      provider = request.provider
+      assert_received {:bridge_capability_snapshot, ^provider, ^request}
+    end
+  end
+
+  test "rejects non-confidential capability proposals before dispatching to the bridge" do
+    proposal = %ChannelConfig{id: 42, provider: "mattermost", kind: "retrieval"}
+    request = %{provider: "mattermost", scope: :proposal, proposed_config: proposal}
+    event = Event.new(request, :channels, opts: [bridge_module: StubCommunicationBridge])
+
+    assert Api.handle_event(event, :channel_capability_snapshot, nil).response ==
+             {:error, :confidential_event_required}
+
+    refute_received {:bridge_capability_snapshot, _, _}
   end
 
   test "test_connection returns unsupported when callback missing" do
