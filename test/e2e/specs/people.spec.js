@@ -158,6 +158,58 @@ test.describe("People", () => {
     await expect(globalHistory).toHaveAttribute("aria-checked", "true")
   })
 
+  test("team resource access persists independently and is editable only by super admins", async ({ page, browser }) => {
+    const teamName = `Resource access ${Date.now()}`
+    await page.locator(SEL.tabTeams).click()
+    await page.locator(SEL.newTeamButton).click()
+    await page.locator(SEL.teamNameInput).fill(teamName)
+    await page.locator(SEL.saveTeamButton).click()
+    await expect(page.locator(SEL.modalOverlay)).not.toBeVisible()
+
+    await page.locator('[phx-value-tab="permissions"]').click()
+    const matrix = page.locator("#team-resource-access-table")
+    await expect(matrix.getByRole("columnheader", { name: "Everyone" })).toHaveCount(0)
+    const peopleRead = matrix.getByRole("switch", { name: `Read all people — ${teamName}`, exact: true })
+    const usersRead = matrix.getByRole("switch", { name: `Read all Back Office users — ${teamName}`, exact: true })
+    const profile = page.locator("#people-permissions-table")
+      .getByRole("switch", { name: new RegExp(`^Access profile — ${teamName}`) })
+    await expect(peopleRead).not.toBeChecked()
+    await peopleRead.press("Space")
+    await expect(peopleRead).toHaveAttribute("aria-checked", "true")
+    await expect(usersRead).not.toBeChecked()
+    await expect(profile).not.toBeChecked()
+
+    await gotoBackOfficeLive(page, "/bo/users/new")
+    const username = `resource_staff_${Date.now()}`
+    const password = "StrongPass1!"
+    await page.locator('input[name="user[username]"]').fill(username)
+    await page.locator("#user-password").fill(password)
+    await page.locator('input[name="user[email]"]').fill(`${username}@example.com`)
+    await page.locator('select[name="user[role_id]"]').selectOption({ label: "staff" })
+    await page.locator('#user-form button[type="submit"]').click()
+    await expect(page).toHaveURL(/\/bo\/users$/)
+
+    const staffContext = await browser.newContext({ baseURL: new URL(page.url()).origin })
+    try {
+      const staffPage = await staffContext.newPage()
+      await loginToBackOffice(staffPage, { username, password, returnTo: PEOPLE_PATH })
+      await staffPage.locator('[phx-value-tab="permissions"]').click()
+      await expect(staffPage.locator("#people-permissions-table")).toBeVisible()
+      await expect(staffPage.getByRole("heading", { name: "Resource access" })).toHaveCount(0)
+    } finally {
+      await staffContext.close()
+    }
+
+    await gotoBackOfficeLive(page, PEOPLE_PATH)
+    await page.locator('[phx-value-tab="permissions"]').click()
+    await expect(peopleRead).toBeChecked()
+    await peopleRead.locator("..").click()
+    await expect(peopleRead).toHaveAttribute("aria-checked", "false")
+    await page.locator(SEL.tabPeople).click()
+    await page.locator('[phx-value-tab="permissions"]').click()
+    await expect(peopleRead).not.toBeChecked()
+  })
+
   for (const granted of [true, false]) {
     test(`reconciles native permission checkbox after rejected ${granted ? "revoke" : "grant"} with unchanged authority`, { tag: "@ui-parity" }, async ({ page }) => {
       await page.locator('[phx-value-tab="permissions"]').click()

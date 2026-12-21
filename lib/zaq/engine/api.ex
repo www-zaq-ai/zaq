@@ -11,6 +11,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Channels.Events, as: ChannelsEvents
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
+  alias Zaq.Engine.Actions.ManageTeamResourceAccess
   alias Zaq.Engine.Actions.ManageWidgetConnector
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
@@ -598,6 +599,21 @@ defmodule Zaq.Engine.Api do
       other ->
         %{event | response: {:error, {:invalid_request, other}}}
     end
+  end
+
+  def handle_event(%Event{} = event, :team_resource_access, _context) do
+    response =
+      with true <- Keyword.get(event.opts, :confidential) == true,
+           {:ok, %{result: result}} <-
+             Jido.Exec.run(ManageTeamResourceAccess, %{request: event.request}, %{
+               actor: event.actor
+             }) do
+        result
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :people_command, _context) do
