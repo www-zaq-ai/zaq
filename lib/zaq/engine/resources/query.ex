@@ -121,11 +121,12 @@ defmodule Zaq.Engine.Resources.Query do
         |> where([grant], grant.resource_type == ^resource_type)
         |> select([grant], grant.id)
 
-      query =
+      authorized_resources =
         from row in module,
           where: row.id in subquery(exact_ids) or exists(subquery(team_access))
 
-      {:ok, query}
+      # Keep resource reads distinct from actor lookups in query telemetry.
+      {:ok, from(row in subquery(authorized_resources))}
     else
       _ -> authorized_query(descriptor, context)
     end
