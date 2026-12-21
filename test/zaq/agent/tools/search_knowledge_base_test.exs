@@ -69,11 +69,13 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseTest do
   end
 
   test "declared sources include denied identities but not budget-discarded chunks" do
-    assert {:ok, %{sources: ["denied.md"], count: 1}} =
+    assert {:ok, %{sources: sources, count: 1}} =
              SearchKnowledgeBase.run(%{query: "needle", search_mode: "semantic"}, %{
                node_router: SourceBudgetRouter,
                context_window: %{max_context_tokens: 5_000}
              })
+
+    assert sources == [%{"path" => "denied.md"}]
   end
 
   defmodule BudgetRouter do
@@ -620,7 +622,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBaseTest do
                SearchKnowledgeBase.run(%{query: "find elixir", lexical_terms: ["test"]}, context)
 
       assert result.count == 2
-      assert result.sources == ["docs/elixir.md"]
+      assert result.sources == [%{"path" => "docs/elixir.md"}]
 
       [first_chunk | _] = result.chunks
       assert String.contains?(first_chunk["content"], "Elixir runs on the BEAM VM.")

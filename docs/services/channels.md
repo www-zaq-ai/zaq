@@ -669,7 +669,18 @@ SharePoint). Disk continues to expose one scope per volume. An explicit empty
 filter map is valid and must not be replaced with a parent inferred from the scope
 identity. BO browsers preserve these filters at the root and use canonical Record
 IDs, not joined display paths, when entering folders. Child listings disable
-shared-item inclusion; returning to the root restores the source filters.
+shared-item inclusion by default; returning to the root restores the source filters.
+BO document browsers dispatch to the Agent role through `NodeRouter` to run
+`ListDocuments`. The Action then routes listing and source-scope requests to
+Channels. Channels returns a `RecordPage` with pagination and signed Records.
+
+`JidoConnectBridge` maps ZAQ list filters and move destinations to actions that
+advertise `file_storage.v1` in the JidoConnect catalog. A native list action alone
+supports resource listing and statistics; canonical document browsing requires
+the normalized list action. Connector packages own provider queries, page
+tokens, field projections, and move semantics. Channels
+checks the source and destination permissions when moving a record. With
+FileStorage v1, a move and a metadata edit are separate requests.
 
 Data-source file callbacks receive `%Zaq.Events.TrustedContext{}` separately from provider
 parameters. `Zaq.Channels.Api` derives it only from the incoming event envelope; bridges must
@@ -1054,17 +1065,18 @@ data-source connector refreshes also update capability data and failure state.
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.
 4. The `Chat` handlers fire: `on_new_mention`, `on_new_message`, `on_subscribed_message`, `on_reaction`.
-5. For qualifying messages, `handle_message_event/3` converts the `Chat.Incoming` to an `%Incoming{}` via `to_internal/2`, resolves the author's role IDs, calls `CommunicationBridge.route_incoming_message/4`, and delivers the `%Outgoing{}` result returned after Engine routing and Agent execution.
+5. For qualifying messages, `handle_message_event` converts the `Chat.Incoming` to an `%Incoming{}` via `to_internal/2`, resolves the author's role IDs, calls `CommunicationBridge.route_incoming_message/4`, and delivers the `%Outgoing{}` result returned after Engine routing and Agent execution.
 
 Both ingress modes converge on the handlers registered in `register_handlers/3`: webhook-mode providers (Telegram) reach them through `Chat.handle_webhook_request/4`, listener-mode providers (Mattermost, Discord) through `Chat.route_event/4`. Reaction normalization belongs to the adapter and `Jido.Chat.EventNormalizer` — never to ZAQ.
 
-Non-DM thread replies are admitted according to the thread root: replies to a
-ZAQ-authored root do not require another mention, while replies to roots authored by
-other users require an explicit ZAQ mention. Root authorship is compared with the
-configured bot user ID through the adapter's message-fetch contract. Missing bot
-identity, unsupported lookup, inaccessible/deleted roots, and lookup failures fail
-closed to mention-only handling. ZAQ participating later in another user's thread
-does not change that policy. DM handling remains independent of root authorship.
+For non-DM thread replies, a ZAQ-authored root is an independent admission trigger.
+Root authorship is compared with the configured bot user ID through the adapter's
+message-fetch contract. Missing bot identity, unsupported lookup, inaccessible
+roots, and lookup failures leave admission to an explicit bot mention or a
+verified exact reply. Configured message patterns apply only to messages without
+a thread ID. ZAQ participating later in someone else's thread does not establish
+root ownership.
+DM handling remains independent of root authorship.
 
 ### Reaction flow
 
@@ -1144,6 +1156,26 @@ starting a runtime. BO callers without a delivery descriptor still receive the
 plain acknowledgement. Widget no-answer acknowledgements keep their own protocol.
 
 ---
+
+## Telegram direct replies (#987)
+
+Set `settings.jido_chat.bot_user_id` on each Telegram connector to its bot’s
+numeric Telegram user ID. An integer or its decimal string form works.
+
+A user can reply directly to a message from that bot without mentioning it. The
+Telegram adapter must identify the sender, report the same message ID for the
+reply target and the quoted message, and identify the configured bot as the
+quoted author. In a forum, the topic ID identifies the conversation. Only the
+quoted message identifies which post the user answered.
+
+If the bot ID or reply evidence is missing or inconsistent, the bridge falls
+back to the connector’s usual rules for DMs, mentions and configured message
+patterns. In a shared group, a reply to Bot A can also address Bot B by mention.
+Each connector processes the message at most once even if several triggers match.
+
+Subscribed replies emit `:reply_received` before the bridge decides whether to
+request an agent response. A subscribed DM without a verified reply to the bot
+is captured in history, as is a room message that qualifies for no response.
 
 ## Jido Chat Bridge State
 
@@ -1352,6 +1384,13 @@ no-snapshot shape. Widget live step/edit and terminal events now relay the same
 validated public snapshots, and widget canonical display history restores them.
 The widget package owns conversion into UI steps and browser presentation; other
 adapters retain their current presentation.
+
+Answer snapshots display numbered citations as they stream. Terminal replies use
+the saved answer when one exists. The formatter preserves successful saved replies
+on the web bridge so completion matches restored history. Other channels and
+failures use the configured formatting and recovery links. Widget completion and
+restored history expose citation index, type and optional label; document paths
+stay in the BO preview flow.
 
 BO renders ordered tool activity above the answer with inline recorded durations.
 While a step is running, a message-scoped browser hook shows approximate elapsed

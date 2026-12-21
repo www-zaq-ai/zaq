@@ -15,7 +15,8 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
       click / press → submit the form
 
   The `agent-browser` daemon is **stateful** and persists between calls, so a
-  multi-step task is a series of separate tool calls sharing one `session`.
+  multi-step task uses the same `session` within one request. The request holder
+  releases those sessions when the request ends.
 
   ## Safety
 
@@ -31,16 +32,17 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
 
   ## Example
 
-      Browsing.run(%{command: "open", url: "https://example.com"}, %{run_id: "r1"})
-      Browsing.run(%{command: "snapshot"}, %{run_id: "r1"})
+      context = %{run_id: "r1", request_id: "r1"}
+      Browsing.run(%{command: "open", url: "https://example.com"}, context)
+      Browsing.run(%{command: "snapshot"}, context)
       #=> {:ok, %{command: "snapshot",
       #           output: "- textbox \\"Email\\" [ref=e2]\\n- button \\"Send\\" [ref=e5]"}}
-      Browsing.run(%{command: "fill", selector: "@e2", text: "me@acme.com"}, %{run_id: "r1"})
+      Browsing.run(%{command: "fill", selector: "@e2", text: "me@acme.com"}, context)
       # A submit button is often below the fold — scroll it in before clicking.
-      Browsing.run(%{command: "scrollintoview", selector: "@e5"}, %{run_id: "r1"})
-      Browsing.run(%{command: "click", selector: "@e5"}, %{run_id: "r1"})
+      Browsing.run(%{command: "scrollintoview", selector: "@e5"}, context)
+      Browsing.run(%{command: "click", selector: "@e5"}, context)
       # Never trust the click — verify the effect landed.
-      Browsing.run(%{command: "url"}, %{run_id: "r1"})
+      Browsing.run(%{command: "url"}, context)
       #=> {:ok, %{command: "url", output: "https://.../formResponse"}}  # submitted
   """
 
@@ -129,15 +131,17 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
 
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.DataSource.CreateDocument
+  alias Zaq.Agent.Tools.Web.CloseBrowserSession
   alias Zaq.Event
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
   alias Zaq.NodeRouter
+  alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
   alias Zaq.System.Command
   alias Zaq.System.WebBrowsingConfig
 
-  @default_binary "agent-browser"
   @max_screenshot_bytes 10 * 1024 * 1024
+  @max_socket_path_bytes 103
   @png_signature <<137, 80, 78, 71, 13, 10, 26, 10>>
 
   # Headroom added to the per-command self-timeout when declaring the react
@@ -151,20 +155,93 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
 
     with {:ok, required} <- fetch_command(command),
          :ok <- validate_required(command, required, params),
-         {:ok, base_args} <- build_command_args(command, params),
-         {:ok, config} <- configured_config(context) do
-      domains = config.allowed_domains
-      args = base_args ++ global_flags(params, context, domains)
-
-      # Log only the subcommand — positional args may carry PII/secrets (e.g.
-      # `fill` text). The shared runner never logs args.
+         {:ok, holder} <- resource_holder(context),
+         {:ok, name} <- session(params, context) do
       Logger.info("[web_browsing] #{command}")
+      identity = {:browser_session, {node(), holder, name}}
+      run_command(command, params, context, identity, holder, name)
+    end
+  end
 
-      if command == "screenshot" do
-        save_screenshot(params, context, config, domains)
-      else
-        run_browser(args, params, command)
+  defp run_command("close", _params, _context, identity, holder, _name) do
+    case NodeRouter.dispatch(ResourceEvents.close(identity, holder)).response do
+      {:ok, %{output: output}} -> handle_response({:ok, output}, "close")
+      :ok -> handle_response({:ok, ""}, "close")
+      error -> error
+    end
+  end
+
+  defp run_command(command, params, context, identity, holder, name) do
+    with {:ok, base_args} <- build_command_args(command, params),
+         {:ok, config} <- configured_config(context) do
+      timeout_ms = params[:timeout_ms] || default_timeout_ms()
+
+      use_session(identity, holder, name, context, fn session ->
+        execute_command(command, base_args, session, timeout_ms, context, config)
+      end)
+    end
+  end
+
+  defp use_session({type, id}, holder, name, context, fun) do
+    generation = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    token = make_ref()
+    binary = System.get_env("AGENT_BROWSER_BIN") || "agent-browser"
+
+    session = %{
+      name: name,
+      binary: System.find_executable(binary) || binary,
+      socket_dir: Path.join(socket_root(), "zaq-ab-" <> generation)
+    }
+
+    registration =
+      ResourceEvents.register(
+        {type, id, generation},
+        holder,
+        CloseBrowserSession.event(session),
+        Map.get(context, :resource_owners, []),
+        {token, self()}
+      )
+
+    with {:ok, %{resource: resource, cleanup_event: %{request: session}}} <-
+           NodeRouter.dispatch(registration).response do
+      {outcome, result} = run_registered_session(resource, token, session, fun)
+      NodeRouter.dispatch(ResourceEvents.settle(resource, token, outcome))
+      result
+    end
+  end
+
+  defp run_registered_session(resource, token, session, fun) do
+    case prepare_socket_dir(session) do
+      :ok -> fun.(session)
+      {:error, _} = error -> {:release, error}
+    end
+  catch
+    kind, reason ->
+      NodeRouter.dispatch(ResourceEvents.settle(resource, token, :release))
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  defp prepare_socket_dir(%{socket_dir: dir, name: name}) do
+    with :ok <- validate_socket_path(Path.join(dir, name <> ".sock")),
+         :ok <- File.mkdir_p(Path.dirname(dir)) do
+      case File.mkdir(dir) do
+        :ok -> File.chmod(dir, 0o700)
+        {:error, :eexist} -> :ok
+        error -> error
       end
+    end
+  end
+
+  defp validate_socket_path(path) when byte_size(path) <= @max_socket_path_bytes, do: :ok
+
+  defp validate_socket_path(_path),
+    do:
+      {:error, "Browser socket path is too long; use a shorter socket directory or session name"}
+
+  defp socket_root do
+    case System.get_env("AGENT_BROWSER_SOCKET_DIR") do
+      root when is_binary(root) and root != "" -> Path.expand(root)
+      _ -> "/tmp"
     end
   end
 
@@ -210,7 +287,6 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
   # maps to the CLI's `get text <selector>`.
   defp build_command_args("snapshot", _params), do: {:ok, ["snapshot", "-i"]}
   defp build_command_args("open", params), do: {:ok, ["open"] ++ optional(params, :url)}
-  defp build_command_args("close", _params), do: {:ok, ["close"]}
   defp build_command_args("screenshot", _params), do: {:ok, ["screenshot"]}
   defp build_command_args("url", _params), do: {:ok, ["get", "url"]}
   defp build_command_args("wait", params), do: {:ok, ["wait", get(params, :wait_for)]}
@@ -234,18 +310,28 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
 
   defp build_command_args("press", params), do: {:ok, ["press", get(params, :key)]}
 
-  # Always pass a domain flag. Empty is intentional: agent-browser starts its
-  # daemon with an empty policy instead of inheriting an old process env value.
-  defp global_flags(params, context, domains) do
-    ["--session", session(params, context), "--allowed-domains", domains]
-  end
+  defp resource_holder(%{request_id: id}) when is_binary(id) and byte_size(id) > 0,
+    do: {:ok, {:jido_request, id}}
+
+  defp resource_holder(_context), do: {:error, :holder_required}
 
   defp session(params, context) do
-    params[:session] || context_id(context) || "zaq"
+    case params[:session] || context_id(context) do
+      nil ->
+        {:error, :browser_session_required}
+
+      name when is_binary(name) ->
+        if Regex.match?(~r/\A[A-Za-z0-9_-]{1,64}\z/, name),
+          do: {:ok, name},
+          else: {:error, :invalid_browser_session}
+
+      _ ->
+        {:error, :invalid_browser_session}
+    end
   end
 
   defp context_id(context) do
-    case Map.get(context, :run_id) || Map.get(context, "run_id") do
+    case Map.get(context, :run_id) || Map.get(context, "run_id") || Map.get(context, :request_id) do
       id when is_binary(id) and id != "" -> id
       id when is_integer(id) -> to_string(id)
       _ -> nil
@@ -266,24 +352,51 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
     end
   end
 
-  defp run_browser(args, params, command) do
-    args
-    |> run_browser_raw(params)
-    |> handle_response(command)
+  defp execute_command("screenshot", _args, session, timeout_ms, context, config) do
+    case save_screenshot(session, timeout_ms, context, config) do
+      {:command_error, stage, error} ->
+        {command_disposition("screenshot", error), screenshot_error(stage, error)}
+
+      result ->
+        {:keep, result}
+    end
   end
 
-  defp run_browser_raw(args, params) do
-    binary()
-    |> Command.run(args,
-      timeout_ms: params[:timeout_ms] || default_timeout_ms(),
-      log_label: "agent-browser"
-    )
+  defp execute_command(command, args, session, timeout_ms, _context, config) do
+    result = browser_command(session, args, config.allowed_domains, timeout_ms)
+    {command_disposition(command, result), handle_response(result, command)}
   end
 
-  defp save_screenshot(params, context, config, domains) do
+  defp command_disposition("open", {:error, _}), do: :release
+  defp command_disposition(_command, {:error, %{exit_code: :timeout}}), do: :release
+  defp command_disposition(_command, _result), do: :keep
+
+  defp browser_command(session, args, domains, timeout_ms) do
+    result =
+      Command.run(
+        session.binary,
+        args ++ ["--allowed-domains", domains, "--session", session.name],
+        env: CloseBrowserSession.environment(session),
+        timeout_ms: min(max(timeout_ms, 1), 300_000),
+        log_label: "agent-browser"
+      )
+
+    case result do
+      {:error, %{output: output} = failure} ->
+        output =
+          :binary.replace(output, session.socket_dir, "[browser socket directory]", [:global])
+
+        {:error, %{failure | output: output}}
+
+      success ->
+        success
+    end
+  end
+
+  defp save_screenshot(session, timeout_ms, context, config) do
     with :ok <- validate_destination(config),
-         {:ok, %{output: url}} <-
-           run_browser(["get", "url"] ++ global_flags(params, context, domains), params, "url"),
+         {:ok, url} <-
+           screenshot_command(session, ["get", "url"], timeout_ms, config.allowed_domains),
          {:ok, host, slug} <- screenshot_page(url),
          {:ok, folder} <- screenshot_folder(config, host, context) do
       path =
@@ -293,7 +406,13 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
         )
 
       try do
-        with :ok <- capture_viewport(path, params, context, domains),
+        with {:ok, _output} <-
+               screenshot_command(
+                 session,
+                 ["screenshot", path],
+                 timeout_ms,
+                 config.allowed_domains
+               ),
              {:ok, content} <- screenshot_bytes(path),
              {:ok, record} <- upload_screenshot(config, folder, slug, content, context) do
           {:ok, %{command: "screenshot", output: "Screenshot saved", record: record}}
@@ -304,25 +423,24 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
     end
   end
 
-  defp capture_viewport(path, params, context, domains) do
-    case run_browser_raw(
-           ["screenshot", path] ++ global_flags(params, context, domains),
-           params
-         ) do
-      {:ok, _} ->
-        :ok
-
-      {:error, %{exit_code: :timeout}} ->
-        {:error, "Screenshot capture timed out"}
-
-      {:error, %{exit_code: :enoent}} ->
-        {:error, "Screenshot capture failed: agent-browser not installed"}
-
-      {:error, %{exit_code: code, output: output}} ->
-        {:error,
-         "Screenshot capture failed (exit #{code}): #{capture_error_detail(output, path)}"}
+  defp screenshot_command(session, args, timeout_ms, domains) do
+    case browser_command(session, args, domains, timeout_ms) do
+      {:ok, _output} = success -> success
+      {:error, _failure} = error -> {:command_error, args, error}
     end
   end
+
+  defp screenshot_error(["get", "url"], error), do: handle_response(error, "url")
+
+  defp screenshot_error(["screenshot", _path], {:error, %{exit_code: :timeout}}),
+    do: {:error, "Screenshot capture timed out"}
+
+  defp screenshot_error(["screenshot", _path], {:error, %{exit_code: :enoent}}),
+    do: {:error, "Screenshot capture failed: agent-browser not installed"}
+
+  defp screenshot_error(["screenshot", path], {:error, %{exit_code: code, output: output}}),
+    do:
+      {:error, "Screenshot capture failed (exit #{code}): #{capture_error_detail(output, path)}"}
 
   defp capture_error_detail(output, path) when is_binary(output) do
     details =
@@ -540,9 +658,6 @@ defmodule Zaq.Agent.Tools.Web.Browsing do
   """
   @spec tool_timeout_ms() :: pos_integer()
   def tool_timeout_ms, do: default_timeout_ms() + @react_timeout_headroom_ms
-
-  # Resolved agent-browser binary: AGENT_BROWSER_BIN env (else PATH default).
-  defp binary, do: System.get_env("AGENT_BROWSER_BIN") || @default_binary
 
   # Default per-command timeout from AGENT_BROWSER_TIMEOUT_MS; a missing or
   # malformed value falls back to the shared `Command.default_timeout_ms/0`

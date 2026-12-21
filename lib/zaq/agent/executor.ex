@@ -55,6 +55,7 @@ defmodule Zaq.Agent.Executor do
   alias Zaq.Identity.ActorNormalizer
   alias Zaq.Identity.ExecutionActor
   alias Zaq.NodeRouter
+  alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
 
   @llm_usage_attribution "v1"
 
@@ -231,42 +232,14 @@ defmodule Zaq.Agent.Executor do
                node_router(execution_opts)
              ),
            %Incoming{} = incoming <- normalize_status_result(status_result, incoming),
-           {:ok, %{request: request, events: events}} <-
-             ask_or_queue(factory_module, runtime_pid, question, configured_agent,
-               extra_refs: %{
-                 message_id: execution_input_id(execution_opts),
-                 execution_id: execution_record_id(execution_opts)
-               },
-               busy_context: %{incoming: incoming, actor: actor, opts: execution_opts},
-               tool_context: %{
-                 incoming: incoming,
-                 source_filter: Keyword.get(execution_opts, :source_filter),
-                 skip_permissions: Keyword.get(execution_opts, :skip_permissions, false),
-                 actor: actor,
-                 config: Keyword.get(execution_opts, :config),
-                 execution_history: Keyword.get(execution_opts, :execution_history),
-                 node_router: Keyword.get(execution_opts, :node_router, Zaq.NodeRouter)
-               }
-             ),
            {:ok, stream_result} <-
-             consume_or_queue(events, incoming,
-               busy_context: %{incoming: incoming, actor: actor, opts: execution_opts},
-               request: request,
+             execute_request(factory_module, runtime_pid, question, configured_agent, %{
+               incoming: incoming,
                actor: actor,
-               execution_scope: Keyword.get(execution_opts, :scope),
-               execution_user_message_id: execution_input_id(execution_opts),
-               execution_id: execution_record_id(execution_opts),
-               conversation_binding: Keyword.get(execution_opts, :conversation_binding),
-               started_at: started_at,
-               server_id: server_ref,
-               runtime_pid: runtime_pid,
-               agent: configured_agent,
-               node_router: node_router(execution_opts),
-               status_module: status_mod(execution_opts),
-               live_update_policy: live_update_policy(incoming, actor, execution_opts),
-               notify_execution_lifecycle:
-                 Keyword.get(execution_opts, :notify_execution_lifecycle, false)
-             ) do
+               opts: execution_opts,
+               server_ref: server_ref,
+               started_at: started_at
+             }) do
         incoming = stream_result.incoming
         answer = %{result: stream_result.answer, usage: stream_result.usage}
 
@@ -627,6 +600,77 @@ defmodule Zaq.Agent.Executor do
     Map.get(binding, :execution_id, Map.get(binding, "execution_id"))
   end
 
+  defp execute_request(factory, runtime, question, configured_agent, execution) do
+    %{incoming: incoming, actor: actor, opts: opts} = execution
+    busy_context = Map.take(execution, [:incoming, :actor, :opts])
+
+    with {:ok, %{request: request, events: events}} = submitted <-
+           ask_or_queue(factory, runtime, question, configured_agent,
+             extra_refs: %{
+               message_id: execution_input_id(opts),
+               execution_id: execution_record_id(opts)
+             },
+             busy_context: busy_context,
+             tool_context: %{
+               resource_owners: [self(), runtime],
+               incoming: incoming,
+               source_filter: Keyword.get(opts, :source_filter),
+               skip_permissions: Keyword.get(opts, :skip_permissions, false),
+               actor: actor,
+               config: Keyword.get(opts, :config),
+               execution_history: Keyword.get(opts, :execution_history),
+               node_router: Keyword.get(opts, :node_router, NodeRouter)
+             }
+           ) do
+      try do
+        with {:ok, _} <- bind_native_request(submitted, opts) do
+          consume_or_queue(events, incoming,
+            busy_context: busy_context,
+            request: request,
+            actor: actor,
+            execution_scope: Keyword.get(opts, :scope),
+            execution_user_message_id: execution_input_id(opts),
+            execution_id: execution_record_id(opts),
+            conversation_binding: Keyword.get(opts, :conversation_binding),
+            started_at: execution.started_at,
+            server_id: execution.server_ref,
+            runtime_pid: runtime,
+            agent: configured_agent,
+            node_router: node_router(opts),
+            status_module: status_mod(opts),
+            live_update_policy: live_update_policy(incoming, actor, opts),
+            notify_execution_lifecycle: Keyword.get(opts, :notify_execution_lifecycle, false)
+          )
+        end
+      after
+        finish_resource_holder(request)
+      end
+    end
+  end
+
+  defp finish_resource_holder(%Jido.AI.Request.Handle{id: id}) do
+    event = ResourceEvents.finish({:jido_request, id})
+
+    case Task.Supervisor.start_child(Zaq.TaskSupervisor, fn -> dispatch_resource_finish(event) end) do
+      {:ok, _pid} -> :ok
+      {:error, _reason} -> Logger.warning("Could not start resource holder completion")
+    end
+  catch
+    :exit, _reason -> Logger.warning("Could not start resource holder completion")
+  end
+
+  defp finish_resource_holder(_request), do: :ok
+
+  defp dispatch_resource_finish(event) do
+    delivered? =
+      Enum.any?([0, 100, 500], fn delay ->
+        Process.sleep(delay)
+        match?(%{response: :ok}, NodeRouter.dispatch(event))
+      end)
+
+    unless delivered?, do: Logger.warning("Resource holder completion was not acknowledged")
+  end
+
   defp ask_or_queue(factory, runtime, question, configured_agent, opts) do
     {context, ask_opts} = Keyword.pop(opts, :busy_context)
 
@@ -637,7 +681,7 @@ defmodule Zaq.Agent.Executor do
           else: error
 
       result ->
-        bind_native_request(result, context.opts)
+        result
     end
   end
 

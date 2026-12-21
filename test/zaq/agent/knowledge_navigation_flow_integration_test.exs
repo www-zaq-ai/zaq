@@ -65,7 +65,8 @@ defmodule Zaq.Agent.KnowledgeNavigationFlowIntegrationTest do
 
     assert outgoing.metadata.error == false
     assert outgoing.body == "Retrieved the requested surrounding context."
-    assert outgoing.metadata.sources == [document.source]
+    source = %{"path" => document.source, "label" => "public.md"}
+    assert outgoing.metadata.sources == [source]
     assert_received {:agent_search_result, %{"count" => 1, "chunks" => [hit]}}
     assert hit["chunk_id"] == target.id
     assert hit["previous_chunk_id"] == previous.id
@@ -73,7 +74,7 @@ defmodule Zaq.Agent.KnowledgeNavigationFlowIntegrationTest do
     assert_received {:agent_fetch_result, fetched}
     assert Enum.map(fetched["chunks"], & &1["chunk_id"]) == [previous.id, following.id]
     assert fetched["unavailable_ids"] == [private.id]
-    assert fetched["sources"] == [document.source]
+    assert fetched["sources"] == [source]
     refute inspect(fetched) =~ "Private data never disclosed"
     refute_received {:llm_stub_error, _}
   end
@@ -122,7 +123,7 @@ defmodule Zaq.Agent.KnowledgeNavigationFlowIntegrationTest do
     assert outgoing.body ==
              "Read all thirteen proposal chunks without refetching visible content."
 
-    assert outgoing.metadata.sources == [document.source]
+    assert outgoing.metadata.sources == [%{"path" => document.source, "label" => "proposal.md"}]
     assert_received {:proposal_search, search_chunks}
     assert length(search_chunks) == 9
     assert_received {:proposal_fetch, first_ids}

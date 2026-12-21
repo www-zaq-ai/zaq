@@ -45,7 +45,7 @@ defmodule Zaq.Engine.Workflows.Steps.BatchIterateE2ETest do
     use Jido.Action,
       name: "e2e_list_contacts",
       schema: [source: [type: :string, required: false, doc: "Optional data source label."]],
-      output_schema: [contacts: [type: :list, required: true]]
+      output_schema: [contacts: [type: {:list, {:map, :any, :any}}, required: true]]
 
     use Zaq.Engine.Workflows.Action
 

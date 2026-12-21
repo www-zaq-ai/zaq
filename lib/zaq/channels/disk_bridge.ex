@@ -49,6 +49,7 @@ defmodule Zaq.Channels.DiskBridge do
     download_items: true,
     create_item: true,
     update_item: true,
+    move_item: true,
     delete_item: true,
     manage_item_permissions: true,
     search_items: true
@@ -175,7 +176,8 @@ defmodule Zaq.Channels.DiskBridge do
   @doc """
   Rewrites, renames, or moves an existing document.
 
-  Every field but `file_id` is optional: `name` renames, `path` moves to another directory,
+  Every field but `file_id` is optional: `name` renames, `parent_id` moves to a directory
+  by its catalog ID or volume root, `path` accepts a legacy directory path,
   `content` (with `encoding` for binary) overwrites the bytes.
   """
   @impl true
@@ -495,7 +497,7 @@ defmodule Zaq.Channels.DiskBridge do
   # Only the keys the caller actually sent travel, so ingestion can tell "leave this alone"
   # from "set this to empty" — an absent `content` must not truncate the file.
   defp update_request(params) do
-    ["name", "path", "content", "encoding"]
+    ["name", "path", "content", "encoding", "parent_id"]
     |> Enum.reduce(%{"file_id" => to_string(fetch(params, "file_id"))}, fn key, request ->
       case fetch(params, key) do
         nil -> request

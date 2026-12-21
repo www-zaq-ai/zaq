@@ -16,6 +16,10 @@ import Config
 #
 # Alternatively, you can use `mix phx.gen.release` to generate a `bin/server`
 # script that automatically sets the env var above.
+if lifecycle_engine = System.get_env("ZAQ_RESOURCE_LIFECYCLE_ENGINE_NODE") do
+  config :zaq, :resource_lifecycle_engine_node, lifecycle_engine
+end
+
 if System.get_env("PHX_SERVER") do
   config :zaq, ZaqWeb.Endpoint, server: true
 end
@@ -192,6 +196,7 @@ if config_env() == :prod do
          {"* * * * *", Zaq.Engine.Telemetry.Workers.AggregateRollupsWorker},
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PushRollupsWorker},
          {"*/10 * * * *", Zaq.Engine.Telemetry.Workers.PullBenchmarksWorker},
+         {"*/5 * * * *", Zaq.Engine.Connect.GrantRefreshSchedulerWorker},
          {"*/5 * * * *", Zaq.Engine.Connect.SecretReconciliationWorker},
          {"0 * * * *", Zaq.Engine.Telemetry.Workers.PrunePointsWorker},
          {"*/5 * * * *", Zaq.Ingestion.ReconcileJobsWorker},

@@ -3,13 +3,20 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   use ExUnitProperties
 
   alias Jido.Connect.Catalog
-  alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile, ListFiles}
+  alias Jido.Connect.FileStorage
+  alias Jido.Connect.FileStorage.ListRequest
+  alias Jido.Connect.Google.Drive.Actions.{ExportFile, GetFile}
+  alias Jido.Connect.Google.Drive.Fields
   alias Jido.Connect.Google.Sheets.Actions.{AddSheet, GetValues}
+  alias Zaq.Accounts.People
+  alias Zaq.Agent.Tools.DataSource.ListDocuments
   alias Zaq.Channels.{DataSourceBridge, JidoConnectBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.StepRunner
 
   alias Zaq.Ingestion.{
     Document,
@@ -26,6 +33,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
   alias ZaqWeb.Live.BO.DataSourceBrowser
+  alias ZaqWeb.Live.BO.DataSourceEvents
 
   defmodule StubIntegration do
   end
@@ -54,7 +62,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            verb: :list,
            auth_profile: :service_account,
            auth_profiles: [:user],
-           input: [%{name: :fields}, %{name: :page_size}]
+           input: [
+             %{
+               name: :fields,
+               metadata: %{presets: Fields.file_list_presets()}
+             },
+             %{name: :page_size}
+           ]
          },
          %{
            id: "stub.permissions.list",
@@ -132,7 +146,12 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            verb: :get,
            auth_profile: :user,
            auth_profiles: [:user],
-           input: [%{name: :fields}]
+           input: [
+             %{
+               name: :fields,
+               metadata: %{presets: Fields.file_presets()}
+             }
+           ]
          }
        ]}
     end
@@ -156,6 +175,67 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            ]
          }
        }}
+    end
+  end
+
+  defmodule StubDriveBrowsing do
+    def actions(_integration) do
+      {:ok,
+       [
+         storage_action("stub.list", :list_items),
+         storage_action("stub.get", :get_item),
+         storage_action("stub.move", :move_item)
+       ]}
+    end
+
+    defp storage_action(id, operation) do
+      %{
+        id: id,
+        resource: :file_storage,
+        auth_profile: :user,
+        metadata: FileStorage.metadata(operation)
+      }
+    end
+
+    def invoke(_integration, "stub.list", params, _opts) do
+      send(self(), {:drive_page_request, params})
+
+      case ListRequest.new(params) do
+        {:ok, %{page_token: "second"}} ->
+          {:ok, %{items: [%{id: "record", name: "Report", kind: "file"}], next_page_token: nil}}
+
+        {:ok, _} ->
+          {:ok, %{items: [], next_page_token: "second"}}
+
+        error ->
+          error
+      end
+    end
+
+    def invoke(
+          _integration,
+          "stub.get",
+          %{item_id: "new-parent", include_permissions: true},
+          _opts
+        ) do
+      permissions = [
+        %{id: "active", principal_type: "user", role: "editor", email: "active@example.com"},
+        %{
+          id: "expired",
+          principal_type: "user",
+          role: "editor",
+          email: "expired@example.com",
+          expires_at: "2010-01-01T00:00:00Z"
+        }
+      ]
+
+      {:ok,
+       %{item: %{id: "new-parent", kind: "folder", name: "Destination", permissions: permissions}}}
+    end
+
+    def invoke(_integration, "stub.move", params, _opts) do
+      send(self(), {:drive_update_request, params})
+      {:ok, %{item: %{id: "record", name: "Report", kind: "file", parent_ids: ["new-parent"]}}}
     end
   end
 
@@ -1527,7 +1607,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     grant
   end
 
-  test "invokes list_files intent using jido_connect runtime" do
+  test "invokes native resource listing using the jido_connect runtime" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     grant = create_active_grant!(credential, config.id)
@@ -1541,7 +1621,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert opts[:credential_lease].connection_id == "grant:#{grant.id}"
   end
 
-  test "list_files attaches materialization handles to metadata file records" do
+  test "resource listing attaches materialization handles to metadata file records" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -1563,7 +1643,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert locator["document_mime_type"] == "application/pdf"
   end
 
-  test "list_files preserves inline content without a materialization handle" do
+  test "resource listing preserves inline content without a materialization handle" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -1701,7 +1781,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              JidoConnectBridge.create_file(config, %{"name" => "Doc", "content" => "hello"})
   end
 
-  test "list_files preserves service_account profile when action has no auth_profiles" do
+  test "resource listing preserves service_account profile when the action has no auth_profiles" do
     {:ok, credential} =
       Connect.create_credential(%{
         name: "cred-jwt-#{System.unique_integer([:positive])}",
@@ -1745,14 +1825,14 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [%Zaq.Contracts.Record{id: "f1"}]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert_received {:invoke_files, _params, opts}
     assert opts[:context].connection.profile == :service_account
     assert opts[:credential_lease].profile == :service_account
   end
 
-  test "list_files with stale jwt_bearer grant mints token and persists grant token cache" do
+  test "resource listing with a stale jwt_bearer grant mints and caches a token" do
     config =
       insert_data_source_config(:google_drive, %{
         settings: %{"connect" => %{"credential_id" => "999"}}
@@ -1771,7 +1851,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [%Zaq.Contracts.Record{id: "f1"} | _]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert_received {:service_account_mint_token, credentials, opts}
     assert credentials.client_email == "svc@example.iam.gserviceaccount.com"
@@ -1785,13 +1865,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert %DateTime{} = payload.expires_at
   end
 
-  test "list_files opportunistically maps embedded permissions on item records" do
+  test "resource listing maps embedded permissions on item records" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: records}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     item = Enum.find(records, &(&1.id == "f2"))
     assert is_list(item.permissions)
@@ -1805,12 +1885,24 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert permission.attributes["access_rights"] == ["delete", "edit", "move", "read"]
   end
 
-  test "list_files adds google drive permission fields when include_permissions is true" do
+  test "native listing preserves the original file and permission payloads" do
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    assert {:ok, %{records: records}} = JidoConnectBridge.list_resources(config, %{})
+    assert %Record{raw: raw, permissions: [permission]} = Enum.find(records, &(&1.id == "f2"))
+    assert raw["id"] == "f2"
+    refute Map.has_key?(raw, :id)
+    assert raw["permissions"] == [permission.raw]
+    assert permission.raw["emailAddress"] == "owner@example.com"
+  end
+
+  test "resource listing requests Drive permission fields when include_permissions is true" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
-    assert {:ok, _} = JidoConnectBridge.list_files(config, %{include_permissions: true})
+    assert {:ok, _} = JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert_received {:invoke_files, params, _opts}
     fields = Map.get(params, :fields) || Map.get(params, "fields")
@@ -1819,9 +1911,17 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   end
 
   test "Google Drive browser listing passes the connector schema" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params
+      assert query["fields"] =~ "permissions("
+      assert query["q"] =~ "'root' in parents"
+      Req.Test.json(conn, %{"files" => []})
+    end)
 
     assert {:ok, _} =
              JidoConnectBridge.list_files(config, %{
@@ -1829,53 +1929,219 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                "filters" => %{"parent" => "root"},
                "include_permissions" => true
              })
-
-    assert_received {:invoke_files, params, _opts}
-
-    assert {:ok, %{fields: fields, query: query}} = Zoi.parse(ListFiles.schema(), params)
-    assert fields =~ "permissions("
-    assert query =~ "'root' in parents"
   end
 
-  property "Google Drive listing updates supplied parameter keys without adding aliases" do
+  test "Drive Search requests permissions from the native action it invokes" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
-    schema = ListFiles.schema()
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params
+      assert query["fields"] =~ "permissions("
+      assert query["q"] == "name contains 'report'"
+      Req.Test.json(conn, %{"files" => []})
+    end)
+
+    assert {:ok, %Zaq.Contracts.RecordPage{}} =
+             JidoConnectBridge.search_files(config, %{
+               "query" => "report",
+               "include_permissions" => true
+             })
+  end
+
+  test "canonical browsing never falls back to native resource listing" do
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
+
+    assert {:error, :unsupported} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, :unsupported} = JidoConnectBridge.list_files(config, %{"filters" => %{}})
+    refute_received {:invoke_files, _, _}
+  end
+
+  property "the normalized listing handles atom and string keys without aliases or provider fields" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    credential = create_credential!()
+    _grant = create_active_grant!(credential, config.id)
 
     check all(
-            fields_key <- member_of([:fields, "fields"]),
-            query_key <- member_of([:query, "query"]),
-            supports_key <- member_of([:supports_all_drives, "supports_all_drives"]),
-            include_key <-
-              member_of([:include_items_from_all_drives, "include_items_from_all_drives"]),
-            all_drives? <- boolean(),
+            filters_key <- member_of([:filters, "filters"]),
+            parent_key <- member_of([:parent, "parent"]),
+            shared_key <- member_of([:include_shared, "include_shared"]),
+            permissions_key <- member_of([:include_permissions, "include_permissions"]),
+            shared? <- boolean(),
+            permissions? <- boolean(),
             max_runs: 20
           ) do
       params = %{
-        "filters" => %{"parent" => "folder-1", "all_drives" => all_drives?},
-        "include_permissions" => true,
-        fields_key => "nextPageToken,files(id,name)",
-        query_key => "previous query",
-        supports_key => not all_drives?,
-        include_key => not all_drives?
+        filters_key => %{parent_key => "folder-1", shared_key => shared?},
+        permissions_key => permissions?
       }
 
       assert {:ok, _} = JidoConnectBridge.list_files(config, params)
-      assert_received {:invoke_files, request, _opts}
+      assert_received {:drive_page_request, request}
 
-      assert {:ok,
-              %{supports_all_drives: ^all_drives?, include_items_from_all_drives: ^all_drives?}} =
-               Zoi.parse(schema, request)
-
-      assert request[fields_key] =~ "files(id,name,permissions("
-      assert request[query_key] =~ "'folder-1' in parents"
-      assert request[supports_key] == all_drives?
-      assert request[include_key] == all_drives?
+      assert request == %{
+               parent_id: "folder-1",
+               include_shared: shared?,
+               include_permissions: permissions?,
+               page_size: ListRequest.default_page_size()
+             }
     end
   end
 
-  test "list_files maps embedded struct permissions with permission_id" do
+  test "listing preserves false flags, an empty token and the caller's original filters" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    filters = %{"include_shared" => true, "trashed" => false, include_shared: false, kind: :file}
+
+    params = %{
+      "page_token" => "",
+      "include_permissions" => true,
+      include_permissions: false,
+      filters: filters
+    }
+
+    assert {:ok, %{filters: ^filters}} = JidoConnectBridge.list_files(config, params)
+
+    assert_received {:drive_page_request,
+                     %{
+                       page_token: "",
+                       kind: "file",
+                       trashed: false,
+                       include_shared: false,
+                       include_permissions: false
+                     }}
+  end
+
+  test "Google Drive accepts and returns continuation tokens for a folder listing" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    params = %{
+      "filters" => %{"parent" => "folder-id", "include_shared" => false},
+      "page_size" => 5
+    }
+
+    assert {:ok, %{records: [], pagination: %{cursor: "second", has_more?: true}}} =
+             JidoConnectBridge.list_files(config, params)
+
+    assert_received {:drive_page_request, initial}
+    assert {:ok, %{page_size: 5}} = ListRequest.new(initial)
+
+    assert {:ok,
+            %{records: [%Record{id: "record"}], pagination: %{cursor: nil, has_more?: false}}} =
+             JidoConnectBridge.list_files(config, Map.put(params, "page_token", "second"))
+
+    assert_received {:drive_page_request, next}
+
+    assert {:ok, %{parent_id: "folder-id", include_shared: false, page_token: "second"}} =
+             ListRequest.new(next)
+  end
+
+  test "Google Drive moves a record to the selected opaque folder ID" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    assert {:ok, %{record: %Record{id: "record"}}} =
+             JidoConnectBridge.update_file(
+               config,
+               %{"file_id" => "record", "parent_id" => "new-parent"},
+               %{skip_permissions: true}
+             )
+
+    assert_received {:drive_update_request, params}
+
+    assert params == %{item_id: "record", destination_parent_id: "new-parent"}
+
+    assert {:error, :unauthorized} =
+             JidoConnectBridge.update_file(
+               config,
+               %{"file_id" => "record", "parent_id" => "new-parent"},
+               %{actor: %{person_id: nil}}
+             )
+
+    refute_received {:drive_update_request, _}
+  end
+
+  test "mixed-key moves reject extra edits before invoking the connector" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    params = %{"file_id" => "record", "config_id" => config.id, parent_id: "new-parent"}
+    context = %{skip_permissions: true}
+
+    assert {:error, :move_requires_separate_update} =
+             JidoConnectBridge.update_file(config, Map.put(params, "name", "renamed"), context)
+
+    refute_received {:drive_update_request, _}
+    assert {:ok, _} = JidoConnectBridge.update_file(config, params, context)
+
+    assert_received {:drive_update_request,
+                     %{item_id: "record", destination_parent_id: "new-parent"}}
+  end
+
+  test "a move requires a live edit grant on the normalized destination" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+
+    assert {:ok, active} =
+             People.create_person(%{full_name: "Editor", email: "active@example.com"})
+
+    assert {:ok, expired} =
+             People.create_person(%{full_name: "Former editor", email: "expired@example.com"})
+
+    params = %{"file_id" => "record", "parent_id" => "new-parent"}
+
+    assert {:error, :unauthorized} =
+             JidoConnectBridge.update_file(config, params, %{actor: %{person_id: expired.id}})
+
+    refute_received {:drive_update_request, _}
+
+    assert {:ok, %{record: %Record{parent_id: "new-parent"}}} =
+             JidoConnectBridge.update_file(config, params, %{actor: %{person_id: active.id}})
+
+    assert_received {:drive_update_request,
+                     %{item_id: "record", destination_parent_id: "new-parent"}}
+  end
+
+  test "Drive continuation is identical for BO, the Action and a workflow step" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
+    config = insert_data_source_config(:google_drive)
+    create_active_grant!(create_credential!(), config.id)
+    stub(Zaq.NodeRouterMock, :dispatch, fn event -> event end)
+
+    params = %{provider: "google_drive", config_id: config.id, parent_id: "folder-id"}
+
+    assert {:ok, %{pagination: %{cursor: "second"}} = page} =
+             Jido.Exec.run(ListDocuments, params, %{}, timeout: 0)
+
+    assert {:ok, ^page} = DataSourceEvents.list_documents(params, nil)
+
+    assert {:ok, workflow} =
+             Workflows.create_workflow(%{
+               name: "Browse Drive",
+               steps: %{"nodes" => [], "edges" => []}
+             })
+
+    assert {:ok, run} = Workflows.create_run(workflow, %{})
+
+    step = %{wrapped_module: ListDocuments, run_id: run.id, step_name: "browse", step_index: 0}
+    assert {:ok, result} = StepRunner.run(Map.merge(step, params), %{})
+
+    assert Map.take(result, [:records, :pagination, :count]) ==
+             Map.take(page, [:records, :pagination, :count])
+  end
+
+  test "resource listing maps embedded struct permissions with permission_id" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -1887,7 +2153,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert [%Zaq.Contracts.Record{id: "sp1", kind: :permission, name: "Struct Owner"}] =
              record.permissions
@@ -1936,7 +2202,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
         expires_at: DateTime.add(DateTime.utc_now(), 3600, :second)
       })
 
-    assert {:ok, _} = JidoConnectBridge.list_files(config, %{})
+    assert {:ok, _} = JidoConnectBridge.list_resources(config, %{})
     assert_received {:invoke_files, _params, opts}
     assert opts[:context].connection.id == "grant:#{grant_b.id}"
   end
@@ -2015,7 +2281,8 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, snapshot} = JidoConnectBridge.capability_snapshot(config)
-    assert snapshot.resolved[:list_items] == "google.drive.files.list"
+    assert :list_items in snapshot.unsupported
+    assert snapshot.resolved[:count_items] == "google.drive.files.list"
     assert :list_principals in snapshot.unsupported
   end
 
@@ -2126,11 +2393,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert :watch_changes_webhook in snapshot.unsupported
   end
 
-  test "capability_snapshot resolves provider capabilities when implementation is present" do
+  test "capability_snapshot distinguishes native listing for counts from document browsing" do
     config = insert_data_source_config(:sharepoint)
 
     assert {:ok, snapshot} = JidoConnectBridge.capability_snapshot(config)
-    assert snapshot.resolved[:list_items] == "sharepoint.files.list"
+    assert :list_items in snapshot.unsupported
+    assert snapshot.resolved[:count_items] == "sharepoint.files.list"
+  end
+
+  test "capability_snapshot advertises the connector's normalized listing and Move" do
+    use_real_drive()
+    config = insert_data_source_config(:google_drive)
+
+    assert {:ok, snapshot} = JidoConnectBridge.capability_snapshot(config)
+    assert snapshot.resolved[:list_items] == "google.drive.storage.items.list"
+    assert snapshot.resolved[:move_item] == "google.drive.storage.item.move"
   end
 
   # ---------------------------------------------------------------------------
@@ -2231,7 +2508,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:error, :credential_not_found} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
   end
 
   # ---------------------------------------------------------------------------
@@ -2341,21 +2618,28 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # list_files filter/projection branches
   # ---------------------------------------------------------------------------
 
-  test "list_files with standard list filters applies build_provider_list_query" do
+  test "the connector translates standard folder listing filters to its native query" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params["q"]
+      assert query =~ "'root' in parents"
+      assert query =~ "trashed = false"
+      assert query =~ "mimeType = 'application/vnd.google-apps.folder'"
+      Req.Test.json(conn, %{"files" => []})
+    end)
 
     assert {:ok, _page} =
              JidoConnectBridge.list_files(config, %{
                "filters" => %{"kind" => "folder", "parent" => "root", "trashed" => false}
              })
-
-    assert_received {:invoke_files, params, _opts}
-    assert is_binary(params[:query]) || is_binary(params["query"])
   end
 
   test "browser scopes reach the connector as root and opaque child queries" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -2368,25 +2652,40 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     source = DataSourceBrowser.source(config, scope)
 
     for {parent, expected} <- [{nil, "root"}, {"opaque-child", "opaque-child"}, {nil, "root"}] do
-      params = DataSourceBrowser.list_params(source, parent)
-      assert {:ok, _} = JidoConnectBridge.list_files(config, params)
-      assert_received {:invoke_files, request, _opts}
-      assert request[:query] =~ "'#{expected}' in parents"
-      refute request[:query] =~ "'#{config.id}' in parents"
-      refute request[:query] =~ "'.' in parents"
+      Req.Test.expect(__MODULE__, fn conn ->
+        query = Plug.Conn.fetch_query_params(conn).query_params
+        assert query["q"] =~ "'#{expected}' in parents"
+        refute query["q"] =~ "'#{config.id}' in parents"
+        refute query["q"] =~ "'.' in parents"
+        assert query["supportsAllDrives"] == "true"
 
-      if parent do
-        refute request[:query] =~ "sharedWithMe"
-      else
-        assert request[:query] =~ "sharedWithMe"
-      end
+        if parent do
+          refute query["q"] =~ "sharedWithMe"
+        else
+          assert query["q"] =~ "sharedWithMe"
+        end
+
+        Req.Test.json(conn, %{"files" => []})
+      end)
+
+      params = DataSourceBrowser.listing_params(source, parent)
+      assert {:ok, _} = DataSourceEvents.list_documents(params, nil)
     end
   end
 
   test "list_files excludes shared-with-me clause when nested filters disable shared items" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params["q"]
+      assert query =~ "'folder-1' in parents"
+      assert query =~ "trashed = false"
+      refute query =~ "sharedWithMe = true"
+      Req.Test.json(conn, %{"files" => []})
+    end)
 
     assert {:ok, _page} =
              JidoConnectBridge.list_files(config, %{
@@ -2396,19 +2695,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                  "trashed" => false
                }
              })
-
-    assert_received {:invoke_files, params, _opts}
-    query = params[:query] || params["query"]
-
-    assert query =~ "'folder-1' in parents"
-    assert query =~ "trashed = false"
-    refute query =~ "sharedWithMe = true"
   end
 
   test "list_files includes shared-with-me clause when root filters enable shared items" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params["q"]
+      assert query =~ "'root' in parents"
+      assert query =~ "sharedWithMe = true"
+      assert query =~ "trashed = false"
+      Req.Test.json(conn, %{"files" => []})
+    end)
 
     assert {:ok, _page} =
              JidoConnectBridge.list_files(config, %{
@@ -2418,24 +2719,36 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
                  "trashed" => false
                }
              })
-
-    assert_received {:invoke_files, params, _opts}
-    query = params[:query] || params["query"]
-
-    assert query =~ "'root' in parents"
-    assert query =~ "sharedWithMe = true"
-    assert query =~ "trashed = false"
   end
 
   test "list_files with atom filter keys" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
              JidoConnectBridge.list_files(config, %{
-               filters: %{kind: "folder", parent: "root", trashed: true}
+               filters: %{kind: "folder", parent: "root"}
              })
+
+    assert_received {:drive_page_request, %{parent_id: "root", kind: "folder"}}
+  end
+
+  defp use_real_drive do
+    previous_options = Application.get_env(:jido_connect_google, :google_req_options)
+    Application.put_env(:jido_connect_google, :google_req_options, plug: {Req.Test, __MODULE__})
+    Application.put_env(:zaq, :jido_connect_bridge_catalog_module, Jido.Connect.Catalog)
+
+    on_exit(fn ->
+      if previous_options do
+        Application.put_env(:jido_connect_google, :google_req_options, previous_options)
+      else
+        Application.delete_env(:jido_connect_google, :google_req_options)
+      end
+    end)
+
+    Req.Test.verify_on_exit!()
   end
 
   test "enrich_permissions_projection returns params unchanged when action lacks fields input" do
@@ -2450,7 +2763,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{include_permissions: true})
+             JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert record.id == "f1"
   end
@@ -2459,13 +2772,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # maybe_set_provider_permission_fields variants
   # ---------------------------------------------------------------------------
 
-  test "list_files with include_permissions and fields containing permissions() is unchanged" do
+  test "resource listing keeps an explicit permissions projection unchanged" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{
+             JidoConnectBridge.list_resources(config, %{
                include_permissions: true,
                fields: "id,name,permissions(id,type)"
              })
@@ -2475,13 +2788,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert String.contains?(fields, "permissions(")
   end
 
-  test "list_files with include_permissions and fields containing files() injects permissions" do
+  test "resource listing adds requested permissions inside an explicit files projection" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{
+             JidoConnectBridge.list_resources(config, %{
                include_permissions: true,
                fields: "nextPageToken,files(id,name,mimeType)"
              })
@@ -2492,13 +2805,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert String.contains?(fields, "files(id,name,mimeType,")
   end
 
-  test "list_files with include_permissions and no fields uses default" do
+  test "resource listing uses the permission preset when fields are omitted" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{include_permissions: true})
+             JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert_received {:invoke_files, params, _opts}
     fields = Map.get(params, :fields) || Map.get(params, "fields")
@@ -2647,7 +2960,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.id == "f_atom"
     assert record.name == "atom_name"
@@ -2666,7 +2979,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.kind == :folder
     assert record.name == "Atom Folder"
@@ -2807,7 +3120,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # sanitize_error status code branches
   # ---------------------------------------------------------------------------
 
-  test "sanitize_error with 429 status code via list_files failure" do
+  test "sanitizes a 429 response from resource listing" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -2818,7 +3131,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorWithStatus
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_rate_limited
     assert error.status == 429
     assert error.retryable == true
@@ -2835,7 +3148,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorBinary
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_error
     assert error.message == "something went wrong"
   end
@@ -2851,7 +3164,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorOther
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_error
     assert is_binary(error.message)
   end
@@ -2872,7 +3185,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: records}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     # All three should be identified as root folders
     root_ids = Enum.map(records, & &1.id)
@@ -2921,13 +3234,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   end
 
   # ---------------------------------------------------------------------------
-  # build_provider_list_query with various filter combinations
+  # Normalized list filters
   # ---------------------------------------------------------------------------
 
   test "list_files with trashed filter and parent" do
+    use_real_drive()
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
+
+    Req.Test.expect(__MODULE__, fn conn ->
+      query = Plug.Conn.fetch_query_params(conn).query_params["q"]
+      assert query =~ "'root' in parents"
+      assert query =~ "trashed = true"
+      Req.Test.json(conn, %{"files" => []})
+    end)
 
     assert {:ok, _} =
              JidoConnectBridge.list_files(config, %{
@@ -2936,6 +3257,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   end
 
   test "list_files with kind filter and parent" do
+    Application.put_env(:zaq, :jido_connect_bridge_jido_connect_module, StubDriveBrowsing)
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -2944,19 +3266,21 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
              JidoConnectBridge.list_files(config, %{
                filters: %{kind: "folder", parent: "root"}
              })
+
+    assert_received {:drive_page_request, %{parent_id: "root", kind: "folder"}}
   end
 
   # ---------------------------------------------------------------------------
   # maybe_set_provider_permission_fields with existing files() and permissions() patterns
   # ---------------------------------------------------------------------------
 
-  test "list_files with include_permissions and fields with files() pattern adds permissions inside files()" do
+  test "resource listing adds permissions inside a paginated files projection" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{
+             JidoConnectBridge.list_resources(config, %{
                include_permissions: true,
                fields: "nextPageToken,files(id,name,mimeType)"
              })
@@ -3003,7 +3327,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorForbidden
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_forbidden
   end
 
@@ -3018,7 +3342,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorUnauthorized
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_unauthorized
   end
 
@@ -3033,7 +3357,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorNotFound
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_not_found
     assert error.display_message == "File not found"
   end
@@ -3049,7 +3373,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorUnsupportedProfile
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :unsupported_auth_profile
   end
 
@@ -3057,7 +3381,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   # read_owners with single owner map
   # ---------------------------------------------------------------------------
 
-  test "list_files maps single owner map via read_owners" do
+  test "resource listing maps a single owner map" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -3069,7 +3393,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert length(record.owners) == 1
     assert %{email: "o@example.com"} = hd(record.owners)
@@ -3180,7 +3504,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: records}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     folder = Enum.find(records, &(&1.id == "d1"))
     file = Enum.find(records, &(&1.id == "f1"))
@@ -3219,7 +3543,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.owners == []
   end
@@ -3287,7 +3611,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     # size "2048" parsed as integer → 2048 via read_integer
     assert record.size == 2048
@@ -3331,7 +3655,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorComplexDetails
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert error.code == :provider_error
     assert is_map(error.details)
     # List value in details triggers sanitize_value list branch
@@ -3352,7 +3676,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     # Default StubJidoConnect has file:list and permission:list
     # resolve_capabilities iterates ALL required capabilities
     assert {:ok, snapshot} = JidoConnectBridge.capability_snapshot(config)
-    assert :list_items in Map.keys(snapshot.resolved)
+    assert :list_items in snapshot.unsupported
     assert :count_items in Map.keys(snapshot.resolved)
     assert :list_principals in Map.keys(snapshot.resolved)
     assert :count_principals in Map.keys(snapshot.resolved)
@@ -3375,7 +3699,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     # The non-map guard clause is a catch-all; this test ensures
     # the include_permissions: false path returns params unchanged
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{include_permissions: false})
+             JidoConnectBridge.list_resources(config, %{include_permissions: false})
 
     assert_received {:invoke_files, params, _opts}
     # When include_permissions is false, fields should not contain permissions(
@@ -3575,7 +3899,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     end
   end
 
-  test "list_files handles empty files list with no atom keys" do
+  test "resource listing accepts an empty files list with string keys" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
@@ -3587,7 +3911,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: []}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
   end
 
   # ---------------------------------------------------------------------------
@@ -3656,7 +3980,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.parent_ids == ["parent1"]
   end
@@ -3691,16 +4015,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   end
 
   # ---------------------------------------------------------------------------
-  # maybe_apply_standard_list_filters with nil filters returns params unchanged
+  # Native resource listing without filters
   # ---------------------------------------------------------------------------
 
-  test "list_files with nil filters passes params through unchanged" do
+  test "resource listing without filters does not send a query" do
     config = insert_data_source_config(:google_drive)
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert_received {:invoke_files, params, _opts}
     refute Map.has_key?(params, :query)
@@ -3723,7 +4047,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: records}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert length(records) == 2
     # d1 has type: "directory" which should be :folder
@@ -3770,7 +4094,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.description == "42"
   end
@@ -3958,7 +4282,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
 
     # include_permissions=true with non-binary provider hits line 542
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{include_permissions: true})
+             JidoConnectBridge.list_resources(config, %{include_permissions: true})
   end
 
   # ---------------------------------------------------------------------------
@@ -3994,7 +4318,13 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
            resource: :file,
            verb: :list,
            auth_profiles: [:user],
-           input: [%{"name" => "fields"}, %{name: :page_size}]
+           input: [
+             %{
+               "name" => "fields",
+               "metadata" => %{"presets" => Fields.file_list_presets()}
+             },
+             %{name: :page_size}
+           ]
          }
        ]}
     end
@@ -4028,7 +4358,16 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     end
 
     def describe_tool({_provider, "google.drive.files.list"}, _opts) do
-      {:ok, %{input: [%{"name" => "fields"}, %{name: :page_size}]}}
+      {:ok,
+       %{
+         input: [
+           %{
+             name: :fields,
+             metadata: %{presets: Fields.file_list_presets()}
+           },
+           %{name: :page_size}
+         ]
+       }}
     end
 
     def call_tool({_provider, "google.drive.files.list"}, params, opts) do
@@ -4049,7 +4388,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{include_permissions: true})
+             JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert record.id == "f1"
   end
@@ -4065,7 +4404,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectStringFieldsInput
     )
 
-    assert {:ok, _} = JidoConnectBridge.list_files(config, %{include_permissions: true})
+    assert {:ok, _} = JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert_received {:invoke_files, params, _opts}
     fields = Map.get(params, :fields) || Map.get(params, "fields")
@@ -4090,7 +4429,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       end
     end)
 
-    assert {:ok, _} = JidoConnectBridge.list_files(config, %{include_permissions: true})
+    assert {:ok, _} = JidoConnectBridge.list_resources(config, %{include_permissions: true})
 
     assert_received {:invoke_files, params, _opts}
     fields = Map.get(params, :fields) || Map.get(params, "fields")
@@ -4108,7 +4447,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{
+             JidoConnectBridge.list_resources(config, %{
                include_permissions: true,
                fields: "id,name"
              })
@@ -4133,7 +4472,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     # non-google_drive providers. Any non-google_drive call with include_permissions=true
     # hits this.
     assert {:ok, _} =
-             JidoConnectBridge.list_files(config, %{include_permissions: true})
+             JidoConnectBridge.list_resources(config, %{include_permissions: true})
   end
 
   # ---------------------------------------------------------------------------
@@ -4163,7 +4502,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert_raise RuntimeError, ~r/missing required id/, fn ->
-      JidoConnectBridge.list_files(config, %{})
+      JidoConnectBridge.list_resources(config, %{})
     end
   end
 
@@ -4205,7 +4544,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.created_at == ~U[2024-01-15 10:30:00Z]
     assert record.modified_at == nil
@@ -4248,7 +4587,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.size == nil
   end
@@ -4298,7 +4637,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorNonMapDetails
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     # Non-map details triggers sanitize_map(_,) -> %{} at line 772
     assert error.details == %{}
   end
@@ -4314,7 +4653,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectErrorStructDetails
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     assert is_map(error.details)
     assert error.details["message"] == "is required"
   end
@@ -4357,7 +4696,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     # name is "Doc" (binary) -> stays binary
     assert record.name == "Doc"
@@ -4395,7 +4734,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectUnsupportedProfileReason
     )
 
-    assert {:error, error} = JidoConnectBridge.list_files(config, %{})
+    assert {:error, error} = JidoConnectBridge.list_resources(config, %{})
     # map_get_atom for :reason key with "not_an_atom" value returns nil
     # so code defaults to :provider_error
     assert error.code == :provider_error
@@ -4644,7 +4983,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     credential = create_credential!()
     _grant = create_active_grant!(credential, config.id, "user")
 
-    result = JidoConnectBridge.list_files(config, %{})
+    result = JidoConnectBridge.list_resources(config, %{})
     assert match?({:ok, _}, result) or match?({:error, _}, result)
   end
 
@@ -4698,7 +5037,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
       StubJidoConnectNonListPayload
     )
 
-    assert {:ok, page} = JidoConnectBridge.list_files(config, %{})
+    assert {:ok, page} = JidoConnectBridge.list_resources(config, %{})
     assert page.records == []
   end
 
@@ -4746,7 +5085,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: records}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     f1 = Enum.find(records, &(&1.id == "f1"))
     f2 = Enum.find(records, &(&1.id == "f2"))
@@ -4792,7 +5131,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert record.permissions == nil
   end
@@ -4811,7 +5150,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     _grant = create_active_grant!(credential, config.id)
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [_, record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     # The file "f2" has permissions embedded -> principal_keys produces a key
     assert record.permissions != nil
@@ -4874,7 +5213,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert_raise RuntimeError, ~r/missing required id/, fn ->
-      JidoConnectBridge.list_files(config, %{})
+      JidoConnectBridge.list_resources(config, %{})
     end
   end
 
@@ -6023,7 +6362,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     end
   end
 
-  test "list_files with app_user owner_type selects app_user profile" do
+  test "resource listing with app_user owner_type selects the app_user profile" do
     config =
       insert_data_source_config(:google_drive, %{
         settings: %{"connect" => %{"credential_id" => "1"}}
@@ -6036,10 +6375,10 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: _}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
   end
 
-  test "list_files with installation owner_type hits catch-all profile candidates" do
+  test "resource listing with installation owner_type uses the catch-all profile candidates" do
     config =
       insert_data_source_config(:google_drive, %{
         settings: %{"connect" => %{"credential_id" => "1"}}
@@ -6052,7 +6391,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: _}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
   end
 
   # ---------------------------------------------------------------------------
@@ -6308,7 +6647,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     )
 
     assert {:ok, %Zaq.Contracts.RecordPage{records: [record]}} =
-             JidoConnectBridge.list_files(config, %{})
+             JidoConnectBridge.list_resources(config, %{})
 
     assert length(record.owners) == 2
 

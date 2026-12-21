@@ -3,6 +3,8 @@ defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs do
 
   alias Zaq.Contracts.{Record, RecordPage}
 
+  import Zaq.Test.DocumentListingFixtures
+
   def put_bridge(provider, bridge_module) do
     channels = Application.get_env(:zaq, :channels, %{})
     provider_config = Map.get(channels, provider, %{})
@@ -19,11 +21,11 @@ defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs do
   end
 
   def page(records, cursor) do
-    %RecordPage{
+    signed_listing_page(%RecordPage{
       resource_type: :folder,
       records: records,
-      pagination: %{cursor: cursor}
-    }
+      pagination: %{cursor: cursor, has_more?: not is_nil(cursor)}
+    })
   end
 end
 
@@ -74,8 +76,7 @@ defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs.ContinuationThenHalt do
        [
          Stubs.record("folder-b", "Bravo"),
          Stubs.record("folder-a", "Alpha"),
-         Stubs.record("folder-b", "Bravo"),
-         :not_a_record
+         Stubs.record("folder-b", "Bravo")
        ],
        nil
      )}
@@ -128,13 +129,13 @@ defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs.NilError do
   def list_files(_config, _params, _context), do: {:error, nil}
 end
 
-defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs.NilIdDuplicate do
+defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs.DuplicateRecord do
   @moduledoc false
 
   alias Zaq.Test.ProviderLiveDataSourceBridgeStubs, as: Stubs
 
   def list_files(_config, _params, _context) do
-    record = Stubs.record(nil, "Shared Folder")
+    record = Stubs.record("shared-folder", "Shared Folder")
 
     {:ok, Stubs.page([record, record], nil)}
   end
@@ -143,10 +144,10 @@ end
 defmodule Zaq.Test.ProviderLiveDataSourceBridgeStubs.NonListRecordsPage do
   @moduledoc false
 
-  alias Zaq.Test.ProviderLiveDataSourceBridgeStubs, as: Stubs
+  alias Zaq.Contracts.RecordPage
 
   def list_files(_config, _params, _context) do
-    {:ok, Stubs.page(:not_a_list, nil)}
+    {:ok, %RecordPage{resource_type: :folder, records: :not_a_list}}
   end
 end
 

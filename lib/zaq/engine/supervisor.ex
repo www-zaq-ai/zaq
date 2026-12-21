@@ -42,6 +42,7 @@ defmodule Zaq.Engine.Supervisor do
     children = [
       {Registry, keys: :unique, name: Zaq.Engine.Workflows.RunRegistry},
       Zaq.Engine.Telemetry.Supervisor,
+      Zaq.Engine.ResourceLifecycle.Supervisor,
       Zaq.People.AuthRateLimiter,
       %{
         id: Zaq.Engine.Extension.ActionSupervisor,

@@ -10,6 +10,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
   attr :move_current_dir, :string, required: true
   attr :move_breadcrumbs, :list, required: true
   attr :move_folders, :list, required: true
+  attr :move_has_more, :boolean, default: false
 
   def modal_move(assigns) do
     ~H"""
@@ -70,8 +71,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               </svg>
             </button>
             <button
-              phx-click="move_navigate"
-              phx-value-path="."
+              phx-click="move_root"
               class="zaq-text-accent hover:underline"
             >
               root
@@ -80,7 +80,7 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               <span class="text-black/20">/</span>
               <button
                 phx-click="move_navigate"
-                phx-value-path={crumb.path}
+                phx-value-folder={crumb.id}
                 class="zaq-text-accent hover:underline"
               >
                 {crumb.name}
@@ -98,13 +98,13 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
           </div>
 
           <div class="rounded-xl bg-[#fafafa] border border-black/[0.06] max-h-56 overflow-y-auto">
-            <div :if={@move_folders == []} class="px-4 py-6 text-center">
+            <div :if={@move_folders == [] and not @move_has_more} class="px-4 py-6 text-center">
               <p class="font-mono text-[0.75rem] text-black/30">No subfolders</p>
             </div>
             <div
               :for={folder <- @move_folders}
               phx-click="move_navigate"
-              phx-value-path={Path.join(@move_current_dir, folder.name)}
+              phx-value-folder={folder.id}
               class="flex items-center gap-2.5 px-4 py-2.5 cursor-pointer transition-colors border-b border-black/[0.04] last:border-0 hover:bg-black/[0.02]"
             >
               <svg class="w-4 h-4 text-amber-400 shrink-0" fill="currentColor" viewBox="0 0 20 20">
@@ -120,6 +120,17 @@ defmodule ZaqWeb.Components.DesignSystem.ModalMove do
               >
                 <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
               </svg>
+            </div>
+            <div :if={@move_has_more} class="flex justify-center p-2">
+              <ZaqWeb.Components.DesignSystem.Button.button
+                id="move-load-more"
+                variant={:secondary}
+                phx-click="load_more_move_folders"
+                loading
+                loading_label="Loading folders…"
+              >
+                Load more folders
+              </ZaqWeb.Components.DesignSystem.Button.button>
             </div>
           </div>
         </div>

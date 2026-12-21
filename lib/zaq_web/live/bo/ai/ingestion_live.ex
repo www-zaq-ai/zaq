@@ -9,7 +9,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     only: [file_ingestion_status: 2, record_folder?: 1, record_path: 1]
 
   alias Zaq.Accounts.People
-  alias Zaq.Agent.Tools.DataSource.CreateDocument
   alias Zaq.Agent.Tools.General.EncodeBase64
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Contracts.{PreparationProgress, Record}
@@ -63,8 +62,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        provider: provider,
        provider_config_id: provider_config_id,
        provider_folder_stack: [],
-       provider_page: nil,
        provider_page_token: nil,
+       provider_used_tokens: MapSet.new(),
        provider_error: nil,
        current_dir: ".",
        breadcrumbs: [],
@@ -122,6 +121,9 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
        watch_error_message: nil,
        # Move modal state
        move_folders: [],
+       move_folder_stack: [],
+       move_page_token: nil,
+       move_used_tokens: MapSet.new(),
        move_current_dir: ".",
        move_breadcrumbs: [],
        ingestion_map: %{},
@@ -383,6 +385,13 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     {:noreply, provider_go_back(socket)}
   end
 
+  def handle_event("load_more_documents", _params, socket) do
+    case socket.assigns.provider_page_token do
+      nil -> {:noreply, socket}
+      token -> {:noreply, load_provider_page(socket, token)}
+    end
+  end
+
   def handle_event("toggle_select", %{"path" => path}, socket) do
     selected =
       if MapSet.member?(socket.assigns.selected, path),
@@ -614,47 +623,67 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          modal_name: record_display_name(socket, path),
          modal_error: nil,
          move_current_dir: ".",
-         move_breadcrumbs: []
+         move_breadcrumbs: [],
+         move_folder_stack: []
        )
-       |> load_move_folders(".")}
+       |> reset_move_listing()}
     else
       {:noreply, put_flash(socket, :info, "This data source does not support move operations.")}
     end
   end
 
-  def handle_event("move_navigate", %{"path" => path}, socket) do
-    {:noreply,
-     socket
-     |> assign(move_current_dir: path)
-     |> assign_move_breadcrumbs(path)
-     |> load_move_folders(path)}
+  def handle_event("move_navigate", %{"folder" => id}, %{assigns: %{modal: :move}} = socket) do
+    stack = socket.assigns.move_folder_stack
+
+    next_stack =
+      case Enum.find_index(stack, &(&1.id == id)) do
+        nil -> DataSourceBrowser.enter_folder(stack, socket.assigns.move_folders, id)
+        index -> Enum.take(stack, index + 1)
+      end
+
+    socket = if next_stack == stack, do: socket, else: change_move_folder(socket, next_stack)
+    {:noreply, socket}
   end
 
-  def handle_event("move_go_back", _params, socket) do
-    parent = parent_dir(socket.assigns.move_current_dir)
-
-    {:noreply,
-     socket
-     |> assign(move_current_dir: parent)
-     |> assign_move_breadcrumbs(parent)
-     |> load_move_folders(parent)}
+  def handle_event("move_root", _params, %{assigns: %{modal: :move}} = socket) do
+    {:noreply, change_move_folder(socket, [])}
   end
+
+  def handle_event("move_go_back", _params, %{assigns: %{modal: :move}} = socket) do
+    {:noreply, change_move_folder(socket, Enum.drop(socket.assigns.move_folder_stack, -1))}
+  end
+
+  def handle_event("load_more_move_folders", _params, %{assigns: %{modal: :move}} = socket) do
+    case socket.assigns.move_page_token do
+      nil -> {:noreply, socket}
+      token -> {:noreply, load_move_folders(socket, token)}
+    end
+  end
+
+  def handle_event(event, _params, socket)
+      when event in ~w(move_navigate move_root move_go_back load_more_move_folders),
+      do: {:noreply, socket}
 
   def handle_event("confirm_move", _params, socket) do
     source = socket.assigns.modal_path
-    dest_dir = socket.assigns.move_current_dir
-    name = Path.basename(source)
-    dest = Path.join(dest_dir, name)
+    record = socket.assigns.records_by_path[source]
+    parent = move_parent_id(socket)
 
     cond do
-      Path.dirname(source) == dest_dir ->
+      is_nil(record) ->
+        {:noreply, assign(socket, modal_error: "The item is no longer available.")}
+
+      parent in (record.parent_ids || []) ->
         {:noreply, assign(socket, modal_error: "Already in this folder.")}
 
-      String.starts_with?(dest_dir, source <> "/") ->
+      is_nil(parent) ->
+        {:noreply, assign(socket, modal_error: "Select a destination folder.")}
+
+      Enum.any?(socket.assigns.move_folder_stack, &(&1.id == record.id)) or parent == record.id ->
         {:noreply, assign(socket, modal_error: "Cannot move a folder into itself.")}
 
       true ->
-        do_move(socket, source, dest, name, dest_dir)
+        do_move(socket, source, record.name, parent)
     end
   end
 
@@ -1018,10 +1047,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     if Path.extname(filename) == "", do: filename <> ".md", else: filename
   end
 
-  defp parent_dir("."), do: "."
-
-  defp parent_dir(path), do: Path.dirname(path)
-
   defp do_rename(socket, old_path, _new_path, new_name) do
     case update_data_source_file(socket, old_path, %{"name" => new_name}) do
       {:ok, _result} ->
@@ -1036,10 +1061,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     end
   end
 
-  defp do_move(socket, source, _dest, name, dest_dir) do
-    case update_data_source_file(socket, source, %{
-           "path" => data_source_parent(socket, dest_dir)
-         }) do
+  defp do_move(socket, source, name, parent) do
+    dir = socket.assigns.move_current_dir
+
+    case update_data_source_file(socket, source, %{"parent_id" => parent}) do
       {:ok, _result} ->
         {:noreply,
          socket
@@ -1047,8 +1072,11 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          |> load_entries()
          |> put_flash(
            :info,
-           "Moved \"#{name}\" to #{if dest_dir == ".", do: "root", else: dest_dir}."
+           "Moved \"#{name}\" to #{if dir == ".", do: "root", else: dir}."
          )}
+
+      {:error, :already_in_destination} ->
+        {:noreply, assign(socket, modal_error: "Already in this folder.")}
 
       {:error, reason} ->
         {:noreply, assign(socket, modal_error: "Move failed: #{inspect(reason)}")}
@@ -1056,6 +1084,8 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp load_entries(socket) do
+    socket = assign(socket, provider_page_token: nil, provider_used_tokens: MapSet.new())
+
     if Map.get(socket.assigns.action_capabilities, :list, false) do
       load_provider_entries(socket)
     else
@@ -1075,30 +1105,52 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
   end
 
   defp load_provider_entries(socket) do
-    case dispatch_list_files(socket.assigns.provider, provider_list_params(socket), socket) do
-      {:ok, %Zaq.Contracts.RecordPage{} = page} ->
-        records = Enum.map(page.records || [], &with_provider_attrs(&1, socket))
-        {records, ingestion_map} = enrich_provider_records(records, socket)
+    load_provider_page(socket, nil)
+  end
+
+  defp load_provider_page(socket, token) do
+    parent = List.last(socket.assigns.provider_folder_stack)
+    params = browse_params(socket, parent && parent.record_id, token, true)
+
+    case browse_documents(socket, params) do
+      {:ok, %{records: records} = page} ->
+        records = Enum.map(records, &with_provider_attrs(&1, socket))
+        used_tokens = socket.assigns.provider_used_tokens
+
+        {records, used_tokens} =
+          if token do
+            {Enum.uniq_by(socket.assigns.entries ++ records, &(&1.id || record_path(&1))),
+             MapSet.put(used_tokens, token)}
+          else
+            {records, used_tokens}
+          end
 
         socket
-        |> assign(entries: records)
-        |> assign(records_by_path: records_by_path(records))
-        |> assign(ingestion_map: ingestion_map)
-        |> assign(provider_page: page)
-        |> assign(provider_page_token: get_in(page.pagination, [:cursor]))
-        |> assign(provider_error: nil)
+        |> assign_provider_records(records)
+        |> assign(
+          provider_used_tokens: used_tokens,
+          provider_page_token: DataSourceBrowser.next_page_token(page, used_tokens),
+          provider_error: nil
+        )
 
       {:error, reason} ->
-        socket
-        |> assign(entries: [], records_by_path: %{}, ingestion_map: %{})
-        |> assign(provider_error: "Failed to load provider records: #{inspect(reason)}")
-
-      _ ->
-        socket
-        |> assign(entries: [], records_by_path: %{}, ingestion_map: %{})
-        |> assign(provider_error: "Failed to load provider records.")
+        socket = if token, do: socket, else: assign_provider_records(socket, [])
+        assign(socket, provider_error: provider_listing_error(reason))
     end
   end
+
+  defp assign_provider_records(socket, records) do
+    {records, ingestion_map} = enrich_provider_records(records, socket)
+
+    assign(socket,
+      entries: records,
+      records_by_path: records_by_path(records),
+      ingestion_map: ingestion_map
+    )
+  end
+
+  defp provider_listing_error(%{message: message}),
+    do: "Failed to load provider records: #{message}"
 
   defp load_jobs(socket) do
     opts =
@@ -1308,7 +1360,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
 
   defp maybe_refresh_entries_after_job(socket, %{status: status})
        when status in ["completed", "completed_with_errors", "failed"] do
-    load_entries(socket)
+    refresh_after_job(socket)
   end
 
   # Refresh as soon as chunks are scheduled so the primary record shows progress
@@ -1319,10 +1371,18 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
          ingested_chunks: 0
        })
        when is_integer(total) and total > 0 do
-    load_entries(socket)
+    refresh_after_job(socket)
   end
 
   defp maybe_refresh_entries_after_job(socket, _job), do: socket
+
+  defp refresh_after_job(socket) do
+    if MapSet.size(socket.assigns.provider_used_tokens) > 0 do
+      assign_provider_records(socket, socket.assigns.entries)
+    else
+      load_entries(socket)
+    end
+  end
 
   defp enabled_data_source_sources do
     ChannelConfig
@@ -1390,14 +1450,12 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     call_module.invoke(:ingestion, Ingestion, fun, args)
   end
 
-  defp dispatch_list_files(provider, params, socket) do
-    DataSourceEvents.build_and_dispatch(
-      :data_source_list_files,
-      %{provider: provider, params: params},
+  defp browse_documents(socket, params) do
+    DataSourceEvents.list_documents(
+      params,
       socket.assigns.current_user,
       event_opts: [data_source_bridge_module: data_source_bridge_module()]
     )
-    |> Map.get(:response)
   end
 
   defp dispatch_data_source_action(action, provider, params, socket) do
@@ -1416,10 +1474,10 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
       |> Map.put(:provider, create_document_provider(socket))
       |> Map.merge(create_document_destination(socket))
 
-    action_module =
-      Zaq.Config.get(:zaq, :ingestion_create_document_module, CreateDocument, [])
-
-    action_module.run(params, create_document_context(socket))
+    DataSourceEvents.create_document(params, socket.assigns.current_user,
+      node_router: Zaq.Config.get(:zaq, :ingestion_node_router_module, NodeRouter, []),
+      event_opts: [data_source_bridge_module: data_source_bridge_module()]
+    )
   end
 
   defp create_document_provider(%{assigns: %{provider: provider}}),
@@ -1441,23 +1499,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     socket
     |> active_source_filters()
     |> Map.get("parent")
-  end
-
-  defp data_source_parent(socket, dir) when dir in [nil, "", "."],
-    do: active_source_parent(socket)
-
-  defp data_source_parent(socket, dir) do
-    case active_source_parent(socket) do
-      parent when is_binary(parent) and parent not in ["", "."] -> Path.join(parent, dir)
-      _ -> dir
-    end
-  end
-
-  defp create_document_context(socket) do
-    %{
-      actor: BOActor.build(socket.assigns.current_user),
-      event_opts: [data_source_bridge_module: data_source_bridge_module()]
-    }
   end
 
   defp update_data_source_file(socket, path, attrs) do
@@ -2221,7 +2262,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     %{
       create: capability_resolved?(resolved, :create_item),
       update: capability_resolved?(resolved, :update_item),
-      move: capability_resolved?(resolved, :update_item),
+      move: capability_resolved?(resolved, :move_item),
       delete: capability_resolved?(resolved, :delete_item),
       list: capability_resolved?(resolved, :list_items),
       download: capability_resolved?(resolved, :download_items),
@@ -2292,27 +2333,15 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     end
   end
 
-  defp provider_list_params(socket) do
-    folder = List.last(socket.assigns.provider_folder_stack)
-    source_filters = active_source_filters(socket)
+  defp browse_params(socket, parent_id, token, include_permissions?) do
+    source =
+      socket.assigns.active_source ||
+        %{provider: socket.assigns.provider, config_id: socket.assigns.provider_config_id}
 
-    filters =
-      case folder do
-        %{record_id: id} when is_binary(id) ->
-          Map.merge(source_filters, %{
-            "parent" => id,
-            "include_shared" => false
-          })
-
-        _ ->
-          source_filters
-      end
-
-    %{
-      "config_id" => socket.assigns.provider_config_id,
-      "filters" => filters,
-      "include_permissions" => true
-    }
+    DataSourceBrowser.listing_params(source, parent_id, %{
+      page_token: token,
+      include_permissions: include_permissions?
+    })
   end
 
   defp active_source_filters(%{assigns: %{active_source: %{filters: filters}}})
@@ -2434,49 +2463,62 @@ defmodule ZaqWeb.Live.BO.AI.IngestionLive do
     Enum.count(jobs, &(&1.status in ~w(pending processing)))
   end
 
-  defp load_move_folders(socket, dir) do
-    moving_path = socket.assigns.modal_path
+  defp change_move_folder(socket, stack) do
+    dir = if stack == [], do: ".", else: Enum.map_join(stack, "/", & &1.name)
+    crumbs = Enum.map(stack, &Map.take(&1, [:id, :name]))
 
-    params = %{
-      "config_id" => socket.assigns.provider_config_id,
-      "filters" => %{"parent" => data_source_parent(socket, dir)},
-      "include_permissions" => false
-    }
+    socket
+    |> assign(move_folder_stack: stack, move_current_dir: dir, move_breadcrumbs: crumbs)
+    |> reset_move_listing()
+  end
 
-    case dispatch_list_files(data_source_provider(socket), params, socket) do
-      {:ok, %Zaq.Contracts.RecordPage{records: records}} ->
-        folders =
-          records
-          |> Enum.filter(fn record ->
-            record_folder?(record) and record_path(record) != moving_path
-          end)
-          |> Enum.sort_by(& &1.name)
-
-        assign(socket, move_folders: folders)
-
-      {:error, _} ->
-        assign(socket, move_folders: [])
+  defp move_parent_id(socket) do
+    case List.last(socket.assigns.move_folder_stack) do
+      %{id: id} -> id
+      nil -> active_source_parent(socket)
     end
   end
 
-  defp assign_move_breadcrumbs(socket, "."), do: assign(socket, move_breadcrumbs: [])
-
-  defp assign_move_breadcrumbs(socket, path) do
-    parts = Path.split(path)
-
-    crumbs =
-      parts
-      |> Enum.with_index()
-      |> Enum.map(fn {name, idx} ->
-        %{name: name, path: parts |> Enum.take(idx + 1) |> Path.join()}
-      end)
-
-    assign(socket, move_breadcrumbs: crumbs)
+  defp reset_move_listing(socket) do
+    socket
+    |> assign(
+      move_folders: [],
+      move_used_tokens: MapSet.new(),
+      move_page_token: nil,
+      modal_error: nil
+    )
+    |> load_move_folders(nil)
   end
 
-  # Kept public for backward-compat with tests that call these directly.
-  defdelegate format_size(bytes), to: ZaqWeb.Live.BO.AI.IngestionComponents
-  defdelegate status_pill_classes(status), to: ZaqWeb.Live.BO.AI.IngestionComponents
+  defp load_move_folders(socket, token) do
+    folder = List.last(socket.assigns.move_folder_stack)
+    parent_id = folder && folder.id
+    params = socket |> browse_params(parent_id, token, false) |> Map.put(:kind, "folder")
+
+    case browse_documents(socket, params) do
+      {:ok, %{records: records} = page} ->
+        used_tokens = socket.assigns.move_used_tokens
+        used_tokens = if token, do: MapSet.put(used_tokens, token), else: used_tokens
+
+        folders =
+          records
+          |> Enum.filter(&(record_folder?(&1) and record_path(&1) != socket.assigns.modal_path))
+          |> Enum.map(&DataSourceBrowser.folder/1)
+          |> then(&(socket.assigns.move_folders ++ &1))
+          |> Enum.uniq_by(& &1.id)
+          |> Enum.sort_by(& &1.name)
+
+        assign(socket,
+          move_folders: folders,
+          move_used_tokens: used_tokens,
+          move_page_token: DataSourceBrowser.next_page_token(page, used_tokens),
+          modal_error: nil
+        )
+
+      {:error, reason} ->
+        assign(socket, modal_error: provider_listing_error(reason))
+    end
+  end
 
   defp build_share_targets_options do
     people_opts =

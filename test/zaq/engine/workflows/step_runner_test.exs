@@ -2,11 +2,15 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.General.EncodeBase64
+  alias Zaq.Agent.Tools.Workflow.Condition
+  alias Zaq.Agent.Tools.Workflow.ToUtcDateTime
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.DateOperand
   alias Zaq.Engine.Workflows.StepRunner
+  alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.TestSupport.NestedActionProbe
 
   import ExUnit.CaptureLog
@@ -17,8 +21,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     DraftReplyStub,
     ErrorAction,
     OkAction,
-    OkWithLogsAction,
-    WaitingAction
+    OkWithLogsAction
   }
 
   setup do
@@ -52,6 +55,117 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     %{wrapped_module: mod, run_id: run.id, step_name: step_name, step_index: step_index}
   end
 
+  describe "validated Action execution" do
+    test "applies defaults to JSONB inputs on a top-level step and a map fork" do
+      run = create_run()
+
+      params = Map.put(wp(run, EncodeBase64, "encode", 0), "data", "f")
+      assert {:ok, %{encoded: "Zg=="}} = StepRunner.run(params, %{})
+
+      fork_params =
+        wp(run, EncodeBase64, "encode_fork", 1)
+        |> Map.merge(%{"data" => "f", "padding" => false, __map_index__: 0, timeout_ms: 2_000})
+
+      assert {:ok, %{encoded: "Zg"}} = StepRunner.run(fork_params, %{})
+    end
+
+    test "records missing and invalid required inputs as step failures" do
+      run = create_run()
+      missing = wp(run, EncodeBase64, "missing_data", 0)
+      invalid = Map.put(wp(run, EncodeBase64, "invalid_data", 1), :data, 42)
+
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(missing, %{})
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(invalid, %{})
+
+      assert [missing_step, invalid_step] = Workflows.list_step_runs(run.id)
+      assert missing_step.status == "failed"
+      assert missing_step.errors["reason"] =~ "required"
+      assert invalid_step.status == "failed"
+      assert invalid_step.errors["reason"] =~ "expected string"
+    end
+
+    test "records output validation errors even if the Action returns logs" do
+      defmodule InvalidOutputAction do
+        use Jido.Action,
+          name: "workflow_invalid_output",
+          schema: [],
+          output_schema: [value: [type: :string, required: true]]
+
+        def run(_, _), do: {:ok, %{value: 42}, logs: [%{event: "action_log"}]}
+      end
+
+      run = create_run()
+      params = wp(run, InvalidOutputAction, "invalid_output", 0)
+
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(params, %{})
+      assert [step] = Workflows.list_step_runs(run.id)
+      assert step.status == "failed"
+      assert [%{"event" => "step_failed"}] = step.logs
+    end
+
+    test "the approval signal survives Jido execution without a retry" do
+      run = create_run()
+
+      assert {:error,
+              %Workflows.Conditions.WaitingForApproval{
+                run_id: run_id,
+                step_name: "review",
+                approval_token: nil
+              }} =
+               Jido.Exec.run(HumanInTheLoop, %{}, %{run_id: run.id, step_name: "review"},
+                 timeout: 0,
+                 max_retries: 2,
+                 backoff: 0
+               )
+
+      assert run_id == run.id
+      assert %{step_name: "review", status: "pending"} = Workflows.get_pending_approval(run.id)
+    end
+
+    test "Condition accepts the root fact and nested rules read from JSONB" do
+      run = create_run()
+
+      params =
+        Map.merge(wp(run, Condition, "check_status", 0), %{
+          "status" => "open",
+          "conditions" => [%{"key" => "status", "value" => "open"}]
+        })
+
+      assert {:ok, %{passed: true, input: %{"status" => "open"}}} = StepRunner.run(params, %{})
+    end
+
+    test "Condition persists a resolution failure instead of emitting a routing result" do
+      run = create_run()
+
+      params =
+        Map.merge(wp(run, Condition, "check_status", 0), %{
+          "input" => "start.count",
+          "on_fail" => "continue",
+          "__cascade__" => %{"start" => %{"count" => 2}}
+        })
+
+      assert {:error, _} = StepRunner.run(params, %{})
+
+      assert [%{status: "failed", errors: %{"reason" => reason}}] =
+               Workflows.list_step_runs(run.id)
+
+      assert reason =~ "Condition input must resolve to a map or string"
+    end
+
+    test "ToUtcDateTime accepts a delay read from JSONB" do
+      run = create_run()
+
+      params =
+        Map.put(wp(run, ToUtcDateTime, "schedule_time", 0), "delay", %{
+          "amount" => 15,
+          "unit" => "minutes"
+        })
+
+      assert {:ok, %{datetime: "2026-07-15T12:15:00Z"}} =
+               StepRunner.run(params, %{now: ~U[2026-07-15 12:00:00Z]})
+    end
+  end
+
   defmodule BlockingChild do
     use Jido.Action,
       name: "workflow_blocking_child",
@@ -62,6 +176,8 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   end
 
   defmodule BlockingParent do
+    use Jido.Action, name: "workflow_blocking_parent", schema: []
+
     def run(_, context),
       do: ActionContract.execute(BlockingChild, %{}, context, timeout: 0, max_retries: 0)
   end
@@ -432,6 +548,9 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
         use Jido.Action, name: "scalar_action_aw", schema: []
 
         def run(_params, _context), do: {:ok, "scalar-result"}
+
+        def on_before_validate_output(result), do: {:ok, %{value: result}}
+        def on_after_validate_output(%{value: result}), do: {:ok, result}
       end
 
       run = create_run()
@@ -509,7 +628,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       assert {:error, :waiting_for_human} =
-               StepRunner.run(wp(run, WaitingAction, "hitl_step", 0), %{})
+               StepRunner.run(wp(run, HumanInTheLoop, "hitl_step", 0), %{})
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "waiting"
@@ -518,7 +637,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     test "does not mark StepRun as failed when step returns waiting_for_human" do
       run = create_run()
-      StepRunner.run(wp(run, WaitingAction, "review", 0), %{})
+      StepRunner.run(wp(run, HumanInTheLoop, "review", 0), %{})
 
       [ar] = Workflows.list_step_runs(run.id)
       refute ar.status == "failed"

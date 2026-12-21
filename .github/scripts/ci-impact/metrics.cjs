@@ -1,4 +1,5 @@
 const { validatePlan } = require("./result.cjs");
+const { policyVersion } = require("./plan.cjs");
 
 const workflows = {
   "elixir-ci.yml": {
@@ -18,8 +19,16 @@ const workflows = {
   },
 };
 const timings = new Set(["success", "failure", "cancelled", "timed_out"]);
-const impacts = new Set(["docs", "css", "application", "migration", "journeys", "unknown"]);
+const impacts = new Set([
+  "docs", "css", "application", "migration", "journeys", "unknown",
+  "build_config", "ci_infrastructure", "generated_bindings", "shared_tests",
+  "backend", "frontend", "ingestion", "test_only", "release_metadata",
+]);
 const fallbacks = new Set(["diff_unverified", "unmapped_paths", "empty_diff"]);
+const diffFailures = new Set([
+  "missing_commits", "merge_mismatch", "base_mismatch", "ambiguous_ancestry",
+  "malformed_diff", "unsupported_diff", "git_error",
+]);
 const dayMs = 86_400_000;
 
 function isoDate(value) {
@@ -85,6 +94,9 @@ function runRecord(filename, run, evidence, jobs) {
     mode: plan.mode,
     impacts: [...impacts].filter(impact => plan.impacts?.includes(impact)),
     fallback: fallbacks.has(plan.fallback) ? plan.fallback : null,
+    policyVersion: plan.policyVersion === policyVersion ? policyVersion : null,
+    fullValidation: plan.fullValidation === true && !fallbacks.has(plan.fallback),
+    diffFailure: plan.fallback === "diff_unverified" && diffFailures.has(plan.diffFailure) ? plan.diffFailure : null,
     workers: observed,
   };
 }
@@ -95,14 +107,17 @@ function startOfWeek(timestamp) {
   return day.toISOString().slice(0, 10);
 }
 
-function dashboard(records, now, scan, rates) {
+function dashboard(records, now, scan, rates, { includeHistoricalCandidates = false } = {}) {
   const cutoff = now.getTime() - 90 * dayMs;
   const recent = records.filter(record => Date.parse(record.createdAt) >= cutoff)
     .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   const weeks = new Map();
   const workers = new Map();
   const missed = [];
-  const shadow = recent.filter(record => record.mode === "shadow");
+  const selection = { assessedRuns: 0, eligibleRuns: 0, fullValidationRuns: 0, fallbackReasons: {}, actualSeconds: 0 };
+  const assessed = recent.filter(record => includeHistoricalCandidates || record.policyVersion === policyVersion);
+  const assessedSet = new Set(assessed);
+  const shadow = assessed.filter(record => record.mode === "shadow");
   const shadowWorkflows = new Map();
   for (const record of shadow) {
     if (record.workers.some(worker => worker.expected && !timings.has(worker.status))) continue;
@@ -111,6 +126,19 @@ function dashboard(records, now, scan, rates) {
   }
   const totals = { actualSeconds: 0, proposedSavingsSeconds: 0, missedFailures: 0, missingWorkers: 0 };
   for (const record of recent) {
+    const hasCandidate = assessedSet.has(record);
+    if (hasCandidate) {
+      selection.assessedRuns++;
+      if (record.fallback) {
+        const reason = record.diffFailure ?? record.fallback;
+        selection.fallbackReasons[reason] = (selection.fallbackReasons[reason] ?? 0) + 1;
+      } else if (record.fullValidation) {
+        selection.fullValidationRuns++;
+      } else if (record.workers.some(worker => !worker.candidateRuns)) {
+        selection.eligibleRuns++;
+      }
+    }
+
     const weekStart = startOfWeek(record.createdAt);
     if (!weeks.has(weekStart)) {
       weeks.set(weekStart, { weekStart, actualSeconds: 0, proposedSavingsSeconds: 0, browsers: {} });
@@ -134,7 +162,9 @@ function dashboard(records, now, scan, rates) {
         browser.runs++;
         browser.seconds += seconds;
       }
-      if (record.mode === "impact" || worker.candidateRuns) continue;
+      if (!hasCandidate || record.mode === "impact") continue;
+      selection.actualSeconds += seconds;
+      if (worker.candidateRuns) continue;
 
       summary.proposedSkips++;
       for (const bucket of [totals, week, summary]) bucket.proposedSavingsSeconds += seconds;
@@ -157,7 +187,8 @@ function dashboard(records, now, scan, rates) {
     shadowDays: shadow.length
       ? Math.floor((Date.parse(shadow[0].createdAt) - Date.parse(shadow.at(-1).createdAt)) / dayMs)
       : 0,
-    fallbackRuns: recent.filter(record => record.fallback).length,
+    fallbackRuns: assessed.filter(record => record.fallback).length,
+    selection,
     scan,
     rates,
     totals,

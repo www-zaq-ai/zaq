@@ -66,7 +66,7 @@ defmodule Zaq.Engine.Workflows.SearchContextTest do
     assert %{
              "count" => 100,
              "chunks" => chunks,
-             "sources" => ["docs/clickcreate.md"],
+             "sources" => [%{"path" => "docs/clickcreate.md"}],
              "errors" => [],
              "partial" => false
            } = run_imported_search(@fixture_query)
@@ -79,7 +79,7 @@ defmodule Zaq.Engine.Workflows.SearchContextTest do
     assert %{
              "count" => count,
              "chunks" => chunks,
-             "sources" => ["docs/clickcreate.md"],
+             "sources" => [%{"path" => "docs/clickcreate.md"}],
              "errors" => [],
              "partial" => false
            } = run_imported_search(@detailed_query)

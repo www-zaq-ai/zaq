@@ -19,6 +19,7 @@ defmodule Zaq.Channels.ProviderCatalog do
     :unwatch_item,
     :create_item,
     :update_item,
+    :move_item,
     :delete_item,
     :search_items
   ]
