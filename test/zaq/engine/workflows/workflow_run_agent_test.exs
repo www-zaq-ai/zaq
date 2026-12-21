@@ -9,7 +9,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
   alias Zaq.Engine.Workflows.{WorkflowRun, WorkflowRunAgent}
   alias Zaq.Event
   alias Zaq.Repo
-  @waiting_module "Zaq.Engine.Workflows.Test.WaitingAction"
+  @waiting_module "Zaq.Engine.Workflows.Steps.HumanInTheLoop"
 
   @ok_module "Zaq.Engine.Workflows.Test.OkAction"
   @error_module "Zaq.Engine.Workflows.Test.ErrorAction"
@@ -137,7 +137,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       assert ar.errors["reason"] =~ "test_failure"
     end
 
-    test "history tool data-layer errors fail the step and workflow run" do
+    defp history_run(conversation_limit) do
       {:ok, person} =
         People.create_person(%{
           full_name: "History Failure",
@@ -153,7 +153,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
               name: "history",
               type: "action",
               module: @history_module,
-              params: %{"conversation_limit" => "not-an-integer"},
+              params: %{"conversation_limit" => conversation_limit},
               index: 0
             }
           ],
@@ -168,13 +168,30 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       }
 
       {:ok, run} = Workflows.create_run(wf, source_event)
+      run
+    end
 
+    test "history tool data-layer errors fail the step and workflow run" do
+      # An Elixir integer one above PostgreSQL's bigint range passes the Action schema.
+      run = history_run(9_223_372_036_854_775_808)
       assert {:ok, updated} = WorkflowRunAgent.execute(run)
       assert updated.status == "failed"
 
-      [step_run] = Workflows.list_step_runs(updated.id)
-      assert step_run.status == "failed"
-      assert step_run.errors["reason"] =~ "cannot be cast to type :integer"
+      assert [%{status: "failed", errors: %{"reason" => reason}}] =
+               Workflows.list_step_runs(updated.id)
+
+      assert reason =~ "expected an integer in"
+    end
+
+    test "invalid history limits fail Action validation" do
+      run = history_run("not-an-integer")
+      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert updated.status == "failed"
+
+      assert [%{status: "failed", errors: %{"reason" => reason}}] =
+               Workflows.list_step_runs(updated.id)
+
+      assert reason =~ "invalid value for :conversation_limit option: expected integer"
     end
   end
 
@@ -562,7 +579,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf
     end
 
-    test "run transitions to 'waiting' when WaitingAction step is reached" do
+    test "run transitions to 'waiting' when HumanInTheLoop is reached" do
       wf = hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
@@ -584,7 +601,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       refute Map.has_key?(by_name, "step2")
     end
 
-    test "WaitingAction suspends the run and WorkflowRunAgent transitions it to waiting" do
+    test "HumanInTheLoop suspends the run and WorkflowRunAgent transitions it to waiting" do
       wf = hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
 

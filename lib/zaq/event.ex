@@ -63,7 +63,10 @@ defmodule Zaq.Event do
     %__MODULE__{
       request: request,
       assigns: assigns,
-      next_hop: EventHop.new(destination, hop_type, timestamp),
+      next_hop: %{
+        EventHop.new(destination, hop_type, timestamp)
+        | target_node: opts[:target_node]
+      },
       trace_id: trace_id,
       opts: event_opts,
       version: version,

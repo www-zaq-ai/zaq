@@ -74,7 +74,7 @@ test.describe("People", () => {
 
   // ── Navigation ────────────────────────────────────────────────────────────
 
-  test("permissions persist independent global and team grants with keyboard and mobile scrolling", async ({ page }, testInfo) => {
+  test("permissions persist independent global and team grants with keyboard and mobile scrolling", { tag: "@ui-parity" }, async ({ page }, testInfo) => {
     test.setTimeout(120_000)
     await page.locator('[phx-value-tab="permissions"]').click()
     // Reset leaves no user-created teams; the existing Everyone system team remains.
@@ -159,7 +159,7 @@ test.describe("People", () => {
   })
 
   for (const granted of [true, false]) {
-    test(`reconciles native permission checkbox after rejected ${granted ? "revoke" : "grant"} with unchanged authority`, async ({ page }) => {
+    test(`reconciles native permission checkbox after rejected ${granted ? "revoke" : "grant"} with unchanged authority`, { tag: "@ui-parity" }, async ({ page }) => {
       await page.locator('[phx-value-tab="permissions"]').click()
       const control = page.locator("#permission-everyone-access_profile")
       if (await control.isChecked() !== granted) {
@@ -248,7 +248,7 @@ test.describe("People", () => {
     expect(registered).not.toContain("DialogOverlay")
   })
 
-  test("cross-page selection supports keyboard, mixed state and scoped deletion", async ({ page }) => {
+  test("cross-page selection supports keyboard, mixed state and scoped deletion", { tag: "@ui-parity" }, async ({ page }) => {
     test.setTimeout(120_000)
     const prefix = `Selection ${Date.now()}`
     for (let n = 1; n <= 23; n++) {
@@ -752,7 +752,7 @@ test.describe("People", () => {
 
   // ── Teams ─────────────────────────────────────────────────────────────────
 
-  test("team created in Teams tab can be assigned to person and used as filter", async ({ page }) => {
+  test("team created in Teams tab can be assigned to person and used as filter", { tag: "@ui-parity" }, async ({ page }) => {
     const ts = Date.now()
     const teamName = `Team ${ts}`
     const personName = `E2E TeamFilter ${ts}`

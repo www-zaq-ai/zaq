@@ -84,6 +84,73 @@ Follow this for every bug — no exceptions:
 6. Update relevant docs if behavior or architecture changed.
 7. If the task is planned in Beadwork, keep issue status and notes updated as progress is made.
 
+### PR validation and rollout
+
+Elixir CI and E2E start for every PR and merge group. The CI selection job
+compares the cumulative PR changes against the merge base and unions their
+validation needs. Ambiguous diffs or unmapped paths select all suites under
+the current browser profile.
+Security workflows keep their existing event rules. The merge queue always
+runs the full Elixir checks and the Chromium journey suite.
+
+PRs default to shadow mode for suite selection: every suite runs, with full
+Chromium journeys and Firefox/WebKit UI parity. Review the candidate summaries and
+[browser reports](e2e-testing.md#playwright-browser-profiles) against full
+results. Nightly runs cover the journeys outside Firefox/WebKit parity.
+
+The candidate uses cumulative PR changes and the tested merge, including deleted
+files at their old paths. If the event base and tested merge base differ, both
+must be on the same verified first-parent history. Unverified diffs trigger a
+full-validation fallback.
+
+Policy v1 combines worker coverage for every changed path. A verified
+release-metadata change keeps all Elixir checks and Chromium and can omit
+Firefox and WebKit from the candidate when the PR uses the parity profile.
+Dependency changes or other edits to `mix.exs` keep full validation.
+
+After approval, maintainers can enable cumulative selection with the repository
+Actions variable `ZAQ_CI_VALIDATION_MODE=impact`. Set it to `full` to restore
+all suites on new PR runs. Set `ZAQ_PR_BROWSER_PROFILE=full` separately to
+restore full Firefox and WebKit coverage on PRs. Required check names stay the same; planned
+skips pass only when the corresponding worker was actually skipped. New commits
+still need new checks; this selection does not reuse past results.
+
+#### Reviewing CI shadow data
+
+The [CI Performance dashboard](https://www-zaq-ai.github.io/zaq/ci/) shows the
+last 90 days of PR workflow runs. Compare projected runner minutes by OS,
+observed workflow elapsed time, missing evidence, and failures the candidate
+would have omitted. The report distinguishes changes that require full validation
+by policy from fallbacks caused by unmapped paths or unverified diffs. Historical
+timings remain visible; only live v1 candidates count toward readiness. Review at
+least 100 representative PR revisions over two weeks and investigate omitted
+failures before approving selective execution.
+
+PR selection jobs upload `ci-impact-evidence-<attempt>` artifacts retained for
+up to 90 days. Download an individual report from the Actions run, or run
+`gh run download RUN_ID -n ci-impact-evidence-1` for the first attempt.
+The hourly **CI metrics** workflow on `main` combines those reports with
+GitHub job outcomes and timing. Run it manually to backfill up to 90 days of
+available artifacts. The public `ci-metrics` branch keeps sanitized monthly JSON
+under `records/` and a rolling `dashboard.json`. Raw reports, changed paths,
+failure logs and traces are excluded from the published data.
+
+To compare a candidate policy against the same observed jobs, run
+`node .github/scripts/ci-impact/replay.cjs <ci-metrics records directory> [as-of timestamp]`
+from a repository checkout. Set `GITHUB_REPOSITORY` and provide `GITHUB_TOKEN`
+with Actions read access. Replay uses unexpired evidence artifacts and counts
+missing or invalid evidence separately. Version-only changes and diffs the
+original planner could not verify need their Git objects available locally.
+Replay prints projections to stdout without changing the saved observations.
+
+The **Publish GitHub Pages** workflow deploys the dashboard from `main`
+alongside the latest stable release's documentation. It runs when dashboard
+files change on `main` or a stable release is published. To redeploy, run the
+workflow manually on `main`. The dashboard fetches the published JSON directly,
+so hourly metrics updates do not need a Pages deployment. Optional
+`ZAQ_CI_LINUX_USD_PER_MINUTE` and `ZAQ_CI_MACOS_USD_PER_MINUTE` Actions variables
+attach cost estimates; without them, the dashboard reports runner minutes.
+
 ---
 
 ## Planning in Beadwork

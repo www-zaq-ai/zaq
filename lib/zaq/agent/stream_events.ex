@@ -32,8 +32,10 @@ defmodule Zaq.Agent.StreamEvents do
   """
 
   alias ReqLLM.ToolResult
+  alias Zaq.Agent.CitationNormalizer
   alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.Status
+  alias Zaq.Agent.Tools.KnowledgeSources
   alias Zaq.Agent.TraceEvidence
   alias Zaq.ConnectorConfig.LiveUpdates
   alias Zaq.Contracts.ToolStep
@@ -65,7 +67,7 @@ defmodule Zaq.Agent.StreamEvents do
           trace: [map()],
           trace_artifacts: [map()],
           tool_calls: [map()],
-          sources: [String.t()],
+          sources: [KnowledgeSources.entry()],
           termination_reason: term(),
           incoming: Incoming.t(),
           runtime_pid: pid() | nil
@@ -354,21 +356,25 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp handle_tool_started(event, state) do
     data = data(event)
+    tool_name = field(event, :tool_name) || data_get(data, :tool_name)
 
-    invocation_id = field(event, :tool_call_id) || data_get(data, :tool_call_id)
-    tool_call_id = invocation_id || field(event, :id)
-    existing = Map.get(state.tool_calls, tool_call_id, %{})
+    if is_binary(tool_name) and String.trim(tool_name) != "" do
+      invocation_id = field(event, :tool_call_id) || data_get(data, :tool_call_id)
+      tool_call_id = invocation_id || field(event, :id)
+      existing = Map.get(state.tool_calls, tool_call_id, %{})
 
-    if compatible_hierarchy?(existing, data) do
-      start_tool_call(event, state, tool_call_id, invocation_id, existing)
+      if compatible_hierarchy?(existing, data) do
+        start_tool_call(event, state, tool_call_id, invocation_id, existing, tool_name)
+      else
+        state
+      end
     else
       state
     end
   end
 
-  defp start_tool_call(event, state, tool_call_id, invocation_id, existing) do
+  defp start_tool_call(event, state, tool_call_id, invocation_id, existing, tool_name) do
     data = data(event)
-    tool_name = field(event, :tool_name) || data_get(data, :tool_name) || existing["name"]
 
     tool_call = %{
       "id" => tool_call_id,
@@ -377,7 +383,7 @@ defmodule Zaq.Agent.StreamEvents do
       "outcome" => "running",
       "type" => "tool_call",
       "turn_id" => to_string(field(event, :iteration) || 0),
-      "content" => tool_name || "tool",
+      "content" => tool_name,
       "name" => tool_name,
       "arguments" => data_get(data, :arguments),
       "started_at" => timestamp(event),
@@ -550,11 +556,13 @@ defmodule Zaq.Agent.StreamEvents do
   end
 
   defp flush(state, now) do
+    body = display_body(state)
+
     incoming =
       state.status_module.broadcast(
         state.incoming,
         state.current_stage,
-        state.current_full,
+        body,
         state.node_router,
         update_intent: state.current_intent,
         tool_steps: public_tool_steps(state)
@@ -566,15 +574,24 @@ defmodule Zaq.Agent.StreamEvents do
         buffer: "",
         last_flush_ms: now,
         published_tool_steps: public_tool_steps(state),
-        published_answer: published_answer(state)
+        published_answer: published_answer(state, body)
     }
   end
 
-  defp published_answer(%{current_intent: :stream_delta, current_full: text} = state) do
-    if String.trim(text) == "", do: state.published_answer, else: text
+  defp display_body(%{current_intent: :stream_delta} = state) do
+    sources = state |> ordered_tool_calls() |> collected_sources()
+    body = CitationNormalizer.normalize(state.current_full, sources, streaming: true).body
+
+    if body == "" and String.trim(state.current_full) == "", do: state.current_full, else: body
   end
 
-  defp published_answer(state), do: state.published_answer
+  defp display_body(state), do: state.current_full
+
+  defp published_answer(%{current_intent: :stream_delta} = state, body) do
+    if String.trim(body) == "", do: state.published_answer, else: state.current_full
+  end
+
+  defp published_answer(state, _body), do: state.published_answer
 
   defp live_update_policy(opts) do
     case LiveUpdates.normalize(Keyword.get(opts, :live_update_policy, LiveUpdates.defaults())) do
@@ -654,7 +671,7 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp declared_sources(output) when is_map(output) do
     case Map.get(output, :sources, Map.get(output, "sources")) do
-      sources when is_list(sources) -> Enum.filter(sources, &(is_binary(&1) and &1 != ""))
+      sources when is_list(sources) -> Enum.filter(sources, &KnowledgeSources.path/1)
       _ -> []
     end
   end
@@ -663,10 +680,9 @@ defmodule Zaq.Agent.StreamEvents do
 
   defp result(state) do
     tool_calls =
-      state.tool_calls
-      |> Map.values()
+      state
+      |> ordered_tool_calls()
       |> Enum.map(&associate_tool_turn(&1, state.tool_calls))
-      |> Enum.sort_by(& &1["sequence"])
 
     trace = Enum.reduce(tool_calls, state.trace, &put_tool_trace(&2, &1))
 
@@ -680,11 +696,7 @@ defmodule Zaq.Agent.StreamEvents do
       trace: Enum.reverse(trace),
       trace_artifacts: state.trace_artifacts,
       tool_calls: tool_calls,
-      sources:
-        tool_calls
-        |> Enum.reject(&nested?/1)
-        |> Enum.flat_map(&Map.get(&1, "sources", []))
-        |> Enum.uniq(),
+      sources: collected_sources(tool_calls),
       termination_reason: state.termination_reason,
       measurements: measurements(state),
       model: model(state),
@@ -693,6 +705,19 @@ defmodule Zaq.Agent.StreamEvents do
       runtime_pid: state.runtime_pid,
       execution_scope: state.execution_scope
     }
+  end
+
+  defp ordered_tool_calls(state) do
+    state.tool_calls
+    |> Map.values()
+    |> Enum.sort_by(& &1["sequence"])
+  end
+
+  defp collected_sources(tool_calls) do
+    tool_calls
+    |> Enum.reject(&nested?/1)
+    |> Enum.flat_map(&Map.get(&1, "sources", []))
+    |> KnowledgeSources.deduplicate()
   end
 
   defp associate_tool_turn(%{"invocation_path" => [root | _]} = call, calls) do

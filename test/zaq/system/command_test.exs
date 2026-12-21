@@ -44,6 +44,13 @@ defmodule Zaq.System.CommandTest do
       assert {:ok, "no-newline-tail"} = Command.run(bin, [])
     end
 
+    @tag timeout: 5_000
+    test "accepts an infinite timeout and captures output on successful exit" do
+      bin = fake_bin("#!/bin/sh\necho no-deadline\n")
+
+      assert Command.run(bin, [], timeout_ms: :infinity) == {:ok, "no-deadline"}
+    end
+
     test "runs a bare executable name resolved on PATH" do
       # `true` exits 0 with no output; proves PATH resolution (not just abs paths).
       assert {:ok, ""} = Command.run("true", [])
@@ -75,6 +82,36 @@ defmodule Zaq.System.CommandTest do
       bin = fake_bin(~s(#!/bin/sh\nsleep 5\n))
 
       assert {:error, %{exit_code: :timeout}} = Command.run(bin, [], timeout_ms: 50)
+    end
+
+    @tag :tmp_dir
+    test "does not execute a command when its timeout has already expired", %{tmp_dir: dir} do
+      bin = fake_bin("#!/bin/sh\ntouch \"$1\"\n")
+
+      for timeout <- [0, -1] do
+        marker = Path.join(dir, "command-ran-#{timeout}")
+
+        assert {:error, %{exit_code: :timeout, output: ""}} =
+                 Command.run(bin, [marker], timeout_ms: timeout)
+
+        refute File.exists?(marker)
+      end
+    end
+
+    test "returns a runner failure when the runner exits before replying" do
+      bin = echo_args_bin()
+      env = Stream.map([:trigger], fn _ -> exit(:shutdown) end)
+
+      assert {:error, %{exit_code: :runner_failed, output: "command runner failed"}} =
+               Command.run(bin, [], env: env)
+    end
+
+    test "returns a runner failure when an Erlang error occurs before opening the port" do
+      bin = echo_args_bin()
+      env = Stream.map([:trigger], fn _ -> :erlang.error(:eacces) end)
+
+      assert {:error, %{exit_code: :runner_failed, output: "command runner failed"}} =
+               Command.run(bin, [], env: env)
     end
 
     property "output cadence cannot extend a command deadline" do
@@ -110,6 +147,63 @@ defmodule Zaq.System.CommandTest do
                Command.run("/bin/sh", ["-c", producer], timeout_ms: 500)
 
       assert String.starts_with?(output, "started\nchunk")
+    end
+
+    test "terminates the CLI after a timeout even when it ignores TERM" do
+      bin = fake_bin("#!/bin/sh\ntrap '' TERM\nprintf '%s\\n' \"$$\"\nwhile :; do :; done\n")
+
+      assert {:error, %{exit_code: :timeout, output: pid}} =
+               Command.run(bin, [], timeout_ms: 500)
+
+      assert pid =~ ~r/^\d+$/
+      assert_process_stopped(pid)
+    end
+  end
+
+  @tag :tmp_dir
+  test "terminates the CLI when its command caller dies", %{tmp_dir: dir} do
+    pid_file = Path.join(dir, "command-pid")
+
+    bin =
+      fake_bin(~S"""
+      #!/bin/sh
+      trap '' TERM
+      echo "$$" > "$1"
+      while :; do :; done
+      """)
+
+    {caller, ref} = spawn_monitor(fn -> Command.run(bin, [pid_file], timeout_ms: :infinity) end)
+    assert_eventually(fn -> match?({:ok, <<_, _::binary>>}, File.read(pid_file)) end)
+    pid = pid_file |> File.read!() |> String.trim()
+    Process.exit(caller, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^caller, :killed}
+    assert_process_stopped(pid)
+  end
+
+  test "supports per-command environment and an infinite deadline" do
+    assert {:ok, "override"} =
+             Command.run("/bin/sh", ["-c", "printf '%s' \"$ZAQ_COMMAND_TEST\""],
+               env: [{"ZAQ_COMMAND_TEST", "override"}],
+               timeout_ms: :infinity
+             )
+
+    refute System.get_env("ZAQ_COMMAND_TEST") == "override"
+  end
+
+  defp assert_process_stopped(pid) do
+    assert_eventually(fn ->
+      {_, status} = System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+      status != 0
+    end)
+  end
+
+  defp assert_eventually(fun, attempts \\ 100)
+  defp assert_eventually(fun, 0), do: assert(fun.())
+
+  defp assert_eventually(fun, attempts) do
+    unless fun.() do
+      Process.sleep(20)
+      assert_eventually(fun, attempts - 1)
     end
   end
 

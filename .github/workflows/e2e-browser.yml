@@ -1,0 +1,241 @@
+name: Playwright browser
+
+on:
+  workflow_call:
+    inputs:
+      browser:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      postgres-image:
+        required: true
+        type: string
+      profile:
+        required: true
+        type: string
+      candidate-profile:
+        required: true
+        type: string
+
+jobs:
+  browser:
+    name: Run ${{ inputs.profile }} journeys
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        # An empty image disables the service; macOS runs Postgres natively.
+        image: ${{ inputs.postgres-image }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: zaq_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      MIX_ENV: test
+      MIX_BUILD_PATH: _build/test-e2e
+      E2E: "1"
+      E2E_AUTH_BROWSER: ${{ inputs.browser }}
+      PORT: "4002"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install inotify-tools
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Browser dependencies only need Ubuntu, not optional runner repositories.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          original_sources=$(cat "$ubuntu_sources")
+          # Keep these bounds for Playwright's later APT dependency installation too.
+          printf '%s\n' \
+            'Dir::Etc::sourcelist "/etc/apt/sources.list.d/ubuntu.sources";' \
+            'Dir::Etc::sourceparts "-";' \
+            'Acquire::Retries "1";' \
+            'Acquire::http::Timeout "15";' \
+            'Acquire::https::Timeout "15";' \
+            'Acquire::Languages "none";' \
+            'APT::Update::Error-Mode "any";' \
+            | sudo tee /etc/apt/apt.conf.d/80-e2e-network > /dev/null
+
+          install_inotify() {
+            local archive=$1 security=$2
+            # Change only the mirror URIs so the runner's suites and signing keys stay intact.
+            awk -v archive="$archive" -v security="$security" '
+              BEGIN { RS = ""; FS = OFS = "\n"; ORS = "\n\n" }
+              {
+                mirror = ($0 ~ /(^|\n)Suites:[^\n]*-security/ ? security : archive)
+                for (line = 1; line <= NF; line++) {
+                  if ($line ~ /^URIs:/) $line = "URIs: " mirror
+                }
+                print
+              }
+            ' <<< "$original_sources" | sudo tee "$ubuntu_sources" > /dev/null || return 1
+
+            sudo timeout --kill-after=10s 120s bash -ec \
+              'apt-get update && apt-get install -y --no-install-recommends inotify-tools'
+          }
+
+          if ! install_inotify 'https://archive.ubuntu.com/ubuntu/' 'https://security.ubuntu.com/ubuntu/'; then
+            echo "::warning::Ubuntu package setup failed on the official mirrors; retrying with the fallback mirror"
+            fallback='https://mirror.math.princeton.edu/pub/ubuntu/'
+            install_inotify "$fallback" "$fallback"
+          fi
+
+      - name: Set up PostgreSQL 18 and pgvector on macOS
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          E2E_PGDATA: ${{ runner.temp }}/zaq-e2e-postgres
+        run: |
+          set -euo pipefail
+
+          brew install postgresql@18 pgvector
+          PG_BIN="$(brew --prefix postgresql@18)/bin"
+          echo "${PG_BIN}" >> "${GITHUB_PATH}"
+
+          # An isolated, loopback-only cluster; trust is confined to this CI VM.
+          "${PG_BIN}/initdb" -D "${E2E_PGDATA}" -U postgres --auth=trust
+          "${PG_BIN}/pg_ctl" -D "${E2E_PGDATA}" \
+            -l "${RUNNER_TEMP}/zaq-e2e-postgres.log" \
+            -o "-h 127.0.0.1 -p 5432" -w -t 60 start
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28.1"
+          elixir-version: "1.20.4"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: test/e2e/package-lock.json
+
+      - name: Restore Mix cache
+        id: mix-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build/test-e2e
+          key: ${{ runner.os }}-${{ runner.arch }}-mix-otp28.1-elixir1.20.4-e2e-${{ hashFiles('**/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-mix-otp28.1-elixir1.20.4-e2e-
+
+      # `mix assets.setup` is `tailwind.install --if-missing` + `esbuild.install
+      # --if-missing`, which downloads ~83 MB of binaries to _build/{esbuild,tailwind}-*
+      # (top level, NOT under MIX_BUILD_PATH). Cached separately from the Mix cache
+      # so a compile-cache miss does not also re-download the toolchain.
+      - name: Restore asset tooling
+        id: tooling-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            _build/esbuild-*
+            _build/tailwind-*
+          key: ${{ runner.os }}-${{ runner.arch }}-assets-tooling-${{ hashFiles('config/config.exs') }}
+
+      - name: Restore asset build cache
+        id: assets-cache
+        uses: actions/cache@v4
+        with:
+          path: priv/static
+          key: ${{ runner.os }}-${{ runner.arch }}-assets-${{ hashFiles('assets/**') }}
+
+      - name: Report cache hits
+        run: |
+          echo "mix cache hit:           ${{ steps.mix-cache.outputs.cache-hit }}"
+          echo "asset tooling cache hit: ${{ steps.tooling-cache.outputs.cache-hit }}"
+          echo "asset build cache hit:   ${{ steps.assets-cache.outputs.cache-hit }}"
+
+      - name: Install Elixir dependencies
+        run: mix deps.get
+
+      - name: Install asset tooling
+        run: mix assets.setup
+
+      # Explicit, so compile time shows up as its own step instead of hiding inside
+      # `mix assets.build` (which aliases to "compile" first) or inside the test step.
+      - name: Compile
+        run: |
+          mix deps.compile
+          mix compile
+
+      - name: Build frontend assets
+        if: steps.assets-cache.outputs.cache-hit != 'true'
+        run: mix assets.build
+
+      - name: Install E2E dependencies
+        run: npm ci --prefix test/e2e
+
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.os == 'macOS' && '~/Library/Caches/ms-playwright' || '~/.cache/ms-playwright' }}
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ inputs.browser }}-${{ hashFiles('test/e2e/package-lock.json') }}
+
+      - name: Install Playwright browser
+        run: npx --prefix test/e2e playwright install --with-deps "$E2E_AUTH_BROWSER"
+
+      - name: Verify browser navigation lifecycle
+        run: node --test --test-name-pattern="^$E2E_AUTH_BROWSER:" test/e2e/support/bo-navigation.test.cjs
+
+      - name: Provision E2E database extensions as DBA
+        run: mix run --no-start .github/scripts/provision-test-database.exs postgres
+
+      # test:ci seeds the DB only — assets are built by the steps above. The
+      # developer-facing `test:journeys` still runs the full bootstrap.
+      - name: Run browser journeys
+        env:
+          PROFILE: ${{ inputs.profile }}
+          PLAYWRIGHT_JSON_OUTPUT_NAME: test-results/ci-results.json
+        run: |
+          case "$PROFILE" in
+            full) filters=() ;;
+            parity) filters=(--grep '@ui-parity\b') ;;
+            *) echo "Invalid browser profile: $PROFILE"; exit 1 ;;
+          esac
+          npm --prefix test/e2e run test:ci -- --project="journeys-$E2E_AUTH_BROWSER" "${filters[@]}"
+
+      - name: Compare journey results with the candidate profile
+        if: always() && inputs.profile != inputs.candidate-profile
+        env:
+          CANDIDATE_PROFILE: ${{ inputs.candidate-profile }}
+        run: node test/e2e/support/ci-shadow.cjs test/e2e/test-results/ci-results.json
+
+      - name: Upload Playwright artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-artifacts-${{ inputs.browser }}
+          path: |
+            test/e2e/playwright-report
+            test/e2e/test-results
+          if-no-files-found: ignore
+
+      - name: Stop native PostgreSQL
+        if: always() && runner.os == 'macOS'
+        env:
+          E2E_PGDATA: ${{ runner.temp }}/zaq-e2e-postgres
+        run: |
+          if [[ -f "${E2E_PGDATA}/postmaster.pid" ]]; then
+            "$(brew --prefix postgresql@18)/bin/pg_ctl" \
+              -D "${E2E_PGDATA}" -m fast -w -t 60 stop
+          fi

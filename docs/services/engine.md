@@ -69,6 +69,25 @@ The Engine runs under the `:engine` role. The top-level `Zaq.Engine.Supervisor` 
 
 Telemetry is a separate concern — see `docs/services/telemetry.md`.
 
+### Resource lifecycle
+
+`Zaq.Engine.ResourceLifecycle.Supervisor` runs under `Zaq.Engine.Supervisor`.
+Callers use `Zaq.ResourceLifecycle.Events` and `NodeRouter.dispatch/1` to register
+resource incarnations and to finish or release holders. Holders may live on
+different nodes. A shared resource is cleaned up when its last holder releases
+it, finishes, or loses its monitored owner. Registration can admit an
+invocation atomically; holder completion prevents new invocations, and
+cleanup waits for admitted invocations to settle.
+
+Use the same `ZAQ_RESOURCE_LIFECYCLE_ENGINE_NODE` node name on all nodes in a
+multi-Engine deployment. A deployment with one Engine can omit it. Routing
+rejects an unavailable authority rather than falling back to another Engine.
+The service dispatches the registered cleanup event to its exact destination
+with bounded retries. The callback owns the external shutdown operation.
+
+Registrations are in memory. Loss of the coordinator or Engine node can lose
+them; the lifecycle service does not recover unreachable browser daemons.
+
 **Important**: BO LiveViews must never call `Zaq.Engine.Conversations` directly.
 New cross-service calls use `NodeRouter.dispatch/1` with `%Zaq.Event{}` and a
 supported domain action. See the [dispatch contract](../architecture.md#noderouter--critical)
@@ -672,6 +691,32 @@ Adapter inbound path:
 ```
 
 ---
+
+## Background job status
+
+`workflow.schedule_action` creates a standalone tracked Oban job. The requesting
+Back Office user owns it and can use the returned `job_id` as `root_job_id`.
+Only the owner can replace a pending schedule. The target must be granted to the
+originating agent both when the job is scheduled and when it runs. A permanent
+authorization denial cancels the job. Schedules created before authorization
+was required must be created afresh.
+
+`GetJobStatus` monitors a tracked Oban tree by `root_job_id`. The original
+Back Office requester or a current super admin can read the entire tree.
+Root metadata, counts and details come from one database snapshot. Counts cover
+the root and all descendants. Details show executing jobs first, then ready,
+retrying or scheduled jobs, and terminal failures.
+Completed successes are omitted unless `include_completed` is set.
+Use `next_offset` to see additional details as the live tree changes.
+
+Set `wait_ms` to at most 3,000, within the calling step's timeout. The
+Action returns as soon as the tree is terminal or returns the latest snapshot
+when the wait expires. `terminal` means every job has finished and no more
+children can be added; `successful` also requires every job to have completed.
+Terminal trees become eligible for pruning 30 days after the last job finishes.
+Ingestion retains execution rows until the durable summary has been reconciled.
+Pruning processes whole trees in bounded batches; historical ingestion results
+remain available after Oban status expires.
 
 ## Modules
 
@@ -1522,7 +1567,12 @@ Delivery confirmation forwards the existing persisted-answer evidence separately
 from reservation. Engine history policy preserves transport success but skips
 association when `persisted_assistant_message_id` is explicitly nil; an absent
 legacy evidence field still follows the existing canonical validation path.
-This does not change standalone message creation or finalization replay behavior.
+`finalize_incoming` returns the conversation, user and optional saved assistant
+IDs alongside a terminal `outcome` and its `origin` (`:committed` or `:replayed`).
+A completed outcome contains the saved body and sources for both execution-backed
+and Message-only admissions. A failed outcome has no saved assistant ID. The
+first failure can carry transient text and recovery information; a repeated
+failure returns a generic error. A retry cannot replace a finalized outcome.
 
 Available runtime timings and turn/model/tool-call measurements are retained in
 the root's private `outcome["measurements"]`, for success and handled failure.

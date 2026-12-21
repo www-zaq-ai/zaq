@@ -51,4 +51,11 @@ defmodule ZaqWeb.ChangesetErrorsTest do
     assert "Name can't be blank" in formatted
     assert "Count must be greater than 3" in formatted
   end
+
+  test "formats errors without field labels when requested" do
+    changeset = SampleSchema.changeset(%{"name" => "Example", "count" => 1})
+
+    assert ChangesetErrors.format(changeset, include_field: false, join: false) ==
+             ["must be greater than 3"]
+  end
 end

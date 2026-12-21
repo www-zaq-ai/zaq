@@ -10,6 +10,8 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
   the supervised search tree retains ownership of deadlines and retries.
   """
 
+  alias Zaq.Agent.Tools.KnowledgeSources
+
   use Zaq.Engine.Workflows.Action,
     name: "search_knowledge_base",
     description: """
@@ -25,7 +27,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
     get_knowledge_base_chunks; surrounding chunks are not automatically included.
     Avoid near-identical parallel searches unless each serves a distinct information need.
     Stop retrieving once you have sufficient evidence to answer.
-    Cite sources used in your answer as [[source:path]], using paths from sources.
+    Cite sources used in your answer as [[source:path]], using each source entry's path field.
     A returned source may identify a document requiring access; do not infer its content.
     """,
     schema:
@@ -41,7 +43,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
     output_schema:
       Zoi.object(%{
         chunks: Zoi.list(Zoi.map()),
-        sources: Zoi.list(Zoi.string()),
+        sources: KnowledgeSources.schema(),
         count: Zoi.integer(),
         errors:
           Zoi.list(
@@ -64,9 +66,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
 
   alias Zaq.Agent.Status
   alias Zaq.Agent.Tools.ActionContract
-  alias Zaq.Agent.Tools.KnowledgeSources
   alias Zaq.Event
-  alias Zaq.Ingestion.DocumentProcessor
   alias Zaq.NodeRouter
 
   require Logger
@@ -390,7 +390,7 @@ defmodule Zaq.Agent.Tools.SearchKnowledgeBase do
         actor: context[:actor],
         opts: [
           action: action,
-          document_processor: Map.get(context, :document_processor, DocumentProcessor)
+          document_processor: context[:document_processor]
         ]
       )
 

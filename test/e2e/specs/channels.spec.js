@@ -62,7 +62,7 @@ test.describe("Channels index & provider UI", () => {
     await expect(modal).toBeHidden()
   })
 
-  test("provider new config flow exposes Connect credential form in modal", async ({ page }) => {
+  test("provider new config flow exposes Connect credential form in modal", { tag: "@ui-parity" }, async ({ page }) => {
     await gotoBackOfficeLive(page, GOOGLE_DRIVE_PROVIDER)
     await waitForLiveViewSettled(page)
 

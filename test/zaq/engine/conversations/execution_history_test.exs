@@ -1230,7 +1230,9 @@ defmodule Zaq.Engine.Conversations.ExecutionHistoryTest do
                actor: actor(ctx.alice)
              )
 
-    assert {:ok, ^finalized} =
+    replay = %{finalized | origin: :replayed}
+
+    assert {:ok, ^replay} =
              Conversations.finalize_incoming(
                binding.user_message_id,
                binding.finalization_token,
@@ -2036,7 +2038,9 @@ defmodule Zaq.Engine.Conversations.ExecutionHistoryTest do
                    execution_id: recovered.execution_id
                  )
 
-        assert {:ok, ^answer} =
+        replay = %{answer | origin: :replayed}
+
+        assert {:ok, ^replay} =
                  Conversations.finalize_incoming(
                    recovered.user_message_id,
                    recovered.finalization_token,

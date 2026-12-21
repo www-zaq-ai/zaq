@@ -2,6 +2,7 @@ defmodule Zaq.Channels.MessageFormatterTest do
   use ExUnit.Case, async: false
 
   alias Zaq.Channels.MessageFormatter
+  alias Zaq.Channels.WebBridge
   alias Zaq.Engine.Messages.Outgoing
 
   defmodule CustomFormatter do
@@ -97,6 +98,23 @@ defmodule Zaq.Channels.MessageFormatterTest do
     formatted = MessageFormatter.format_outgoing(outgoing)
     assert formatted.body == outgoing.body
     assert formatted.metadata == %{a: 1, format: :markdown}
+  end
+
+  test "preserves only saved successful web replies; failures and reservations are formatted" do
+    id = Ecto.UUID.generate()
+    outgoing = %Outgoing{provider: :web, channel_id: "c1", body: "**Reply**"}
+    saved = %{outgoing | metadata: %{error: false, persisted_assistant_message_id: id}}
+
+    assert MessageFormatter.format_reply(saved, WebBridge) == saved
+
+    for metadata <- [
+          %{error: true, persisted_assistant_message_id: nil},
+          %{error: true, persisted_assistant_message_id: id},
+          %{error: false, assistant_message_id: id, persisted_assistant_message_id: nil}
+        ] do
+      assert %Outgoing{metadata: %{format: :markdown}} =
+               MessageFormatter.format_reply(%{outgoing | metadata: metadata}, WebBridge)
+    end
   end
 
   test "formats markdown-like text when provider expects plain_text" do

@@ -1,0 +1,96 @@
+name: Publish GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/pages.yml'
+      - 'docs/ci-dashboard/**'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build stable docs and CI dashboard
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      MIX_ENV: docs
+    steps:
+      - name: Find the latest stable release
+        id: stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          tag=$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)
+          test -n "$tag"
+          printf 'ref=refs/tags/%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout stable documentation source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.stable.outputs.ref }}
+          persist-credentials: false
+
+      - name: Checkout the dashboard from main
+        uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          path: dashboard-source
+          sparse-checkout: docs/ci-dashboard
+          persist-credentials: false
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28.1"
+          elixir-version: "1.20.4"
+
+      - name: Restore dependencies cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: ${{ runner.os }}-mix-otp28.1-elixir1.20.4-docs-${{ hashFiles('mix.lock') }}
+
+      - name: Install dependencies
+        run: mix deps.get
+
+      - name: Build docs
+        run: mix docs --warnings-as-errors
+
+      - name: Bundle CI dashboard
+        run: |
+          mkdir -p doc/ci
+          cp -R dashboard-source/docs/ci-dashboard/. doc/ci/
+          test -s doc/index.html
+          test -s doc/ci/index.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: doc
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

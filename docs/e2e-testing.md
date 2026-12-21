@@ -110,14 +110,14 @@ profile. Each command has a 20-second deadline plus a 5-second kill grace inside
 the container; the workflow also bounds the whole step. The profile is cleaned up
 on success or failure. Its stdout/stderr is retained as a seven-day artifact.
 
-Mix runs on the CI host while the browser runs as UID/GID 1000 in Docker. CI sets
-host `TMPDIR` to a run-scoped, shared writable staging directory under
-`$RUNNER_TEMP` and bind-mounts it at the same absolute path in the container.
+Mix runs on the CI host while the browser runs in Docker with the host runner's
+UID/GID. CI bind-mounts `TMPDIR` for screenshots and `AGENT_BROWSER_SOCKET_DIR`
+for request-owned socket directories at the same absolute paths in the container.
 The Disk datasource itself is **not** mounted into the browser container; the
 stored PNG assertions therefore prove a real upload. To run the suite through
-`test/support/bin/agent-browser-container` locally, arrange the same mount and
-`TMPDIR` before invoking the `mix test` command above. Use a unique staging
-directory per run; CI removes its directory after container cleanup.
+`test/support/bin/agent-browser-container` locally, set both variables and use
+matching mounts and permissions before running `mix test`. Use a short socket
+root so the session paths fit within the Unix socket path limit.
 On Docker Desktop for macOS, container `127.0.0.1` does not reach the host fixture.
 Set `ZAQ_BROWSER_FIXTURE_HOST=host.docker.internal` on the host test process and
 set the container's `AGENT_BROWSER_ALLOWED_DOMAINS=host.docker.internal` instead.
@@ -181,6 +181,38 @@ do not repurpose this job for browsing untrusted websites. No repository secrets
 or host browser profiles are mounted into the browser container.
 
 ## Running Tests
+
+### Playwright browser profiles
+
+`mix e2e` runs all journey specs on Chromium, Firefox, and WebKit. Install them
+with `npm exec --prefix test/e2e -- playwright install chromium firefox webkit`.
+To run just the browser-sensitive journeys, use `npm --prefix test/e2e run
+test:parity`. To check the component previews on another browser, run
+`STORYBOOK_BROWSER=firefox mix storybook` or `STORYBOOK_BROWSER=webkit mix
+storybook` with the development assets built.
+
+The `@ui-parity` tag selects existing real-page tests: keyboard and touch
+interactions, responsive layouts, modals, searchable selectors, file uploads,
+and LiveView updates. Keep browser-specific regressions in this profile. The CI
+browser workers also run the navigation lifecycle checks for their engine.
+
+| GitHub Actions event | Chromium | Firefox and WebKit |
+| --- | --- | --- |
+| PR, including impact shadow runs | Full | Parity |
+| Merge queue | Full | — |
+| Nightly on the default branch (02:37 UTC) | Full | Full |
+| Manual **E2E** workflow (default profile) | Full | Full |
+
+Set the repository Actions variable `ZAQ_PR_BROWSER_PROFILE=full` to restore
+full Firefox and WebKit PR runs independently of impact selection. Manual runs
+can also select the parity profile.
+Compare the full inventory with `--list --project=journeys-firefox` and the
+parity inventory by adding `--grep '@ui-parity\b'` to `npm exec --prefix
+test/e2e -- playwright test --config test/e2e/playwright.config.js`. The job
+summary compares actual results with the candidate when they differ; browser
+artifacts retain the HTML report, JSON results and failure traces. See
+[PR validation and rollout](workflows.md#pr-validation-and-rollout) before
+enabling selection on PRs.
 
 ### Channel history execution journey (isolated, no reset)
 

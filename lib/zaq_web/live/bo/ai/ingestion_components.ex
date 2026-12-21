@@ -64,7 +64,6 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   end
 
   attr :selected, :any, required: true
-  attr :ingest_mode, :string, required: true
   attr :embedding_ready, :boolean, default: true
   attr :action_capabilities, :map, default: %{}
   attr :create_item_supported, :boolean, default: false
@@ -144,6 +143,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   # ── Jobs Panel ────────────────────────────────────────────────────────────
 
   attr :jobs, :list, required: true
+  attr :batch_expansions, :list, default: []
   attr :status_filter, :string, required: true
   attr :prep_progress, :map, default: %{}
 
@@ -215,6 +215,7 @@ defmodule ZaqWeb.Live.BO.AI.IngestionComponents do
   attr :move_current_dir, :string, required: true
   attr :move_breadcrumbs, :list, required: true
   attr :move_folders, :list, required: true
+  attr :move_has_more, :boolean, default: false
 
   def modal_move(assigns) do
     ModalMove.modal_move(assigns)

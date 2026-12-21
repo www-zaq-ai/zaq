@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
 
   alias Zaq.Channels.Materializers.DataSourceDocument
   alias Zaq.Contracts.Record
+  alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
   alias Zaq.Ingestion.Document
   alias Zaq.Repo
@@ -134,6 +135,8 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
       materialization_handle: handle,
       attributes: %{"provider" => "drive", "config_id" => "cfg"}
     }
+
+    {:ok, fresh} = Provenance.seal(fresh, fresh.attributes)
 
     requested = %Record{
       id: "file-1",
@@ -325,6 +328,7 @@ defmodule ZaqWeb.Live.BO.AI.FilePreviewDataTest do
     }
 
     fresh = %{stale | materialization_handle: nil, name: "fresh.txt", content: "latest"}
+    {:ok, fresh} = Provenance.seal(fresh, fresh.attributes)
 
     expect(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event ->
       assert event.opts[:action] == :data_source_get_file

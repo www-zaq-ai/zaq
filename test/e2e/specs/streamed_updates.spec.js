@@ -73,7 +73,7 @@ test.describe("Connector streamed-update preferences", () => {
     await expect(settings.getByLabel("Tool activity", { exact: true })).toBeChecked()
   })
 
-  test("widget Edit modal saves details and streamed preferences together and Cancel discards drafts", async ({ page }) => {
+  test("widget Edit modal saves details and streamed preferences together and Cancel discards drafts", { tag: "@ui-parity" }, async ({ page }) => {
     await gotoBackOfficeLive(page, "/bo/channels/retrieval/web_widget")
     const suffix = `${test.info().project.name}-${Date.now()}`
     const name = `Stream preferences widget ${suffix}`

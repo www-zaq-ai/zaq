@@ -6,6 +6,8 @@ defmodule Zaq.Accounts.Person do
   changeset validates the complete result supplied by identity consolidation.
   """
 
+  use Boundary, top_level?: true, check: [out: false]
+
   use Ecto.Schema
   import Ecto.Changeset
 

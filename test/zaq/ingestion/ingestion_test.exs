@@ -8,11 +8,14 @@ defmodule Zaq.IngestionTest do
 
   alias Zaq.Accounts.People
   alias Zaq.AccountsFixtures
+  alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Agent.Tools.Ingestion.IndexDocument
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
   alias Zaq.Ingestion
   alias Zaq.Ingestion.Api
+  alias Zaq.Ingestion.Events
   alias Zaq.Permissions
 
   alias Zaq.Ingestion.{
@@ -20,20 +23,21 @@ defmodule Zaq.IngestionTest do
     ChunkRefresh,
     Document,
     DocumentAccess,
-    DocumentChunker,
     IngestChunkJob,
+    IngestChunkWorker,
     IngestJob,
     IngestWorker,
-    RecordSource
+    JobReconciliation
   }
 
+  alias Zaq.Oban.JobTracking
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.{IndexingFixtures, OpenAIStub}
 
   defmodule ExternalDataSourceBridgeStub do
     def get_file(provider, params, context) do
-      if Process.get(:private_source) == params["file_id"] and is_nil(context.actor) and
-           not context.skip_permissions do
+      if Process.get(:private_source) == params["file_id"] and not context.skip_permissions do
         {:error, :unauthorized}
       else
         source_record(provider, params)
@@ -55,24 +59,36 @@ defmodule Zaq.IngestionTest do
             attributes: attrs
           }
         else
+          parent = if id == "child-1", do: "folder-1", else: "folder-123"
+
           %Record{
             id: id,
             kind: :file,
             name: "External Doc",
             url: "https://drive.example/file-123",
             mime_type: "application/vnd.google-apps.document",
-            parent_id: "folder-123",
-            parent_ids: ["folder-123"],
+            parent_id: parent,
+            parent_ids: [parent],
             attributes: attrs
           }
         end
 
+      {:ok, record} = Provenance.seal(record, attrs)
       {:ok, %{record: record}}
     end
 
     def download_document(provider, params, _context) do
       send(self(), {:download_document, provider, params})
 
+      {:ok, %{record: record}} = downloaded_record(params)
+
+      {:ok, record} =
+        Provenance.seal(record, %{"provider" => provider, "config_id" => params["config_id"]})
+
+      {:ok, %{record: record}}
+    end
+
+    defp downloaded_record(params) do
       if params["file_id"] == "pdf-123" do
         {:ok,
          %{
@@ -102,7 +118,8 @@ defmodule Zaq.IngestionTest do
   end
 
   defmodule ExternalPdfPipelineStub do
-    def run(pdf_path, _opts \\ []) do
+    def run(pdf_path, opts \\ []) do
+      send(self(), {:pdf_requires_image_descriptions, opts[:require_image_descriptions]})
       md_path = Path.rootname(pdf_path) <> ".md"
       File.write!(md_path, "# External Deck\n\nGenerated PDF markdown")
       {:ok, md_path}
@@ -118,7 +135,7 @@ defmodule Zaq.IngestionTest do
 
   setup :verify_on_exit!
 
-  defp create_job(attrs \\ %{}) do
+  defp create_job(attrs) do
     %IngestJob{}
     |> IngestJob.changeset(
       Map.merge(%{file_path: "docs/test.md", status: "pending", mode: "async"}, attrs)
@@ -345,7 +362,7 @@ defmodule Zaq.IngestionTest do
       ]
     }
 
-    assert {:ok, %{jobs: [], removed: 0}} = Ingestion.process_data_source_changes(request)
+    assert {:ok, %{root_job_id: nil, removed: 0}} = Ingestion.process_data_source_changes(request)
   end
 
   test "process_data_source_changes deletes watched children and ignores missing parents" do
@@ -379,7 +396,7 @@ defmodule Zaq.IngestionTest do
       ]
     }
 
-    assert {:ok, %{jobs: [], removed: 1}} = Ingestion.process_data_source_changes(request)
+    assert {:ok, %{root_job_id: nil, removed: 1}} = Ingestion.process_data_source_changes(request)
     assert Document.get(child_doc.id) == nil
   end
 
@@ -402,7 +419,8 @@ defmodule Zaq.IngestionTest do
     }
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert {:ok, %{jobs: [], removed: 0}} = Ingestion.process_data_source_changes(request)
+      assert {:ok, %{root_job_id: nil, removed: 0}} =
+               Ingestion.process_data_source_changes(request)
     end)
   end
 
@@ -419,7 +437,8 @@ defmodule Zaq.IngestionTest do
     }
 
     Oban.Testing.with_testing_mode(:manual, fn ->
-      assert {:ok, %{jobs: [], removed: 1}} = Ingestion.process_data_source_changes(request)
+      assert {:ok, %{root_job_id: nil, removed: 1}} =
+               Ingestion.process_data_source_changes(request)
     end)
 
     assert Document.get(source_doc.id) == nil
@@ -427,9 +446,12 @@ defmodule Zaq.IngestionTest do
 
   describe "external data-source record ingestion" do
     setup do
+      Req.Test.stub(Zaq.Embedding.Client, fn conn ->
+        Req.Test.json(conn, OpenAIStub.embedding_response(1536))
+      end)
+
       original_ingestion = Application.get_env(:zaq, Zaq.Ingestion)
       original_bridge = Application.get_env(:zaq, :ingestion_data_source_bridge_module)
-      original_processor = Application.get_env(:zaq, :document_processor)
       original_pdf_pipeline = Application.get_env(:zaq, :pdf_pipeline_module)
 
       tmp_dir =
@@ -441,7 +463,6 @@ defmodule Zaq.IngestionTest do
       File.mkdir_p!(tmp_dir)
 
       Application.put_env(:zaq, Zaq.Ingestion, base_path: tmp_dir)
-      Application.put_env(:zaq, :document_processor, Zaq.Ingestion.DocumentProcessor)
 
       Application.put_env(
         :zaq,
@@ -455,11 +476,6 @@ defmodule Zaq.IngestionTest do
         case original_bridge do
           nil -> Application.delete_env(:zaq, :ingestion_data_source_bridge_module)
           module -> Application.put_env(:zaq, :ingestion_data_source_bridge_module, module)
-        end
-
-        case original_processor do
-          nil -> Application.delete_env(:zaq, :document_processor)
-          module -> Application.put_env(:zaq, :document_processor, module)
         end
 
         case original_pdf_pipeline do
@@ -520,8 +536,9 @@ defmodule Zaq.IngestionTest do
 
       job =
         Oban.Testing.with_testing_mode(:manual, fn ->
-          assert {:ok, [job]} = Ingestion.ingest_records([record], %{mode: "async"})
-          assert :ok = IngestWorker.perform(%Oban.Job{args: %{"job_id" => job.id}})
+          job = enqueue_file(%{record | content: nil})
+          assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+          assert %{failure: 0} = IndexingFixtures.drain_chunks()
           Repo.get!(IngestJob, job.id)
         end)
 
@@ -608,12 +625,13 @@ defmodule Zaq.IngestionTest do
         })
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, [job]} = Ingestion.ingest_records([record], %{actor: actor, mode: :async})
+        job = enqueue_file(record, actor)
         assert {:ok, _} = ChunkRefresh.reserve(Ecto.UUID.generate(), record, %{actor: actor})
 
         assert {:cancel, :stale_refresh} =
                  IngestWorker.perform(%Oban.Job{
-                   args: %{"job_id" => job.id},
+                   args: IngestWorker.args(job.id),
+                   id: job.root_job_id,
                    attempt: 1,
                    max_attempts: 3
                  })
@@ -626,7 +644,7 @@ defmodule Zaq.IngestionTest do
       assert Permissions.public?(document)
     end
 
-    test "contextless private watch jobs preserve the index and a fresh authenticated job recovers" do
+    test "a BO job without source access preserves the index and an authorized job recovers" do
       source = "data_source/google_drive/42/file-123"
       document = create_document_with_chunks(source, 1)
       original_chunks = list_chunks_by_document(document.id)
@@ -640,58 +658,42 @@ defmodule Zaq.IngestionTest do
           attributes: %{"provider" => "google_drive", "config_id" => "42"}
         })
 
-      job = create_job(%{file_path: source, source_record: RecordSource.to_storage_map(record)})
-      args = %{"job_id" => job.id}
+      user = AccountsFixtures.admin_fixture(%{must_change_password: false})
+      attempt = Ecto.UUID.generate()
+
+      event =
+        Events.build_enqueue_index_document_event(%{record: record, attempt_id: attempt},
+          actor: %{user_id: user.id},
+          back_office: true
+        )
+
+      assert %{response: {:ok, %{root_job_id: id}}} = Zaq.NodeRouter.dispatch(event)
+      job = Repo.get!(IngestJob, attempt)
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:cancel, :unauthorized} =
-                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+        assert %{cancelled: 1} = Oban.drain_queue(queue: :ingestion)
+        assert [%{"error" => error}] = Repo.get!(Oban.Job, id).errors
+        assert error =~ "unauthorized"
 
         assert {:ok, retry} = Ingestion.retry_job(job.id)
         assert retry.id == job.id and retry.source_record == job.source_record
 
-        assert {:cancel, :unauthorized} =
-                 IngestWorker.perform(%Oban.Job{args: args, attempt: 3, max_attempts: 3})
+        assert %{cancelled: 1} = Oban.drain_queue(queue: :ingestion)
       end)
 
       refute_received {:download_document, "google_drive", _params}
       assert Repo.get!(Document, document.id) == document
       assert list_chunks_by_document(document.id) == original_chunks
 
-      user = AccountsFixtures.admin_fixture(%{must_change_password: false})
-
-      Oban.Testing.with_testing_mode(:inline, fn ->
-        assert {:ok, [fresh]} =
-                 Ingestion.ingest_records([record], %{actor: %{user_id: user.id}, mode: :inline})
-
-        assert fresh.id != job.id and fresh.status == "completed"
-        assert fresh.document_id == document.id
-      end)
+      fresh = enqueue_file(record)
+      assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+      assert %{failure: 0} = IndexingFixtures.drain_chunks()
+      assert fresh.id != job.id
+      assert %{document_id: document_id, status: "completed"} = Repo.get!(IngestJob, fresh.id)
+      assert document_id == document.id
 
       assert_received {:download_document, "google_drive", %{"file_id" => "file-123"}}
       assert Repo.get!(Document, document.id).content =~ "Generated markdown"
-    end
-
-    test "base64 external originals use job-scoped temporary artifacts" do
-      record =
-        %Record{
-          id: "pdf-123",
-          kind: :file,
-          name: "External Deck.pdf",
-          attributes: %{
-            "provider" => "google_drive",
-            "config_id" => 42,
-            "provider_record_id" => "pdf-123"
-          }
-        }
-        |> signed_record()
-        |> signed_record()
-        |> signed_record()
-
-      assert {:ok, materialized} = RecordSource.materialize(record)
-      assert String.ends_with?(materialized.path, ".pdf")
-      assert [cleanup_path] = materialized.cleanup_paths
-      assert cleanup_path == Path.dirname(materialized.path)
     end
 
     test "process_data_source_changes only enqueues watched records and watched folder children" do
@@ -737,8 +739,25 @@ defmodule Zaq.IngestionTest do
       }
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: jobs, removed: 0}} = Ingestion.process_data_source_changes(request)
-        assert Enum.map(jobs, & &1.source_record["id"]) |> Enum.sort() == ["child-1", "direct-1"]
+        assert {:ok, %{root_job_id: id, removed: 0}} =
+                 Ingestion.process_data_source_changes(request)
+
+        assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+
+        assert {:ok, %{details: details}} =
+                 JobTracking.status(
+                   id,
+                   %{
+                     user_id:
+                       AccountsFixtures.super_admin_fixture(%{must_change_password: false}).id
+                   },
+                   []
+                 )
+
+        assert Enum.count(details, &(&1.step == "index_file")) == 2
+
+        assert Repo.all(from j in IngestJob, select: j.file_path) |> Enum.sort() ==
+                 ["data_source/google_drive/42/child-1", "data_source/google_drive/42/direct-1"]
       end)
     end
 
@@ -761,7 +780,7 @@ defmodule Zaq.IngestionTest do
         })
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} =
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -806,7 +825,8 @@ defmodule Zaq.IngestionTest do
       }
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 1}} = Ingestion.process_data_source_changes(request)
+        assert {:ok, %{root_job_id: nil, removed: 1}} =
+                 Ingestion.process_data_source_changes(request)
       end)
 
       assert Document.get(source_doc.id) == nil
@@ -826,7 +846,8 @@ defmodule Zaq.IngestionTest do
       }
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 1}} = Ingestion.process_data_source_changes(request)
+        assert {:ok, %{root_job_id: nil, removed: 1}} =
+                 Ingestion.process_data_source_changes(request)
       end)
 
       assert Document.get(doc.id) == nil
@@ -844,7 +865,8 @@ defmodule Zaq.IngestionTest do
       }
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} = Ingestion.process_data_source_changes(request)
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
+                 Ingestion.process_data_source_changes(request)
       end)
 
       assert Document.get(doc.id)
@@ -870,11 +892,13 @@ defmodule Zaq.IngestionTest do
         |> signed_record()
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, [job]} = Ingestion.ingest_records([record], %{mode: "async"})
-        assert :ok = IngestWorker.perform(%Oban.Job{args: %{"job_id" => job.id}})
+        enqueue_file(record)
+        assert %{success: 1} = Oban.drain_queue(queue: :ingestion)
+        assert %{failure: 0} = IndexingFixtures.drain_chunks()
       end)
 
       source = "data_source/google_drive/42/pdf-123"
+      assert_received {:pdf_requires_image_descriptions, false}
 
       assert %Document{} = source_doc = Document.get_by_source(source)
       refute Document.get_by_source(source <> ".md")
@@ -888,39 +912,31 @@ defmodule Zaq.IngestionTest do
     end
   end
 
+  defp enqueue_file(record, actor \\ nil) do
+    actor =
+      actor || %{user_id: AccountsFixtures.super_admin_fixture(%{must_change_password: false}).id}
+
+    attempt = Ecto.UUID.generate()
+
+    assert {:ok, _} =
+             ActionContract.execute(IndexDocument, %{attempt_id: attempt, record: record}, %{
+               actor: actor
+             })
+
+    Repo.get!(IngestJob, attempt)
+  end
+
   defp permission_rights(permissions, email) do
     permissions
     |> Enum.find(fn permission -> permission.person && permission.person.email == email end)
     |> then(fn permission -> if permission, do: permission.access_rights, else: nil end)
   end
 
-  defmodule RetryChunkProcessor do
-    alias Zaq.Ingestion.Chunk
-    alias Zaq.Ingestion.DocumentChunker
+  test "index enqueue requires a confidential event" do
+    event = Event.new(%{attempt_id: Ecto.UUID.generate()}, :ingestion)
 
-    def store_chunk_with_metadata(
-          %DocumentChunker.Chunk{} = chunk,
-          document_id,
-          chunk_index,
-          _requested_at
-        ) do
-      Chunk.create(%{
-        document_id: document_id,
-        content: chunk.content,
-        chunk_index: chunk_index
-      })
-    end
-  end
-
-  describe "ingest_records/2" do
-    test "ingestion api accepts record dispatch events" do
-      event =
-        Event.new(%{records: [], params: %{"mode" => "async"}}, :ingestion,
-          opts: [action: :ingest_records]
-        )
-
-      assert %{response: {:ok, []}} = Api.handle_event(event, :ingest_records, nil)
-    end
+    assert %{response: {:error, :confidential_dispatch_required}} =
+             Api.handle_event(event, :enqueue_index_document, nil)
   end
 
   describe "list_document_sources/1" do
@@ -997,22 +1013,19 @@ defmodule Zaq.IngestionTest do
     end
   end
 
-  describe "get_job/1" do
-    test "returns job by id" do
-      job = create_job()
-      assert Ingestion.get_job(job.id).id == job.id
-    end
-
-    test "returns nil for unknown id" do
-      assert Ingestion.get_job(Ecto.UUID.generate()) == nil
-    end
-  end
-
   describe "retry_job/1" do
+    defp track_job(job, state, sealed? \\ false) do
+      {:ok, root} =
+        JobTracking.insert_root(IngestWorker.new(IngestWorker.args(job.id)), nil, sealed?)
+
+      job = job |> Ecto.Changeset.change(root_job_id: root.id) |> Repo.update!()
+      root = root |> Ecto.Changeset.change(state: state) |> Repo.update!()
+      {job, root}
+    end
+
     property "active document workers block retries for their full lifetime by job identity" do
       check all(
               age <- integer(121..86_400),
-              previous_chunk_retry? <- boolean(),
               max_runs: 20
             ) do
         for state <- Oban.Job.unique_states(:incomplete) do
@@ -1021,14 +1034,11 @@ defmodule Zaq.IngestionTest do
           job =
             create_job(%{status: "failed", error: "previous failure", completed_at: completed_at})
 
+          {job, worker} = track_job(job, to_string(state))
+
           worker =
-            %{"job_id" => job.id, "retry_failed_chunks" => previous_chunk_retry?}
-            |> IngestWorker.new()
-            |> Oban.insert!()
-            |> Ecto.Changeset.change(
-              state: to_string(state),
-              inserted_at: DateTime.add(DateTime.utc_now(), -age, :second)
-            )
+            worker
+            |> Ecto.Changeset.change(inserted_at: DateTime.add(DateTime.utc_now(), -age, :second))
             |> Repo.update!()
 
           assert {:error, :already_queued} = Ingestion.retry_job(job.id)
@@ -1048,23 +1058,19 @@ defmodule Zaq.IngestionTest do
       completed_at = DateTime.utc_now()
       job = create_job(%{status: "failed", error: "previous failure", completed_at: completed_at})
 
-      worker =
-        %{"job_id" => job.id}
-        |> IngestWorker.new()
-        |> Oban.insert!()
+      {job, worker} = track_job(job, "available")
 
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:error, :already_queued} = Ingestion.retry_job(job.id)
       assert Repo.get!(IngestJob, job.id).status == "failed"
       assert Repo.get!(IngestJob, job.id).error == "previous failure"
       assert Repo.get!(IngestJob, job.id).completed_at == completed_at
       assert Repo.aggregate(from(j in Oban.Job, where: j.args == ^worker.args), :count) == 1
-      assert_receive {:job_updated, %{id: id, status: "failed"}}
-      assert id == job.id
+      refute_received {:job_updated, _}
     end
 
-    test "queues a fresh retry even when the previous document worker recently completed" do
+    test "requires a fresh enqueue for an obsolete completed worker" do
       job = create_job(%{status: "failed", error: "chunk processing failed"})
 
       previous =
@@ -1074,29 +1080,25 @@ defmodule Zaq.IngestionTest do
         |> Ecto.Changeset.change(state: "completed")
         |> Repo.update!()
 
-      assert {:ok, %{status: "pending"}} = Ingestion.retry_job(job.id)
+      assert {:error, :enqueue_again} = Ingestion.retry_job(job.id)
 
       assert Repo.aggregate(
                from(j in Oban.Job, where: j.args == ^previous.args and j.state == "available"),
                :count
-             ) == 1
+             ) == 0
 
       assert Repo.get!(Oban.Job, previous.id).state == "completed"
     end
 
-    test "cancelling and retrying the same job queues a replacement document worker" do
+    test "cancelling and retrying a job reuses its tracked root" do
       job = create_job(%{status: "processing"})
 
-      previous =
-        %{"job_id" => job.id}
-        |> IngestWorker.new()
-        |> Oban.insert!()
-        |> Ecto.Changeset.change(state: "executing")
-        |> Repo.update!()
+      {job, previous} = track_job(job, "executing")
 
       assert {:ok, %{status: "failed"}} = Ingestion.cancel_job(job.id)
-      assert {:ok, %{status: "pending", error: nil}} = Ingestion.retry_job(job.id)
       assert Repo.get!(Oban.Job, previous.id).state == "cancelled"
+      assert {:ok, %{status: "pending", error: nil}} = Ingestion.retry_job(job.id)
+      assert Repo.get!(Oban.Job, previous.id).state == "available"
 
       assert Repo.aggregate(
                from(j in Oban.Job, where: j.args == ^previous.args and j.state == "available"),
@@ -1106,24 +1108,11 @@ defmodule Zaq.IngestionTest do
 
     test "retries a failed job" do
       job = create_job(%{status: "failed", error: "something broke"})
-      Ingestion.subscribe()
+      {job, root} = track_job(job, "discarded")
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
-      expect(Zaq.DocumentProcessorMock, :prepare_file_chunks, fn path, opts ->
-        {:ok, document} =
-          Document.upsert(%{source: path, content: "Retried text"}, opts[:refresh_requested_at])
-
-        {:ok, document, [{%{"content" => "Retried text"}, 1}]}
-      end)
-
-      expect(Zaq.DocumentProcessorMock, :store_chunk_with_metadata, fn chunk,
-                                                                       document_id,
-                                                                       index,
-                                                                       _ ->
-        Chunk.create(%{document_id: document_id, content: chunk.content, chunk_index: index})
-      end)
-
-      assert {:ok, retried} =
-               Oban.Testing.with_testing_mode(:inline, fn -> Ingestion.retry_job(job.id) end)
+      assert {:ok, retried} = Ingestion.retry_job(job.id)
+      assert Repo.get!(Oban.Job, root.id).state == "available"
 
       job_id = job.id
       assert retried.status == "pending"
@@ -1148,47 +1137,66 @@ defmodule Zaq.IngestionTest do
           failed_chunk_indices: [2, 5]
         })
 
-      %IngestChunkJob{}
-      |> IngestChunkJob.changeset(%{
-        ingest_job_id: job.id,
-        document_id: doc.id,
-        chunk_index: 2,
-        chunk_payload: %{"content" => "chunk two", "metadata" => %{}},
-        status: "failed_final"
-      })
-      |> Repo.insert!()
+      first =
+        %IngestChunkJob{}
+        |> Ecto.Changeset.change(%{
+          ingest_job_id: job.id,
+          document_id: doc.id,
+          chunk_index: 2,
+          chunk_payload: %{"content" => "chunk two", "metadata" => %{}}
+        })
+        |> Repo.insert!()
 
-      %IngestChunkJob{}
-      |> IngestChunkJob.changeset(%{
-        ingest_job_id: job.id,
-        document_id: doc.id,
-        chunk_index: 5,
-        chunk_payload: %{"content" => "chunk five", "metadata" => %{}},
-        status: "failed_final"
-      })
-      |> Repo.insert!()
+      second =
+        %IngestChunkJob{}
+        |> Ecto.Changeset.change(%{
+          ingest_job_id: job.id,
+          document_id: doc.id,
+          chunk_index: 5,
+          chunk_payload: %{"content" => "chunk five", "metadata" => %{}}
+        })
+        |> Repo.insert!()
 
-      original_processor = Application.get_env(:zaq, :document_processor)
+      {job, root} = track_job(job, "available")
 
-      on_exit(fn ->
-        if is_nil(original_processor) do
-          Application.delete_env(:zaq, :document_processor)
-        else
-          Application.put_env(:zaq, :document_processor, original_processor)
-        end
-      end)
+      children =
+        Enum.map(
+          [first, second],
+          fn chunk ->
+            {"index_chunk", IngestChunkWorker.new(IngestChunkWorker.args(chunk)),
+             &IngestChunkJob.link_worker(chunk, &1)}
+          end
+        )
 
-      Application.put_env(:zaq, :document_processor, RetryChunkProcessor)
+      assert :ok = JobTracking.expand(root.id, children)
+      Repo.get!(Oban.Job, root.id) |> Ecto.Changeset.change(state: "completed") |> Repo.update!()
 
-      assert {:ok, retried} =
-               Oban.Testing.with_testing_mode(:inline, fn -> Ingestion.retry_job(job.id) end)
+      [first_worker, second_worker] =
+        Oban.Testing.all_enqueued(
+          repo: Repo,
+          worker: IngestChunkWorker,
+          args: %{"job_id" => job.id}
+        )
 
+      first_worker |> Ecto.Changeset.change(state: "discarded") |> Repo.update!()
+      second_worker |> Ecto.Changeset.change(state: "executing") |> Repo.update!()
+      assert {:error, :already_queued} = Ingestion.retry_job(job.id)
+      assert Repo.get!(Oban.Job, first_worker.id).state == "discarded"
+
+      second_worker |> Ecto.Changeset.change(state: "discarded") |> Repo.update!()
+
+      assert {:ok, retried} = Ingestion.retry_job(job.id)
       assert retried.status == "pending"
       assert retried.error == nil
 
-      updated = Repo.get!(IngestJob, job.id)
-      assert updated.status in ["processing", "completed"]
-      assert updated.failed_chunk_indices == []
+      for chunk <- [first, second] do
+        assert [_] =
+                 Oban.Testing.all_enqueued(
+                   repo: Repo,
+                   worker: IngestChunkWorker,
+                   args: IngestChunkWorker.args(chunk)
+                 )
+      end
     end
 
     test "returns error if job not found" do
@@ -1211,6 +1219,7 @@ defmodule Zaq.IngestionTest do
                  }
                ])
 
+      track_job(Repo.get!(IngestJob, id), "discarded")
       assert {:error, %Ecto.Changeset{} = changeset} = Ingestion.retry_job(id)
       assert "can't be blank" in errors_on(changeset).file_path
       assert Repo.get!(IngestJob, id).status == "failed"
@@ -1309,7 +1318,7 @@ defmodule Zaq.IngestionTest do
 
     test "cancels a pending job" do
       job = create_job(%{status: "pending"})
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:ok, cancelled} = Ingestion.cancel_job(job.id)
       job_id = job.id
@@ -1320,7 +1329,7 @@ defmodule Zaq.IngestionTest do
 
     test "cancels a processing job" do
       job = create_job(%{status: "processing"})
-      Ingestion.subscribe()
+      Phoenix.PubSub.subscribe(Zaq.PubSub, "ingestion:jobs")
 
       assert {:ok, cancelled} = Ingestion.cancel_job(job.id)
       job_id = job.id
@@ -1346,36 +1355,63 @@ defmodule Zaq.IngestionTest do
       assert cancelled_oban_job.state == "cancelled"
     end
 
-    test "terminates pending and processing IngestChunkJob rows on cancel" do
-      job = create_job(%{status: "processing"})
+    test "cancels the linked workers while preserving prepared chunk rows" do
       doc = create_document_with_chunks("cancel-test.md", 0)
+
+      {job, root} =
+        track_job(create_job(%{status: "processing", document_id: doc.id}), "executing")
 
       pending_chunk =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 1,
-          chunk_payload: %{"content" => "chunk one", "metadata" => %{}},
-          status: "pending"
+          chunk_payload: %{"content" => "chunk one", "metadata" => %{}}
         })
         |> Repo.insert!()
 
       processing_chunk =
         %IngestChunkJob{}
-        |> IngestChunkJob.changeset(%{
+        |> Ecto.Changeset.change(%{
           ingest_job_id: job.id,
           document_id: doc.id,
           chunk_index: 2,
-          chunk_payload: %{"content" => "chunk two", "metadata" => %{}},
-          status: "processing"
+          chunk_payload: %{"content" => "chunk two", "metadata" => %{}}
         })
         |> Repo.insert!()
 
+      children =
+        for chunk <- [pending_chunk, processing_chunk] do
+          {"index_chunk", IngestChunkWorker.new(IngestChunkWorker.args(chunk)),
+           &IngestChunkJob.link_worker(chunk, &1)}
+        end
+
+      assert :ok = JobTracking.expand(root.id, children)
+      worker_id = Repo.get!(IngestChunkJob, processing_chunk.id).oban_job_id
+
+      Repo.get!(Oban.Job, worker_id)
+      |> Ecto.Changeset.change(state: "executing")
+      |> Repo.update!()
+
       assert {:ok, _} = Ingestion.cancel_job(job.id)
 
-      assert Repo.get!(IngestChunkJob, pending_chunk.id).status == "failed_final"
-      assert Repo.get!(IngestChunkJob, processing_chunk.id).status == "failed_final"
+      for chunk <- [pending_chunk, processing_chunk] do
+        assert %IngestChunkJob{oban_job_id: id} = Repo.get!(IngestChunkJob, chunk.id)
+        assert Repo.get!(Oban.Job, id).state == "cancelled"
+      end
+
+      assert Repo.get!(IngestJob, job.id).failed_chunk_indices == [1, 2]
+    end
+
+    test "does not cancel completed workers while the ingestion summary is stale" do
+      {job, root} = track_job(create_job(%{status: "processing"}), "executing")
+      assert :ok = JobTracking.expand(root.id, [])
+      root |> Ecto.Changeset.change(state: "completed") |> Repo.update!()
+
+      assert {:error, :not_cancellable} = Ingestion.cancel_job(job.id)
+      assert :ok = JobReconciliation.reconcile(job.id)
+      assert %{status: "completed", error: nil} = Repo.get!(IngestJob, job.id)
     end
 
     test "returns error for completed or failed jobs" do
@@ -1874,7 +1910,7 @@ defmodule Zaq.IngestionTest do
   describe "provider delta edge cases" do
     test "ignores non-map signals without enqueuing jobs" do
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} =
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -1887,7 +1923,7 @@ defmodule Zaq.IngestionTest do
       record = %Record{id: nil, kind: :file, name: "missing-id"}
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} =
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -1901,7 +1937,7 @@ defmodule Zaq.IngestionTest do
       {:ok, doc} = Document.create(%{source: source, content: "keep", metadata: nil})
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} =
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -1923,7 +1959,7 @@ defmodule Zaq.IngestionTest do
         })
 
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [], removed: 0}} =
+        assert {:ok, %{root_job_id: nil, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -1938,8 +1974,20 @@ defmodule Zaq.IngestionTest do
       source = "data_source/google_drive/42/unknown-change"
       {:ok, _doc} = Document.create(%{source: source, content: "old", watch_status: "watched"})
 
+      record =
+        signed_record(%Record{
+          id: "unknown-change",
+          kind: :file,
+          name: "Changed.md",
+          attributes: %{
+            "provider" => "google_drive",
+            "config_id" => "42",
+            "provider_record_id" => "unknown-change"
+          }
+        })
+
       Oban.Testing.with_testing_mode(:manual, fn ->
-        assert {:ok, %{jobs: [job], removed: 0}} =
+        assert {:ok, %{root_job_id: id, removed: 0}} =
                  Ingestion.process_data_source_changes(%{
                    provider: "google_drive",
                    config_id: 42,
@@ -1947,12 +1995,12 @@ defmodule Zaq.IngestionTest do
                      %{
                        provider_record_id: "unknown-change",
                        change_type: "unknown_change",
-                       record: %{id: "unknown-change", name: "Changed.md"}
+                       record: record
                      }
                    ]
                  })
 
-        persisted_job = Repo.get!(IngestJob, job.id)
+        persisted_job = Repo.get_by!(IngestJob, root_job_id: id)
         assert persisted_job.mode == "async"
         assert persisted_job.source_record["id"] == "unknown-change"
         assert persisted_job.source_record["kind"] == "file"

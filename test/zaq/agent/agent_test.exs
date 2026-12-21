@@ -16,6 +16,50 @@ defmodule Zaq.AgentTest do
   alias Zaq.System, as: ZaqSystem
   alias Zaq.System.AIProviderCredential
 
+  property "authorize_registered_tool denies invalid agent IDs" do
+    valid_id = 9_223_372_036_854_775_807
+
+    check all(
+            id <-
+              one_of([
+                integer(-1_000_000..0),
+                integer((valid_id + 1)..(valid_id + 1_000_000)),
+                float(min: 0.001, max: 1_000_000.0),
+                integer(0..1_000_000) |> map(&Integer.to_string/1),
+                string(:alphanumeric, min_length: 1, max_length: 24)
+              ])
+          ) do
+      assert Agent.authorize_registered_tool(id, "arithmetic.add") ==
+               {:error, :action_not_authorized}
+    end
+  end
+
+  test "authorize_registered_tool accepts only integer IDs for an authorized tool" do
+    credential = ai_credential_fixture(%{provider: "openai"})
+
+    assert {:ok, agent} =
+             Agent.create_agent(%{
+               name: "Authorized Tool Agent #{System.unique_integer([:positive])}",
+               job: "Answer briefly",
+               model: "gpt-4.1-mini",
+               credential_id: credential.id,
+               enabled_tool_keys: ["arithmetic.add"]
+             })
+
+    assert :ok = Agent.authorize_registered_tool(agent.id, "arithmetic.add")
+
+    for invalid_id <- [
+          to_string(agent.id),
+          nil,
+          0,
+          -1,
+          9_223_372_036_854_775_808
+        ] do
+      assert Agent.authorize_registered_tool(invalid_id, "arithmetic.add") ==
+               {:error, :action_not_authorized}
+    end
+  end
+
   test "persists the generation default and rejects a reservation that leaves no room for input" do
     credential = ai_credential_fixture(%{provider: "openai"})
 

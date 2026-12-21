@@ -9,8 +9,15 @@ on:
       - main
 
 jobs:
+  plan:
+    uses: ./.github/workflows/ci-plan.yml
+    permissions:
+      contents: read
+
   protobuf:
     name: Protobuf bindings
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.protobuf }}
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
@@ -58,14 +65,17 @@ jobs:
         run: mix run --no-start scripts/generate_extension_proto.exs --check
 
   format:
-    name: Format
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    name: Formatting and asset checks
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.format }}
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # Keep packaging failures in an existing required PR and merge-queue check.
       - name: Check image bootstrap packaging
@@ -103,11 +113,14 @@ jobs:
         run: mix format --check-formatted
 
       - name: Run UI style guard
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: bash .github/scripts/style-guard.sh
 
   credo:
-    name: Credo
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    name: Run Credo
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.credo }}
     runs-on: ubuntu-latest
     env:
       MIX_ENV: test
@@ -136,8 +149,13 @@ jobs:
       - name: Run Credo
         run: mix credo --strict
 
-  test:
-    name: Test (native Postgres)
+      - name: Enforce module boundaries
+        run: mix compile --warnings-as-errors
+
+  native:
+    name: ExUnit (native Postgres)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.native }}
     runs-on: ubuntu-latest
 
     services:
@@ -249,8 +267,10 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
-  test-paradedb:
-    name: Test (ParadeDB)
+  paradedb:
+    name: ExUnit (ParadeDB)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.paradedb }}
     runs-on: ubuntu-latest
 
     services:
@@ -340,7 +360,7 @@ jobs:
 
   coverage-upload:
     name: Coverage upload
-    needs: [test, test-paradedb]
+    needs: [native, paradedb]
     if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     permissions:
@@ -370,10 +390,10 @@ jobs:
           git-commit: ${{ github.event.pull_request.head.sha || github.sha }}
           build-number: ${{ github.run_id }}-${{ github.run_attempt }}
 
-  # Early-warning signal for the next Elixir version — failures never block the PR.
   docs:
-    name: Build docs
-    if: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+    name: Compile documentation
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.plan).run.checks.docs }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -403,3 +423,70 @@ jobs:
 
       - name: Build docs
         run: mix docs --warnings-as-errors
+
+  format-result:
+    name: Format
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, format]
+    runs-on: ubuntu-latest
+    permissions: &result-permissions
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with: &result-checkout
+          persist-credentials: false
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs format
+
+  credo-result:
+    name: Credo
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, credo]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs credo
+
+  native-result:
+    name: Test (native Postgres)
+    if: always()
+    needs: [plan, native]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs native
+
+  paradedb-result:
+    name: Test (ParadeDB)
+    if: always()
+    needs: [plan, paradedb]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs paradedb
+
+  docs-result:
+    name: Build docs
+    if: ${{ always() && github.event_name != 'push' }}
+    needs: [plan, docs]
+    runs-on: ubuntu-latest
+    permissions: *result-permissions
+    steps:
+      - uses: actions/checkout@v4
+        with: *result-checkout
+      - env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci-impact/result.cjs docs

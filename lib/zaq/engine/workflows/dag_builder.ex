@@ -199,6 +199,8 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
     ActionNode.new(StepRunner, wrapper_params,
       name: node_atom(name),
       max_retries: 0,
+      log_level: :emergency,
+      telemetry: :silent,
       context: context
     )
   end

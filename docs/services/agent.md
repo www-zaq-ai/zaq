@@ -57,7 +57,11 @@ Channels before reaching Agent. `InputPrompt` formats both current Records and
 history metadata, omitting the internal source payload. History aliases use the
 same logical agent-server scope as tool callbacks, including incremental refresh
 and completion synchronization. Tool calls expand aliases only on schema-declared
-paths before validation. Legacy descriptors without trusted source facts remain
+paths before validation. An unknown alias skips the Action and returns a tool
+error so the model can copy the exact reference or repeat the lookup in the same
+turn. To count these rejections, filter Jido's `[:jido, :ai, :tool, :rejected]`
+telemetry event by `error_type: :unknown_opaque_alias`. The event does not include
+the reference. Legacy descriptors without trusted source facts remain
 display-only; Agent never constructs provider locators from prompt text.
 
 ---
@@ -93,6 +97,10 @@ trusted actor, including actors loaded from JSON. Do not read caller IDs from
 flat context keys or model parameters. A tool parameter may identify a target;
 it does not supply authorization. For example, `Accounts.History` honors an
 explicit target person only under `context[:skip_permissions] == true`.
+
+Configured-agent tool calls carry `actor.configured_agent_id` from the runtime.
+This identifies whose tool grants to check while preserving the original caller's
+identity for the target tool's own permission checks.
 
 ---
 
@@ -480,6 +488,28 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   confirmed support, confirmed lack of support, or unknown metadata. Unknown capability
   does not block tool/MCP selection; the BO warns about possible runtime failures.
 
+Document processing keys sit under `ingestion.*`. Select individual tools
+(`convert_document_to_markdown`, `chunk_content`, `generate_embeddings`,
+`store_embedded_chunks`) or `index_document` on the configured Agent. Storage
+and indexing both require a current Back Office super admin. Pass the whole
+Record from `GetDocument` to `DownloadDocument` to retain format metadata
+and signed ancestry. The Agent relays embedding vectors as scoped `vec_`
+aliases; pass the returned value unchanged to `StoreEmbeddedChunks`.
+Workflow and direct Action calls continue to use numeric lists.
+When composing conversion and storage, pass converted `content` unchanged as
+`StoreEmbeddedChunks.markdown`, including when the value is a scoped `doc_`
+reference. `IndexDocument` instead returns a `root_job_id`; enable
+`basic.get_job_status` to monitor indexing from the Agent.
+See the [ingestion contracts](ingestion.md)
+for the supported formats, bounds, and resume behavior.
+
+Enable `ingestion.set_document_watch` on an Agent to start or stop watching
+one signed file or folder Record or a nonempty batch. Pass the Records from
+Channels unchanged and set `watching` to `true` or `false`. The call requires a
+current Back Office actor with access to the selected Records. See
+[watch state and provider deltas](ingestion.md#public-api-zaqingestion) for eligibility
+and provider behavior.
+
 ### DataSource Success Payload Contract
 - Any successful DataSource bridge callback must return one of these shapes only:
   - `{:ok, %Zaq.Contracts.RecordPage{...}}`
@@ -487,6 +517,17 @@ the provider delete succeeds. Runtime resource listing never scans directories.
   - `{:ok, map}` where the map wraps at least one `%Zaq.Contracts.Record{}` or `%Zaq.Contracts.RecordPage{}` value (for example `%{record: %Record{...}}`, `%{result: %RecordPage{...}}`, `%{status: "updated", record: %Record{...}}`).
 - Returning raw provider payload maps as success responses is not allowed.
 - This contract applies to new operations added in any module implementing `@behaviour Zaq.Channels.DataSourceBridge`.
+
+The `data_source.list_documents` Action lists one page of file and folder metadata.
+Use `config_id` and `scope_id` to select a source and `parent_id` to open a folder
+using its returned record ID. Omit `parent_id` for the source root. Replace old
+`path` inputs with the folder's canonical ID when updating a workflow.
+When `pagination.has_more?` is true, pass `pagination.cursor` as `page_token`
+with the same listing arguments. A page can contain zero visible records and still
+have a continuation. `count` is the number of records in the current page.
+For `GetDocument`, pass the record's `id` as `document_id` with the same provider
+and configuration. Pass its `materialization_handle` to `DownloadDocument` or the
+complete signed record to update, permission, and delete Actions.
 
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through
@@ -541,14 +582,13 @@ without safe permission mutation support return `:unsupported`.
   Accessible matches already contain usable content, not just references. Tool
   descriptions instruct agents to use it directly, avoid near-identical parallel
   searches without distinct information needs, and stop when evidence is sufficient.
-  Both knowledge tools declare a deduplicated `sources` list from the chunks
-  actually returned. Exposed source identities on denied chunks are included;
-  citation propagation does not decide access. Agents cite only sources used in
-  their answers with `[[source:path]]`. StreamEvents collects successful tool
-  declarations per request and Executor forwards them to the existing citation
-  normalizer and history pipeline. Uncited declarations do not produce badges;
-  unknown citation paths remain excluded. Opening content retains its existing
-  authorization checks.
+  Both knowledge tools declare deduplicated `sources` from returned chunks. Each
+  entry has a citation `path` and may have a filename `label`. Denied chunks can
+  still declare their path but do not supply a label. Agents cite sources they
+  use with `[[source:path]]`. StreamEvents collects successful tool declarations
+  for web streaming and passes them through Executor for finalization. Unknown
+  paths and uncited declarations do not produce badges. Opening a citation still
+  requires authorization.
   Accessible chunks carry `chunk_id`, `previous_chunk_id` and `next_chunk_id`.
   The exact fetch tool `GetKnowledgeBaseChunks` (key `answering.get_knowledge_base_chunks`)
   accepts a nonempty list of positive integer `chunk_ids`; use a one-item list
@@ -598,7 +638,7 @@ without safe permission mutation support return `:unsupported`.
   They return safe, non-retryable structured execution errors. Ordinary error strings remain compatible.
 
 ### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
-- The resource registry supplies the output, filter, search and sort field lists in the tool definition and in `mode: "describe"`.
+- `Zaq.Engine.Resources.Fields` supplies the output, filter, search and sort field lists for the tool definition and validation. Agent dispatches both `describe` and `query` to Engine, which owns schema bindings, authorization and database access.
 - Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
 
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
@@ -654,6 +694,24 @@ provider `raw` payloads even when they contain a second copy of resource content
 Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
+
+`IndexDocument` accepts signed Channels files or folders, singly or in a
+batch, and returns a root job ID once enqueue succeeds. Enable
+`basic.get_job_status` to monitor that ID; see [background job status](engine.md#background-job-status).
+Indexing executes outside the Agent turn. The tool trace retains the attempt
+ID and enqueue result without copying the downloaded Record.
+
+Document processing traces show which inputs were supplied and distinguish
+input validation from execution failures. Known failures have a stable code
+and message. Traces omit document bytes, vectors, capability values and raw
+error details. A presence flag describes the tool arguments captured in the
+event; it does not mean the input passed validation.
+
+Agent tool results replace large downloaded strings and converted Markdown
+with scoped `doc_` references before model transport. Pass these references
+unchanged in the documented content fields. The Agent restores the original
+values before Action validation and rejects references outside their runtime
+scope. Direct Action and workflow calls continue to use full content values.
 
 ### Runtime Factory (`Zaq.Agent.Factory`)
 - Standard runtime agent for all configured agents
@@ -966,8 +1024,8 @@ codes without image bytes, credentials, or provider payloads.
 - Prevents ad-hoc filter shaping across retrieval callers
 
 ### Citation Normalizer (`Zaq.Agent.CitationNormalizer`)
-- `normalize/3` — rewrites inline `[[source:path]]` and `[[memory:label]]` markers to numbered citation references
-- Validates sources against the retrieved chunk sources; strips unknown markers
+- `normalize/3` rewrites validated document and memory markers into numbered references. It removes unknown and unfinished markers.
+- Answer streams normalize a copy of each cumulative display snapshot against declared retrieval sources. The raw answer stays available for Engine finalization and runtime history.
 - Returns `%{body: String.t(), sources: [normalized_reference()]}`
 - Supports custom memory labels via opts (defaults: `"llm-general-knowledge"`, `"llm-reasoning-inference"`, `"llm-linguistic-normalization"`)
 
@@ -1226,11 +1284,28 @@ see [the deployment upgrade guide](../operations/deployment.md#upgrading-to-conf
 ## Web Browsing Tool
 
 `Zaq.Agent.Tools.Web.Browsing` runs one allowlisted `agent-browser` CLI command
-per call. The browser daemon retains state within the chosen session; the current
-tool still accepts an explicit session, otherwise uses a workflow `run_id` or the
-legacy `zaq` default. Conversation/actor binding is deferred to GitHub #825.
+per call, except that screenshots also read the current URL. The daemon keeps
+state between commands in the same request. The session defaults to the native
+request ID; an explicit name selects a session within that request. Each request
+and session incarnation has a private socket directory, so requests can use the
+same logical name independently.
 
-The action reads the global domain policy from Engine before every command.
+The browser Action registers an incarnation with the
+[Engine resource lifecycle](engine.md#resource-lifecycle) before launching it.
+The existing Executor ends the native request's holder when execution finishes;
+Engine also monitors its execution owner and runtime. Steering continues that
+holder. `RunAgent` dispatches a separate request with its own native request ID.
+Browser calls need a trusted native request context. Lifecycle events are
+confidential and stay out of workflow payloads, Records, and traces.
+
+Engine waits for admitted invocations before dispatching the internal
+`CloseBrowserSession` Action to the browser's node. Explicit close detaches the
+current session and uses the same cleanup path; if no session is attached, it
+succeeds without starting the CLI. MuonTrap manages each CLI invocation through
+`Zaq.System.Command`; agent-browser manages the daemon and Chromium across invocations.
+
+The action reads the global domain policy from Engine before browser operations.
+Closing an owned session does not depend on that lookup.
 Agents cannot pass an `allowed_domains` override. A blank administrator policy
 passes an explicit empty CLI argument so newly started browser daemons do not
 inherit `AGENT_BROWSER_ALLOWED_DOMAINS`. Running daemons retain their original
@@ -1288,6 +1363,9 @@ authentication rejection; Channels owns appending the People credentials URL. Lo
 and post-login continuation remain People portal concerns.
 
 ### Harness-Critical Checks for Coding Agents
+- **Role boundary**: Agent Actions dispatch explicit events for foreign role
+  operations. Use the [Agent Boundary exports](../architecture.md#noderouter--critical)
+  for shared contracts and event builders.
 - **Doc ↔ code parity**: service docs must only reference real modules.
 - **Single execution path**: before implementing LLM calls, agent lifecycle or response builders, check `Factory`, `Executor`, `Outgoing` and `History`. Use/extend existing infrastructure, never create a parallel path; follow the Entry Point Decision Tree above.
 - **Provider ownership**: ProviderSpec orchestrates normalized runtime context; its

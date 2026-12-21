@@ -54,6 +54,7 @@ defmodule ZaqWeb.Components.LiveUpdateSettings do
         <Checkbox.checkbox
           id={@id <> "-enabled"}
           name="live_updates[enabled]"
+          phx-no-unused-field
           label="Enable streamed message updates"
           checked={checked?(@policy["enabled"])}
         />
@@ -61,6 +62,7 @@ defmodule ZaqWeb.Components.LiveUpdateSettings do
           <Checkbox.checkbox
             id={@id <> "-throttle"}
             name="live_updates[throttle_enabled]"
+            phx-no-unused-field
             label="Limit streamed update frequency"
             checked={checked?(@policy["throttle_enabled"])}
             disabled={!checked?(@policy["enabled"])}
@@ -78,6 +80,7 @@ defmodule ZaqWeb.Components.LiveUpdateSettings do
         <Input.input
           id={@id <> "-interval"}
           name="live_updates[min_interval_ms]"
+          phx-no-unused-field
           label="Minimum streamed-update interval (ms)"
           type="number"
           value={@policy["min_interval_ms"]}
@@ -96,6 +99,7 @@ defmodule ZaqWeb.Components.LiveUpdateSettings do
             :for={{key, label} <- @triggers}
             id={@id <> "-" <> key}
             name={"live_updates[triggers][#{key}]"}
+            phx-no-unused-field
             label={label}
             checked={checked?(trigger_value(@policy, key))}
           />
@@ -113,26 +117,17 @@ defmodule ZaqWeb.Components.LiveUpdateSettings do
     """
   end
 
-  @doc "Merges submitted fields with retained disabled preferences, stripping only known UI metadata."
+  @doc "Merges submitted fields with retained disabled preferences."
   def merge_params(policy, params) when is_map(policy) and is_map(params) do
-    params =
-      Map.drop(
-        params,
-        ~w(_unused_enabled _unused_throttle_enabled _unused_min_interval_ms _unused_triggers)
-      )
-
     triggers =
       case Map.get(params, "triggers", %{}) do
         triggers when is_map(triggers) ->
-          submitted =
-            Map.drop(triggers, ~w(_unused_stream_delta _unused_reasoning _unused_tool_call))
-
           current =
             if is_map(policy["triggers"]),
               do: policy["triggers"],
               else: LiveUpdates.defaults()["triggers"]
 
-          Map.merge(current, submitted)
+          Map.merge(current, triggers)
 
         invalid ->
           invalid

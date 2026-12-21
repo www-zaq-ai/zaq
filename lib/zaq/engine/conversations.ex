@@ -32,8 +32,7 @@ defmodule Zaq.Engine.Conversations do
   }
 
   alias Zaq.Accounts.{People, Person, PersonChannel, User}
-  alias Zaq.Agent.CitationNormalizer
-  alias Zaq.Agent.StreamEvents
+  alias Zaq.Agent.{CitationNormalizer, ErrorMessage, StreamEvents}
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.ChannelHistoryUpdates
   alias Zaq.Engine.History.{CommunicationPolicy, Facts}
@@ -1478,6 +1477,9 @@ defmodule Zaq.Engine.Conversations do
 
   Successful outcomes add one assistant message. Failed outcomes retain their trace and
   safe diagnostics on the user message without introducing an assistant turn into history.
+  The result identifies whether this call committed or replayed the terminal outcome.
+  Completion returns the saved body and sources. The first failure returns a transient
+  reply; subsequent failures return a generic reply without reusing the latest attempt.
   Artifacts explicitly marked `optional: true` are diagnostic: invalid/oversized
   payloads are omitted with a trace reason. Required artifacts and database writes
   remain strict, and finalization identity/authorization is never bypassed.
@@ -1489,15 +1491,13 @@ defmodule Zaq.Engine.Conversations do
   def finalize_incoming(user_message_id, finalization_token, result, opts)
       when is_binary(user_message_id) and is_binary(finalization_token) and is_map(result) and
              is_list(opts) do
-    with {:ok, artifacts, omissions} <- prepare_trace_artifacts(result, opts, user_message_id) do
-      result = put_artifact_omissions(result, omissions)
+    prepared_artifacts = prepare_trace_artifacts(result, opts, user_message_id)
 
-      Repo.transaction(fn ->
-        finalize_transaction(user_message_id, finalization_token, result, artifacts, opts)
-      end)
-      |> complete_finalization()
-      |> publish_finalized_answer(opts)
-    end
+    Repo.transaction(fn ->
+      finalize_transaction(user_message_id, finalization_token, result, prepared_artifacts, opts)
+    end)
+    |> complete_finalization()
+    |> publish_finalized_answer(opts)
   end
 
   def finalize_incoming(_user_message_id, _finalization_token, _result, _opts),
@@ -1520,7 +1520,7 @@ defmodule Zaq.Engine.Conversations do
   defp complete_finalization({:error, reason}),
     do: {:error, normalize_artifact_error(reason)}
 
-  defp finalize_transaction(user_message_id, finalization_token, result, artifacts, opts) do
+  defp finalize_transaction(user_message_id, finalization_token, result, prepared_artifacts, opts) do
     case lock_admitted_message(user_message_id) do
       nil ->
         Repo.rollback(:user_message_not_found)
@@ -1528,7 +1528,7 @@ defmodule Zaq.Engine.Conversations do
       %Message{} = user_message ->
         execution_id = Keyword.get(opts, :execution_id)
 
-        with {:ok, _execution} <- ExecutionLifecycle.fetch(user_message, execution_id),
+        with {:ok, execution} <- ExecutionLifecycle.fetch(user_message, execution_id),
              true <- valid_finalization_token?(user_message, finalization_token, execution_id),
              :ok <-
                ExecutionLifecycle.authorize_finalization(
@@ -1536,7 +1536,7 @@ defmodule Zaq.Engine.Conversations do
                  Keyword.get(opts, :actor),
                  execution_id
                ) do
-          finalize_locked_message(user_message, result, artifacts, opts)
+          finalize_locked_message(user_message, execution, result, prepared_artifacts, opts)
         else
           false -> Repo.rollback(:invalid_finalization_token)
           {:error, reason} -> Repo.rollback(reason)
@@ -1569,29 +1569,43 @@ defmodule Zaq.Engine.Conversations do
     )
   end
 
-  defp finalize_locked_message(%Message{} = user_message, result, artifacts, opts) do
-    {:ok, execution} = ExecutionLifecycle.fetch(user_message, opts[:execution_id])
-
+  defp finalize_locked_message(user_message, execution, result, prepared_artifacts, opts) do
     status =
       if execution,
         do: execution.status,
         else: Map.get(user_message.metadata || %{}, "execution_status")
 
     case status do
-      status when status in ["completed", "failed"] ->
+      "completed" ->
         finalized_result(user_message, execution)
 
+      "failed" ->
+        finalization_result(user_message, nil, :replayed, %{
+          status: :failed,
+          body: ErrorMessage.from_reason(:dispatch_error),
+          error: true
+        })
+
       "pending" ->
-        if failed_execution?(result) do
-          finalize_failed_message(user_message, result, artifacts, opts)
-        else
-          finalize_successful_message(user_message, result, artifacts, opts)
-        end
+        finalize_pending_message(user_message, result, prepared_artifacts, opts)
 
       _ ->
         Repo.rollback(:message_not_admitted)
     end
   end
+
+  defp finalize_pending_message(user_message, result, {:ok, artifacts, omissions}, opts) do
+    result = put_artifact_omissions(result, omissions)
+
+    if failed_execution?(result) do
+      finalize_failed_message(user_message, result, artifacts, opts)
+    else
+      finalize_successful_message(user_message, result, artifacts, opts)
+    end
+  end
+
+  defp finalize_pending_message(_user_message, _result, {:error, reason}, _opts),
+    do: Repo.rollback(reason)
 
   defp finalize_successful_message(user_message, result, artifacts, opts) do
     %{body: assistant_body, sources: assistant_sources} = normalize_assistant_response(result)
@@ -1624,12 +1638,9 @@ defmodule Zaq.Engine.Conversations do
              artifacts,
              opts[:execution_id]
            ) do
-      %{
-        conversation_id: user_message.conversation_id,
-        user_message_id: user_message.id,
-        assistant_message_id: assistant_message.id,
-        assistant_message: assistant_message
-      }
+      user_message
+      |> completed_finalization(assistant_message, :committed)
+      |> Map.put(:assistant_message, assistant_message)
     else
       {:error, reason} -> Repo.rollback(reason)
     end
@@ -1650,11 +1661,7 @@ defmodule Zaq.Engine.Conversations do
              artifacts,
              opts[:execution_id]
            ) do
-      %{
-        conversation_id: user_message.conversation_id,
-        user_message_id: user_message.id,
-        assistant_message_id: nil
-      }
+      finalization_result(user_message, nil, :committed, failure_outcome(result))
     else
       {:error, reason} -> Repo.rollback(reason)
     end
@@ -1733,29 +1740,67 @@ defmodule Zaq.Engine.Conversations do
     map_get(result, "error") == true or map_get(result, "suppressed") == true
   end
 
-  defp finalized_result(user_message, execution) when not is_nil(execution) do
+  defp finalized_result(user_message, execution) do
+    case replay_answer(user_message, execution) do
+      nil -> Repo.rollback(:finalized_answer_missing)
+      assistant -> completed_finalization(user_message, assistant, :replayed)
+    end
+  end
+
+  defp completed_finalization(user_message, %{id: id, content: body, sources: sources}, origin) do
+    finalization_result(user_message, id, origin, %{
+      status: :completed,
+      body: body,
+      sources: sources || [],
+      error: false
+    })
+  end
+
+  defp finalization_result(user_message, assistant_id, origin, outcome) do
     %{
       conversation_id: user_message.conversation_id,
       user_message_id: user_message.id,
-      assistant_message_id: execution.public_answer_message_id
+      assistant_message_id: assistant_id,
+      origin: origin,
+      outcome: outcome
     }
   end
 
-  defp finalized_result(user_message, nil) do
-    assistant =
-      Repo.one(
-        from m in Message,
-          where:
-            m.conversation_id == ^user_message.conversation_id and m.role == "assistant" and
-              fragment("?->>'in_reply_to_message_id' = ?", m.metadata, ^user_message.id),
-          limit: 1
-      )
+  defp replay_answer(user_message, nil) do
+    Repo.one(
+      from m in Message,
+        where:
+          m.conversation_id == ^user_message.conversation_id and m.role == "assistant" and
+            fragment("?->>'in_reply_to_message_id' = ?", m.metadata, ^user_message.id),
+        limit: 1,
+        select: map(m, [:id, :content, :sources])
+    )
+  end
 
-    %{
-      conversation_id: user_message.conversation_id,
-      user_message_id: user_message.id,
-      assistant_message_id: assistant && assistant.id
-    }
+  defp replay_answer(_user_message, %{public_answer_message_id: nil}), do: nil
+
+  defp replay_answer(_user_message, %{public_answer_message_id: answer_id}) do
+    Repo.one(
+      from m in Message,
+        where: m.id == ^answer_id,
+        select: map(m, [:id, :content, :sources])
+    )
+  end
+
+  defp failure_outcome(result) do
+    %{body: body, sources: sources} = normalize_assistant_response(result)
+    error? = map_get(result, "error") == true
+    body = if error? and body == "", do: ErrorMessage.from_reason(:dispatch_error), else: body
+    diagnostics = ~w(error_recovery error_retryable error_type reason suppressed)a
+
+    outcome =
+      for key <- diagnostics,
+          value <- [Map.get(result, key, Map.get(result, Atom.to_string(key)))],
+          not is_nil(value),
+          into: %{status: :failed, body: body, error: error?},
+          do: {key, value}
+
+    if sources == [], do: outcome, else: Map.put(outcome, :sources, sources)
   end
 
   defp assistant_message_attrs(result, assistant_body, assistant_sources, artifacts) do
@@ -2541,6 +2586,43 @@ defmodule Zaq.Engine.Conversations do
   end
 
   def list_agent_history(_binding), do: []
+
+  @doc "Returns bounded message windows and full-history totals for an authorized search."
+  def agent_history_with_windows(options, limit) do
+    conversations = list_conversations(options)
+    conversation_ids = Enum.map(conversations, & &1.id)
+    total = agent_history_totals(conversation_ids)
+
+    windows =
+      Enum.map(conversations, fn conversation ->
+        %{
+          conversation: Map.take(conversation, [:id, :title, :updated_at]),
+          window:
+            conversation
+            |> list_messages(limit: limit)
+            |> Enum.map(&Map.take(&1, [:role, :content, :inserted_at, :author, :timestamp]))
+        }
+      end)
+
+    {:ok, %{total: total, windows: windows}}
+  rescue
+    error in [Ecto.QueryError, Ecto.Query.CastError, DBConnection.ConnectionError] ->
+      {:error, Exception.message(error)}
+  end
+
+  defp agent_history_totals(conversation_ids) do
+    Repo.one!(
+      from message in Message,
+        where: message.conversation_id in ^conversation_ids,
+        select: %{
+          messages: count(message.id),
+          user_messages: filter(count(message.id), message.role == "user"),
+          assistant_messages: filter(count(message.id), message.role == "assistant"),
+          first_message_date: min(message.inserted_at),
+          last_message_date: max(message.inserted_at)
+        }
+    )
+  end
 
   @doc "Fetches a message only within its supplied conversation parent."
   @spec get_conversation_message(struct(), term(), keyword()) :: struct() | nil

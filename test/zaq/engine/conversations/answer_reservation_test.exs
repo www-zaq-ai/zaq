@@ -2,6 +2,7 @@ defmodule Zaq.Engine.Conversations.AnswerReservationTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Accounts.People
+  alias Zaq.Agent.ErrorMessage
   alias Zaq.Agent.StreamEvents
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Conversations.{Conversation, ExecutionRecord, Message}
@@ -139,6 +140,125 @@ defmodule Zaq.Engine.Conversations.AnswerReservationTest do
     assert id == binding.assistant_message_id
     assert Repo.get!(Message, id).role == "assistant"
     assert Repo.aggregate(ExecutionRecord, :count) == 0
+  end
+
+  test "execution-backed replay returns the original cited answer after a failed retry" do
+    {input, _execution, token, opts} = fixture()
+    assert {:ok, binding} = Conversations.reserve_answer_identity(input.id, token, opts)
+
+    assert {:ok, finalized} =
+             Conversations.finalize_incoming(
+               input.id,
+               token,
+               %{answer: "See [[source:guide.md]]", sources: ["guide.md"]},
+               opts
+             )
+
+    assert finalized.assistant_message_id == binding.assistant_message_id
+    assert finalized.origin == :committed
+
+    assert finalized.outcome == %{
+             status: :completed,
+             body: "See [1]",
+             error: false,
+             sources: [%{"index" => 1, "path" => "guide.md", "type" => "document"}]
+           }
+
+    replay = %{finalized | origin: :replayed}
+
+    assert {:ok, ^replay} =
+             Conversations.finalize_incoming(input.id, token, %{error: true}, opts)
+
+    assert {:ok, ^replay} =
+             Conversations.finalize_incoming(
+               input.id,
+               token,
+               %{error: true, trace_artifacts: :invalid},
+               opts
+             )
+  end
+
+  for legacy? <- [true, false] do
+    test "a successful retry cannot replace a failed finalization (message-only: #{legacy?})" do
+      {input, _execution, token, opts} = fixture(legacy: unquote(legacy?))
+      assert {:ok, _binding} = Conversations.reserve_answer_identity(input.id, token, opts)
+
+      result = %{answer: "Unable to answer", error: true, error_retryable: false}
+
+      assert {:ok, %{assistant_message_id: nil, origin: :committed, outcome: first}} =
+               Conversations.finalize_incoming(input.id, token, result, opts)
+
+      assert first == %{
+               status: :failed,
+               body: "Unable to answer",
+               error: true,
+               error_retryable: false
+             }
+
+      assert {:ok, %{assistant_message_id: nil, origin: :replayed, outcome: replay}} =
+               Conversations.finalize_incoming(input.id, token, %{answer: "Retry"}, opts)
+
+      assert replay == %{
+               status: :failed,
+               body: ErrorMessage.from_reason(:dispatch_error),
+               error: true
+             }
+    end
+  end
+
+  test "a suppressed partial answer is transient and keeps normalized citations" do
+    {input, execution, token, opts} = fixture()
+
+    result = %{
+      answer: "See [[source:guide.md]]. [[source:unfinished\n\nOutput limit.",
+      sources: ["guide.md"],
+      error: false,
+      suppressed: true
+    }
+
+    assert {:ok, %{assistant_message_id: nil, outcome: outcome}} =
+             Conversations.finalize_incoming(input.id, token, result, opts)
+
+    assert outcome == %{
+             status: :failed,
+             body: "See [1]. \n\nOutput limit.",
+             error: false,
+             suppressed: true,
+             sources: [%{"index" => 1, "type" => "document", "path" => "guide.md"}]
+           }
+
+    assert %{status: "failed", public_answer_message_id: nil} =
+             Repo.get!(ExecutionRecord, execution.id)
+  end
+
+  test "a first failure without text still carries its recovery information" do
+    {input, _execution, token, opts} = fixture()
+
+    assert {:ok, %{assistant_message_id: nil, outcome: outcome}} =
+             Conversations.finalize_incoming(
+               input.id,
+               token,
+               %{error: true, error_recovery: :personal_credentials},
+               opts
+             )
+
+    assert outcome == %{
+             status: :failed,
+             body: ErrorMessage.from_reason(:dispatch_error),
+             error: true,
+             error_recovery: :personal_credentials
+           }
+  end
+
+  test "completed message-only finalization fails closed when the saved answer is missing" do
+    {input, _execution, token, opts} = fixture(legacy: true)
+
+    input
+    |> Ecto.Changeset.change(metadata: Map.put(input.metadata, "execution_status", "completed"))
+    |> Repo.update!()
+
+    assert {:error, :finalized_answer_missing} =
+             Conversations.finalize_incoming(input.id, token, %{answer: "Retry"}, opts)
   end
 
   test "legacy completed answers retain their canonical UUID and conflicting metadata fails closed" do

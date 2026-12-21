@@ -66,6 +66,28 @@ defmodule ZaqWeb.Components.DesignSystem.BreadcrumbTest do
     assert html =~ "Run abc12345"
   end
 
+  test "page_breadcrumb/1 renders a label-only item as noninteractive text" do
+    html =
+      render_component(&Breadcrumb.page_breadcrumb/1,
+        id: "label-only-breadcrumb",
+        items: [%{label: "Channel history"}]
+      )
+
+    dom = LazyHTML.from_fragment(html)
+
+    current =
+      LazyHTML.query(
+        dom,
+        "nav#label-only-breadcrumb[aria-label='Breadcrumb'] span.zaq-breadcrumb-current"
+      )
+
+    nav = LazyHTML.query(dom, "nav#label-only-breadcrumb")
+
+    assert String.trim(LazyHTML.text(current)) == "Channel history"
+    assert Enum.empty?(LazyHTML.query(nav, "a"))
+    assert Enum.empty?(LazyHTML.query(nav, "button"))
+  end
+
   test "page_breadcrumb/1 renders nothing when items is empty" do
     html = render_component(&Breadcrumb.page_breadcrumb/1, items: [])
 
