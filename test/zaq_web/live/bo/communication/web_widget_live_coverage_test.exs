@@ -222,6 +222,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveCoverageTest do
     view |> element("#new-widget-config") |> render_click()
     create(view, "Runtime failure")
     config = Repo.get_by!(ChannelConfig, name: "Runtime failure")
+    view |> element("#generate-widget-key") |> render_click()
 
     view
     |> element("#widget-config-form")
@@ -249,6 +250,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveCoverageTest do
     config = Repo.get_by!(ChannelConfig, name: "Policy coverage")
     on_exit(fn -> WebBridge.stop_runtime(%{id: config.id, provider: "web_widget"}) end)
     assert render(view) =~ "Effective value is unverified"
+    view |> element("#generate-widget-key") |> render_click()
     view |> element("#toggle-widget-#{config.id}") |> render_click()
     render_async(view, 5_000)
     view |> element("#edit-widget-#{config.id}") |> render_click()

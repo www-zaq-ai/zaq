@@ -145,6 +145,7 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
       |> put_setting(params, "same_site")
 
     attrs = params |> Map.take(["name", "enabled"]) |> Map.put("settings", settings)
+    changeset = ChannelConfig.changeset(config, attrs)
 
     with :ok <- validate_settings(settings),
          :ok <-
@@ -152,7 +153,8 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
              Map.put(params, "enabled", Map.get(params, "enabled", config.enabled)),
              opts
            ),
-         {:ok, saved} <- persist_changeset(ChannelConfig.changeset(config, attrs)),
+         :ok <- require_authentication_key(config, Ecto.Changeset.get_field(changeset, :enabled)),
+         {:ok, saved} <- persist_changeset(changeset),
          :ok <- persist_routing(saved.id, params) do
       persist_live_updates(saved, params)
     end
@@ -249,6 +251,12 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
   end
 
   defp enablement(_params, _opts), do: :ok
+
+  defp require_authentication_key(config, true) do
+    if key_present?(config), do: :ok, else: {:error, :missing_authentication_key}
+  end
+
+  defp require_authentication_key(_config, _enabled), do: :ok
 
   defp enablement_prerequisites(opts) do
     case SystemConfig.get_global_base_url() do
