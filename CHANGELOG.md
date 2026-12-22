@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.20.1](https://github.com/www-zaq-ai/zaq/compare/v0.20.0...v0.20.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **channels:** deliver Telegram replies to their original topic ([#1045](https://github.com/www-zaq-ai/zaq/issues/1045)) ([48704a1](https://github.com/www-zaq-ai/zaq/commit/48704a1ca34620a9c59a706e018d873975015f14))
+* **endpoint:** serve fingerprinted favicon assets ([#1043](https://github.com/www-zaq-ai/zaq/issues/1043)) ([b3d0755](https://github.com/www-zaq-ai/zaq/commit/b3d075537196457cc0d540ebe489922e262fee42))
+* **widget:** require an authentication key before enabling ([#1041](https://github.com/www-zaq-ai/zaq/issues/1041)) ([3a83c31](https://github.com/www-zaq-ai/zaq/commit/3a83c31f75ab278481ff714be2ec6492aef4e963))
+
 ## [0.20.0](https://github.com/www-zaq-ai/zaq/compare/v0.19.2...v0.20.0) (2026-12-21)
 
 
