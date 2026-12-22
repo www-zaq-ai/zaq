@@ -328,6 +328,54 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
     assert ChannelConfig.list_by_provider("web_widget") == []
   end
 
+  test "an authentication key is required before persisting an enabled widget" do
+    assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+
+    for enabled <- [true, "true", "1"] do
+      assert {:error, :missing_authentication_key} =
+               save(:new, nil, %{"name" => "Support", "enabled" => enabled})
+    end
+
+    assert ChannelConfig.list_by_provider("web_widget") == []
+
+    assert {:ok, %{snapshot: %{selected: widget}}} =
+             save(:new, nil, %{"name" => "Support", "enabled" => false})
+
+    assert {:error, :missing_authentication_key} =
+             save(widget.id, widget.revision, %{"name" => "Updated", "enabled" => true})
+
+    assert %{name: "Support", enabled: false} = Repo.get!(ChannelConfig, widget.id)
+
+    assert {:ok, %{snapshot: %{selected: configured}}} =
+             WidgetConnectorSettings.execute(
+               %{op: :generate_key, id: widget.id, revision: widget.revision},
+               @opts
+             )
+
+    assert {:ok, %{snapshot: %{selected: %{enabled: true}}, runtime: :synced}} =
+             save(configured.id, configured.revision, %{"enabled" => true})
+  end
+
+  test "a legacy enabled widget without a key can still be disabled" do
+    assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+
+    legacy =
+      %ChannelConfig{}
+      |> ChannelConfig.changeset(%{
+        name: "Legacy widget",
+        provider: "web_widget",
+        kind: "retrieval",
+        enabled: true
+      })
+      |> Repo.insert!()
+
+    assert {:ok, %{selected: %{enabled: true, key_present?: false} = widget}} =
+             WidgetConnectorSettings.execute(%{op: :snapshot, id: legacy.id}, @opts)
+
+    assert {:ok, %{snapshot: %{selected: %{enabled: false}}, runtime: :synced}} =
+             save(widget.id, widget.revision, %{"enabled" => false})
+  end
+
   test "invalid routing rolls back connector creation and stale edits do not change it" do
     assert {:error, :invalid_agent} =
              save(:new, nil, %{"name" => "Bad", "enabled" => false, "agent_id" => "not-an-id"})
