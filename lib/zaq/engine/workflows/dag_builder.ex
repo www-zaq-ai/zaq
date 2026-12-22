@@ -109,6 +109,12 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
         _ -> %{}
       end
 
+    context =
+      case Keyword.fetch(opts, :workflow_execution) do
+        {:ok, execution} -> Map.put(context, :workflow_execution, execution)
+        :error -> context
+      end
+
     nodes_list = Map.get(steps, "nodes", [])
     edges_list = Map.get(steps, "edges", [])
 

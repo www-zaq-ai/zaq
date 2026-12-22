@@ -67,6 +67,8 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
 
   alias Runic.Workflow
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.ExecutionStore
   alias Zaq.Engine.Workflows.RunWatcher
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
@@ -141,45 +143,48 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   end
 
   defp execute_dag_with_pause(dag, %WorkflowRun{} = run, started_ms, watcher) do
-    input = fetch_input(run.source_event)
+    input = initial_input(run)
+    execution = Execution.persisted(run.id)
 
-    checkpoint = fn _workflow -> pause_checkpoint!(run.id) end
+    checkpoint = fn _workflow -> pause_checkpoint!(execution.store) end
 
     try do
       # Runic schedules Batch forks in hash order even in this single-process
       # driver. Iterate explicitly sequences items inside its execution step.
       Workflow.react_until_satisfied(dag, input, checkpoint: checkpoint)
-      result = finalize(run, started_ms)
-
-      # Guard: a `map` node whose collection exceeded its `max_items` cap
-      # writes a failed StepRun (so `finalize/2` already marked the run "failed")
-      # and skips its downstream fan-out via Runic. Surface the precise reason to
-      # the caller rather than a generic failed run.
-      outcome =
-        case Workflows.map_over_limit(run.id) do
-          {node, count, cap} -> {:error, {:map_over_limit, node, count, cap}}
-          nil -> result
-        end
-
+      outcome = finish(execution, run, started_ms, &dispatch_workflow_event/2)
       RunWatcher.done(watcher)
       outcome
     catch
       :throw, :pause_requested ->
         Logger.info("[workflow] run paused", run_id: run.id)
         RunWatcher.done(watcher)
-        {:ok, Workflows.get_run!(run.id)}
+        {:ok, ExecutionStore.get_run!(execution.store)}
     end
   end
 
-  defp pause_checkpoint!(run_id) do
-    case Workflows.get_run!(run_id) do
+  defp pause_checkpoint!(store) do
+    case ExecutionStore.get_run!(store) do
       %WorkflowRun{status: "paused"} -> throw(:pause_requested)
       _ -> :ok
     end
   end
 
-  defp finalize(%WorkflowRun{} = run, started_ms) do
-    step_runs = Workflows.list_step_runs(run.id)
+  @doc "Builds the initial Runic fact from the run's source event."
+  def initial_input(%WorkflowRun{source_event: event}), do: fetch_input(event)
+
+  @doc "Determines and records the outcome once Runic has no more eligible nodes."
+  def finish(execution, run, started_ms, notify) do
+    result = finalize(execution.store, run, started_ms, notify)
+
+    case Execution.map_over_limit(execution) do
+      {node, count, cap} -> {:error, {:map_over_limit, node, count, cap}}
+      nil -> result
+    end
+  end
+
+  defp finalize(store, %WorkflowRun{} = run, started_ms, notify) do
+    step_runs = ExecutionStore.steps(store)
     duration_ms = System.monotonic_time(:millisecond) - started_ms
 
     cond do
@@ -192,8 +197,8 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
           duration_ms: duration_ms
         )
 
-        result = Workflows.update_run(run, %{status: "waiting"})
-        dispatch_workflow_event("run.waiting", run)
+        result = ExecutionStore.update_run(store, run, %{status: "waiting"})
+        notify.("run.waiting", run)
         result
 
       # A row stuck at "running" after execution means the action raised and
@@ -218,7 +223,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
         )
 
         result =
-          Workflows.update_run(run, %{
+          ExecutionStore.update_run(store, run, %{
             status: "failed",
             finished_at: DateTime.utc_now(:second),
             log_summary: log_summary
@@ -227,9 +232,9 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
         # Resolve the stuck row(s) themselves, not just the run's aggregate
         # status — otherwise a step is left "running" forever alongside a run
         # that shows "failed".
-        Workflows.fail_orphaned_step_runs(run.id)
+        ExecutionStore.fail_orphaned_steps(store)
 
-        dispatch_workflow_event("run.failed", run)
+        notify.("run.failed", run)
         result
 
       # No step errored, yet no terminal (leaf) step of the authored DAG completed.
@@ -259,13 +264,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
         )
 
         result =
-          Workflows.update_run(run, %{
+          ExecutionStore.update_run(store, run, %{
             status: "incomplete",
             finished_at: DateTime.utc_now(:second),
             log_summary: log_summary
           })
 
-        dispatch_workflow_event("run.incomplete", run)
+        notify.("run.incomplete", run)
         result
 
       true ->
@@ -279,13 +284,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
         )
 
         result =
-          Workflows.update_run(run, %{
+          ExecutionStore.update_run(store, run, %{
             status: "completed",
             finished_at: DateTime.utc_now(:second),
             log_summary: log_summary
           })
 
-        dispatch_workflow_event("run.completed", run)
+        notify.("run.completed", run)
         result
     end
   end

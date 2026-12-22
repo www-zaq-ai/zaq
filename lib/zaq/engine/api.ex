@@ -45,7 +45,9 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.EphemeralRun
   alias Zaq.Event
+  alias Zaq.Identity.ActorNormalizer
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
   alias Zaq.Oban.JobTracking
@@ -1273,6 +1275,10 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :workflow, _context) do
     case event.request do
+      %{action: action, execution_reference: reference} = request
+      when action in ["run.approve", "run.reject", "run.pause", "run.resume", "run.cancel"] ->
+        %{event | response: control_ephemeral_workflow(event, reference, request)}
+
       %{action: "run.approve", run_id: run_id, person_id: person_id} = req ->
         decision = Map.get(req, :decision, %{})
         approved_by = to_string(person_id || "admin")
@@ -1705,6 +1711,53 @@ defmodule Zaq.Engine.Api do
 
   defp rate_by_message_ref(_conversations_module, other, _rater_attrs) do
     {:error, {:invalid_request, %{message_ref: other}}}
+  end
+
+  defp control_ephemeral_workflow(event, reference, request) do
+    with true <- Keyword.get(event.opts, :confidential) == true,
+         person_id when is_integer(person_id) <- ActorNormalizer.person_id(event.actor),
+         {:ok, run} <- EphemeralRun.call(reference, :snapshot),
+         true <- permission_granted?(person_id, run, []) do
+      apply_ephemeral_control(run, request, Integer.to_string(person_id))
+    else
+      {:error, _reason} = error -> error
+      _denied -> {:error, :unauthorized}
+    end
+  end
+
+  defp apply_ephemeral_control(run, %{action: "run.pause"}, _actor), do: Workflows.pause_run(run)
+
+  defp apply_ephemeral_control(run, %{action: "run.resume"}, _actor),
+    do: Workflows.resume_run(run)
+
+  defp apply_ephemeral_control(run, %{action: "run.cancel"}, _actor),
+    do: Workflows.cancel_run(run)
+
+  defp apply_ephemeral_control(run, %{action: action} = request, actor) do
+    case Workflows.get_pending_approval(run) do
+      %Workflows.StepApproval{} = approval ->
+        apply_ephemeral_decision(action, run, approval, request, actor)
+
+      {:error, _reason} = error ->
+        error
+
+      nil ->
+        {:error, :not_waiting}
+    end
+  end
+
+  defp apply_ephemeral_decision("run.approve", run, approval, request, actor) do
+    case Map.get(request, :decision, %{}) do
+      decision when is_map(decision) -> Workflows.approve_step(run, approval, decision, actor)
+      _other -> {:error, :invalid_decision}
+    end
+  end
+
+  defp apply_ephemeral_decision("run.reject", run, approval, request, actor) do
+    case Map.get(request, :reason, "rejected") do
+      reason when is_binary(reason) -> Workflows.reject_step(run, approval, reason, actor)
+      _other -> {:error, :invalid_reason}
+    end
   end
 
   defp handle_workflow_approve(run_id, person_id, decision, approved_by, opts) do

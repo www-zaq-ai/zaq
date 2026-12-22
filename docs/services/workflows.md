@@ -16,7 +16,10 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 | `Zaq.Engine.Workflows.Step.Edge` | Embedded schema for DAG edges (file `steps/edge.ex`); validates condition op against `EdgeCondition.ops()` |
 | `Zaq.Engine.Workflows.Trigger` | Schema (file `triggers/trigger.ex`): trigger config — `event_name` (string) + `enabled` (boolean); purely event-name-driven |
 | `Zaq.Engine.Workflows.WorkflowRunAgent` | Execution-only engine (file `workflow_run_agent.ex`) — runs the pre-built DAG carried on `run.prepared_dag`; never builds one. Returns `{:error, :missing_prepared_dag}` if a run arrives without one |
-| `Zaq.Engine.Workflows.StepRunner` | Jido.Action runner — writes `Step.Run` rows around every action call |
+| `Zaq.Engine.Workflows.ExecutionDriver` | Selects the execution lifetime. `PersistedDriver` runs inline or in the existing supervised task; `EphemeralDriver` addresses a temporary run owner. |
+| `Zaq.Engine.Workflows.ExecutionStore` | Reads and changes run and step state. `DatabaseState` uses the existing rows; an ephemeral run owns its state in memory. |
+| `Zaq.Engine.Workflows.AuditDestination` | Controls diagnostic logs and nested Action evidence independently of replay state. |
+| `Zaq.Engine.Workflows.StepRunner` | Runs Jido Actions through the invocation's execution store, including validation, retries, timeouts, and trace callbacks. |
 | `Zaq.Engine.Workflows.DagBuilder` | Builds the `Runic.Workflow` struct from the steps JSONB map; resolves modules, lowers translator nodes (e.g. `Batch`) onto `map` nodes, wires `FanOut`/`FanIn` for `map` nodes, injects `EdgeStep` and `MapCollect`. No longer re-validates persisted workflows beyond resolution/drift safety |
 | `Zaq.Engine.Workflows.Node` | Behaviour for type-specific node modules; optional `enrich/2` (build-time enrichment, e.g. lowering a translator onto another node type) and `validate/1` (save-time validation) callbacks |
 | `Zaq.Engine.Workflows.Composition` | Workflow-in-workflow composition: splices `"workflow"`-type nodes inline at run creation (`expand/2`), validates single entry/exit, namespacing, and acyclicity (`validate/2`) |
@@ -35,6 +38,24 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 ---
 
 ## Execution Flow
+
+Saved workflows use persisted execution and database audit by default. To run
+one without writing workflow run, step, or approval rows:
+
+```elixir
+Workflows.create_and_start_run(workflow, source_event, %{}, mode: :ephemeral)
+```
+
+In a split invocation, pass `mode: :ephemeral` to `create_run/4`, before any
+rows could be created. Start and resume keep the selected mode. Pausing an
+ephemeral run stops its active work and retains the run in its owner process.
+A waiting review also retains the owner. Owner or node loss expires that run;
+retained execution results are not available after the owner exits. Actions
+still perform their usual business writes and external effects.
+
+Persisted runs can choose `audit_destination: :none` at creation to omit step
+logs and nested Action evidence. Inputs and completed results are still stored
+for execution and replay. Ephemeral runs currently use `:none`.
 
 DAG preparation is owned by the run module (`Workflows`), not the agent. `ensure_prepared_dag/1` builds the DAG before the agent ever runs; a build failure marks the run `failed` and dispatches `run.failed` **before** the run starts (so a build failure never emits `run.started`). The agent only *runs* a pre-built DAG.
 

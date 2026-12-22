@@ -63,13 +63,14 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   alias Jido.Action.Error.InvalidInputError
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Contracts.Record
-  alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
+  alias Zaq.Engine.Workflows.AuditDestination
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Conditions.WaitingForApproval
+  alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.ExecutionStore
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
-  alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Types.WorkflowEvent
 
   @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
@@ -108,9 +109,10 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     do: Map.get(params, "__map_error__") == true or Map.get(params, :__map_error__) == true
 
   defp run_step(params, context, run_id, step_index, mod, map_index, strategy, step_name) do
-    check_pause!(run_id)
+    execution = Execution.from_context(context, run_id)
+    check_pause!(execution.store)
 
-    case Workflows.get_terminal_step_run(run_id, step_name) do
+    case ExecutionStore.terminal_step(execution.store, step_name) do
       %StepRun{status: "completed"} = step ->
         Logger.debug("[workflow] step skipped — already completed on resume",
           run_id: run_id,
@@ -152,12 +154,13 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:error, :waiting_for_human}
 
       nil ->
+        context = Map.put(context || %{}, :workflow_execution, execution)
         execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy)
     end
   end
 
-  defp check_pause!(run_id) do
-    case Workflows.get_run!(run_id).status do
+  defp check_pause!(store) do
+    case ExecutionStore.get_run!(store).status do
       "paused" -> throw(:pause_requested)
       _ -> :ok
     end
@@ -291,6 +294,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   defp failure_options(_reason, status), do: [status: status]
 
   defp execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy) do
+    execution = context.workflow_execution
+    store = execution.store
     t0 = Action.log_start()
 
     Logger.debug("[workflow] step started",
@@ -306,7 +311,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     action_params = Map.drop(params, @wrapper_keys ++ @map_keys ++ [:__cascade__, "__cascade__"])
 
     {:ok, step_run} =
-      Workflows.create_step_run(%WorkflowRun{id: run_id}, %{
+      ExecutionStore.start_step(store, %{
         step_name: step_name,
         step_index: step_index,
         status: "running",
@@ -315,8 +320,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
     enriched_context =
       context
-      |> enrich_context(run_id, step_name, step_index, prev_cascade)
-      |> put_step_trace_context(step_run)
+      |> enrich_context(store, step_name, step_index, prev_cascade)
+      |> put_step_trace_context(execution, step_run)
 
     try do
       result =
@@ -328,8 +333,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:ok, result, logs: action_logs} ->
           cascaded = result |> inject_cascade(prev_cascade, step_name) |> put_map_index(map_index)
           step_log = Action.log_entry(:step_completed, t0)
-          Workflows.complete_step_run(step_run, cascaded, [step_log | action_logs])
-          Workflows.tick_log_summary(run_id)
+          finish_step(execution, step_run, {:completed, cascaded, [step_log | action_logs]})
 
           Logger.info("[workflow] step completed",
             run_id: run_id,
@@ -343,8 +347,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:ok, result} ->
           cascaded = result |> inject_cascade(prev_cascade, step_name) |> put_map_index(map_index)
           step_log = Action.log_entry(:step_completed, t0)
-          Workflows.complete_step_run(step_run, cascaded, [step_log])
-          Workflows.tick_log_summary(run_id)
+          finish_step(execution, step_run, {:completed, cascaded, [step_log]})
 
           Logger.info("[workflow] step completed",
             run_id: run_id,
@@ -358,11 +361,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:error, :timeout} ->
           step_log = Action.log_entry(:step_failed, t0, %{reason: "timeout"})
 
-          Workflows.fail_step_run(step_run, %{reason: "timeout"}, [step_log],
-            status: failure_status(map_index, strategy)
-          )
-
-          Workflows.tick_log_summary(run_id)
+          opts = [status: failure_status(map_index, strategy)]
+          finish_step(execution, step_run, {:failed, %{reason: "timeout"}, [step_log], opts})
 
           Logger.error("[workflow] step timed out timeout_ms=#{timeout_ms}",
             run_id: run_id,
@@ -375,8 +375,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
         {:error, %WaitingForApproval{run_id: ^run_id, step_name: ^step_name}}
         when mod == HumanInTheLoop ->
-          Workflows.wait_step_run(step_run)
-          Workflows.tick_log_summary(run_id)
+          finish_step(execution, step_run, :waiting)
 
           Logger.info(
             "[workflow] step waiting for human approval",
@@ -393,14 +392,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
           reason_text = reason_text(reason)
           step_log = Action.log_entry(:step_failed, t0, %{reason: reason_text})
 
-          Workflows.fail_step_run(
-            step_run,
-            %{reason: reason_text},
-            [step_log],
-            failure_options(reason, failure_status(map_index, strategy))
-          )
-
-          Workflows.tick_log_summary(run_id)
+          opts = failure_options(reason, failure_status(map_index, strategy))
+          finish_step(execution, step_run, {:failed, %{reason: reason_text}, [step_log], opts})
 
           Logger.error("[workflow] step failed",
             run_id: run_id,
@@ -414,14 +407,14 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       end
     rescue
       e in ConditionNotMet ->
-        Workflows.skip_step_run(step_run, %{
+        metadata = %{
           field: e.field,
           op: e.op,
           actual: e.actual,
           expected: e.expected
-        })
+        }
 
-        Workflows.tick_log_summary(run_id)
+        finish_step(execution, step_run, {:skipped, metadata})
 
         Logger.info(
           "[workflow] condition not met — skipping branch field=#{e.field} op=#{e.op} actual=#{inspect(e.actual)}",
@@ -434,8 +427,12 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
       e ->
         step_log = Action.log_entry(:step_failed, t0, %{reason: Exception.message(e)})
-        Workflows.fail_step_run(step_run, %{reason: Exception.message(e)}, [step_log])
-        Workflows.tick_log_summary(run_id)
+
+        finish_step(
+          execution,
+          step_run,
+          {:failed, %{reason: Exception.message(e)}, [step_log], []}
+        )
 
         Logger.error("[workflow] step crashed",
           run_id: run_id,
@@ -449,7 +446,21 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     end
   end
 
-  defp put_step_trace_context(context, %StepRun{id: step_id, workflow_run_id: run_id}) do
+  defp finish_step(execution, step_run, outcome) do
+    outcome = project_logs(execution.audit, outcome)
+    ExecutionStore.finish_step(execution.store, step_run, outcome)
+    ExecutionStore.update_summary(execution.store)
+  end
+
+  defp project_logs(audit, {:completed, results, logs}),
+    do: {:completed, results, AuditDestination.step_logs(audit, logs)}
+
+  defp project_logs(audit, {:failed, errors, logs, opts}),
+    do: {:failed, errors, AuditDestination.step_logs(audit, logs), opts}
+
+  defp project_logs(_audit, outcome), do: outcome
+
+  defp put_step_trace_context(context, execution, %StepRun{id: step_id, workflow_run_id: run_id}) do
     root = "workflow_step:#{step_id}"
 
     Map.merge(context, %{
@@ -458,21 +469,18 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       request_id: run_id,
       run_id: run_id,
       on_tool_event: fn event ->
-        case Workflows.record_step_event(step_id, event) do
-          {:ok, _step} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        AuditDestination.record_step_event(execution.audit, execution.store, step_id, event)
       end
     })
   end
 
-  defp enrich_context(context, run_id, step_name, step_index, prev_cascade) do
-    run = Workflows.get_run!(run_id)
+  defp enrich_context(context, store, step_name, step_index, prev_cascade) do
+    run = ExecutionStore.get_run!(store)
     source_event = run.source_event
 
     (context || %{})
     |> Map.merge(%{
-      run_id: run_id,
+      run_id: run.id,
       step_name: step_name,
       step_index: step_index,
       actor: source_event && source_event.actor,

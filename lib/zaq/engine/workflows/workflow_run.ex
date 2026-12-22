@@ -48,12 +48,14 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     field :started_at, :utc_datetime
     field :finished_at, :utc_datetime
     field :log_summary, :map
+    field :audit_destination, :string, default: "database"
 
     # Assembled `Runic.Workflow` for this run, prepared in-memory by
     # `Workflows.create_run/4`. Holds closures/function references, so it is
     # never persisted — the durable artifact remains `steps_snapshot`.
     field :prepared_dag, :any, virtual: true
     field :prepared_dag_config, :any, virtual: true
+    field :execution_reference, :any, virtual: true
 
     timestamps(type: :utc_datetime)
   end
@@ -74,6 +76,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     ])
     |> validate_required([:workflow_id, :steps_snapshot, :source_event, :status])
     |> validate_inclusion(:status, @statuses)
+    |> validate_inclusion(:audit_destination, ["database", "none"])
     |> foreign_key_constraint(:workflow_id)
   end
 end
