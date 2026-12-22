@@ -3,6 +3,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   use ExUnitProperties
   import ExUnit.CaptureLog
 
+  alias ExGram.Adapter.Test, as: ExGramTestAdapter
   alias Jido.Chat
   alias Jido.Chat.Author
   alias Jido.Chat.ChannelMeta
@@ -4597,6 +4598,33 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:telegram_reply_routed, event}
       assert event.request.is_dm
       refute_received {:telegram_reply_routed, _}
+    end
+
+    test "delivers a Telegram reply to the original topic using an integer thread ID" do
+      start_supervised!(ExGramTestAdapter)
+      previous = Application.fetch_env(:jido_chat_telegram, :ex_gram_adapter)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, adapter} -> Application.put_env(:jido_chat_telegram, :ex_gram_adapter, adapter)
+          :error -> Application.delete_env(:jido_chat_telegram, :ex_gram_adapter)
+        end
+      end)
+
+      Application.put_env(:jido_chat_telegram, :ex_gram_adapter, ExGramTestAdapter)
+
+      ExGramTestAdapter.expect(:send_message, fn body ->
+        assert body.message_thread_id == 43
+        {:ok, %{message_id: 1002, chat: %{id: -1001, type: "supergroup"}, date: 1_700_000_001}}
+      end)
+
+      config = telegram_reply_config("101")
+      process_telegram_webhook(config, telegram_reply_update(%{"message_thread_id" => 43}))
+      assert_received {:telegram_reply_routed, event}
+
+      outgoing = Outgoing.from_pipeline_result(event.request, %{answer: "Topic answer"})
+      assert {:ok, %{confirmation: :confirmed}} = JidoChatBridge.send_reply(outgoing, config)
+      ExGramTestAdapter.verify!()
     end
 
     property "real forum normalization keeps topic and target IDs independent" do
