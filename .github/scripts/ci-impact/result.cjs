@@ -1,5 +1,5 @@
 const { appendFileSync } = require("node:fs");
-const { browsers, checks, execution } = require("./plan.cjs");
+const { browsers, checks, execution, policyVersion } = require("./plan.cjs");
 
 function validatePlan(plan, event, manualProfile) {
   if (plan.event !== event || !["shadow", "impact", "full"].includes(plan.mode)) {
@@ -15,11 +15,14 @@ function validatePlan(plan, event, manualProfile) {
       throw new Error("Invalid CI worker selection");
     }
     const profiles = selection.browsers;
+    const releaseChromiumOnly = plan.policyVersion === policyVersion && plan.prProfile === "parity" &&
+      plan.impacts?.length === 1 && plan.impacts[0] === "release_metadata" &&
+      checks.every(check => selection.checks[check]);
     if (
       profiles.chromium === "parity" ||
       (profiles.chromium === "skip" && browsers.some(browser => profiles[browser] !== "skip")) ||
       profiles.firefox !== profiles.webkit ||
-      (event === "pull_request" && profiles.chromium === "full" && profiles.firefox === "skip") ||
+      (event === "pull_request" && profiles.chromium === "full" && profiles.firefox === "skip" && !releaseChromiumOnly) ||
       (event === "pull_request" && profiles.chromium === "skip" &&
         !checks.some(check => selection.checks[check])) ||
       (event === "merge_group" && profiles.firefox !== "skip")

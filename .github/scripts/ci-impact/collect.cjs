@@ -195,4 +195,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { collect };
+module.exports = { collect, evidenceFor, githubApi, InvalidEvidence, loadHistory };

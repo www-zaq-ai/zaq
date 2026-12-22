@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: '22'
       - name: Test reporting code from main
-        run: node --test .github/scripts/ci-impact/metrics.test.cjs
+        run: node --test .github/scripts/ci-impact/metrics.test.cjs .github/scripts/ci-impact/replay.test.cjs
       - name: Open the reporting branch
         run: |
           METRICS_WORKTREE="$RUNNER_TEMP/ci-metrics"

@@ -7,7 +7,14 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
   alias Zaq.Agent.{Factory, OpaqueAliases}
-  alias Zaq.Agent.Tools.DataSource.{DeleteDocument, DownloadDocument, SearchDocuments}
+
+  alias Zaq.Agent.Tools.DataSource.{
+    DeleteDocument,
+    DownloadDocument,
+    ListDocuments,
+    SearchDocuments
+  }
+
   alias Zaq.Agent.Tools.Ingestion.{ChunkContent, ConvertDocumentToMarkdown}
   alias Zaq.Contracts.{Record, RecordPage}
   alias Zaq.Contracts.Record.Provenance
@@ -212,6 +219,54 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              })
   end
 
+  test "a listing exposes opaque aliases that download and delete can consume", %{scope: scope} do
+    handle = handle!("listed-file")
+    {:ok, record} = Provenance.seal(record("listed-file", handle))
+
+    assert {:ok, page} =
+             ListDocuments.validate_output(%{
+               records: [record],
+               count: 1,
+               pagination: %{cursor: "opaque-page", has_more?: true},
+               stats: %{}
+             })
+
+    context = %{opaque_alias_scope: scope}
+
+    assert {:ok, output} =
+             OpaqueAliases.alias_tool_result(
+               %{action_module: ListDocuments},
+               {:ok, page, []},
+               context
+             )
+
+    assert %{
+             "result" => %{
+               "records" => [
+                 %{"materialization_handle" => short_handle, "provenance_ref" => ref} = listed
+               ],
+               "pagination" => %{"cursor" => "opaque-page"}
+             }
+           } = output |> Turn.format_tool_result_content() |> Jason.decode!()
+
+    assert String.starts_with?(short_handle, "mat_")
+    assert String.starts_with?(ref, "prov_")
+
+    download = %{
+      action_module: DownloadDocument,
+      arguments: %{materialization_handle: short_handle}
+    }
+
+    assert {:ok, %{arguments: %{materialization_handle: ^handle}}} =
+             OpaqueAliases.expand_tool_call(download, context)
+
+    delete = %{action_module: DeleteDocument, arguments: %{record: listed}}
+    assert {:ok, %{arguments: arguments}} = OpaqueAliases.expand_tool_call(delete, context)
+
+    assert {:ok, %{record: %Record{id: "listed-file"}}} =
+             DeleteDocument.validate_params(arguments)
+  end
+
   test "search document provenance refs survive model turn formatting for delete validation", %{
     scope: scope
   } do
@@ -290,7 +345,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: DirectHandleAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "mat_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
@@ -302,7 +357,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: RecordStructAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "prov_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
@@ -335,14 +390,14 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
              expanded =
              OpaqueAliases.expand_tool_call(call, context)
 
-    assert {:error, {:unknown_opaque_alias, ^reference}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(call, other_context)
 
     assert OpaqueAliases.alias_tool_result(generate, result, other_context) == aliased
     assert :ok = OpaqueAliases.clear_scope(scope)
     assert RuntimeStore.list(Zaq.Agent.Jido, {:opaque_aliases, scope}) == []
 
-    assert {:error, {:unknown_opaque_alias, ^reference}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(call, context)
 
     assert OpaqueAliases.expand_tool_call(call, other_context) == expanded
@@ -354,7 +409,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       action_module: LegacyNimbleAction
     }
 
-    assert {:error, {:unknown_opaque_alias, "mat_unknown"}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(tool_call, %{
                opaque_alias_scope: scope
              })
@@ -380,12 +435,12 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
         assert {:ok, %{arguments: %{"content" => ^content}}} =
                  OpaqueAliases.expand_tool_call(consumer, context)
 
-        assert {:error, {:unknown_opaque_alias, :document_content}} =
+        assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
                  OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
 
         assert :ok = OpaqueAliases.clear_scope(scope)
 
-        assert {:error, {:unknown_opaque_alias, :document_content}} =
+        assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
                  OpaqueAliases.expand_tool_call(consumer, context)
       after
         OpaqueAliases.clear_scope(scope)
@@ -409,7 +464,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
     assert {:ok, %{arguments: %{"markdown" => ^markdown}}} =
              OpaqueAliases.expand_tool_call(consumer, context)
 
-    assert {:error, {:unknown_opaque_alias, :document_content}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(consumer, %{opaque_alias_scope: make_ref()})
   end
 
@@ -525,7 +580,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
     send(first_pid, :expand)
     send(second_pid, :expand)
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} = Task.await(first)
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} = Task.await(first)
     assert {:ok, %{arguments: %{materialization_handle: ^handle}}} = Task.await(second)
   end
 
@@ -543,7 +598,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
                %{opaque_alias_scope: scope}
              )
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(
                %{tool_call | arguments: %{materialization_handle: alias}},
                %{opaque_alias_scope: other_scope}
@@ -563,7 +618,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
 
     OpaqueAliases.clear_scope(scope)
 
-    assert {:error, {:unknown_opaque_alias, ^alias}} =
+    assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
              OpaqueAliases.expand_tool_call(
                %{tool_call | arguments: %{materialization_handle: alias}},
                %{opaque_alias_scope: scope}
@@ -716,7 +771,7 @@ defmodule Zaq.Agent.OpaqueAliasesTest do
       assert {:ok, %{arguments: %{default_handle: ^handle}}} =
                OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope})
 
-      assert {:error, {:unknown_opaque_alias, ^alias}} =
+      assert {:reject, %{type: :unknown_opaque_alias, retryable?: true}} =
                OpaqueAliases.expand_tool_call(call, %{opaque_alias_scope: scope <> ":foreign"})
 
       assert {:error, :missing_opaque_alias_scope} =

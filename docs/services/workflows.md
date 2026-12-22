@@ -25,9 +25,9 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 | `Zaq.Engine.Workflows.Steps.EdgeStep` | Infrastructure `Jido.Action` injected by `DagBuilder` on conditional/mapping edges; raises `ConditionNotMet` on false; not wrapped by `StepRunner`, but writes its own `completed`/`skipped`/`failed` guard row per edge — see Crash-Safe Cursor below |
 | `Zaq.Engine.Workflows.Steps.MapCollect` | Internal tail step for a `"map"` node; runs after the `FanIn` collects every successful per-item result; wrapped by `StepRunner` under the map node's own name and writes the single aggregate `Step.Run`; recovers per-item failures from the per-fork `Step.Run` rows |
 | `Zaq.Engine.Workflows.Conditions.ConditionNotMet` | Exception raised by `Steps.EdgeStep` when a condition evaluates to false; triggers branch pruning |
-| `Zaq.Engine.Workflows.Conditions.WaitingForApproval` | Exception struct defined for the HITL approval signal; carries `step_name`, `run_id`, `approval_token`. Currently unused at runtime — `Steps.HumanInTheLoop` returns `{:error, {:waiting_for_human, approval_token}}` instead of raising this exception. Reserved for future use. |
+| `Zaq.Engine.Workflows.Conditions.WaitingForApproval` | Non-retryable HITL signal returned as an error value. Identifies the run and step without exposing the approval token. |
 | `Zaq.Engine.Workflows.StepApproval` | Schema: per-step approval record for a suspended run; table `step_approvals`; fields `step_name`, `approval_token`, `message`, `decision`, `approved_by`, `approved_at`; statuses: `pending`, `approved`, `rejected` |
-| `Zaq.Engine.Workflows.Steps.HumanInTheLoop` | Jido action that suspends a run for human review; creates a `StepApproval` record and returns `{:error, {:waiting_for_human, approval_token}}` |
+| `Zaq.Engine.Workflows.Steps.HumanInTheLoop` | Jido action that creates a `StepApproval` record and returns `{:error, %WaitingForApproval{}}`. |
 | `Zaq.Agent.Tools.Workflow.Batch` | Build-time translator (`@behaviour Zaq.Engine.Workflows.Node`, `enrich/2`) that lowers itself onto a `"map"` node. Not a runtime construct |
 
 > **Removed:** `PipelineRunner`, the bespoke `Batch` runtime, and the standalone `WorkflowApproval` schema no longer exist. Iteration is the engine `map` primitive; approval is per-step (`StepApproval`).
@@ -55,7 +55,7 @@ Trigger fires → Workflows.create_run/4   # snapshot steps + settings → Workf
               │         ├─ checkpoint re-reads run; if status == "paused" → throw(:pause_requested)
               │         ├─ if terminal Step.Run exists → return stored result
               │         ├─ insert Step.Run  status: "running"
-              │         ├─ mod.run(params, context)
+              │         ├─ normalize Action params and execute via Jido.Exec
               │         └─ update Step.Run  status: "completed" | "failed"
               ├─ catch :pause_requested → return paused run (no dispatch)
               └─ finalize/2
@@ -271,10 +271,12 @@ diagnostics cannot be recovered from an old step by reloading it.
 `StepRunner` implements a write-before/update-after pattern:
 
 1. Write a `Step.Run` row with `status: "running"` before calling the action.
-2. Call `mod.run(params, context)`.
+2. Normalize submitted Action params and call `Jido.Exec.run/4` to apply schema validation and defaults.
 3. On `{:ok, result}` → update to `"completed"` with `results` map.
 4. On `{:error, reason}` → update to `"failed"` with `errors` map.
-5. If the action raises → exception is caught, row marked `"failed"`, `{:error, exception}` returned.
+5. If the action raises → mark the row `"failed"` and re-raise the original exception.
+
+`StepRunner` owns the step timeout and map retry policy. The inner `Jido.Exec` call disables Jido's default timeout and retries.
 
 `Steps.EdgeStep` is NOT wrapped by `StepRunner` — it is infrastructure — but it writes its own idempotent guard row per edge (same create-then-update cursor, guarded by `get_step_run_by_name/2` so a Jido retry never double-writes):
 
@@ -528,11 +530,11 @@ The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snap
 
 **3. `StepRunner` wrapper keys must be stripped before delegating.**
 
-`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` from params before calling `mod.run/2`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
+`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` from params before calling `Jido.Exec`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
 
 **4. The HITL signal is a return value, not an exception.**
 
-`Steps.HumanInTheLoop.run/2` returns `{:error, {:waiting_for_human, approval_token}}`. `StepRunner` pattern-matches this in its `case` block, calls `Workflows.wait_step_run/1`, and returns `{:error, :waiting_for_human}`. The `"waiting"` detection is then done in `finalize/2` by inspecting `StepRun` statuses. `WaitingForApproval` is defined as an exception struct but is not raised by any current code path — do not add rescue clauses for it expecting it to carry HITL signals.
+`Steps.HumanInTheLoop.run/2` returns `{:error, %WaitingForApproval{}}` after persisting the approval. Return the exception as a value so Jido preserves the type and does not retry the Action. `StepRunner` matches the run and step, calls `Workflows.wait_step_run/1`, and returns `{:error, :waiting_for_human}`. `finalize/2` inspects `StepRun` statuses to detect suspension.
 
 **5. Module resolution uses `Module.concat/1`, never `String.to_atom/1`.**
 
@@ -556,7 +558,7 @@ The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snap
 - **Do not use `String.to_atom/1` for module resolution** from untrusted JSONB data. Always use `Module.concat/1` + `Code.ensure_loaded/1`.
 - **Do not introduce type-based trigger dispatch** — triggers are event-name-driven only. New trigger sources should dispatch a `%Zaq.Event{}` with the appropriate `name` via `NodeRouter.dispatch/1`; the existing `EventRegistry` + `TriggerNode` path handles the rest.
 - **Do not check permissions inside `Zaq.Engine.Workflows` functions** — the module doc explicitly states permission checks are the caller's responsibility.
-- **Do not set `"waiting"` status directly** on a `Step.Run` or `WorkflowRun`. Always go through `HumanInTheLoop.run/2` → `{:error, {:waiting_for_human, token}}` → `StepRunner` case-match → `wait_step_run/1`. Direct status writes bypass the approval token creation and leave the run in an unresumable state.
+- **Do not set `"waiting"` status directly** on a `Step.Run` or `WorkflowRun`. Let `HumanInTheLoop` create the approval before `StepRunner` calls `wait_step_run/1`. Direct status writes bypass approval creation and leave the run in an unresumable state.
 - **Do not call `approve_step/5` or `reject_step/5` outside `Engine.Api`** — these functions perform state transitions that require the permission boundary enforced by `Engine.Api.handle_event/3`.
 - **Do not build a DAG inside `WorkflowRunAgent`** — DAG preparation is owned by the run module (`ensure_prepared_dag/1`). The agent only runs a pre-built `run.prepared_dag`.
 
@@ -574,8 +576,8 @@ WorkflowRunAgent.execute
         └─> HumanInTheLoop.run/2
               ├─ generates approval_token (UUID)
               ├─ Workflows.create_approval/1 → StepApproval{status: "pending"}
-              └─ returns {:error, {:waiting_for_human, approval_token}}
-        └─> StepRunner case-matches {:error, {:waiting_for_human, approval_token}}
+              └─ returns {:error, %WaitingForApproval{}}
+        └─> StepRunner matches {:error, %WaitingForApproval{}}
               ├─ Workflows.wait_step_run(step_run) → StepRun{status: "waiting"}
               └─ returns {:error, :waiting_for_human}
   └─> finalize/2 detects StepRun with status "waiting"

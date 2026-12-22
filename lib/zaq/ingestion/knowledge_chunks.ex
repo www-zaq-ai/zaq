@@ -43,7 +43,7 @@ defmodule Zaq.Ingestion.KnowledgeChunks do
       |> where([c], c.id in ^ids)
       |> where(^source_condition)
       |> Repo.all()
-      |> Enum.map(&serialize_timestamps/1)
+      |> Enum.map(&(&1 |> put_source_label() |> serialize_timestamps()))
       |> Map.new(&{&1["chunk_id"], &1})
 
     chunks = Enum.flat_map(ids, fn id -> if by_id[id], do: [by_id[id]], else: [] end)
@@ -116,6 +116,7 @@ defmodule Zaq.Ingestion.KnowledgeChunks do
         "metadata" => c.metadata,
         "language" => c.language,
         "source" => d.source,
+        "source_label" => fragment("?->>'provider_name'", d.metadata),
         "title" => d.title,
         "watch_status" => d.watch_status,
         "inserted_at" => d.inserted_at,
@@ -172,13 +173,26 @@ defmodule Zaq.Ingestion.KnowledgeChunks do
 
   defp authorize(chunk, permitted) do
     if MapSet.member?(permitted, chunk["document_id"]) do
-      chunk
+      put_source_label(chunk)
     else
       chunk
       |> Map.drop(
-        ~w(chunk_id previous_chunk_id next_chunk_id title watch_status inserted_at updated_at metadata language bm25_score vector_distance retrieval_legs direct_match)
+        ~w(chunk_id previous_chunk_id next_chunk_id title source_label watch_status inserted_at updated_at metadata language bm25_score vector_distance retrieval_legs direct_match)
       )
       |> Map.put("content", @access_denied_message)
     end
   end
+
+  defp put_source_label(%{"source" => "data_source/" <> _ = source} = chunk) do
+    label = chunk["source_label"] || chunk["title"]
+
+    if is_binary(label) and label != "" and label != Path.basename(source) do
+      Map.put(chunk, "source_label", label)
+    else
+      Map.delete(chunk, "source_label")
+    end
+  end
+
+  defp put_source_label(%{"source" => source} = chunk),
+    do: Map.put(chunk, "source_label", Path.basename(source))
 end

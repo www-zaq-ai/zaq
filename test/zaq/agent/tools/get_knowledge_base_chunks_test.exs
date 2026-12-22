@@ -14,18 +14,17 @@ defmodule Zaq.Agent.Tools.GetKnowledgeBaseChunksTest do
   end
 
   defmodule SourcesRouter do
-    def dispatch(event),
-      do: %{
-        event
-        | response: {:ok, %{chunks: [%{"source" => "doc.md"}], count: 1, unavailable_ids: [7]}}
-      }
+    def dispatch(event) do
+      chunks = [%{"source" => "doc.md", "source_label" => "Guide.md"}]
+      %{event | response: {:ok, %{chunks: chunks, count: 1, unavailable_ids: [7]}}}
+    end
   end
 
   test "exact reads declare sources without changing the returned chunks or unavailable IDs" do
     assert {:ok,
             %{
-              chunks: [%{"source" => "doc.md"}],
-              sources: ["doc.md"],
+              chunks: [%{"source" => "doc.md", "source_label" => "Guide.md"}],
+              sources: [%{"path" => "doc.md", "label" => "Guide.md"}],
               count: 1,
               unavailable_ids: [7]
             }} =

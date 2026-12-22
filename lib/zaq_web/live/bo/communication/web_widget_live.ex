@@ -575,6 +575,12 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   defp error_message(:widget_runtime_not_configured),
     do: "Install and configure the widget adapter before enabling."
 
+  defp error_message(:missing_widget_prerequisites),
+    do: "Configure the global base URL and widget adapter before enabling."
+
+  defp error_message(:missing_authentication_key),
+    do: "Generate an authentication key before enabling this widget."
+
   defp error_message(:invalid_request), do: "Invalid configuration request."
   defp error_message(:invalid_agent), do: "Choose a conversation-enabled agent."
   defp error_message(:connector_not_found), do: "Configuration not found or archived."
@@ -587,6 +593,16 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   defp adapter_available?({:ok, %{available?: true}}), do: true
   defp adapter_available?(_adapter), do: false
+
+  defp activation_blocker(%{enabled: true}, _base_url, _adapter), do: nil
+
+  defp activation_blocker(config, base_url, adapter) do
+    cond do
+      !base_url || !adapter_available?(adapter) -> :missing_widget_prerequisites
+      !match?(%{key_present?: true}, config) -> :missing_authentication_key
+      true -> nil
+    end
+  end
 
   defp policy_key("identity_issuer"), do: :identity_issuer
   defp policy_key("identity_audience"), do: :identity_audience

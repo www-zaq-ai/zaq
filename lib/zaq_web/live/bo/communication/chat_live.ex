@@ -12,7 +12,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
   use ZaqWeb, :live_view
   on_mount {ZaqWeb.Live.BO.Communication.ServiceGate, [:agent, :ingestion]}
 
-  alias Zaq.Agent.{CitationNormalizer, ErrorMessage, History}
+  alias Zaq.Agent.{ErrorMessage, History}
   alias Zaq.Channels.Web.{Delivery, Response}
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.Event
@@ -495,11 +495,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
   defp apply_pipeline_result(socket, result, user_msg, request_id) do
     history = socket.assigns.history
 
-    %{body: normalized_body, sources: normalized_sources} =
-      CitationNormalizer.normalize(trim_body(result.body), extract_sources(result))
-
-    bot_msg = build_bot_message(result, normalized_body, normalized_sources, request_id)
-    updated_history = update_history(history, result.metadata, user_msg, normalized_body)
+    body = trim_body(result.body)
+    bot_msg = build_bot_message(result, body, request_id)
+    updated_history = update_history(history, result.metadata, user_msg, body)
 
     socket
     |> maybe_apply_persisted_conversation(result.metadata)
@@ -602,14 +600,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
     }
   end
 
-  defp extract_sources(result) do
-    Map.get(result, :sources) ||
-      Map.get(result.metadata, :sources) ||
-      Map.get(result.metadata, "sources") ||
-      []
-  end
-
-  defp build_bot_message(result, normalized_body, normalized_sources, request_id) do
+  defp build_bot_message(result, body, request_id) do
     assistant_id = metadata_get(result.metadata, :assistant_message_id)
     envelope_id = metadata_get(result.metadata, :assistant_envelope_id)
     error = metadata_get(result.metadata, :error) == true
@@ -618,13 +609,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
       id: display_message_id(assistant_id || envelope_id, request_id),
       request_id: request_id,
       role: :bot,
-      body: normalized_body,
+      body: body,
       confidence: Map.get(result.metadata, :confidence_score),
       timestamp: DateTime.utc_now(),
       error: error,
       error_type: result.metadata[:error_type],
       feedback: nil,
-      sources: normalized_sources,
+      sources: metadata_get(result.metadata, :sources) || [],
       message_info: MessageHelpers.message_info_from_runtime(result.metadata),
       tool_steps: MessageHelpers.tool_steps(result.metadata),
       live: true,
@@ -709,7 +700,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
   defp streaming_message_id(request_id) when is_binary(request_id), do: "stream-#{request_id}"
   defp streaming_message_id(_request_id), do: generate_id()
 
-  defp update_history(history, metadata, user_msg, normalized_body) do
+  defp update_history(history, metadata, user_msg, body) do
     if metadata[:error] || Map.get(metadata, :confidence_score) == 0.0 do
       history
     else
@@ -719,7 +710,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
       |> Map.put(History.entry_key(now, :user), %{"role" => "user", "content" => user_msg})
       |> Map.put(History.entry_key(now, :assistant), %{
         "role" => "assistant",
-        "content" => normalized_body
+        "content" => body
       })
     end
   end
@@ -1016,11 +1007,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLive do
   defp normalize_sources(_), do: []
 
   defp normalize_source_entry(
-         %{"type" => "document", "path" => path, "index" => src_index},
+         %{"type" => "document", "path" => path, "index" => src_index} = source,
          _index
        )
        when is_binary(path) and path != "" and is_integer(src_index),
-       do: %{"index" => src_index, "type" => "document", "path" => path}
+       do: Map.take(source, ["index", "type", "path", "label"])
 
   defp normalize_source_entry(
          %{"type" => "memory", "label" => label, "index" => src_index},

@@ -672,6 +672,29 @@ defmodule Zaq.Channels.ApiTest do
     assert %{delivered_outgoing | metadata: %{}} == outgoing
   end
 
+  test "formats a saved reply when delivering to a non-web bridge" do
+    outgoing = %Outgoing{
+      body: "**Saved answer** [1]",
+      channel_id: "c1",
+      provider: :mattermost,
+      metadata: %{error: false, persisted_assistant_message_id: Ecto.UUID.generate()}
+    }
+
+    event =
+      Event.new(outgoing, :channels,
+        opts: [
+          action: :deliver_outgoing,
+          bridge_module: StubCommunicationBridge
+        ]
+      )
+
+    assert Api.handle_event(event, :deliver_outgoing, nil).response == {:ok, %{}}
+
+    assert_received {:bridge_send_reply,
+                     %Outgoing{body: "**Saved answer** [1]", metadata: %{format: :markdown}},
+                     _details}
+  end
+
   test "final publication derives tool steps without replacing internal invocation evidence" do
     calls = [
       %{

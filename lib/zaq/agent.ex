@@ -42,7 +42,8 @@ defmodule Zaq.Agent do
     ProviderModels,
     ProviderSpec,
     QueryFilters,
-    ServerManager
+    ServerManager,
+    Skills
   }
 
   alias Zaq.Agent.Tools.Registry
@@ -157,6 +158,21 @@ defmodule Zaq.Agent do
       :error -> {:error, :agent_not_found}
     end
   end
+
+  @doc "Checks a registered tool key against an active agent's current direct and skill grants."
+  @spec authorize_registered_tool(term(), term()) :: :ok | {:error, :action_not_authorized}
+  def authorize_registered_tool(agent_id, tool_key)
+      when is_integer(agent_id) and agent_id in 1..9_223_372_036_854_775_807 do
+    with true <- Registry.valid_tool_key?(tool_key),
+         {:ok, agent} <- get_active_agent(agent_id),
+         true <- tool_key in Skills.provisioned_tool_keys(agent, Skills.enabled_for_agent(agent)) do
+      :ok
+    else
+      _ -> {:error, :action_not_authorized}
+    end
+  end
+
+  def authorize_registered_tool(_agent_id, _tool_key), do: {:error, :action_not_authorized}
 
   @doc """
   Returns an agent eligible for conversation-channel routing.

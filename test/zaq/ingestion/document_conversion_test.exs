@@ -77,6 +77,24 @@ defmodule Zaq.Ingestion.DocumentConversionTest do
     end
   end
 
+  for extension <- ~w(docx pptx xlsx),
+      {handling, ingestion_mode, standalone_mode} <- [
+        {nil, :auto, :ignore},
+        {"ignore", :ignore, :ignore},
+        {"describe", :describe, :describe}
+      ] do
+    test "#{extension} with image_handling #{inspect(handling)} resolves the expected ingestion and standalone modes" do
+      name = "source.#{unquote(extension)}"
+      record = file_record(name, MIME.from_path(name), "bytes")
+
+      assert {:ok, %{image_mode: unquote(ingestion_mode)}} =
+               DocumentConversion.prepare(record, unquote(handling), %{ingestion_input: true})
+
+      assert {:ok, %{image_mode: unquote(standalone_mode)}} =
+               DocumentConversion.prepare(record, unquote(handling), %{})
+    end
+  end
+
   for {extension, mime_type} <- [
         {".txt", "text/plain"},
         {".png", "image/png"},

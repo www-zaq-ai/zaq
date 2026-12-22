@@ -13,7 +13,7 @@ defmodule Zaq.Agent.PromptTemplate do
 
   ## Slugs
 
-    * `"image_to_text"` — vision model prompt for image description during PDF ingestion
+    * `"image_to_text"` — vision model prompt for document image descriptions
 
   ## Placeholders
 

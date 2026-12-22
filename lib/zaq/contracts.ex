@@ -6,6 +6,7 @@ defmodule Zaq.Contracts do
     deps: [Zaq, Zaq.Accounts.People, Zaq.Accounts.Person, Zaq.Materialization.Handle],
     exports: [
       ActionInvocation,
+      Citation,
       CredentialMutation,
       DocumentSelection,
       EmbeddedChunks,

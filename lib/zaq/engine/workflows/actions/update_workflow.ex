@@ -21,6 +21,14 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflow do
   @supported_fields ~w(name description nodes edges)
 
   @impl Jido.Action
+  def on_before_validate_params(params) do
+    case parse_input(params) do
+      {:ok, _input} -> {:ok, params}
+      {:error, {:validation, fields}} -> validation_error(fields)
+    end
+  end
+
+  @impl Jido.Action
   def run(params, _context) do
     with {:ok, %{workflow_id: id, expected_revision: revision, updates: updates}} <-
            parse_input(params),

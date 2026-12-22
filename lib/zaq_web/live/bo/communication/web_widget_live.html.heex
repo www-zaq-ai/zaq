@@ -35,6 +35,7 @@
     </div>
     <div class="space-y-3">
       <div :for={config <- @configs} class="space-y-3">
+        <% blocker = activation_blocker(config, @base_url, @adapter) %>
         <ZaqWeb.Components.DesignSystem.ChannelConnectorCard.channel_connector_card
           id={"widget-connector-#{config.id}"}
           name={config.name}
@@ -48,11 +49,8 @@
           selected={not is_nil(@selected) and @selected.id == config.id}
           toggle_event="toggle_enabled"
           toggle_button_id={"toggle-widget-#{config.id}"}
-          toggle_disabled={!config.enabled && (!@base_url || !adapter_available?(@adapter))}
-          toggle_disabled_reason={
-            if !config.enabled && (!@base_url || !adapter_available?(@adapter)),
-              do: "Configure the global base URL and widget adapter before enabling."
-          }
+          toggle_disabled={not is_nil(blocker)}
+          toggle_disabled_reason={if blocker, do: error_message(blocker)}
           edit_event="select_connector"
           edit_button_id={"edit-widget-#{config.id}"}
         >
@@ -443,16 +441,23 @@
           </div>
         </div>
       </section>
+      <% blocker = activation_blocker(@selected, @base_url, @adapter) %>
       <ZaqWeb.Components.DesignSystem.Checkbox.checkbox
         field={@form[:enabled]}
         errors={field_errors(@errors, "enabled")}
         id="widget-enabled"
         label="Enabled"
         form="widget-config-form"
-        disabled={
-          (!@base_url || !adapter_available?(@adapter)) && !(@selected && @selected.enabled)
-        }
+        disabled={not is_nil(blocker)}
+        aria-describedby={if blocker == :missing_authentication_key, do: "widget-enable-key-hint"}
       />
+      <p
+        :if={blocker == :missing_authentication_key}
+        id="widget-enable-key-hint"
+        class="zaq-field-hint"
+      >
+        {error_message(:missing_authentication_key)}
+      </p>
       <:actions>
         <ZaqWeb.Components.DesignSystem.Button.button
           type="submit"

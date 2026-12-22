@@ -2,21 +2,24 @@ defmodule Zaq.Engine.ActionSchedules do
   @moduledoc """
   Engine-owned scheduler for one-off action execution backed by Oban.
 
-  Schedules are identified by caller-provided `schedule_id` values. Inserting a
-  schedule with an existing pending `schedule_id` replaces the pending job's
-  target action, params, and `scheduled_at` timestamp.
+  Schedules are tracked under the requesting Back Office user. Only that user
+  can replace a pending schedule with the same `schedule_id`.
   """
 
   import Ecto.Query
 
   alias Oban.Job
+  alias Zaq.Accounts.BOActor
+  alias Zaq.Accounts.People
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Registry
   alias Zaq.Engine.ActionSchedules.Worker
+  alias Zaq.Event
+  alias Zaq.Identity.ExecutionActor
+  alias Zaq.NodeRouter
+  alias Zaq.Oban.JobTracking
   alias Zaq.Repo
 
-  @pending_state_names ["scheduled"]
-  @unique_pending_states [:scheduled]
   @queue :scheduled_actions
 
   @type attrs :: %{
@@ -29,96 +32,136 @@ defmodule Zaq.Engine.ActionSchedules do
   @doc """
   Creates or updates a pending scheduled action.
 
-  The target action is resolved through `Zaq.Agent.Tools.Registry` and its input
-  params are validated before the Oban job is inserted or replaced.
+  The trusted actor supplies both the configured agent's tool grants and the
+  requesting user's job ownership. The target's input is validated before any
+  job changes.
   """
-  @spec schedule_action(attrs(), keyword()) :: {:ok, Job.t()} | {:error, term()}
-  def schedule_action(attrs, opts \\ []) when is_map(attrs) do
+  @spec schedule_action(attrs(), map() | nil) :: {:ok, Job.t()} | {:error, term()}
+  def schedule_action(attrs, actor) when is_map(attrs) do
     with {:ok, schedule_id} <- fetch_non_empty_string(attrs, :schedule_id),
          {:ok, action_key} <- fetch_non_empty_string(attrs, :action_key),
          {:ok, params} <- fetch_params(attrs),
          {:ok, scheduled_at} <- fetch_utc_future_datetime(attrs),
-         {:ok, module} <- resolve_action(action_key),
+         {:ok, module, actor} <- authorize_action(action_key, actor),
          {:ok, validated_params} <- validate_action_params(module, params) do
-      insert_fun = Keyword.get(opts, :insert_fun, &Oban.insert/1)
-
-      %{
+      args = %{
         schedule_id: schedule_id,
         action_key: action_key,
-        params: validated_params
+        params: validated_params,
+        actor: Map.replace_lazy(actor, :person, &Map.take(&1, [:id]))
       }
-      |> Worker.new(
-        queue: @queue,
-        scheduled_at: scheduled_at,
-        unique: [keys: [:schedule_id], states: @unique_pending_states, period: :infinity],
-        replace: [scheduled: [:args, :scheduled_at, :worker, :queue]]
-      )
-      |> insert_fun.()
+
+      store_schedule(schedule_id, args, scheduled_at, actor.user_id)
     end
   end
 
-  @doc "Returns the pending Oban job for a schedule id, if one exists."
-  @spec get_pending_schedule(String.t()) :: Job.t() | nil
-  def get_pending_schedule(schedule_id) when is_binary(schedule_id) do
-    pending_query()
-    |> where([j], fragment("?->>'schedule_id'", j.args) == ^schedule_id)
-    |> order_by([j], desc: j.inserted_at, desc: j.id)
-    |> limit(1)
-    |> Repo.one()
+  def schedule_action(_attrs, _actor), do: {:error, :invalid_params}
+
+  @doc "Resolves a target and checks current agent grants and requester identity."
+  def authorize_action(action_key, actor) do
+    with {:ok, module} <- resolve_action(action_key),
+         {:ok, actor} <- current_actor(actor),
+         :ok <- authorize_grant(action_key, actor) do
+      {:ok, module, actor}
+    end
   end
 
-  @doc "Lists pending schedule jobs, optionally restricted to a list of ids."
-  @spec list_pending_schedules([String.t()] | nil) :: [Job.t()]
-  def list_pending_schedules(schedule_ids \\ nil)
+  defp authorize_grant(action_key, actor) do
+    %{response: response} =
+      Event.new(%{action_key: action_key}, :agent,
+        actor: actor,
+        opts: [action: :authorize_scheduled_action, confidential: true]
+      )
+      |> NodeRouter.dispatch()
 
-  def list_pending_schedules(nil) do
-    pending_query()
-    |> order_by([j], asc: j.scheduled_at, asc: j.id)
-    |> Repo.all()
+    response
   end
 
-  def list_pending_schedules([]), do: []
-
-  def list_pending_schedules(schedule_ids) when is_list(schedule_ids) do
-    pending_query()
-    |> where(
-      [j],
-      fragment("?->>'schedule_id' = ANY(?)", j.args, type(^schedule_ids, {:array, :string}))
-    )
-    |> order_by([j], asc: j.scheduled_at, asc: j.id)
-    |> Repo.all()
+  defp current_actor(actor) do
+    with {:ok, %{user_id: user_id, configured_agent_id: agent_id} = actor} <-
+           ExecutionActor.validate(actor),
+         true <- user_id in 1..9_223_372_036_854_775_807,
+         true <- agent_id in 1..9_223_372_036_854_775_807,
+         {:ok, _user} <- BOActor.current_user(actor),
+         {:ok, actor} <- refresh_person(actor) do
+      {:ok,
+       Map.take(actor, [:configured_agent_id, :user_id, :person, :kind, :subject, :provider])}
+    else
+      _ -> {:error, :action_not_authorized}
+    end
   end
 
-  @doc "Resolves an allowlisted action key to its module."
-  @spec resolve_action(String.t()) :: {:ok, module()} | {:error, term()}
-  def resolve_action(action_key) when is_binary(action_key) do
-    tool = Enum.find(Registry.tools(), &(&1.key == action_key))
+  defp refresh_person(%{person: %{id: id}} = actor) do
+    case People.get_active_literal_person(id) do
+      nil -> {:error, :action_not_authorized}
+      person -> {:ok, %{actor | person: Map.take(person, [:id, :full_name, :team_ids])}}
+    end
+  end
 
-    case tool do
+  defp refresh_person(actor), do: {:ok, actor}
+
+  defp resolve_action(action_key) when is_binary(action_key) do
+    case Enum.find(Registry.tools(), &(&1.key == action_key)) do
       %{schedule_available: false} -> {:error, {:unknown_action, action_key}}
       %{module: module} -> {:ok, module}
       nil -> {:error, {:unknown_action, action_key}}
     end
   end
 
-  def resolve_action(action_key), do: {:error, {:unknown_action, action_key}}
+  defp resolve_action(action_key), do: {:error, {:unknown_action, action_key}}
 
   @doc """
   Normalizes and validates params against an action's declared input schema.
 
-  Delegates to `Zaq.Agent.Tools.ActionContract.validate/2`: it never executes
-  the action, so scheduling has no side effects.
+  Delegates to `Zaq.Agent.Tools.ActionContract.validate/2` without executing the action.
   """
   @spec validate_action_params(module(), map()) :: {:ok, map()} | {:error, term()}
   def validate_action_params(module, params) when is_map(params),
     do: ActionContract.validate(module, params)
 
-  defp pending_query do
+  defp store_schedule(schedule_id, args, scheduled_at, owner_id) do
+    Repo.transaction(fn ->
+      # A row lock alone cannot serialize concurrent inserts when the schedule is new.
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        "scheduled_action:" <> schedule_id
+      ])
+
+      result =
+        case lock_pending_schedule(schedule_id) do
+          nil ->
+            args
+            |> Worker.new(
+              queue: @queue,
+              scheduled_at: scheduled_at,
+              meta: %{"step" => "scheduled_action"}
+            )
+            |> JobTracking.insert_root(owner_id, true)
+
+          %Job{meta: %{"owner_id" => ^owner_id}} = job ->
+            job
+            |> Ecto.Changeset.change(args: args, scheduled_at: scheduled_at)
+            |> Repo.update()
+
+          %Job{} ->
+            {:error, :schedule_not_owned}
+        end
+
+      case result do
+        {:ok, job} -> job
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  defp lock_pending_schedule(schedule_id) do
     from(j in Job,
-      where: j.worker == ^inspect(Worker),
-      where: j.queue == ^to_string(@queue),
-      where: j.state in ^@pending_state_names
+      where: j.worker == ^inspect(Worker) and j.queue == ^to_string(@queue),
+      where: j.state == "scheduled",
+      where: fragment("?->>'schedule_id' = ?", j.args, ^schedule_id),
+      where: fragment("?->>'step' = 'scheduled_action'", j.meta),
+      lock: "FOR UPDATE"
     )
+    |> Repo.one()
   end
 
   defp fetch_non_empty_string(attrs, key) do

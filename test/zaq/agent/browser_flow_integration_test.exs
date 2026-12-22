@@ -13,10 +13,12 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.NodeRouter
+  alias Zaq.ResourceLifecycle.Events
   alias Zaq.Storage
   alias Zaq.Storage.{EntryCatalog, VolumeConfig}
   alias Zaq.System.Command
-  alias Zaq.TestSupport.{BrowserFlowSite, IntegrationAgent, ToolCallingLLMStub}
+  alias Zaq.TestSupport.{BrowserFlowSite, IntegrationAgent, MultiAgentOpenAIStub, OpenAIStub}
   alias Zaq.TestSupport.DiskConfigFixture
 
   @moduletag :real_browser
@@ -31,12 +33,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
     assert String.trim(output) == "agent-browser #{version}",
            "Install the CLI pinned in priv/browser/agent-browser.version; see docs/e2e-testing.md"
 
-    session = "zaq-flow3-#{Ecto.UUID.generate()}"
-    # Registered before setup can fail; this closes only our unique session.
-    on_exit({:browser_session, session}, fn ->
-      assert {:ok, _} = Command.run(binary, ["close", "--session", session], timeout_ms: 15_000)
-    end)
-
+    session = "z-#{Ecto.UUID.generate()}"
     fixture_host = System.get_env("ZAQ_BROWSER_FIXTURE_HOST") || "127.0.0.1"
     bind_ip = if fixture_host == "127.0.0.1", do: {127, 0, 0, 1}, else: {0, 0, 0, 0}
 
@@ -60,17 +57,24 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
   end
 
   test "open, follow a link, fill and submit a real browser form", context do
-    context = Map.put(context, :agent, configured_agent(context, :form))
-    open_presentation(context)
-
-    # Same server and browser session, but a hostname outside the allowlist.
     # Require a policy denial rather than accepting a DNS/connection failure.
     blocked_url = context.base |> URI.parse() |> Map.put(:host, "localhost") |> URI.to_string()
-    blocked_params = Map.merge(common(context), %{command: "open", url: blocked_url})
+    blocked_session = context.session <> "-blocked"
+    blocked_params = %{session: blocked_session, command: "open", url: blocked_url}
 
-    assert {:error, denial} = Browsing.run(blocked_params, %{})
+    assert {:error, denial} =
+             Browsing.run(blocked_params, %{
+               request_id: blocked_session,
+               resource_owners: [self()]
+             })
+
+    assert %{response: :ok} = NodeRouter.dispatch(Events.finish({:jido_request, blocked_session}))
     assert denial =~ "Domain 'localhost' is not in the allowed domains list"
     refute_received {:browser_page, "/"}
+
+    context = start_flow(context, :form)
+    open_presentation(context)
+    daemon = daemon_instance(context)
 
     assert ask(context, "Read the presentation", %{command: "text", selector: "#intro"}) ==
              "A small team building useful software."
@@ -112,11 +116,11 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
     assert ask(context, "Check submission address", %{command: "url"}) ==
              context.base <> "/submit"
 
-    ask(context, "Close the browser", %{command: "close"})
+    finish_flow(context)
+    assert_browser_stopped(daemon)
     refute_received {:browser_submission, _}
-    refute_received {:llm_stub_error, _}
     refute_received {:llm_tool_call, _, _}
-    refute_received {:llm_tool_result, _, _}
+    refute_received {:browser_flow_result, _, _}
     refute_received {:openai_request, _, _, _, _}
   end
 
@@ -155,7 +159,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
         disk_namespace: namespace,
         disk_root: owned_root
       })
-      |> Map.put(:agent, configured_agent(context, :screenshot))
+      |> start_flow(:screenshot)
 
     open_presentation(context)
 
@@ -183,7 +187,25 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
              Enum.sort([first["name"], second["name"]])
 
     assert_no_capture_leaks(context)
+    daemon = daemon_instance(context)
     ask(context, "Close the browser", %{command: "close"})
+    assert_browser_stopped(daemon)
+
+    assert ask(context, "Reopen the presentation", %{command: "open", url: context.base}) =~
+             "ZAQ browser fixture"
+
+    reopened = daemon_instance(context)
+    finish_flow(context)
+    assert_browser_stopped(reopened)
+  end
+
+  test "an abrupt request owner exit closes its established browser", context do
+    context = start_flow(context, :form)
+    open_presentation(context)
+    daemon = daemon_instance(context)
+
+    assert Task.shutdown(context.request, :brutal_kill) == nil
+    assert_browser_stopped(daemon)
   end
 
   defp assert_capture(%{"name" => name} = record, context, before_capture) do
@@ -226,6 +248,7 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
                kind: :file,
                name: name,
                parent_id: signed["parent_id"],
+               parent_ids: signed["parent_ids"],
                attributes: signed["attributes"] || %{},
                permissions: signed["permissions"],
                provenance_ref: signed["provenance_ref"]
@@ -307,38 +330,119 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
   end
 
   defp ask_result(context, message, arguments) do
+    send(context.gate, {:permit, message})
+
+    assert_receive {:llm_tool_call, ^message, actual_arguments}, 40_000
+    assert actual_arguments == Map.merge(arguments, common(context))
+
+    assert_receive {:browser_flow_result, ^message, result}, 40_000
+    assert result["ok"] == true, inspect(result)
+    assert result["result"]["command"] == arguments.command
+    assert is_binary(result["result"]["output"])
+    result["result"]
+  end
+
+  defp start_flow(context, flow) do
+    steps = browser_steps(context, flow)
+    test_pid = self()
+    gate = start_supervised!({Task, fn -> allow_steps(steps) end})
+
+    {child, endpoint} =
+      OpenAIStub.server(
+        fn _conn, body -> next_response(body, steps, gate, context, test_pid) end,
+        test_pid
+      )
+
+    start_supervised!(child)
+
+    agent =
+      IntegrationAgent.create!(
+        endpoint,
+        context.session,
+        "Use the browser tool to fulfill the request on the provided local site.",
+        ["web.browsing"]
+      )
+
+    {:ok, agent} = Zaq.Agent.update_agent(agent, %{max_iterations: length(steps) + 1})
+
     incoming = %Incoming{
-      content: message,
+      content: "Complete the browser flow.",
       channel_id: context.session,
       provider: :web,
       person: context[:person]
     }
 
-    outgoing =
-      if context[:person] do
-        Executor.run(incoming, agent_id: to_string(context.agent.id), scope: context.session)
-      else
-        Executor.run(incoming,
-          agent_id: to_string(context.agent.id),
-          scope: context.session,
-          event:
-            Zaq.Event.new(incoming, :agent, actor: %{kind: :anonymous, subject: context.session})
+    opts = [agent_id: to_string(agent.id), scope: context.session]
+
+    opts =
+      if is_nil(incoming.person) do
+        Keyword.put(
+          opts,
+          :event,
+          Zaq.Event.new(incoming, :agent, actor: %{kind: :anonymous, subject: context.session})
         )
+      else
+        opts
       end
 
-    assert outgoing.metadata.error == false,
-           "Executor failed for #{arguments.command}: #{inspect(outgoing)}"
+    request = Task.async(fn -> Executor.run(incoming, opts) end)
+    Map.merge(context, %{agent: agent, gate: gate, request: request, step_count: length(steps)})
+  end
 
-    assert_received {:llm_tool_call, "web_browsing", actual_arguments}
+  defp allow_steps(steps) do
+    Enum.each(steps, fn {message, _args} ->
+      receive do
+        {:permit, ^message} ->
+          receive do
+            {:waiting, ^message, caller, ref} -> send(caller, ref)
+          end
+      end
+    end)
+  end
 
-    assert actual_arguments ==
-             arguments |> Map.merge(common(context)) |> Jason.encode!() |> Jason.decode!()
+  defp next_response(body, steps, gate, context, test_pid) do
+    results = MultiAgentOpenAIStub.tool_results(body)
+    index = length(results)
+    model = MultiAgentOpenAIStub.request_model(body)
+    assert [%{"name" => "web_browsing"}] = MultiAgentOpenAIStub.decode_request!(body)["tools"]
 
-    assert_received {:llm_tool_result, "web_browsing", result}
-    assert result["ok"] == true, inspect(result)
-    assert result["result"]["command"] == arguments.command
-    assert is_binary(result["result"]["output"])
-    assert outgoing.body == "Completed #{arguments.command}."
+    if index > 0 do
+      {message, _args} = Enum.fetch!(steps, index - 1)
+      %{call_id: call_id, output: output} = List.last(results)
+      assert call_id == "browser_#{index - 1}"
+      send(test_pid, {:browser_flow_result, message, output})
+    end
+
+    case Enum.at(steps, index) do
+      {message, args} ->
+        ref = make_ref()
+        send(gate, {:waiting, message, self(), ref})
+
+        receive do
+          ^ref -> :ok
+        after
+          40_000 -> flunk("test did not drive browser step #{message}")
+        end
+
+        args = Map.merge(args, common(context))
+        send(test_pid, {:llm_tool_call, message, args})
+
+        {200,
+         MultiAgentOpenAIStub.tool_call_sse("web_browsing", args,
+           model: model,
+           call_id: "browser_#{index}",
+           fc_id: "fc_browser_#{index}"
+         )}
+
+      nil ->
+        {200, MultiAgentOpenAIStub.text_sse("Completed browser flow.", model)}
+    end
+  end
+
+  defp finish_flow(context) do
+    outgoing = Task.await(context.request, 40_000)
+    assert outgoing.metadata.error == false, inspect(outgoing)
+    assert outgoing.body == "Completed browser flow."
     pid = runtime_pid(context.agent, context.session)
 
     assert {:ok, %{status: :completed}} =
@@ -347,20 +451,13 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
                timeout: 5_000
              )
 
-    for _ <- 1..2 do
+    for _ <- 0..context.step_count do
       assert_received {:openai_request, "POST", "/v1/responses", _, body}
       assert [%{"name" => "web_browsing"}] = Jason.decode!(body)["tools"]
     end
-
-    # The successful tool close owns cleanup; closing again races the daemon's exit.
-    if arguments.command == "close" do
-      on_exit({:browser_session, context.session}, fn -> :ok end)
-    end
-
-    result["result"]
   end
 
-  defp configured_agent(context, flow) do
+  defp browser_steps(context, flow) do
     form_steps = [
       {"Open the presentation", %{command: "open", url: context.base}},
       {"Read the presentation", %{command: "text", selector: "#intro"}},
@@ -376,46 +473,54 @@ defmodule Zaq.Agent.BrowserFlowIntegrationTest do
       {"Submit the form", %{command: "click", selector: "#submit"}},
       {"Wait for confirmation", %{command: "wait", wait_for: "#confirmation"}},
       {"Read confirmation", %{command: "text", selector: "#confirmation"}},
-      {"Check submission address", %{command: "url"}},
-      {"Close the browser", %{command: "close"}}
+      {"Check submission address", %{command: "url"}}
     ]
 
-    steps =
-      if flow == :screenshot do
-        [hd(form_steps)] ++
-          [
-            {"Open the screenshot page", %{command: "open", url: context.base <> "/form"}},
-            {"Capture screenshot one", %{command: "screenshot"}},
-            {"Capture screenshot two", %{command: "screenshot"}},
-            {"Close the browser", %{command: "close"}}
-          ]
-      else
-        form_steps
+    if flow == :screenshot do
+      [hd(form_steps)] ++
+        [
+          {"Open the screenshot page", %{command: "open", url: context.base <> "/form"}},
+          {"Capture screenshot one", %{command: "screenshot"}},
+          {"Capture screenshot two", %{command: "screenshot"}},
+          {"Close the browser", %{command: "close"}},
+          {"Reopen the presentation", %{command: "open", url: context.base}}
+        ]
+    else
+      form_steps
+    end
+  end
+
+  defp daemon_instance(context) do
+    root = System.get_env("AGENT_BROWSER_SOCKET_DIR") || "/tmp"
+    [file] = Path.wildcard(Path.join(root, "zaq-ab-*/#{context.session}.pid"))
+    {String.trim(File.read!(file)), Path.dirname(file)}
+  end
+
+  defp assert_browser_stopped(daemon, attempts \\ 100)
+
+  defp assert_browser_stopped({pid, dir} = daemon, attempts) do
+    if attempts > 0 and (File.exists?(dir) or daemon_alive?(pid)) do
+      Process.sleep(50)
+      assert_browser_stopped(daemon, attempts - 1)
+    else
+      refute File.exists?(dir)
+      refute daemon_alive?(pid)
+    end
+  end
+
+  defp daemon_alive?(pid) do
+    result =
+      case System.get_env("ZAQ_BROWSER_CONTAINER") do
+        nil ->
+          System.cmd("kill", ["-0", pid], stderr_to_stdout: true)
+
+        container ->
+          System.cmd("docker", ["exec", container, "test", "-d", "/proc/#{pid}"],
+            stderr_to_stdout: true
+          )
       end
 
-    routes =
-      Enum.map(steps, fn {message, arguments} ->
-        %{
-          match: &String.starts_with?(&1, message <> "\n\n[Input context: "),
-          tool: "web_browsing",
-          arguments: fn _ -> Map.merge(arguments, common(context)) end
-        }
-      end)
-
-    {child, endpoint} =
-      ToolCallingLLMStub.server(routes,
-        max_interactions: length(steps),
-        final_response: fn %{arguments: arguments} -> "Completed #{arguments["command"]}." end
-      )
-
-    start_supervised!(child)
-
-    IntegrationAgent.create!(
-      endpoint,
-      context.session,
-      "Use the browser tool to fulfill each request on the provided local site.",
-      ["web.browsing"]
-    )
+    match?({_, 0}, result)
   end
 
   defp common(context),

@@ -1690,7 +1690,7 @@ defmodule Zaq.Agent.ExecutorTest do
 
       OpaqueAliases.clear_scope(logical_server_id)
 
-      assert {:error, {:unknown_opaque_alias, ^alias}} =
+      assert {:reject, %{type: :unknown_opaque_alias, retryable?: true, details: %{}}} =
                Factory.before_tool_call(tool_call, %{
                  opaque_alias_scope: logical_server_id
                })

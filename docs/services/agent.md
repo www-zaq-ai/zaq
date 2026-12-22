@@ -57,7 +57,11 @@ Channels before reaching Agent. `InputPrompt` formats both current Records and
 history metadata, omitting the internal source payload. History aliases use the
 same logical agent-server scope as tool callbacks, including incremental refresh
 and completion synchronization. Tool calls expand aliases only on schema-declared
-paths before validation. Legacy descriptors without trusted source facts remain
+paths before validation. An unknown alias skips the Action and returns a tool
+error so the model can copy the exact reference or repeat the lookup in the same
+turn. To count these rejections, filter Jido's `[:jido, :ai, :tool, :rejected]`
+telemetry event by `error_type: :unknown_opaque_alias`. The event does not include
+the reference. Legacy descriptors without trusted source facts remain
 display-only; Agent never constructs provider locators from prompt text.
 
 ---
@@ -93,6 +97,10 @@ trusted actor, including actors loaded from JSON. Do not read caller IDs from
 flat context keys or model parameters. A tool parameter may identify a target;
 it does not supply authorization. For example, `Accounts.History` honors an
 explicit target person only under `context[:skip_permissions] == true`.
+
+Configured-agent tool calls carry `actor.configured_agent_id` from the runtime.
+This identifies whose tool grants to check while preserving the original caller's
+identity for the target tool's own permission checks.
 
 ---
 
@@ -510,6 +518,17 @@ and provider behavior.
 - Returning raw provider payload maps as success responses is not allowed.
 - This contract applies to new operations added in any module implementing `@behaviour Zaq.Channels.DataSourceBridge`.
 
+The `data_source.list_documents` Action lists one page of file and folder metadata.
+Use `config_id` and `scope_id` to select a source and `parent_id` to open a folder
+using its returned record ID. Omit `parent_id` for the source root. Replace old
+`path` inputs with the folder's canonical ID when updating a workflow.
+When `pagination.has_more?` is true, pass `pagination.cursor` as `page_token`
+with the same listing arguments. A page can contain zero visible records and still
+have a continuation. `count` is the number of records in the current page.
+For `GetDocument`, pass the record's `id` as `document_id` with the same provider
+and configuration. Pass its `materialization_handle` to `DownloadDocument` or the
+complete signed record to update, permission, and delete Actions.
+
 The `data_source.update_document_permissions` Action is usable by agents and workflow action
 steps. It requires a loaded provenance-bearing file or folder Record and dispatches through
 Channels so the provider bridge owns the mutation. Disk delegates ACL writes to Storage.
@@ -563,14 +582,13 @@ without safe permission mutation support return `:unsupported`.
   Accessible matches already contain usable content, not just references. Tool
   descriptions instruct agents to use it directly, avoid near-identical parallel
   searches without distinct information needs, and stop when evidence is sufficient.
-  Both knowledge tools declare a deduplicated `sources` list from the chunks
-  actually returned. Exposed source identities on denied chunks are included;
-  citation propagation does not decide access. Agents cite only sources used in
-  their answers with `[[source:path]]`. StreamEvents collects successful tool
-  declarations per request and Executor forwards them to the existing citation
-  normalizer and history pipeline. Uncited declarations do not produce badges;
-  unknown citation paths remain excluded. Opening content retains its existing
-  authorization checks.
+  Both knowledge tools declare deduplicated `sources` from returned chunks. Each
+  entry has a citation `path` and may have a filename `label`. Denied chunks can
+  still declare their path but do not supply a label. Agents cite sources they
+  use with `[[source:path]]`. StreamEvents collects successful tool declarations
+  for web streaming and passes them through Executor for finalization. Unknown
+  paths and uncited declarations do not produce badges. Opening a citation still
+  requires authorization.
   Accessible chunks carry `chunk_id`, `previous_chunk_id` and `next_chunk_id`.
   The exact fetch tool `GetKnowledgeBaseChunks` (key `answering.get_knowledge_base_chunks`)
   accepts a nonempty list of positive integer `chunk_ids`; use a one-item list
@@ -1006,8 +1024,8 @@ codes without image bytes, credentials, or provider payloads.
 - Prevents ad-hoc filter shaping across retrieval callers
 
 ### Citation Normalizer (`Zaq.Agent.CitationNormalizer`)
-- `normalize/3` — rewrites inline `[[source:path]]` and `[[memory:label]]` markers to numbered citation references
-- Validates sources against the retrieved chunk sources; strips unknown markers
+- `normalize/3` rewrites validated document and memory markers into numbered references. It removes unknown and unfinished markers.
+- Answer streams normalize a copy of each cumulative display snapshot against declared retrieval sources. The raw answer stays available for Engine finalization and runtime history.
 - Returns `%{body: String.t(), sources: [normalized_reference()]}`
 - Supports custom memory labels via opts (defaults: `"llm-general-knowledge"`, `"llm-reasoning-inference"`, `"llm-linguistic-normalization"`)
 
@@ -1266,11 +1284,28 @@ see [the deployment upgrade guide](../operations/deployment.md#upgrading-to-conf
 ## Web Browsing Tool
 
 `Zaq.Agent.Tools.Web.Browsing` runs one allowlisted `agent-browser` CLI command
-per call. The browser daemon retains state within the chosen session; the current
-tool still accepts an explicit session, otherwise uses a workflow `run_id` or the
-legacy `zaq` default. Conversation/actor binding is deferred to GitHub #825.
+per call, except that screenshots also read the current URL. The daemon keeps
+state between commands in the same request. The session defaults to the native
+request ID; an explicit name selects a session within that request. Each request
+and session incarnation has a private socket directory, so requests can use the
+same logical name independently.
 
-The action reads the global domain policy from Engine before every command.
+The browser Action registers an incarnation with the
+[Engine resource lifecycle](engine.md#resource-lifecycle) before launching it.
+The existing Executor ends the native request's holder when execution finishes;
+Engine also monitors its execution owner and runtime. Steering continues that
+holder. `RunAgent` dispatches a separate request with its own native request ID.
+Browser calls need a trusted native request context. Lifecycle events are
+confidential and stay out of workflow payloads, Records, and traces.
+
+Engine waits for admitted invocations before dispatching the internal
+`CloseBrowserSession` Action to the browser's node. Explicit close detaches the
+current session and uses the same cleanup path; if no session is attached, it
+succeeds without starting the CLI. MuonTrap manages each CLI invocation through
+`Zaq.System.Command`; agent-browser manages the daemon and Chromium across invocations.
+
+The action reads the global domain policy from Engine before browser operations.
+Closing an owned session does not depend on that lookup.
 Agents cannot pass an `allowed_domains` override. A blank administrator policy
 passes an explicit empty CLI argument so newly started browser daemons do not
 inherit `AGENT_BROWSER_ALLOWED_DOMAINS`. Running daemons retain their original

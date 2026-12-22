@@ -209,17 +209,21 @@ defmodule Zaq.Agent.HistorySync do
     %{details | history: %{history | projection: projection}}
   end
 
-  @doc "Confirms successful persisted outcomes before publishing the completed idle context."
-  def complete(session, persisted, outgoing) do
+  @doc "Publishes the idle context only when this execution committed a successful answer."
+  def complete(
+        session,
+        %{origin: :committed, outcome: %{status: :completed}} = persisted,
+        %{body: answer}
+      ) do
     Enum.each(ServerManager.history_requests(session), fn request ->
-      if outgoing.metadata[:error] || outgoing.metadata[:suppressed] do
-        ServerManager.abort_history_request(request.server_id, request.lease.token)
-      else
-        synchronize(request, persisted, outgoing.body)
-      end
+      synchronize(request, persisted, answer)
     end)
+  end
 
-    :ok
+  def complete(session, _finalized, _answer) do
+    Enum.each(ServerManager.history_requests(session), fn request ->
+      ServerManager.abort_history_request(request.server_id, request.lease.token)
+    end)
   end
 
   defp synchronize(%{server_id: server_id, lease: lease}, persisted, answer) do

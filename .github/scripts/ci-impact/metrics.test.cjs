@@ -64,6 +64,32 @@ test("dashboard counts hypothetical skips and missing workers without calling ca
   assert.equal(dashboard([{ ...record, mode: "impact" }], now, {}, rates).totals.proposedSavingsSeconds, 0);
 });
 
+test("dashboard separates v1 policy-required runs, fallbacks and skips from historical observations", () => {
+  const record = runRecord("e2e.yml", run, evidence, browserJobs);
+  const buildChange = runRecord("e2e.yml", run, {
+    ...evidence, plan: makePlan({ event: "pull_request", paths: ["mix.lock"] }),
+  }, browserJobs);
+  const mismatch = runRecord("e2e.yml", run, {
+    ...evidence, plan: makePlan({ event: "pull_request", diffError: "unverified", diffFailureCode: "merge_mismatch" }),
+  }, browserJobs);
+  const legacy = { ...record, policyVersion: undefined, fallback: "diff_unverified" };
+  const report = dashboard([record, buildChange, mismatch, legacy], now, {}, rates);
+  assert.deepEqual(report.selection, {
+    assessedRuns: 3,
+    eligibleRuns: 1,
+    fullValidationRuns: 1,
+    fallbackReasons: { merge_mismatch: 1 },
+    actualSeconds: 1080,
+  });
+  assert.equal(report.totalRuns, 4);
+  assert.equal(report.totals.actualSeconds, 1440);
+  assert.equal(report.totals.proposedSavingsSeconds, 360);
+  const leaked = runRecord("e2e.yml", run, {
+    ...evidence, plan: { ...evidence.plan, fallback: "diff_unverified", diffFailure: "private/path" },
+  }, browserJobs);
+  assert.equal(leaked.diffFailure, null);
+});
+
 test("collector archives sanitized records, tolerates missing or invalid evidence, and deduplicates scans", async () => {
   const directory = mkdtempSync(join(tmpdir(), "zaq-ci-metrics-test-"));
   try {

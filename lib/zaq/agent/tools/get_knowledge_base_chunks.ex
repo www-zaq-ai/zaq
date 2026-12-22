@@ -6,6 +6,8 @@ defmodule Zaq.Agent.Tools.GetKnowledgeBaseChunks do
   access: Ingestion rechecks current document permissions for every request.
   """
 
+  alias Zaq.Agent.Tools.KnowledgeSources
+
   use Zaq.Engine.Workflows.Action,
     name: "get_knowledge_base_chunks",
     description: """
@@ -18,7 +20,7 @@ defmodule Zaq.Agent.Tools.GetKnowledgeBaseChunks do
     inaccessible IDs are unavailable. Does not search or expand neighbors.
     Current document permissions are rechecked on every fetch; knowing an ID grants no access.
     Stop retrieving once you have sufficient evidence to answer.
-    Cite sources used in your answer as [[source:path]], using paths from sources.
+    Cite sources used in your answer as [[source:path]], using each source entry's path field.
     """,
     schema:
       Zoi.object(%{
@@ -27,13 +29,12 @@ defmodule Zaq.Agent.Tools.GetKnowledgeBaseChunks do
     output_schema:
       Zoi.object(%{
         chunks: Zoi.list(Zoi.map()),
-        sources: Zoi.list(Zoi.string()),
+        sources: KnowledgeSources.schema(),
         count: Zoi.integer(),
         unavailable_ids: Zoi.list(Zoi.integer())
       })
 
   alias Zaq.Agent.KnowledgeAccess
-  alias Zaq.Agent.Tools.KnowledgeSources
   alias Zaq.Event
   alias Zaq.NodeRouter
 

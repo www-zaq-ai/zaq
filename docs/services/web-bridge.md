@@ -451,7 +451,7 @@ role's runtime or duplicates the package's transport policy.
 **Included candidate supports connector-owned settings and scoped cookies.** The
 ZAQ form, settings projection and runtime configuration support this extension.
 The package revision and host acceptance steps are documented in the
-[installation guide](../guides/web-widget-integration.md#included-candidate-package).
+[installation guide](../guides/web-widget-integration.md#included-package).
 Saving a value alone does not establish that its runtime synchronization succeeded.
 Adapter work is tracked in [web_widget #10](https://github.com/www-zaq-ai/web_widget/issues/10)
 and [#12](https://github.com/www-zaq-ai/web_widget/issues/12); contract coordination
