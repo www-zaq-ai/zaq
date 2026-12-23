@@ -836,6 +836,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       assert document.id == "file-2"
       assert is_binary(document.materialization_handle)
+
+      assert_current_voice_record()
+      assert_reply_to_voice_note()
     end
 
     test "uses empty attachments for non-list media" do
@@ -7190,6 +7193,78 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       token: "tok",
       settings: %{"jido_chat" => %{"bot_name" => "zaq", "bot_user_id" => bot_id}}
     }
+  end
+
+  @voice %{"file_id" => "voice-2014", "mime_type" => "audio/ogg", "duration" => 4}
+  @voice_url "telegram://file/voice-2014"
+
+  defp assert_reply_to_voice_note do
+    incoming = telegram_reply(%{"text" => "What about 2018?"}, %{"voice" => @voice})
+
+    assert incoming.text == "What about 2018?"
+    assert incoming.media == []
+    assert incoming.external_reply_to_id == 20
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{
+             message_id: "22",
+             reply_to_message_id: "20",
+             content: "What about 2018?",
+             attachments: []
+           } = message
+  end
+
+  defp assert_current_voice_record do
+    incoming = telegram_reply(%{"voice" => @voice}, %{"text" => "Which tournament?"})
+
+    assert [%{kind: :audio, audio_role: :voice_note, url: @voice_url}] = incoming.media
+    assert incoming.external_reply_to_id == 20
+    assert %{external_message_id: 20, text: "Which tournament?"} = incoming.reply_context
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{message_id: "22", reply_to_message_id: "20", attachments: [record]} = message
+    assert_voice_record(record, "22", "11")
+  end
+
+  defp assert_voice_record(record, message_id, author_id) do
+    assert %Record{
+             kind: :file,
+             id: @voice_url,
+             mime_type: "audio/ogg",
+             attributes: %{
+               "media_kind" => "audio",
+               "source_message_id" => ^message_id,
+               "source_author_id" => ^author_id
+             },
+             materialization_handle: handle
+           } = record
+
+    assert {:ok, %{locator: locator}} = Handle.verify(handle)
+    assert locator["reference"] == @voice_url
+    assert to_string(locator["source_message_id"]) == message_id
+    assert to_string(locator["source_author_id"]) == author_id
+  end
+
+  defp telegram_reply(reply, original) do
+    chat = %{"id" => 123, "type" => "private"}
+    sender = %{"id" => 11, "first_name" => "Sam"}
+    quoted_author = %{"id" => 33, "first_name" => "Alex"}
+    quoted = Map.merge(original, %{"message_id" => 20, "chat" => chat, "from" => quoted_author})
+
+    message =
+      Map.merge(reply, %{
+        "message_id" => 22,
+        "chat" => chat,
+        "from" => sender,
+        "reply_to_message" => quoted
+      })
+
+    assert {:ok, incoming} =
+             Chat.Adapter.transform_incoming(TelegramAdapter, %{"message" => message})
+
+    incoming
   end
 
   defp telegram_reply do

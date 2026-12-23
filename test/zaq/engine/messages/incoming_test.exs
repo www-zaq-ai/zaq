@@ -21,6 +21,7 @@ defmodule Zaq.Engine.Messages.IncomingTest do
     msg = Incoming.new(%{content: "hi", channel_id: "ch1", provider: :mattermost})
 
     assert msg.attachments == []
+    assert msg.reply_to_message_id == nil
   end
 
   test "new/1 preserves attachment records" do

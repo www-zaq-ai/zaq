@@ -564,6 +564,25 @@ defmodule Zaq.Engine.HistoryIngressTest do
       assert transcript.external_channel_id == to_string(room)
       assert transcript.external_thread_id == if(topic, do: to_string(topic), else: nil)
 
+      stored = Repo.get!(Message, captured.message_id)
+      assert stored.external_message_id == "42"
+
+      reply_payload = %{
+        "message" => %{
+          "message_id" => 43,
+          "chat" => payload["message"]["chat"],
+          "from" => %{"id" => 456},
+          "message_thread_id" => topic,
+          "voice" => %{"file_id" => "voice-reply", "mime_type" => "audio/ogg", "duration" => 3},
+          "reply_to_message" => payload["message"]
+        }
+      }
+
+      assert {:ok, reply_transport} = TelegramAdapter.transform_incoming(reply_payload)
+      reply = JidoChatBridge.to_internal(reply_transport, config)
+      assert reply.message_id == "43"
+      assert reply.reply_to_message_id == stored.external_message_id
+
       if type == "private" do
         assert {:ok, rows} = ChannelHistoryAdmin.dispatch(%{op: :list})
         row = Enum.find(rows, &(&1.id == captured.transcript_id))
