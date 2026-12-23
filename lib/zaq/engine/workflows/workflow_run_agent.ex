@@ -65,7 +65,10 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   alias Runic.Workflow
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
+  alias Zaq.Engine.Workflows.Invocation
+  alias Zaq.Engine.Workflows.ResultCheckpoint
   alias Zaq.Engine.Workflows.RunNotifications
+  alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Types.WorkflowEvent
 
@@ -134,6 +137,47 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       nil -> result
     end
   end
+
+  @doc "Projects a settled run for the invocation caller without changing its lifecycle outcome."
+  def reply({:ok, %WorkflowRun{status: "completed"} = run}, %Invocation{return: :output}, steps) do
+    with leaves when is_list(leaves) <- leaf_node_names(run.steps_snapshot, :authored),
+         %StepRun{} = step <- last_completed_leaf(leaves, steps.()) do
+      ResultCheckpoint.terminal_output(StepRun.replay_results(step), step.result_checkpoint)
+    else
+      _missing -> {:error, :terminal_output_unavailable}
+    end
+  end
+
+  def reply({:ok, %WorkflowRun{status: status} = run}, %Invocation{return: :output}, _steps) do
+    case status do
+      "paused" -> {:suspended, run}
+      "waiting" -> {:suspended, run}
+      "failed" -> {:error, {:failed, run}}
+      "incomplete" -> {:error, {:incomplete, run}}
+      "cancelled" -> {:error, {:cancelled, run}}
+      "interrupted" -> {:error, {:interrupted, run}}
+    end
+  end
+
+  def reply(outcome, _invocation, _steps), do: outcome
+
+  defp last_completed_leaf(leaves, step_runs) do
+    completed =
+      step_runs |> Enum.filter(&(&1.status == "completed")) |> Enum.group_by(& &1.step_name)
+
+    leaves
+    |> Enum.reverse()
+    |> Enum.find_value(fn name ->
+      completed
+      |> Map.get(name, [])
+      |> Enum.max_by(&step_order/1, fn -> nil end)
+    end)
+  end
+
+  defp step_order(%StepRun{inserted_at: nil, id: id}), do: {nil, id}
+
+  defp step_order(%StepRun{inserted_at: inserted_at, id: id}),
+    do: {DateTime.to_unix(inserted_at, :microsecond), id}
 
   defp finalize(store, %WorkflowRun{} = run, started_ms, notify) do
     step_runs = ExecutionStore.steps(store)
@@ -288,7 +332,9 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   # Leaf = authored node whose name never appears as an edge `from`. Tolerates the
   # JSONB string-key shape (post-reload) and in-memory atom keys. Returns
   # `:unknown` when the snapshot has no usable `nodes`/`edges` lists.
-  defp leaf_node_names(%{} = snapshot) do
+  defp leaf_node_names(snapshot, order \\ :snapshot)
+
+  defp leaf_node_names(%{} = snapshot, order) do
     nodes = snapshot_field(snapshot, "nodes")
     edges = snapshot_field(snapshot, "edges")
 
@@ -296,6 +342,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       froms = MapSet.new(edges, &snapshot_field(&1, "from"))
 
       nodes
+      |> order_nodes(order)
       |> Enum.map(&snapshot_field(&1, "name"))
       |> Enum.reject(&(is_nil(&1) or MapSet.member?(froms, &1)))
     else
@@ -303,7 +350,10 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
     end
   end
 
-  defp leaf_node_names(_), do: :unknown
+  defp leaf_node_names(_, _order), do: :unknown
+
+  defp order_nodes(nodes, :snapshot), do: nodes
+  defp order_nodes(nodes, :authored), do: Enum.sort_by(nodes, &(snapshot_field(&1, "index") || 0))
 
   defp snapshot_field(map, key) when is_map(map) do
     case Map.fetch(map, key) do
