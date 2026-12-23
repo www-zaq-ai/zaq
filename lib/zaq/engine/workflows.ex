@@ -199,7 +199,8 @@ defmodule Zaq.Engine.Workflows do
 
   defp create_and_drive(workflow, source_event, context, opts, invocation) do
     with {:ok, run} <- create_run(workflow, source_event, context, opts) do
-      drive_execution(run, opts, invocation, :start, :sync)
+      delivery = if Invocation.opt_in?(invocation), do: {:created, :sync}, else: :sync
+      drive_execution(run, opts, invocation, :start, delivery)
     end
   end
 

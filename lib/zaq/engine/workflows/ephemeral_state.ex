@@ -31,6 +31,7 @@ defimpl Zaq.Engine.Workflows.ExecutionStore, for: Zaq.Engine.Workflows.Ephemeral
   defp call(store, operation) do
     case GenServer.call(store.owner, {:execution, store.attempt, operation}, :infinity) do
       {:error, :stale_workflow_attempt} -> exit(:stale_workflow_attempt)
+      {:error, :execution_deadline_exceeded} -> throw(:execution_deadline_exceeded)
       {:error, :audit_delivery_failed} = error -> audit_error(operation, error)
       result -> result
     end

@@ -16,9 +16,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   alias Zaq.Engine.Workflows.DagBuilder
   alias Zaq.Engine.Workflows.EphemeralState
   alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.Invocation
   alias Zaq.Engine.Workflows.RunRegistry
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.StepApproval
+  alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @terminal ~w(completed failed failed_fatal skipped waiting)
@@ -32,6 +34,10 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     :execution,
     :config,
     :audit,
+    :caller_ref,
+    :deadline_timer,
+    invocation: %Invocation{},
+    created_by_invocation?: false,
     audit_sequence: 0,
     steps: %{},
     approvals: %{}
@@ -75,14 +81,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   @impl true
-  def handle_call({:drive, operation, opts, launch}, from, state) do
-    case start_work(state, operation, opts) do
-      {:ok, state} when launch == :async -> {:reply, :ok, state}
-      {:ok, state} -> {:noreply, %{state | waiter: from}}
-      {:build_error, _reason} when launch == :async -> {:stop, :normal, :ok, state}
-      {:build_error, reason} -> {:stop, :normal, {:error, reason}, state}
-      {{:error, :audit_delivery_failed} = error, state} -> stop_for_audit_error(state, error)
-      {:error, reason} -> {:reply, {:error, reason}, state}
+  def handle_call({:drive, operation, opts, launch}, from, state)
+      when launch in [:sync, :async, {:created, :sync}] do
+    case check_start(state, operation) do
+      :ok -> start_work(state, opts, launch, from)
+      {:error, _reason} = error -> {:reply, error, state}
     end
   end
 
@@ -141,7 +144,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   def handle_call({:execution, attempt, operation}, _from, %{attempt: attempt} = state)
       when not is_nil(attempt) do
-    respond_to_transition(transition(operation, state))
+    if Invocation.remaining_ms(state.invocation) == 0 do
+      {:reply, {:error, :execution_deadline_exceeded}, state}
+    else
+      respond_to_transition(transition(operation, state))
+    end
   end
 
   def handle_call({:execution, _attempt, _operation}, _from, state) do
@@ -149,6 +156,39 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   @impl true
+  def handle_info({ref, {:prepared, outcome}}, %{task: %{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | task: nil}
+
+    if Invocation.remaining_ms(state.invocation) == 0 do
+      expire_invocation(state)
+    else
+      continue_prepared(outcome, state)
+    end
+  end
+
+  def handle_info({:invocation_deadline, attempt}, %{attempt: attempt} = state)
+      when not is_nil(attempt) do
+    if Invocation.remaining_ms(state.invocation) == 0 do
+      expire_invocation(state)
+    else
+      {:noreply, arm_deadline(state)}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{caller_ref: ref} = state) do
+    if state.run.status == "waiting" || unclaimed_existing?(state) do
+      {:noreply, state |> stop_attempt() |> reply_waiter({:error, :caller_terminated})}
+    else
+      {:stop, :normal, stop_attempt(state)}
+    end
+  end
+
+  def handle_info({ref, :execution_deadline_exceeded}, %{task: %{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    expire_invocation(%{state | task: nil})
+  end
+
   def handle_info({ref, {:continue, dag}}, %{task: %{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     {:noreply, schedule(state, fn -> Dag.react(dag, []) end)}
@@ -156,13 +196,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   def handle_info({ref, {:done, outcome}}, %{task: %{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
-    state = reply_waiter(state, outcome)
-    state = %{state | task: nil, attempt: nil, execution: nil}
-
-    case state.run.status do
-      "waiting" -> {:noreply, state}
-      _finished -> {:stop, :normal, state}
-    end
+    finish_outcome(%{state | task: nil, attempt: nil, execution: nil}, outcome)
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %{ref: ref}} = state) do
@@ -176,48 +210,102 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   def terminate(_reason, %{task: %Task{pid: pid}}), do: Process.exit(pid, :kill)
   def terminate(_reason, _state), do: :ok
 
-  defp start_work(state, operation, opts) do
-    with :ok <- Execution.check_transition(operation, state.run.status) do
-      prepare(state, opts)
+  defp start_work(state, opts, launch, from) do
+    invocation = Keyword.get(opts, :invocation, %Invocation{})
+    prepared = prepare_attempt(state, opts, invocation)
+
+    if Invocation.opt_in?(invocation) do
+      start_invocation(prepared, launch, from)
+    else
+      start_default(prepared, launch, from)
     end
   end
 
-  defp prepare(state, opts) do
-    run = state.run
+  defp start_default(prepared, launch, from) do
+    case finish_preparation(build_dag(prepared), prepared) do
+      {:ok, state} when launch == :async -> {:reply, :ok, state}
+      {:ok, state} -> {:noreply, %{state | waiter: from}}
+      {:build_error, _reason, state} when launch == :async -> {:stop, :normal, :ok, state}
+      {:build_error, reason, state} -> {:stop, :normal, {:error, reason}, state}
+      {{:error, :audit_delivery_failed} = error, state} -> stop_for_audit_error(state, error)
+    end
+  end
+
+  defp start_invocation(state, launch, from) do
+    state = %{state | created_by_invocation?: launch == {:created, :sync}}
+    state = state |> monitor_caller(from, launch) |> arm_deadline() |> start_preparation()
+    if launch == :async, do: {:reply, :ok, state}, else: {:noreply, state}
+  end
+
+  defp check_start(state, operation) do
+    with :ok <- Execution.check_transition(operation, state.run.status) do
+      if state.task, do: {:error, :workflow_already_starting}, else: :ok
+    end
+  end
+
+  defp prepare_attempt(state, opts, invocation) do
     attempt = make_ref()
-
-    execution = Execution.ephemeral(run, %EphemeralState{owner: self(), attempt: attempt})
-
+    store = %EphemeralState{owner: self(), attempt: attempt}
+    execution = %{Execution.ephemeral(state.run, store) | invocation: invocation}
     config = Keyword.get(opts, :config, state.config)
+    %{state | attempt: attempt, execution: execution, invocation: invocation, config: config}
+  end
 
-    case DagBuilder.build(run.steps_snapshot,
-           run_id: run.id,
-           config: config,
-           workflow_execution: execution
-         ) do
-      {:ok, dag} ->
-        input = WorkflowRunAgent.initial_input(run)
-        run = %{run | status: "running", started_at: run.started_at || DateTime.utc_now(:second)}
+  defp monitor_caller(state, _from, :async), do: state
 
-        state = %{
-          state
-          | run: run,
-            attempt: attempt,
-            execution: execution,
-            started_ms: System.monotonic_time(:millisecond),
-            config: config
-        }
+  defp monitor_caller(state, {caller, _tag} = from, _sync),
+    do: %{state | waiter: from, caller_ref: Process.monitor(caller)}
 
-        with {:ok, state} <- record(state, [run]) do
-          {:ok, schedule(state, fn -> Dag.react(dag, input, []) end)}
-        end
+  defp arm_deadline(%{invocation: %Invocation{deadline_ms: nil}} = state), do: state
 
-      {:error, reason} ->
-        failed = %{run | status: "failed", finished_at: DateTime.utc_now(:second)}
+  defp arm_deadline(state) do
+    message = {:invocation_deadline, state.attempt}
+    timer = Process.send_after(self(), message, Invocation.receive_timeout(state.invocation))
+    %{state | deadline_timer: timer}
+  end
 
-        with {:ok, _state} <- record(%{state | run: failed}, [failed]) do
-          {:build_error, reason}
-        end
+  defp start_preparation(state) do
+    task = Task.Supervisor.async(Zaq.TaskSupervisor, fn -> {:prepared, build_dag(state)} end)
+    %{state | task: task}
+  end
+
+  defp build_dag(state) do
+    DagBuilder.build(state.run.steps_snapshot,
+      run_id: state.run.id,
+      config: state.config,
+      workflow_execution: state.execution
+    )
+  end
+
+  defp continue_prepared(outcome, state) do
+    case finish_preparation(outcome, state) do
+      {:ok, state} -> {:noreply, state}
+      {:build_error, reason, state} -> {:stop, :normal, reply_waiter(state, {:error, reason})}
+      {error, state} -> {:stop, :normal, reply_waiter(state, error)}
+    end
+  end
+
+  defp finish_preparation({:ok, dag}, state) do
+    input = WorkflowRunAgent.initial_input(state.run)
+
+    run = %{
+      state.run
+      | status: "running",
+        started_at: state.run.started_at || DateTime.utc_now(:second)
+    }
+
+    state = %{state | run: run, started_ms: System.monotonic_time(:millisecond)}
+
+    with {:ok, state} <- record(state, [run]) do
+      {:ok, schedule(state, fn -> Dag.react(dag, input, []) end)}
+    end
+  end
+
+  defp finish_preparation({:error, reason}, state) do
+    failed = %{state.run | status: "failed", finished_at: DateTime.utc_now(:second)}
+
+    with {:ok, state} <- record(%{state | run: failed}, [failed]) do
+      {:build_error, reason, state}
     end
   end
 
@@ -233,6 +321,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp run_cycle(execution, run, started_ms, react) do
+    Invocation.check_deadline!(execution.invocation)
     dag = react.()
 
     if Dag.is_runnable?(dag) do
@@ -240,10 +329,51 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     else
       {:done, WorkflowRunAgent.finish(execution, run, started_ms, fn _, _ -> :ok end)}
     end
+  catch
+    :throw, :execution_deadline_exceeded -> :execution_deadline_exceeded
+  end
+
+  defp expire_invocation(%{run: %{status: status}} = state)
+       when status in ["waiting", "completed", "failed", "incomplete", "cancelled"] do
+    finish_outcome(stop_attempt(state), {:ok, state.run})
+  end
+
+  defp expire_invocation(state) do
+    stopped = stop_attempt(state)
+
+    if unclaimed_existing?(state) do
+      {:noreply, reply_waiter(stopped, {:error, :timeout})}
+    else
+      record_expiry(stopped)
+    end
+  end
+
+  defp unclaimed_existing?(state),
+    do: state.run.status in ["pending", "paused"] && !state.created_by_invocation?
+
+  defp record_expiry(state) do
+    updated = %{state | steps: Map.new(state.steps, fn {id, step} -> {id, expire_step(step)} end)}
+    attrs = WorkflowRun.execution_timeout_attrs(steps(updated), DateTime.utc_now(:second))
+    run = struct!(state.run, attrs)
+
+    case record(%{updated | run: run}, changed_steps(updated, state) ++ [run]) do
+      {:ok, state} -> {:stop, :normal, reply_waiter(state, {:error, :timeout})}
+      {error, state} -> {:stop, :normal, reply_waiter(state, error)}
+    end
+  end
+
+  defp expire_step(%{status: status} = step) when status in ["running", "waiting"],
+    do: finish_step(step, {:failed, WorkflowRun.execution_timeout_error(), step.logs || [], []})
+
+  defp expire_step(step), do: step
+
+  defp finish_outcome(state, outcome) do
+    state = reply_waiter(state, outcome)
+    if state.run.status == "waiting", do: {:noreply, state}, else: {:stop, :normal, state}
   end
 
   defp suspend(state, status) do
-    if state.task, do: Task.shutdown(state.task, :brutal_kill)
+    state = stop_attempt(state)
     now = DateTime.utc_now(:second)
 
     attrs =
@@ -258,7 +388,12 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
         not is_nil(waiting_step(state, approval.step_name))
       end)
 
-    %{state | run: run, task: nil, attempt: nil, execution: nil, approvals: approvals}
+    %{state | run: run, approvals: approvals}
+  end
+
+  defp stop_attempt(state) do
+    if state.task, do: Task.shutdown(state.task, :brutal_kill)
+    %{state | task: nil, attempt: nil, execution: nil}
   end
 
   defp finish_suspension(state, status) do
@@ -294,8 +429,22 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp reply_waiter(state, reply) do
-    if state.waiter, do: GenServer.reply(state.waiter, reply)
-    %{state | waiter: nil}
+    if state.waiter do
+      outcome = WorkflowRunAgent.reply(reply, state.invocation, fn -> steps(state) end)
+      GenServer.reply(state.waiter, outcome)
+    end
+
+    if state.deadline_timer, do: Process.cancel_timer(state.deadline_timer)
+    if state.caller_ref, do: Process.demonitor(state.caller_ref, [:flush])
+
+    %{
+      state
+      | waiter: nil,
+        caller_ref: nil,
+        deadline_timer: nil,
+        invocation: %Invocation{},
+        created_by_invocation?: false
+    }
   end
 
   defp transition(:get_run, state), do: {state.run, state}

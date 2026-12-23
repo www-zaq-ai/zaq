@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
   alias Zaq.Event
   alias Zaq.Permissions
   alias Zaq.TestSupport.NestedActionProbe
+  alias Zaq.TestSupport.WorkflowExecutionFixtures.BlockingAction
 
   defmodule EvidenceAction do
     @moduledoc false
@@ -129,6 +130,36 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
              Workflows.create_and_start_run(workflow, event, %{}, mode: :ephemeral)
 
     assert History.workflow_id(run_id) == {:error, :audit_not_found}
+  end
+
+  test "an ephemeral deadline records the active step and run failure before returning", %{
+    event: event
+  } do
+    run = create_audited_blocking_run(event)
+    caller = Task.async(fn -> Workflows.start_run(run, timeout_ms: 750, return: :output) end)
+
+    assert_receive {:step_started, _step}, 3_000
+    assert Task.await(caller, 5_000) == {:error, :timeout}
+
+    entries = History.list(run.id, run.workflow_id)
+    changes = Enum.flat_map(entries, & &1.changes)
+    assert statuses(changes, "run") == ["pending", "running", "failed"]
+    assert statuses(changes, "step") == ["running", "failed"]
+    assert Workflows.get_run(run.id) == nil
+  end
+
+  test "a failure to deliver required timeout evidence surfaces the audit error", %{event: event} do
+    Repo.query!("""
+    ALTER TABLE workflow_audit_entries
+    ADD CONSTRAINT reject_timeout_audit CHECK (changes[1]->>'status' <> 'failed')
+    """)
+
+    run = create_audited_blocking_run(event)
+    caller = Task.async(fn -> Workflows.start_run(run, timeout_ms: 750) end)
+
+    assert_receive {:step_started, _step}, 3_000
+    assert Task.await(caller, 5_000) == {:error, :audit_delivery_failed}
+    assert {:error, :execution_expired} = Workflows.resume_run(run)
   end
 
   test "permanent workflow deletion removes independent audit for that workflow only", %{
@@ -314,6 +345,30 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
 
   defp statuses(changes, kind) do
     for %{"kind" => ^kind, "status" => status} <- changes, do: status
+  end
+
+  defp create_audited_blocking_run(event) do
+    caller = self() |> :erlang.pid_to_list() |> List.to_string()
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Audited workflow deadline",
+        nodes: [
+          %{
+            name: "blocking",
+            type: "action",
+            module: inspect(BlockingAction),
+            index: 0,
+            params: %{caller: caller}
+          }
+        ],
+        edges: []
+      })
+
+    {:ok, run} =
+      Workflows.create_run(workflow, event, %{}, mode: :ephemeral, audit_destination: :database)
+
+    run
   end
 
   defp read_audit(request, actor, opts) do
