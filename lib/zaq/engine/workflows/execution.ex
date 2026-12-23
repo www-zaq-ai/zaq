@@ -24,7 +24,7 @@ defmodule Zaq.Engine.Workflows.Execution do
   def persisted(run_id, destination, attempt, invocation \\ %Invocation{}) do
     %__MODULE__{
       driver: %PersistedDriver{},
-      store: %DatabaseState{run_id: run_id, attempt: attempt},
+      store: %DatabaseState{run_id: run_id, attempt: attempt, invocation: invocation},
       audit: audit(destination),
       invocation: invocation
     }

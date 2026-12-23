@@ -92,6 +92,84 @@ defmodule Zaq.Engine.Workflows.PersistedInvocationTest do
     assert_eventually(fn -> Workflows.get_run!(run.id).status == "interrupted" end, 100)
   end
 
+  test "a deadline stops a blocked step and returns only after durable settlement", %{run: run} do
+    caller =
+      Task.async(fn ->
+        Workflows.start_run(run, timeout_ms: 750, return: :output)
+      end)
+
+    assert_receive {:step_started, step}, 3_000
+    step_ref = Process.monitor(step)
+    assert Task.await(caller, 5_000) == {:error, :timeout}
+    assert_receive {:DOWN, ^step_ref, :process, ^step, _reason}
+
+    assert %{status: "failed", log_summary: %{"reason" => "execution_timeout"}} =
+             Workflows.get_run!(run.id)
+
+    assert [%{status: "failed", errors: %{"reason" => "execution_timeout"}}] =
+             Workflows.list_step_runs(run.id)
+
+    assert Registry.lookup(RunRegistry, run.id) == []
+  end
+
+  test "async execution keeps its budget after the caller gets an acknowledgement", %{run: run} do
+    assert :ok = Workflows.start_run_async(run, timeout_ms: 500)
+    assert_receive {:step_started, step}, 3_000
+    step_ref = Process.monitor(step)
+    assert_receive {:DOWN, ^step_ref, :process, ^step, _reason}, 3_000
+    assert_eventually(fn -> Workflows.get_run!(run.id).status == "failed" end, 100)
+  end
+
+  test "a combined call uses the deadline for the run it creates", %{run: pending} do
+    workflow = Workflows.get_workflow!(pending.workflow_id)
+
+    caller =
+      Task.async(fn ->
+        Workflows.create_and_start_run(workflow, Event.new(%{}, :engine), %{}, timeout_ms: 500)
+      end)
+
+    assert_receive {:step_started, _step}, 3_000
+    assert Task.await(caller, 5_000) == {:error, :timeout}
+
+    assert [%{status: "failed", log_summary: %{"reason" => "execution_timeout"}}] =
+             Enum.reject(Workflows.list_runs(workflow.id), &(&1.id == pending.id))
+
+    assert Workflows.get_run!(pending.id).status == "pending"
+  end
+
+  test "an expired combined invocation settles the inserted run before any step starts", %{
+    run: pending
+  } do
+    test = self()
+
+    stub(Zaq.NodeRouterMock, :dispatch, fn
+      %Event{request: {:broadcast, _topic, {:run_created, run}}} = event ->
+        send(test, {:new_run, run.id, self()})
+
+        receive do
+          :continue_creation -> event
+        end
+
+      event ->
+        event
+    end)
+
+    workflow = Workflows.get_workflow!(pending.workflow_id)
+
+    caller =
+      Task.async(fn ->
+        Workflows.create_and_start_run(workflow, Event.new(%{}, :engine), %{}, timeout_ms: 750)
+      end)
+
+    assert_receive {:new_run, run_id, worker}, 3_000
+    assert Workflows.get_run!(run_id).status == "pending"
+    worker_ref = Process.monitor(worker)
+    assert Task.await(caller, 5_000) == {:error, :timeout}
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}
+    assert %{status: "failed", execution_attempt: nil} = Workflows.get_run!(run_id)
+    assert Workflows.list_step_runs(run_id) == []
+  end
+
   defp assert_eventually(predicate, 0), do: assert(predicate.())
 
   defp assert_eventually(predicate, retries) do

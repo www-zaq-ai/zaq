@@ -35,6 +35,7 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   require Logger
 
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Invocation
 
   @grace_period_ms 200
   @watch_timeout_ms 1_000
@@ -79,17 +80,26 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   end
 
   @doc "Runs an opt-in synchronous invocation separately from the calling process."
-  def isolate(run_id, drive) do
+  def isolate(run_id, invocation, :sync, created?, drive) do
     caller = self()
 
     watcher =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
-        supervise_driver(run_id, caller, drive)
+        supervise_driver(run_id, invocation, caller, created?, drive)
       end)
 
     case Task.yield(watcher, :infinity) do
       {:ok, outcome} -> outcome
       {:exit, reason} -> {:error, {:workflow_watcher_exited, reason}}
+    end
+  end
+
+  def isolate(run_id, invocation, :async, created?, drive) do
+    with {:ok, _watcher} <-
+           Task.Supervisor.start_child(Zaq.TaskSupervisor, fn ->
+             supervise_driver(run_id, invocation, nil, created?, drive)
+           end) do
+      :ok
     end
   end
 
@@ -110,19 +120,39 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
     end
   end
 
-  defp supervise_driver(run_id, caller, drive) do
+  defp supervise_driver(run_id, invocation, caller, created?, drive) do
     Process.flag(:trap_exit, true)
-    caller_ref = Process.monitor(caller)
-    watcher = self()
-    worker = Task.Supervisor.async(Zaq.TaskSupervisor, fn -> drive.(watcher) end)
-    await_isolated(run_id, caller_ref, worker, nil)
+
+    if Invocation.remaining_ms(invocation) == 0 do
+      {:error, :timeout}
+    else
+      caller_ref = if caller, do: Process.monitor(caller)
+      watcher = self()
+      worker = Task.Supervisor.async(Zaq.TaskSupervisor, fn -> drive.(watcher) end)
+      await_isolated(run_id, caller_ref, worker, nil, invocation, created?)
+    end
   end
 
-  defp await_isolated(run_id, caller_ref, %Task{ref: ref, pid: pid} = worker, attempt) do
+  defp await_isolated(
+         run_id,
+         caller_ref,
+         %Task{ref: ref, pid: pid} = worker,
+         attempt,
+         invocation,
+         created?
+       ) do
     receive do
       {:watch, ^pid, tag, new_attempt} ->
-        send(tag, {tag, :watching})
-        await_isolated(run_id, caller_ref, worker, new_attempt)
+        if Invocation.remaining_ms(invocation) == 0 do
+          expire_driver(run_id, worker, attempt, created?)
+        else
+          send(tag, {tag, :watching})
+          await_isolated(run_id, caller_ref, worker, new_attempt, invocation, created?)
+        end
+
+      {^ref, {:error, :execution_deadline_exceeded}} ->
+        Process.demonitor(ref, [:flush])
+        settle_timeout(run_id, attempt, created?)
 
       {^ref, outcome} ->
         Process.demonitor(ref, [:flush])
@@ -134,6 +164,29 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
         isolated_exit(run_id, attempt, reason)
+    after
+      Invocation.receive_timeout(invocation) ->
+        if Invocation.remaining_ms(invocation) == 0 do
+          expire_driver(run_id, worker, attempt, created?)
+        else
+          await_isolated(run_id, caller_ref, worker, attempt, invocation, created?)
+        end
+    end
+  end
+
+  defp expire_driver(run_id, worker, attempt, created?) do
+    case Task.shutdown(worker, :brutal_kill) do
+      {:ok, {:error, :execution_deadline_exceeded}} -> settle_timeout(run_id, attempt, created?)
+      {:ok, outcome} -> outcome
+      _stopped -> settle_timeout(run_id, attempt, created?)
+    end
+  end
+
+  defp settle_timeout(run_id, attempt, created?) do
+    case Workflows.record_execution_timeout(run_id, attempt, created?) do
+      {:ok, :expired} -> {:error, :timeout}
+      {:ok, _run} = outcome -> outcome
+      {:error, reason} -> {:error, {:timeout_settlement_failed, reason}}
     end
   end
 

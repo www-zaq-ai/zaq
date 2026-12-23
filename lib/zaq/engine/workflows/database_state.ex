@@ -4,16 +4,17 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
   the authority for durable execution state.
   """
 
-  @enforce_keys [:run_id]
-  defstruct [:run_id, :attempt]
-  @type t :: %__MODULE__{}
-
   import Ecto.Query
 
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Invocation
   alias Zaq.Engine.Workflows.RunNotifications
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Repo
+
+  @enforce_keys [:run_id]
+  defstruct [:run_id, :attempt, invocation: %Invocation{}]
+  @type t :: %__MODULE__{}
 
   @doc "Locks the durable run row inside the calling transaction."
   def lock_run(run_id) do
@@ -21,8 +22,9 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
   end
 
   @doc "Claims a pending or paused run only if its current state still matches the prepared run."
-  def claim(prepared, attempt) do
-    with {:ok, claimed} = result <- Repo.transact(fn -> claim_current(prepared, attempt) end) do
+  def claim(prepared, attempt, invocation \\ %Invocation{}) do
+    with {:ok, claimed} = result <-
+           Repo.transact(fn -> claim_current(prepared, attempt, invocation) end) do
       RunNotifications.broadcast_run(result)
 
       {:ok,
@@ -36,12 +38,14 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
     end
   end
 
-  defp claim_current(prepared, attempt) do
+  defp claim_current(prepared, attempt, invocation) do
     case lock_run(prepared.id) do
       %{status: status, execution_attempt: prior} = run
       when status in ["pending", "paused"] and status == prepared.status and
              prior == prepared.execution_attempt and prior != attempt ->
-        claim_locked(run, attempt)
+        if Invocation.remaining_ms(invocation) == 0,
+          do: {:error, :execution_deadline_exceeded},
+          else: claim_locked(run, attempt)
 
       other ->
         claim_error(prepared, other)
@@ -64,15 +68,21 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
   end
 
   @doc "Serializes an attempt's write with lifecycle transitions and rejects superseded attempts."
-  def guard(%__MODULE__{run_id: run_id, attempt: attempt}, write) do
+  def guard(%__MODULE__{run_id: run_id, attempt: attempt, invocation: invocation}, write) do
     case Repo.transaction(fn ->
            require_current_attempt!(run_id, attempt)
+           require_budget!(invocation)
            write.()
          end) do
       {:ok, result} -> result
       {:error, :stale_workflow_attempt} -> throw(:stale_workflow_attempt)
+      {:error, :execution_deadline_exceeded} -> throw(:execution_deadline_exceeded)
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  defp require_budget!(invocation) do
+    if Invocation.remaining_ms(invocation) == 0, do: Repo.rollback(:execution_deadline_exceeded)
   end
 
   defp require_current_attempt!(run_id, attempt) do

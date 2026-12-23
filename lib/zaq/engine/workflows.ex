@@ -28,6 +28,7 @@ defmodule Zaq.Engine.Workflows do
     ExecutionDriver,
     ExecutionStore,
     Invocation,
+    PersistedDriver,
     ResultCheckpoint,
     RunNotifications,
     StepApproval,
@@ -93,9 +94,26 @@ defmodule Zaq.Engine.Workflows do
 
   defp start_execution(reference, opts, launch) do
     with {:ok, invocation} <- Invocation.new(opts, launch) do
-      drive_execution(reference, opts, invocation, :start, launch)
+      invoke_existing(reference, opts, invocation, :start, launch)
     end
   end
+
+  defp invoke_existing(reference, opts, invocation, operation, launch) do
+    with true <- Invocation.opt_in?(invocation),
+         {:ok, run_id} <- persisted_reference_id(reference) do
+      PersistedDriver.invoke(run_id, invocation, launch, false, fn watcher ->
+        drive_execution(reference, opts, invocation, operation, {:isolated, watcher})
+      end)
+    else
+      _default -> drive_execution(reference, opts, invocation, operation, launch)
+    end
+  end
+
+  defp persisted_reference_id(%WorkflowRun{execution_reference: nil, id: run_id}),
+    do: persisted_reference_id(run_id)
+
+  defp persisted_reference_id(run_id) when is_binary(run_id), do: Ecto.UUID.cast(run_id)
+  defp persisted_reference_id(_reference), do: :error
 
   defp drive_execution(reference, opts, invocation, operation, launch) do
     with {:ok, execution} <- Execution.resolve(reference),
@@ -165,10 +183,34 @@ defmodule Zaq.Engine.Workflows do
   @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, term()}
   def create_and_start_run(%Workflow{} = workflow, source_event, context \\ %{}, opts \\ []) do
-    with {:ok, invocation} <- Invocation.new(opts, :sync),
-         {:ok, run} <- create_run(workflow, source_event, context, opts) do
+    with {:ok, invocation} <- Invocation.new(opts, :sync) do
+      create_invocation(workflow, source_event, context, opts, invocation)
+    end
+  end
+
+  defp create_invocation(workflow, source_event, context, opts, invocation) do
+    with :persisted <- Keyword.get(opts, :mode, :persisted),
+         true <- Invocation.opt_in?(invocation) do
+      create_and_invoke_persisted(workflow, source_event, opts, invocation)
+    else
+      _default -> create_and_drive(workflow, source_event, context, opts, invocation)
+    end
+  end
+
+  defp create_and_drive(workflow, source_event, context, opts, invocation) do
+    with {:ok, run} <- create_run(workflow, source_event, context, opts) do
       drive_execution(run, opts, invocation, :start, :sync)
     end
+  end
+
+  defp create_and_invoke_persisted(workflow, source_event, opts, invocation) do
+    run_id = Ecto.UUID.generate()
+
+    PersistedDriver.invoke(run_id, invocation, :sync, true, fn watcher ->
+      with {:ok, run} <- insert_run(workflow, source_event, opts, run_id) do
+        drive_execution(run, opts, invocation, :start, {:isolated, watcher})
+      end
+    end)
   end
 
   @doc """
@@ -224,11 +266,17 @@ defmodule Zaq.Engine.Workflows do
           }
         }
 
-        if match?({:ok, _failed}, record_build_failure(run, attrs)) do
-          RunNotifications.publish("run.failed", run)
-        end
+        case record_build_failure(run, attrs, invocation) do
+          {:ok, _failed} ->
+            RunNotifications.publish("run.failed", run)
+            {:error, reason}
 
-        {:error, reason}
+          {:error, :execution_deadline_exceeded} = expiry ->
+            expiry
+
+          _unchanged ->
+            {:error, reason}
+        end
     end
   end
 
@@ -238,22 +286,23 @@ defmodule Zaq.Engine.Workflows do
       else: {:ok, run}
   end
 
-  defp record_build_failure(run, attrs) do
-    transaction =
-      Repo.transaction(fn ->
-        case DatabaseState.lock_run(run.id) do
-          %{status: status, execution_attempt: attempt} = current
-          when status == run.status and attempt == run.execution_attempt and
-                 status in ["pending", "paused"] ->
-            update_run(current, attrs, notify: false)
-
-          _stale ->
-            :unchanged
-        end
-      end)
-
-    with {:ok, result} <- transaction do
+  defp record_build_failure(run, attrs, invocation) do
+    with {:ok, result} <- Repo.transaction(fn -> update_build_failure(run, attrs, invocation) end) do
       RunNotifications.broadcast_run(result)
+    end
+  end
+
+  defp update_build_failure(run, attrs, invocation) do
+    case DatabaseState.lock_run(run.id) do
+      %{status: status, execution_attempt: attempt} = current
+      when status == run.status and attempt == run.execution_attempt and
+             status in ["pending", "paused"] ->
+        if Invocation.remaining_ms(invocation) == 0,
+          do: Repo.rollback(:execution_deadline_exceeded),
+          else: update_run(current, attrs, notify: false)
+
+      _stale ->
+        :unchanged
     end
   end
 
@@ -457,7 +506,7 @@ defmodule Zaq.Engine.Workflows do
 
   defp resume_execution(reference, opts, launch) do
     with {:ok, invocation} <- Invocation.new(opts, launch) do
-      drive_execution(reference, opts, invocation, :resume, launch)
+      invoke_existing(reference, opts, invocation, :resume, launch)
     end
   end
 
@@ -741,6 +790,10 @@ defmodule Zaq.Engine.Workflows do
   @spec create_run(Workflow.t(), map(), map(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, term()}
   def create_run(%Workflow{} = workflow, source_event, _context \\ %{}, opts \\ []) do
+    insert_run(workflow, source_event, opts, nil)
+  end
+
+  defp insert_run(workflow, source_event, opts, reserved_id) do
     mode = Keyword.get(opts, :mode, :persisted)
 
     with {:ok, destination} <- Execution.audit_destination(mode, opts) do
@@ -753,11 +806,19 @@ defmodule Zaq.Engine.Workflows do
           status: "pending"
         })
 
-      create_run_with_mode(changeset, mode, opts)
+      create_run_with_mode(changeset, mode, opts, reserved_id)
     end
   end
 
-  defp create_run_with_mode(changeset, :persisted, opts) do
+  defp create_run_with_mode(changeset, :persisted, _opts, reserved_id)
+       when is_binary(reserved_id) do
+    with {:ok, run} <- changeset |> Ecto.Changeset.put_change(:id, reserved_id) |> Repo.insert() do
+      RunNotifications.broadcast("workflow:#{run.workflow_id}", {:run_created, run})
+      {:ok, run}
+    end
+  end
+
+  defp create_run_with_mode(changeset, :persisted, opts, nil) do
     case Repo.insert(changeset) do
       {:ok, run} ->
         run =
@@ -774,7 +835,7 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  defp create_run_with_mode(changeset, :ephemeral, opts) do
+  defp create_run_with_mode(changeset, :ephemeral, opts, nil) do
     with {:ok, run} <- Ecto.Changeset.apply_action(changeset, :insert) do
       id = Ecto.UUID.generate()
       reference = {node(), id, Ecto.UUID.generate()}

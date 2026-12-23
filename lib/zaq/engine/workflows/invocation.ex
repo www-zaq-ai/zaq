@@ -10,6 +10,8 @@ defmodule Zaq.Engine.Workflows.Invocation do
 
   @type t :: %__MODULE__{return: :run | :output, deadline_ms: integer() | nil}
 
+  @max_receive_ms 4_294_967_295
+
   @spec new(keyword(), :sync | :async, integer()) :: {:ok, t()} | {:error, term()}
   def new(opts, delivery, started_ms \\ System.monotonic_time(:millisecond)) do
     with {:ok, return} <- option(opts, :return, :run),
@@ -25,6 +27,13 @@ defmodule Zaq.Engine.Workflows.Invocation do
 
   def remaining_ms(%__MODULE__{deadline_ms: deadline_ms}, now_ms),
     do: max(deadline_ms - now_ms, 0)
+
+  def opt_in?(%__MODULE__{return: :run, deadline_ms: nil}), do: false
+  def opt_in?(%__MODULE__{}), do: true
+
+  @doc "Returns a wait within the runtime's receive limit; recheck the budget after it elapses."
+  def receive_timeout(%__MODULE__{deadline_ms: nil}), do: :infinity
+  def receive_timeout(invocation), do: min(@max_receive_ms, remaining_ms(invocation))
 
   @doc "Stops the current workflow operation before it can start or accept more work."
   def check_deadline!(%__MODULE__{} = invocation) do
