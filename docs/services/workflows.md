@@ -53,6 +53,43 @@ A waiting review also retains the owner. Owner or node loss expires that run;
 retained execution results are not available after the owner exits. Actions
 still perform their usual business writes and external effects.
 
+### Invocation output and deadlines
+
+Both modes support independent `return: :output` and `timeout_ms` options:
+
+```elixir
+Workflows.create_and_start_run(workflow, source_event, %{},
+  mode: :ephemeral,
+  return: :output,
+  timeout_ms: 500
+)
+```
+
+By default a synchronous invocation returns the updated run and has no
+execution-wide deadline. With `return: :output`, success is `{:ok, output}`
+from the last completed leaf in authored DAG order. Output uses string map
+keys, preserves native Records, and omits the executor's cascade and map
+bookkeeping. A pause or human review returns `{:suspended, run}`. Failed,
+incomplete and cancelled runs return `{:error, {status, run}}` with an atom
+status. Specific execution errors retain their reason.
+
+A positive `timeout_ms` is one elapsed-time budget from invocation entry,
+including workflow preparation, steps and retries. A shorter step timeout
+still applies. On expiry the executor stops its work and settles the failed
+attempt with reason `execution_timeout`. It returns `{:error, :timeout}` only
+after settlement and required audit delivery; cleanup may extend the caller's
+wait. A committed outcome takes precedence. Expiry before claim preserves an
+existing pending or paused run. External effects already performed cannot be
+undone by the deadline.
+
+For split invocations, pass these options to `start_run/2`, not `create_run/4`.
+Suspension ends the active budget; `resume_run/2` accepts a fresh one.
+`start_run_async/2` and `resume_run_async/2` accept a timeout but cannot return
+output. An opt-in synchronous invocation stops active work if its caller
+exits. Background launches and suspended runs have independent lifetimes.
+
+### Execution ownership
+
 The ephemeral owner is a temporary child of the Engine supervisor tree. Its
 execution tasks stop with the owner. Persisted runs keep a database attempt
 claim; a stopped or older attempt cannot write to a resumed run. For pause

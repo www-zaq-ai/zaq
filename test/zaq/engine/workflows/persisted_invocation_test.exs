@@ -66,6 +66,18 @@ defmodule Zaq.Engine.Workflows.PersistedInvocationTest do
     assert {:suspended, %{status: "paused"}} = Task.await(caller)
   end
 
+  test "an immediate resume cannot change the prior caller's suspension outcome", %{run: run} do
+    caller = Task.async(fn -> Workflows.start_run(run, return: :output) end)
+    assert_receive {:step_started, _worker}, 3_000
+    assert {:ok, paused} = Workflows.pause_run(run)
+
+    resumed = Task.async(fn -> Workflows.resume_run(paused, return: :output) end)
+    assert_receive {:step_started, worker}, 3_000
+    assert {:suspended, %{status: "paused"}} = Task.await(caller)
+    send(worker, :finish)
+    assert Task.await(resumed) == {:ok, %{"done" => true}}
+  end
+
   test "an unexpected driver termination interrupts the run and leaves the caller alive", %{
     run: run
   } do

@@ -53,22 +53,23 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
 
   defp execute_claim(prepared, attempt, opts, nil) do
     with {:ok, watcher} <- RunWatcher.watch(prepared.id, self(), attempt) do
-      result = claim_and_run(prepared, attempt, opts)
+      result = claim_and_run(prepared, attempt, opts, nil)
       RunWatcher.done(watcher)
       result
     end
   end
 
   defp execute_claim(prepared, attempt, opts, watcher) do
-    with :ok <- RunWatcher.watch_isolated(watcher, attempt) do
-      claim_and_run(prepared, attempt, opts)
+    with :ok <- RunWatcher.watch_isolated(watcher, attempt, prepared.status) do
+      claim_and_run(prepared, attempt, opts, watcher)
     end
   end
 
-  defp claim_and_run(prepared, attempt, opts) do
+  defp claim_and_run(prepared, attempt, opts, watcher) do
     invocation = Keyword.get(opts, :invocation, %Invocation{})
 
     with {:ok, run} <- DatabaseState.claim(prepared, attempt, invocation) do
+      if watcher, do: send(watcher, {:claimed, self(), attempt})
       run_claimed(run, attempt, invocation, opts)
     end
   end
@@ -121,6 +122,7 @@ defimpl Zaq.Engine.Workflows.ExecutionDriver, for: Zaq.Engine.Workflows.Persiste
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.PersistedDriver
+  alias Zaq.Engine.Workflows.RunWatcher
 
   def start(_driver, run, opts, delivery),
     do: drive(run, Keyword.put(opts, :notify_started, true), :start, delivery)
@@ -151,7 +153,7 @@ defimpl Zaq.Engine.Workflows.ExecutionDriver, for: Zaq.Engine.Workflows.Persiste
 
     with :ok <- require_driver(run, driver),
          {:ok, updated} <- transition.(run) do
-      stop_driver(driver)
+      if RunWatcher.finish_control(run, updated) == :no_watcher, do: stop_driver(driver)
       {:ok, updated}
     end
   end

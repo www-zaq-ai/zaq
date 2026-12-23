@@ -36,6 +36,7 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Invocation
+  alias Zaq.Engine.Workflows.RunRegistry
 
   @grace_period_ms 200
   @watch_timeout_ms 1_000
@@ -103,12 +104,32 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
     end
   end
 
+  @doc "Hands the committed control result to the watcher of the exact isolated attempt."
+  def finish_control(run, updated) do
+    case Registry.lookup(RunRegistry, watcher_key(run.id, run.execution_attempt)) do
+      [{watcher, _value}] ->
+        ref = Process.monitor(watcher)
+        send(watcher, {:control_settled, run.execution_attempt, updated})
+
+        # A resume can claim the run as soon as the worker exits. The original
+        # caller still needs the pause snapshot from its own attempt.
+        receive do
+          {:DOWN, ^ref, :process, ^watcher, _reason} -> :ok
+        end
+
+      [] ->
+        :no_watcher
+    end
+  end
+
+  defp watcher_key(run_id, attempt), do: {:invocation_watcher, run_id, attempt}
+
   @doc "Confirms that the isolated driver is monitored before it takes its exact claim."
-  def watch_isolated(watcher, attempt) do
+  def watch_isolated(watcher, attempt, previous_status) do
     tag = :erlang.alias([:reply])
 
     try do
-      send(watcher, {:watch, self(), tag, attempt})
+      send(watcher, {:watch, self(), tag, attempt, previous_status})
 
       receive do
         {^tag, :watching} -> :ok
@@ -129,7 +150,7 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
       caller_ref = if caller, do: Process.monitor(caller)
       watcher = self()
       worker = Task.Supervisor.async(Zaq.TaskSupervisor, fn -> drive.(watcher) end)
-      await_isolated(run_id, caller_ref, worker, nil, invocation, created?)
+      await_isolated(run_id, caller_ref, worker, {nil, nil}, invocation, created?)
     end
   end
 
@@ -137,22 +158,30 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
          run_id,
          caller_ref,
          %Task{ref: ref, pid: pid} = worker,
-         attempt,
+         {attempt, previous_status} = claim,
          invocation,
          created?
        ) do
     receive do
-      {:watch, ^pid, tag, new_attempt} ->
+      {:watch, ^pid, tag, new_attempt, status} ->
         if Invocation.remaining_ms(invocation) == 0 do
-          expire_driver(run_id, worker, attempt, created?)
+          expire_driver(run_id, worker, claim, created?)
         else
+          {:ok, _registry} = Registry.register(RunRegistry, watcher_key(run_id, new_attempt), nil)
           send(tag, {tag, :watching})
-          await_isolated(run_id, caller_ref, worker, new_attempt, invocation, created?)
+          await_isolated(run_id, caller_ref, worker, {new_attempt, status}, invocation, created?)
         end
+
+      {:claimed, ^pid, ^attempt} ->
+        await_isolated(run_id, caller_ref, worker, {attempt, "running"}, invocation, created?)
+
+      {:control_settled, ^attempt, %{id: ^run_id} = run} ->
+        Task.shutdown(worker, :brutal_kill)
+        {:ok, run}
 
       {^ref, {:error, :execution_deadline_exceeded}} ->
         Process.demonitor(ref, [:flush])
-        settle_timeout(run_id, attempt, created?)
+        settle_timeout(run_id, claim, created?)
 
       {^ref, outcome} ->
         Process.demonitor(ref, [:flush])
@@ -163,39 +192,47 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
         if attempt, do: handle_driver_down(run_id, attempt, :caller_terminated)
 
       {:DOWN, ^ref, :process, ^pid, reason} ->
-        isolated_exit(run_id, attempt, reason)
+        isolated_exit(run_id, attempt, previous_status, reason)
     after
       Invocation.receive_timeout(invocation) ->
         if Invocation.remaining_ms(invocation) == 0 do
-          expire_driver(run_id, worker, attempt, created?)
+          expire_driver(run_id, worker, claim, created?)
         else
-          await_isolated(run_id, caller_ref, worker, attempt, invocation, created?)
+          await_isolated(run_id, caller_ref, worker, claim, invocation, created?)
         end
     end
   end
 
-  defp expire_driver(run_id, worker, attempt, created?) do
+  defp expire_driver(run_id, worker, claim, created?) do
     case Task.shutdown(worker, :brutal_kill) do
-      {:ok, {:error, :execution_deadline_exceeded}} -> settle_timeout(run_id, attempt, created?)
+      {:ok, {:error, :execution_deadline_exceeded}} -> settle_timeout(run_id, claim, created?)
       {:ok, outcome} -> outcome
-      _stopped -> settle_timeout(run_id, attempt, created?)
+      _stopped -> settle_timeout(run_id, claim, created?)
     end
   end
 
-  defp settle_timeout(run_id, attempt, created?) do
+  defp settle_timeout(run_id, {attempt, previous_status}, created?) do
     case Workflows.record_execution_timeout(run_id, attempt, created?) do
       {:ok, :expired} -> {:error, :timeout}
+      {:ok, %{status: "paused"}} when previous_status == "paused" -> {:error, :timeout}
       {:ok, _run} = outcome -> outcome
       {:error, reason} -> {:error, {:timeout_settlement_failed, reason}}
     end
   end
 
-  defp isolated_exit(run_id, attempt, reason) do
+  defp isolated_exit(run_id, attempt, previous_status, reason) do
     case attempt && handle_driver_down(run_id, attempt, reason) do
-      {:ok, %{status: "paused", execution_attempt: nil} = run} -> {:ok, run}
-      {:ok, %{execution_attempt: ^attempt} = run} -> {:ok, run}
-      {:error, _reason} = error -> error
-      _unclaimed -> {:error, {:workflow_worker_exited, reason}}
+      {:ok, %{status: "paused", execution_attempt: nil} = run} when previous_status != "paused" ->
+        {:ok, run}
+
+      {:ok, %{execution_attempt: ^attempt} = run} ->
+        {:ok, run}
+
+      {:error, _reason} = error ->
+        error
+
+      _unclaimed ->
+        {:error, {:workflow_worker_exited, reason}}
     end
   end
 

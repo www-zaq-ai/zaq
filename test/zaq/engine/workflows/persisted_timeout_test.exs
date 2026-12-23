@@ -5,6 +5,8 @@ defmodule Zaq.Engine.Workflows.PersistedTimeoutTest do
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.DatabaseState
+  alias Zaq.Engine.Workflows.Invocation
+  alias Zaq.Engine.Workflows.RunWatcher
   alias Zaq.Engine.Workflows.Test.OkAction
   alias Zaq.Event
 
@@ -85,6 +87,23 @@ defmodule Zaq.Engine.Workflows.PersistedTimeoutTest do
              Workflows.record_execution_timeout(run.id, attempt, false)
 
     refute_received {:workflow_event, %{action: "run.failed"}}
+  end
+
+  test "a resume that expires before claim leaves the existing run paused", %{run: pending} do
+    assert {:ok, claimed} = DatabaseState.claim(pending, pending.prepared_dag_attempt)
+    assert {:ok, paused} = Workflows.record_pause(claimed)
+    assert {:ok, invocation} = Invocation.new([timeout_ms: 500], :sync)
+    attempt = Ecto.UUID.generate()
+
+    assert RunWatcher.isolate(paused.id, invocation, :sync, false, fn watcher ->
+             :ok = RunWatcher.watch_isolated(watcher, attempt, paused.status)
+
+             receive do
+               :claim -> DatabaseState.claim(paused, attempt)
+             end
+           end) == {:error, :timeout}
+
+    assert %{status: "paused", execution_attempt: nil} = Workflows.get_run!(paused.id)
   end
 
   test "a review created before the waiting transition cannot be accepted after expiry", %{

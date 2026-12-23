@@ -41,6 +41,9 @@ defmodule Zaq.Engine.Workflows do
   alias Zaq.Oban.DynamicCron
   alias Zaq.Repo
 
+  @type invocation_reply ::
+          {:ok, WorkflowRun.t() | map()} | {:suspended, WorkflowRun.t()} | {:error, term()}
+
   @type run_trace :: %{
           run_id: binary(),
           workflow_id: binary(),
@@ -75,11 +78,12 @@ defmodule Zaq.Engine.Workflows do
   An ephemeral owner holds execution state in memory and writes only the audit
   selected at creation. Both use the run's snapshotted graph.
 
-  Returns `{:ok, updated_run}` on a settled transition or `{:error, reason}`
-  when the run cannot start or execution fails.
+  Returns `{:ok, updated_run}` by default. `return: :output` returns
+  `{:ok, output}` for the last completed leaf in authored order, or
+  `{:suspended, run}` on pause or human review. See `create_and_start_run/4`
+  for the deadline and error contracts.
   """
-  @spec start_run(Execution.run_reference(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, term()}
+  @spec start_run(Execution.run_reference(), keyword()) :: invocation_reply()
   def start_run(reference, opts \\ []), do: start_execution(reference, opts, :sync)
 
   @doc """
@@ -88,6 +92,9 @@ defmodule Zaq.Engine.Workflows do
   Returns `:ok` when the driver accepts the launch or `{:error, reason}` if it
   cannot launch. A persisted launch schedules a supervised task; the task
   claims the run and publishes progress through workflow notifications.
+
+  Accepts `timeout_ms` as an execution budget. Async calls cannot request
+  `return: :output`; the acknowledgement does not report the eventual outcome.
   """
   @spec start_run_async(Execution.run_reference(), keyword()) :: :ok | {:error, term()}
   def start_run_async(reference, opts \\ []), do: start_execution(reference, opts, :async)
@@ -179,9 +186,18 @@ defmodule Zaq.Engine.Workflows do
   Use this for synchronous trigger paths that do not need to inspect or persist
   the pending run before execution. Use `create_run/4` and `start_run/2`
   separately when callers need a durable pending run boundary.
+
+  `timeout_ms` is an optional positive integer measured from invocation entry,
+  including preparation, execution and retries. Expiry stops execution and
+  returns `{:error, :timeout}` once the outcome is settled. Cleanup and required
+  audit delivery can take longer. A paused or waiting run has no active budget.
+
+  `return: :output` returns the last completed leaf's output instead of the run.
+  It uses string map keys and keeps native Records. A failed, incomplete or
+  cancelled run returns `{:error, {status, run}}` with an atom status. Specific
+  execution errors retain their reason.
   """
-  @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, term()}
+  @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) :: invocation_reply()
   def create_and_start_run(%Workflow{} = workflow, source_event, context \\ %{}, opts \\ []) do
     with {:ok, invocation} <- Invocation.new(opts, :sync) do
       create_invocation(workflow, source_event, context, opts, invocation)
@@ -492,9 +508,11 @@ defmodule Zaq.Engine.Workflows do
   Delegates execution to the run's driver. `StepRunner` skips any step whose
   `StepRun` is already `"completed"`, so the run continues from the first
   incomplete step. Returns `{:error, :not_paused}` if the run is not paused.
+
+  Accepts the same options as `start_run/2`. A supplied timeout starts a fresh
+  budget for this invocation.
   """
-  @spec resume_run(Execution.run_reference(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :not_paused | term()}
+  @spec resume_run(Execution.run_reference(), keyword()) :: invocation_reply()
   def resume_run(reference, opts \\ []), do: resume_execution(reference, opts, :sync)
 
   @doc """

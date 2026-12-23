@@ -164,6 +164,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       "incomplete" -> {:error, {:incomplete, run}}
       "cancelled" -> {:error, {:cancelled, run}}
       "interrupted" -> {:error, {:interrupted, run}}
+      _unexpected -> {:error, {:unsettled_workflow_run, status}}
     end
   end
 
