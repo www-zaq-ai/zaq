@@ -3,20 +3,14 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   Executes a `WorkflowRun` by running its pre-built instrumented Runic DAG
   synchronously to completion.
 
-  This module **only runs** a DAG — it never builds one. The run module
-  (`Workflows.ensure_prepared_dag/1`) attaches an executable DAG to
-  `run.prepared_dag` before `start_run/2` / `resume_run/2` hand the run here;
-  `execute/2` returns `{:error, :missing_prepared_dag}` if it ever receives a run
-  without one. Build failures (and the operator-facing error rendering) are the
-  run module's responsibility, not this module's.
+  `Workflows` prepares the DAG and the persisted driver claims the run before
+  handing the prepared graph and execution context to this module.
 
   ## Execution flow
 
-  1. Reads the prepared DAG from `run.prepared_dag` (each action node is already
-     wrapped in `StepRunner`, which writes one `StepRun` row per step:
-     running → completed/failed).
-  2. Transitions the run to `"running"`.
-  3. Extracts the initial fact from `run.source_event.assigns[:input]` (or string
+  1. Reads `run.prepared_dag`. Each instrumented action uses `StepRunner` to
+     record its lifecycle and outcome.
+  2. Extracts the initial fact from `run.source_event.assigns[:input]` (or string
      key equivalent after a JSONB round-trip), defaulting to `%{}` if absent. The
      event-envelope structural keys (`:event`, and within it `:name`, `:trace_id`,
      `:payload`, `:assigns`) are normalized to atoms at this single point so action
@@ -24,7 +18,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
      whether the run was reloaded from the DB. Arbitrary payload/assigns values are
      preserved verbatim. Feeds this as the initial fact into
      `Runic.Workflow.react_until_satisfied/3`.
-  4. After execution, checks `StepRun` rows: any `"failed"`/`"running"` row → run
+  3. After execution, checks step outcomes: any `"failed"`/`"running"` step → run
      becomes `"failed"`; else if no terminal (leaf) step of the authored DAG
      completed (a branch was pruned or starved) → `"incomplete"`; otherwise
      `"completed"`.
@@ -66,31 +60,14 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   require Logger
 
   alias Runic.Workflow
-  alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
-  alias Zaq.Engine.Workflows.RunWatcher
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
   alias Zaq.Types.WorkflowEvent
 
-  @spec execute(WorkflowRun.t(), keyword()) :: {:ok, WorkflowRun.t()} | {:error, term()}
-  def execute(run, opts \\ [])
-
-  # The run must already carry an executable DAG — the run module
-  # (`Workflows.ensure_prepared_dag/1`) builds it before start/resume. This
-  # defensive clause should never fire on the start/resume paths.
-  def execute(%WorkflowRun{prepared_dag: nil}, _opts), do: {:error, :missing_prepared_dag}
-
-  def execute(%WorkflowRun{prepared_dag: dag} = run, _opts) do
-    do_execute(run, dag)
-  end
-
-  defp do_execute(%WorkflowRun{} = run, dag) do
-    Registry.register(Zaq.Engine.Workflows.RunRegistry, run.id, self())
-    watcher = start_watcher(run.id)
-
-    now = DateTime.utc_now(:second)
+  @doc "Runs the prepared graph and releases driver control before publishing the outcome."
+  def run_prepared(%WorkflowRun{prepared_dag: dag} = run, execution, release) do
     started_ms = System.monotonic_time(:millisecond)
 
     Logger.info("[workflow] run started",
@@ -99,52 +76,18 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       trigger_type: run.source_event && fetch_trigger_type(run.source_event.assigns)
     )
 
-    start_attrs =
-      if run.started_at, do: %{status: "running"}, else: %{status: "running", started_at: now}
+    dispatch_workflow_event("run.started", run)
 
-    case workflows_mod().update_run(run, start_attrs) do
-      {:ok, run} ->
-        dispatch_workflow_event("run.started", run)
-        execute_dag_with_pause(dag, run, started_ms, watcher)
-
-      {:error, reason} ->
-        Logger.error("[workflow] run failed to start",
-          workflow_id: run.workflow_id,
-          run_id: run.id,
-          error: inspect(reason)
-        )
-
-        workflows_mod().update_run(run, %{
-          status: "failed",
-          finished_at: DateTime.utc_now(:second)
-        })
-
-        RunWatcher.done(watcher)
-        {:error, reason}
+    notify = fn action, run ->
+      release.()
+      dispatch_workflow_event(action, run)
     end
+
+    execute_dag_with_pause(dag, run, execution, started_ms, notify)
   end
 
-  # Failure to arm the watcher does not fail the run — it is a reliability
-  # backstop, not a correctness gate. `nil` flows harmlessly through
-  # `RunWatcher.done/1`.
-  defp start_watcher(run_id) do
-    case RunWatcher.watch(run_id, self()) do
-      {:ok, pid} ->
-        pid
-
-      {:error, reason} ->
-        Logger.warning("[workflow] failed to start orphan watcher",
-          run_id: run_id,
-          reason: inspect(reason)
-        )
-
-        nil
-    end
-  end
-
-  defp execute_dag_with_pause(dag, %WorkflowRun{} = run, started_ms, watcher) do
+  defp execute_dag_with_pause(dag, run, execution, started_ms, notify) do
     input = initial_input(run)
-    execution = Execution.persisted(run.id)
 
     checkpoint = fn _workflow -> pause_checkpoint!(execution.store) end
 
@@ -152,14 +95,16 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       # Runic schedules Batch forks in hash order even in this single-process
       # driver. Iterate explicitly sequences items inside its execution step.
       Workflow.react_until_satisfied(dag, input, checkpoint: checkpoint)
-      outcome = finish(execution, run, started_ms, &dispatch_workflow_event/2)
-      RunWatcher.done(watcher)
-      outcome
+      pause_checkpoint!(execution.store)
+
+      finish(execution, run, started_ms, notify)
     catch
       :throw, :pause_requested ->
         Logger.info("[workflow] run paused", run_id: run.id)
-        RunWatcher.done(watcher)
         {:ok, ExecutionStore.get_run!(execution.store)}
+
+      :throw, :stale_workflow_attempt ->
+        {:error, :stale_workflow_attempt}
     end
   end
 
@@ -222,17 +167,17 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
           duration_ms: duration_ms
         )
 
+        # Resolve the stuck row(s) themselves, not just the run's aggregate
+        # status — otherwise a step is left "running" forever alongside a run
+        # that shows "failed".
+        ExecutionStore.fail_orphaned_steps(store)
+
         result =
           ExecutionStore.update_run(store, run, %{
             status: "failed",
             finished_at: DateTime.utc_now(:second),
             log_summary: log_summary
           })
-
-        # Resolve the stuck row(s) themselves, not just the run's aggregate
-        # status — otherwise a step is left "running" forever alongside a run
-        # that shows "failed".
-        ExecutionStore.fail_orphaned_steps(store)
 
         notify.("run.failed", run)
         result
@@ -458,7 +403,4 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   end
 
   defp node_router, do: Application.get_env(:zaq, :node_router, Zaq.NodeRouter)
-
-  defp workflows_mod,
-    do: Application.get_env(:zaq, :workflow_run_agent_workflows_mod, Workflows)
 end

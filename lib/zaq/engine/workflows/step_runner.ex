@@ -52,7 +52,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   On resume after a pause, `run/2` checks for an existing `"completed"` `StepRun`
   row for `(run_id, step_name)`. If found, the stored results are returned
   immediately — no new row is created and the wrapped module is never called.
-  This makes `WorkflowRunAgent.execute/2` safe to call on a paused run.
+  When the driver resumes a paused run, completed steps are replayed from the store.
   """
 
   require Logger

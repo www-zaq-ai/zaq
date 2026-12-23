@@ -80,7 +80,7 @@ defmodule Zaq.ApplicationTest do
     {run, step_run}
   end
 
-  # Marks `run` as driven by *this* node, mirroring `WorkflowRunAgent.execute/2`,
+  # Marks `run` as driven by this node, mirroring the persisted driver,
   # so prep_stop's node-scoped sweep treats it as locally owned.
   defp register_local_driver(run) do
     {:ok, _} = Registry.register(Zaq.Engine.Workflows.RunRegistry, run.id, nil)

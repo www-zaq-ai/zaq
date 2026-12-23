@@ -3,7 +3,7 @@ defmodule Zaq.Engine.TriggerNode do
   Fires all active workflows associated with a trigger event_name, in parallel.
 
   Called by `Engine.EventRegistry` when a known trigger event is received.
-  Queries `Workflows.list_workflows_for_trigger/1` for active workflows linked
+  Queries `Workflows.list_trigger_workflows/1` for active workflows linked
   to the given event_name, then creates and starts a run for each in parallel
   via `Task.Supervisor.async_stream_nolink/4`. Each run executes as a child of
   `Zaq.TaskSupervisor`, **not linked** to the process that called `fire/2` (that
@@ -44,23 +44,35 @@ defmodule Zaq.Engine.TriggerNode do
 
   @spec fire(String.t(), map()) :: :ok
   def fire(event_name, event) when is_binary(event_name) do
-    Zaq.TaskSupervisor
-    |> Task.Supervisor.async_stream_nolink(
-      Workflows.list_workflows_for_trigger(event_name),
-      &run_workflow(&1, event),
-      ordered: false,
-      on_timeout: :kill_task,
-      timeout: :infinity
-    )
-    |> Stream.run()
+    case event_options(event) do
+      {:ok, overrides} ->
+        Zaq.TaskSupervisor
+        |> Task.Supervisor.async_stream_nolink(
+          Workflows.list_trigger_workflows(event_name),
+          &run_workflow(&1, event, overrides),
+          ordered: false,
+          on_timeout: :kill_task,
+          timeout: :infinity
+        )
+        |> Stream.run()
+
+      {:error, :invalid_workflow_execution_options} ->
+        Logger.error("TriggerNode: invalid workflow execution options for #{event_name}")
+    end
 
     :ok
   end
 
-  defp run_workflow(workflow, incoming_event) do
+  defp run_workflow({trigger, workflow}, incoming_event, overrides) do
     source_event = build_source_event(workflow, incoming_event)
+    defaults = [mode: trigger.execution_mode]
 
-    opts = workflow_opts(incoming_event)
+    defaults =
+      if trigger.audit_destination,
+        do: defaults ++ [audit_destination: trigger.audit_destination],
+        else: defaults
+
+    opts = Keyword.merge(defaults, overrides)
 
     case Workflows.create_and_start_run(workflow, source_event, %{}, opts) do
       {:ok, _completed_run} ->
@@ -72,8 +84,20 @@ defmodule Zaq.Engine.TriggerNode do
     end
   end
 
-  defp workflow_opts(%Event{opts: opts}), do: Keyword.take(opts, [:config])
-  defp workflow_opts(_event), do: []
+  # Invocation overrides belong to the server-built event envelope, not to the
+  # request (even when it contains a nested event) or a plain event map.
+  defp event_options(%Event{opts: opts}) do
+    with true <- Keyword.keyword?(opts),
+         execution_opts <- Keyword.get(opts, :workflow_execution, []),
+         true <- Keyword.keyword?(execution_opts),
+         {:ok, overrides} <- Keyword.validate(execution_opts, [:mode, :audit_destination]) do
+      {:ok, Keyword.take(opts, [:config]) ++ overrides}
+    else
+      _invalid -> {:error, :invalid_workflow_execution_options}
+    end
+  end
+
+  defp event_options(_event), do: {:ok, []}
 
   defp build_source_event(workflow, incoming_event) do
     trace_id =

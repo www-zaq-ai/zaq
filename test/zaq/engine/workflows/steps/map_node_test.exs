@@ -4,7 +4,9 @@ defmodule Zaq.Engine.Workflows.Steps.MapNodeTest do
   inline `body` pipeline over the `over` collection of its upstream fact (Runic
   FanOut → body → FanIn/reduce), writing per-fork StepRuns + one aggregate row.
   """
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: false
+
+  import Zaq.TestSupport.WorkflowAuditParity
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.DagBuilder
@@ -215,6 +217,30 @@ defmodule Zaq.Engine.Workflows.Steps.MapNodeTest do
     aggregate = finished.id |> Workflows.list_step_runs() |> Enum.find(&(&1.step_name == "m"))
     assert aggregate.results["errors"] == []
     assert length(aggregate.results["results"]) == 3
+  end
+
+  test "retry and failure strategies produce the same fork outcomes across execution modes" do
+    scenarios = [
+      {"retry", "Zaq.Engine.Workflows.Test.FlakyTwice", "completed",
+       [{"m", "completed"}, {"m/fail[1]", "completed"}]},
+      {"skip_and_continue", "Zaq.Engine.Workflows.Test.FailEvenN", "completed",
+       [{"m", "completed"}, {"m/fail[1]", "failed_fatal"}]},
+      {"fail_workflow", "Zaq.Engine.Workflows.Test.FailEvenN", "failed",
+       [{"m/fail[1]", "failed"}]}
+    ]
+
+    for {strategy, action, status, expected} <- scenarios do
+      workflow = strategy_workflow(strategy, action)
+
+      for opts <- audit_configurations() do
+        assert {:ok, %{status: ^status, log_summary: %{timeline: timeline}} = finished} =
+                 Workflows.create_and_start_run(workflow, @source_event, %{}, opts)
+
+        steps = Enum.map(timeline, &{&1.step_name, &1.status})
+        assert Enum.all?(expected, &(&1 in steps))
+        assert_audit_retention(finished, opts)
+      end
+    end
   end
 
   # --- chunking + delivery (2.1) --------------------------------------------

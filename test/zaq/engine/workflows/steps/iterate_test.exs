@@ -1,9 +1,10 @@
 defmodule Zaq.Engine.Workflows.Steps.IterateTest do
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: false
   use ExUnitProperties
 
+  import Zaq.TestSupport.WorkflowAuditParity
+
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   defmodule Record do
     @moduledoc false
@@ -13,8 +14,17 @@ defmodule Zaq.Engine.Workflows.Steps.IterateTest do
       output_schema: Zoi.object(%{value: Zoi.any()})
 
     @impl true
-    def run(params, _context) do
-      send(self(), {:iteration, Map.get(params, :phase, "body"), params.value})
+    def run(params, context) do
+      observation = {:iteration, Map.get(params, :phase, "body"), params.value}
+
+      case context.source_request do
+        %{"observation_topic" => topic} ->
+          Phoenix.PubSub.broadcast(Zaq.PubSub, topic, observation)
+
+        _ ->
+          send(self(), observation)
+      end
+
       if params.value == "fail", do: {:error, :test_failure}, else: {:ok, %{value: params.value}}
     end
   end
@@ -74,6 +84,25 @@ defmodule Zaq.Engine.Workflows.Steps.IterateTest do
     refute aggregate(run)
   end
 
+  test "iteration emits the same ordered effects and isolated failures in both modes" do
+    topic = "iterate-effects:#{Ecto.UUID.generate()}"
+    Phoenix.PubSub.subscribe(Zaq.PubSub, topic)
+    event = Zaq.Event.new(%{"observation_topic" => topic}, :engine)
+    expected = [{"body", 2}, {"tail", 2}, {"body", "fail"}, {"body", 2}, {"tail", 2}]
+
+    for opts <- audit_configurations() do
+      run = execute([2, "fail", 2], "skip_and_continue", Record, event, opts)
+      assert run.status == "completed"
+      assert observations() == expected
+      assert_audit_retention(run, opts)
+
+      assert Enum.any?(
+               run.log_summary.timeline,
+               &match?(%{step_name: "loop/body[1]", status: "failed_fatal"}, &1)
+             )
+    end
+  end
+
   test "resume reuses completed steps without repeating effects" do
     run = execute([1, 2, 3])
     assert length(observations()) == 6
@@ -129,7 +158,13 @@ defmodule Zaq.Engine.Workflows.Steps.IterateTest do
            }
   end
 
-  defp execute(items, strategy \\ "skip_and_continue", record_module \\ Record) do
+  defp execute(
+         items,
+         strategy \\ "skip_and_continue",
+         record_module \\ Record,
+         event \\ nil,
+         opts \\ []
+       ) do
     {:ok, workflow} =
       Workflows.create_workflow(%{
         name: "Iterate #{System.unique_integer([:positive])}",
@@ -167,10 +202,10 @@ defmodule Zaq.Engine.Workflows.Steps.IterateTest do
         ]
       })
 
-    {:ok, run} =
-      Workflows.create_run(workflow, %{"assigns" => %{}, "trace_id" => Ecto.UUID.generate()})
+    event = event || %{"assigns" => %{}, "trace_id" => Ecto.UUID.generate()}
+    {:ok, run} = Workflows.create_run(workflow, event, %{}, opts)
 
-    {:ok, finished} = WorkflowRunAgent.execute(run)
+    {:ok, finished} = Workflows.start_run(run)
     finished
   end
 

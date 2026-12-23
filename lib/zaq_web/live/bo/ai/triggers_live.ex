@@ -47,10 +47,11 @@ defmodule ZaqWeb.Live.BO.AI.TriggersLive do
   end
 
   def handle_event("set_event_name", %{"name" => name}, socket) do
-    current_params = Map.get(socket.assigns.form || %{}, :params, %{})
+    form = socket.assigns.form
+    current_params = Map.get(form || %{}, :params, %{})
 
     changeset =
-      Trigger.changeset(%Trigger{}, atomize(Map.put(current_params, "event_name", name)))
+      Trigger.changeset(form_trigger(form), atomize(Map.put(current_params, "event_name", name)))
 
     event_name = Ecto.Changeset.get_field(changeset, :event_name)
     temporary_events = add_temporary_event(socket.assigns.temporary_events, event_name)
@@ -61,7 +62,7 @@ defmodule ZaqWeb.Live.BO.AI.TriggersLive do
 
   def handle_event("validate", %{"trigger" => params}, socket) do
     form =
-      %Trigger{}
+      form_trigger(socket.assigns.form)
       |> Trigger.changeset(atomize(normalize_trigger_params(params)))
       |> Map.put(:action, :validate)
       |> to_form()
@@ -414,6 +415,9 @@ defmodule ZaqWeb.Live.BO.AI.TriggersLive do
   defp build_form(%Trigger{} = trigger) do
     trigger |> Trigger.changeset(%{}) |> to_form()
   end
+
+  defp form_trigger(%{source: %Ecto.Changeset{data: %Trigger{} = trigger}}), do: trigger
+  defp form_trigger(_form), do: %Trigger{}
 
   defp find_trigger(socket, id) do
     Enum.find_value(socket.assigns.triggers, fn {t, _} -> if t.id == id, do: t end) ||

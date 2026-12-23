@@ -19,6 +19,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   alias ZaqWeb.Components.BOLayout
   alias ZaqWeb.Components.DesignSystem.Breadcrumb, as: DSBreadcrumb
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
+  alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.AI.WorkflowResultHelpers
   alias ZaqWeb.Live.BO.Communication.MessageHelpers
 
@@ -178,15 +179,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("cancel_run", _params, socket) do
-    run = socket.assigns.run
-
-    event =
-      Event.new(
-        %{module: Zaq.Engine.Workflows, function: :cancel_run, args: [run]},
-        :engine
-      )
-
-    case NodeRouter.dispatch(event).response do
+    case dispatch_control(socket, "run.cancel") do
       {:ok, updated_run} ->
         {:noreply, assign(socket, run: updated_run)}
 
@@ -199,15 +192,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("pause_run", _params, socket) do
-    run = socket.assigns.run
-
-    event =
-      Event.new(
-        %{module: Zaq.Engine.Workflows, function: :pause_run, args: [run]},
-        :engine
-      )
-
-    case NodeRouter.dispatch(event).response do
+    case dispatch_control(socket, "run.pause") do
       {:ok, updated_run} ->
         # Optimistically flip any "running" step_runs to "paused" so the badge
         # and frozen duration are visible immediately (before the PubSub round-trip).
@@ -224,16 +209,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("resume_run", _params, socket) do
-    run = socket.assigns.run
-
-    Task.start(fn ->
-      Event.new(
-        %{module: Zaq.Engine.Workflows, function: :resume_run_async, args: [run]},
-        :engine
-      )
-      |> NodeRouter.dispatch()
-    end)
-
+    dispatch_control(socket, "run.resume", %{async: true})
     {:noreply, socket}
   end
 
@@ -260,13 +236,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("approve_step", _params, socket) do
-    run = socket.assigns.run
-
-    request = %{action: "run.approve", run_id: run.id, person_id: nil, decision: %{}}
-
-    case NodeRouter.dispatch(
-           Event.new(request, :engine, opts: [action: :workflow, skip_permissions: true])
-         ).response do
+    case dispatch_control(socket, "run.approve", review_attrs(socket)) do
       {:ok, updated_run} ->
         {:noreply, assign(socket, run: updated_run, approval: nil)}
 
@@ -276,13 +246,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("reject_step", _params, socket) do
-    run = socket.assigns.run
+    attrs = Map.put(review_attrs(socket), :reason, "Rejected via BO")
 
-    request = %{action: "run.reject", run_id: run.id, person_id: nil, reason: "Rejected via BO"}
-
-    case NodeRouter.dispatch(
-           Event.new(request, :engine, opts: [action: :workflow, skip_permissions: true])
-         ).response do
+    case dispatch_control(socket, "run.reject", attrs) do
       {:ok, updated_run} ->
         {:noreply, assign(socket, run: updated_run, approval: nil)}
 
@@ -292,6 +258,22 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   # ── Private helpers ─────────────────────────────────────────────
+
+  defp review_attrs(%{assigns: %{approval: %{id: id}}}), do: %{approval_id: id}
+  defp review_attrs(_socket), do: %{}
+
+  defp dispatch_control(socket, action, attrs \\ %{}) do
+    run = socket.assigns.run
+    reference = run.execution_reference || run.id
+    request = Map.merge(attrs, %{action: action, execution_reference: reference})
+
+    Event.new(request, :engine,
+      actor: BOActor.build(socket.assigns.current_user),
+      opts: [action: :workflow, confidential: true, skip_permissions: true]
+    )
+    |> NodeRouter.dispatch()
+    |> Map.fetch!(:response)
+  end
 
   # Returns the node name of the currently running step, or nil. A running map/Batch
   # fork sub-step (`<node>/<step>[i]`) resolves to its parent node so the iteration

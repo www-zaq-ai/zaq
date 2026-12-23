@@ -387,7 +387,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   # bare raise would silently complete the run; instead we record a failed aggregate
   # StepRun for the map node (so `finalize/2` fails the run and BO renders the
   # failure) and then raise to abort this fork + skip the downstream fan-out.
-  # The agent reads the violation back from the row via `Workflows.map_over_limit/1`.
+  # Finalization reads the violation from the execution store.
   defp enforce_max_items!(name, index, count, %{max_items: cap}, store)
        when is_integer(cap) and count > cap do
     message =

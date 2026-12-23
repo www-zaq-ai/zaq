@@ -38,6 +38,44 @@ defmodule Zaq.Engine.Telemetry.CollectorTest do
     assert :persistent_term.get(@policy_key, :missing) == :missing
   end
 
+  test "supervisor shutdown cleans up the handler and policy across restarts" do
+    restore_collector_on_exit(:persistent_term.get(@policy_key, :missing))
+
+    for _ <- 1..2 do
+      pid = Process.whereis(Collector)
+      monitor = Process.monitor(pid)
+
+      assert :ok = Supervisor.terminate_child(TelemetrySupervisor, Collector)
+      assert_receive {:DOWN, ^monitor, :process, ^pid, :shutdown}
+      refute Enum.any?(@events, &handler_registered?/1)
+      assert :persistent_term.get(@policy_key, :missing) == :missing
+
+      assert {:ok, replacement} = Supervisor.restart_child(TelemetrySupervisor, Collector)
+      refute replacement == pid
+      assert_single_handler_per_event()
+    end
+  end
+
+  test "a replacement reclaims the handler after the collector is killed" do
+    restore_collector_on_exit(:persistent_term.get(@policy_key, :missing))
+    assert :ok = Supervisor.terminate_child(TelemetrySupervisor, Collector)
+    assert :ok = detach_handler()
+
+    spec = Supervisor.child_spec(Collector, restart: :temporary)
+    pid = start_supervised!(spec)
+    monitor = Process.monitor(pid)
+
+    assert Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    assert_single_handler_per_event()
+
+    replacement = start_supervised!(%{spec | id: :replacement_collector})
+    refute replacement == pid
+    assert_single_handler_per_event()
+    assert is_map(:persistent_term.get(@policy_key, :missing))
+    assert :ok = stop_supervised(:replacement_collector)
+  end
+
   test "policy reload falls back to safe defaults when the settings query raises" do
     collector_pid = Process.whereis(Collector)
     assert is_pid(collector_pid)
@@ -105,5 +143,12 @@ defmodule Zaq.Engine.Telemetry.CollectorTest do
 
   defp handler_registered?(event) do
     Enum.any?(:telemetry.list_handlers(event), &(&1.id == @handler_id))
+  end
+
+  defp assert_single_handler_per_event do
+    for event <- @events do
+      assert [%{id: @handler_id}] =
+               Enum.filter(:telemetry.list_handlers(event), &(&1.id == @handler_id))
+    end
   end
 end

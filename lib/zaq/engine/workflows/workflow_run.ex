@@ -49,12 +49,16 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     field :finished_at, :utc_datetime
     field :log_summary, :map
     field :audit_destination, :string, default: "database"
+    field :execution_attempt, Ecto.UUID
 
     # Assembled `Runic.Workflow` for this run, prepared in-memory by
     # `Workflows.create_run/4`. Holds closures/function references, so it is
     # never persisted — the durable artifact remains `steps_snapshot`.
     field :prepared_dag, :any, virtual: true
     field :prepared_dag_config, :any, virtual: true
+    # Jido nodes capture this attempt during preparation. The driver claims the
+    # same attempt before executing them, and a resume prepares a fresh attempt.
+    field :prepared_dag_attempt, Ecto.UUID, virtual: true
     field :execution_reference, :any, virtual: true
 
     timestamps(type: :utc_datetime)

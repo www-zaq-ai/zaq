@@ -9,7 +9,7 @@ defmodule Zaq.Engine.Workflows.Steps.BatchHangReproTest do
 
   Every scenario below has ONE failing step in the body (`process`) and ONE
   failing step in `post_process`, matching the reported repro shape. Each test
-  wraps `WorkflowRunAgent.execute/1` in a `Task` with a bounded `Task.yield/2` so
+  wraps `Workflows.start_run/1` in a task with a bounded `Task.yield/2` so
   a genuine hang logs diagnostics and fails the test with a clear message instead
   of blocking forever.
   """
@@ -19,7 +19,6 @@ defmodule Zaq.Engine.Workflows.Steps.BatchHangReproTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step
   alias Zaq.Engine.Workflows.Workflow
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   require Logger
 
@@ -62,7 +61,7 @@ defmodule Zaq.Engine.Workflows.Steps.BatchHangReproTest do
 
     task =
       Task.async(fn ->
-        WorkflowRunAgent.execute(run)
+        Workflows.start_run(run)
       end)
 
     case Task.yield(task, @hang_timeout_ms) do

@@ -24,7 +24,7 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
   This test proves the layer *underneath* that defense: if a condition ever
   did reach a run's live graph — a future validation gap, corrupted/legacy
   `steps_snapshot` data, or any other unexpected raise inside `EdgeStep.run/1`
-  — `WorkflowRunAgent.execute/1` still fails the run visibly instead of
+  — the persisted driver still fails the run visibly instead of
   silently finalizing `"incomplete"`. It hand-assembles a `prepared_dag` with
   `DagBuilder.build_action_node/5` (the same public helper `DagBuilder` uses
   for real nodes) and a guard `ActionNode` wired exactly like
@@ -36,8 +36,8 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
   alias Jido.Runic.ActionNode
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.DagBuilder
+  alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.Steps.EdgeStep
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @ok_module Zaq.Engine.Workflows.Test.OkAction
   @noop_module Zaq.Engine.Workflows.Test.Noop
@@ -64,15 +64,16 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
       })
 
     {:ok, run} = Workflows.create_run(wf, @source_event)
-    %{run | prepared_dag: build_prepared_dag(run.id)}
+    execution = Execution.persisted(run.id, run.audit_destination, run.prepared_dag_attempt)
+    %{run | prepared_dag: build_prepared_dag(run.id, %{workflow_execution: execution})}
   end
 
   # Mirrors `DagBuilder`'s real node/edge wiring for `a -> b` with a guard, except
   # the guard's `__edge_condition__` carries the unknown-op condition that
   # `DagBuilder.build/2` would reject at `validate_edges/2` — see moduledoc.
-  defp build_prepared_dag(run_id) do
-    a_node = DagBuilder.build_action_node(@ok_module, %{}, "a", 0, run_id)
-    b_node = DagBuilder.build_action_node(@noop_module, %{}, "b", 1, run_id)
+  defp build_prepared_dag(run_id, context) do
+    a_node = DagBuilder.build_action_node(@ok_module, %{}, "a", 0, run_id, context)
+    b_node = DagBuilder.build_action_node(@noop_module, %{}, "b", 1, run_id, context)
 
     guard_params = %{
       __edge_condition__: %{"field" => "value", "op" => "no_such_op", "value" => "x"},
@@ -85,6 +86,7 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
     guard_node =
       ActionNode.new(EdgeStep, guard_params,
         name: DagBuilder.node_atom("a__to__b__edge"),
+        context: context,
         max_retries: 0
       )
 
@@ -122,14 +124,14 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
       run = crashing_run()
       flush_dispatched()
 
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       assert finished.status == "failed"
     end
 
     test "the edge's failed_steps entry is recorded on the run's log_summary" do
       run = crashing_run()
 
-      {:ok, finished} = WorkflowRunAgent.execute(run)
+      {:ok, finished} = Workflows.start_run(run)
       reloaded = Workflows.get_run!(finished.id)
 
       assert "a__to__b__edge" in reloaded.log_summary["failed_steps"]
@@ -138,7 +140,7 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
     test "the crashed edge has a 'failed' Step.Run row, not 'completed'" do
       run = crashing_run()
 
-      {:ok, _finished} = WorkflowRunAgent.execute(run)
+      {:ok, _finished} = Workflows.start_run(run)
 
       step_runs = Workflows.list_step_runs(run.id)
       edge_run = Enum.find(step_runs, &(&1.step_name == "a__to__b__edge"))
@@ -150,7 +152,7 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
     test "the pruned downstream node has no Step.Run row" do
       run = crashing_run()
 
-      {:ok, _finished} = WorkflowRunAgent.execute(run)
+      {:ok, _finished} = Workflows.start_run(run)
 
       step_runs = Workflows.list_step_runs(run.id)
       names = Enum.map(step_runs, & &1.step_name)
@@ -162,7 +164,7 @@ defmodule Zaq.Engine.Workflows.EdgeCrashVisibilityTest do
       run = crashing_run()
       flush_dispatched()
 
-      assert {:ok, _finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, _finished} = Workflows.start_run(run)
 
       assert_received {:dispatched, started}
       assert started.request[:action] == "run.started"

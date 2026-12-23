@@ -7,7 +7,7 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
 
   `Process.sleep/1` cannot itself run longer than requested (BEAM guarantee),
   so a single call blocking past its duration was ruled out. The actual cause:
-  the process driving `WorkflowRunAgent.execute/2` died mid-step (crash, kill,
+  the persisted driver process died mid-step (crash, kill,
   node issue) while `Process.sleep` was in flight, and nothing recovered the
   orphaned `WorkflowRun`/`StepRun` rows except
   `Zaq.Engine.Workflows.StartupRecovery` — a **one-shot task that only runs
@@ -18,7 +18,7 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
   ever-growing duration with no way to know the process was gone.
 
   Fix: `Zaq.Engine.Workflows.RunWatcher` spawns a disposable, per-run sentinel
-  (via `Zaq.TaskSupervisor`) alongside every `WorkflowRunAgent.execute/2` call,
+  (via `Zaq.TaskSupervisor`) for each persisted driver,
   monitoring the driving process. If it dies unexpectedly, the sentinel
   recovers the run itself — immediately, not at next boot — via the same
   `Workflows.interrupt_run/1` that `StartupRecovery` already used. The
@@ -35,7 +35,6 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Test.SignalListener
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @source_event %{
     "request" => nil,
@@ -163,7 +162,7 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
 
     spawn(fn ->
       Process.put(:"$callers", callers)
-      WorkflowRunAgent.execute(run)
+      Workflows.start_run(run)
     end)
   end
 
@@ -259,7 +258,7 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
   # then commit their own status update — the exact race RunWatcher's grace
   # period exists to lose gracefully. These prove it with a *real* driver
   # process (registered via the real `Registry.register/3` call inside
-  # `WorkflowRunAgent.execute/2`), not the synthetic one in
+  # `Workflows.start_run/1`), not the synthetic one in
   # `run_watcher_test.exs`.
   describe "cancel_run/1 and pause_run/1 race RunWatcher — the intentional kill must win" do
     test "cancel_run/1 during a live step ends the run cancelled, not interrupted" do
@@ -593,7 +592,7 @@ defmodule Zaq.Engine.Workflows.OrphanedRunRecoveryTest do
           status: "running"
         })
 
-      assert {:ok, finished_run} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished_run} = Workflows.start_run(run)
 
       # finalize/2 notices the stray "running" row and correctly fails the run
       # because of it ("crash cursor")...

@@ -8,6 +8,9 @@ defprotocol Zaq.Engine.Workflows.ExecutionStore do
   """
 
   def get_run!(store)
+  def fetch_run(store)
+  def pending_approval(store)
+  def apply_decision(store, approval_id, decision, actor)
   def update_run(store, run, attrs)
   def steps(store)
   def find_step(store, name)

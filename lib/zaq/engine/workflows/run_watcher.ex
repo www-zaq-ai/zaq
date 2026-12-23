@@ -1,21 +1,13 @@
 defmodule Zaq.Engine.Workflows.RunWatcher do
   @moduledoc """
-  Per-run orphan-crash detector for `WorkflowRunAgent.execute/2`.
+  Monitors a persisted workflow driver and interrupts its exact attempt
+  when the driver dies before settling the run.
 
-  `execute/2` runs entirely inline, synchronously, in whatever process calls
-  it — a throwaway task for a manual/triggered run, or (in tests, and any
-  other direct caller) a long-lived process. If that process dies mid-run for
-  any reason unrelated to the workflow itself (an unrelated supervisor
-  restart, a code reload, an OOM kill), nothing previously noticed: the
-  `WorkflowRun`/`StepRun` rows stayed at `"running"` forever, recoverable only
-  by `Zaq.Engine.Workflows.StartupRecovery`, which fires exactly once, at BEAM
-  boot.
-
-  `watch/2` spawns one **disposable, per-run** sentinel (via
+  `watch/3` spawns one **disposable, per-run** sentinel (via
   `Zaq.TaskSupervisor` — not a shared/centralized process) that monitors the
   driving process. Deliberately not centralized: a slow recovery for one run
   must never delay another run's start or another run's recovery, and there is
-  no shared mailbox for concurrent `watch/2` calls to queue behind.
+  no shared mailbox for concurrent `watch/3` calls to queue behind.
 
   ## Lifecycle
 
@@ -23,12 +15,9 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   - `done/1` is called — the run's own `execute/2` call reached a normal,
     finalized outcome (completed, failed-via-`finalize/2`, waiting for
     approval, or paused). None of those are orphans; stop watching.
-  - the driver dies unexpectedly (a `:DOWN` with any reason other than a
-    `done/1` signal) — after a short grace window (to let a concurrent,
-    *intentional* kill — `Workflows.cancel_run/1` / `pause_run/1` also
-    hard-kill the driver, then immediately commit their own status update — win
-    the race), it re-checks the run's live status and calls
-    `Workflows.interrupt_run/1` only if the run is still non-terminal.
+  - the driver dies unexpectedly. The watcher rechecks the run's current
+    status and attempt before interrupting it. Pause and cancellation commit
+    their new state before terminating the driver.
 
   Either way the sentinel terminates immediately after — it is scoped to *this
   invocation's* outcome, not to the calling process's entire remaining
@@ -36,8 +25,8 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   `WorkflowRunAgent` deliberately lets an unexpected Runic-level crash
   propagate to its caller uncaught (see its moduledoc), and if `done/1` fired
   unconditionally on that unwind, orphan-recovery would be defeated for
-  exactly the case it exists to catch. `done/1` is therefore only called from
-  `WorkflowRunAgent`'s normal, non-raising return points.
+  exactly the case it exists to catch. `PersistedDriver` calls `done/1` only
+  after a normal return.
   """
 
   require Logger
@@ -48,14 +37,15 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   @watch_timeout_ms 1_000
 
   @doc """
-  Starts watching `driver_pid` (default: the caller) on behalf of `run_id`.
+  Watches `driver_pid` for the supplied run and attempt.
   Blocks briefly until the sentinel confirms its monitor is live, so a driver
   that dies immediately after this call is never missed. Returns
   `{:ok, watcher_pid}` — pass it to `done/1` once the run's execution reaches a
   normal, finalized outcome.
   """
-  @spec watch(String.t(), pid()) :: {:ok, pid()} | {:error, :watch_timeout}
-  def watch(run_id, driver_pid \\ self()) when is_binary(run_id) and is_pid(driver_pid) do
+  @spec watch(String.t(), pid(), Ecto.UUID.t() | nil) :: {:ok, pid()} | {:error, :watch_timeout}
+  def watch(run_id, driver_pid, attempt)
+      when is_binary(run_id) and is_pid(driver_pid) do
     parent = self()
     ack = make_ref()
 
@@ -63,7 +53,7 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
       Task.Supervisor.start_child(Zaq.TaskSupervisor, fn ->
         mon_ref = Process.monitor(driver_pid)
         send(parent, {ack, :watching})
-        await_outcome(run_id, mon_ref)
+        await_outcome(run_id, attempt, mon_ref)
       end)
 
     receive do
@@ -74,9 +64,8 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   end
 
   @doc """
-  Signals that this run's `execute/2` call reached a normal, finalized
-  outcome. The sentinel stops watching and terminates. Safe to call with `nil`
-  (e.g. when `watch/2` itself failed to start a sentinel).
+  Stops the watcher after the driver returns normally. Safe to call with `nil`
+  when the watcher could not be started.
   """
   @spec done(pid() | nil) :: :ok
   def done(nil), do: :ok
@@ -86,30 +75,30 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
     :ok
   end
 
-  defp await_outcome(run_id, mon_ref) do
+  defp await_outcome(run_id, attempt, mon_ref) do
     receive do
       :done ->
         :ok
 
       {:DOWN, ^mon_ref, :process, _pid, reason} ->
-        handle_driver_down(run_id, reason)
+        handle_driver_down(run_id, attempt, reason)
     end
   end
 
-  defp handle_driver_down(run_id, reason) do
-    # `cancel_run/1` and `pause_run/1` also hard-kill the driver, then commit
-    # their own status update immediately after, synchronously. Give that
-    # legitimate path a moment to land before treating this as an orphan.
+  defp handle_driver_down(run_id, attempt, reason) do
+    # Give a concurrent shutdown interruption a chance to settle the same run.
     Process.sleep(@grace_period_ms)
 
     case Workflows.get_run(run_id) do
-      %{status: status} = run when status in ["running", "pending"] ->
+      %{status: status, execution_attempt: ^attempt} = run
+      when status in ["running", "pending"] ->
         Logger.warning(
           "[workflow] driving process died unexpectedly — recovering orphaned run " <>
             "run_id=#{run_id} exit_reason=#{inspect(reason)}"
         )
 
         Workflows.interrupt_run(run,
+          recovery: true,
           reason: "process_terminated",
           message:
             "The process running this workflow was terminated unexpectedly: " <>

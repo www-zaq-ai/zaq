@@ -9,7 +9,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
   alias Zaq.Engine.Api
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
   alias Zaq.Repo
 
   setup :verify_on_exit!
@@ -989,7 +988,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
   defp waiting_run_fixture(workflow) do
     {:ok, run} = Workflows.create_run(workflow, @valid_source_event)
-    {:ok, waiting_run} = WorkflowRunAgent.execute(run)
+    {:ok, waiting_run} = Workflows.start_run(run)
     assert waiting_run.status == "waiting"
     waiting_run
   end
@@ -1383,7 +1382,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :cancel_run} -> %{event | response: :error}
+          %{action: "run.cancel"} -> %{event | response: :error}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
           _ -> event
@@ -1405,7 +1404,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :pause_run} -> %{event | response: {:ok, %{run | status: "paused"}}}
+          %{action: "run.pause"} -> %{event | response: {:ok, %{run | status: "paused"}}}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           _ -> event
         end
@@ -1433,7 +1432,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :pause_run} -> %{event | response: :error}
+          %{action: "run.pause"} -> %{event | response: :error}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
           _ -> event

@@ -8,11 +8,12 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   use GenServer, restart: :temporary
 
+  require Logger
+
   alias Runic.Workflow, as: Dag
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.Audit
+  alias Zaq.Engine.Workflows.AuditDestination
   alias Zaq.Engine.Workflows.DagBuilder
-  alias Zaq.Engine.Workflows.EphemeralDriver
   alias Zaq.Engine.Workflows.EphemeralState
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.RunRegistry
@@ -30,6 +31,8 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     :started_ms,
     :execution,
     :config,
+    :audit,
+    audit_sequence: 0,
     steps: %{},
     approvals: %{}
   ]
@@ -62,7 +65,13 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   @impl true
   def init(run) do
     Process.flag(:trap_exit, true)
-    {:ok, %__MODULE__{run: run, config: run.prepared_dag_config}}
+    audit = Execution.ephemeral(run, %EphemeralState{}).audit
+    state = %__MODULE__{run: run, config: run.prepared_dag_config, audit: audit}
+
+    case record(state, [run]) do
+      {:ok, state} -> {:ok, state}
+      {{:error, reason}, _state} -> {:stop, reason}
+    end
   end
 
   @impl true
@@ -72,47 +81,58 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
       {:ok, state} -> {:noreply, %{state | waiter: from}}
       {:build_error, _reason} when launch == :async -> {:stop, :normal, :ok, state}
       {:build_error, reason} -> {:stop, :normal, {:error, reason}, state}
+      {{:error, :audit_delivery_failed} = error, state} -> stop_for_audit_error(state, error)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  def handle_call(:pause, _from, %{run: %{status: "running"}} = state) do
-    state = suspend(state, "paused")
-    {:reply, {:ok, state.run}, state}
+  def handle_call(:pause, _from, state) do
+    case Execution.check_transition(:pause, state.run.status) do
+      :ok ->
+        finish_suspension(state, "paused")
+
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
   end
 
-  def handle_call(:pause, _from, state), do: {:reply, {:error, :not_running}, state}
+  def handle_call(:cancel, _from, state) do
+    case Execution.check_transition(:cancel, state.run.status) do
+      :ok ->
+        finish_suspension(state, "cancelled")
 
-  def handle_call(:cancel, _from, %{run: %{status: status}} = state)
-      when status in ["pending", "running", "paused", "waiting"] do
-    state = suspend(state, "cancelled")
-    {:stop, :normal, {:ok, state.run}, state}
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
   end
-
-  def handle_call(:cancel, _from, state), do: {:reply, {:error, :already_finished}, state}
 
   def handle_call(:snapshot, _from, state), do: {:reply, {:ok, state.run}, state}
 
   def handle_call(:pending_approval, _from, state) do
+    approvals = Map.new(state.approvals, fn {_id, approval} -> {approval.step_name, approval} end)
+
     approval =
-      Enum.find(Map.values(state.approvals), fn approval ->
-        waiting_step(state, approval.step_name)
+      Enum.find_value(steps(state), fn
+        %{status: "waiting", step_name: name} -> Map.get(approvals, name)
+        _other -> nil
       end)
 
     {:reply, approval, state}
   end
 
-  def handle_call({:decide, approval_id, decision, actor}, from, state) do
+  def handle_call({:decide, approval_id, decision, actor}, _from, state) do
     case decide(state, approval_id, decision, actor) do
-      {:resume, state} ->
-        case start_work(state, :resume, []) do
-          {:ok, state} -> {:noreply, %{state | waiter: from}}
-          {:build_error, reason} -> {:stop, :normal, {:error, reason}, state}
-          {:error, reason} -> {:reply, {:error, reason}, state}
-        end
+      {:ok, step, state} ->
+        case record(state, [step, state.run]) do
+          {:ok, %{run: %{status: "failed"}} = state} ->
+            {:stop, :normal, {:ok, state.run}, state}
 
-      {:rejected, state} ->
-        {:stop, :normal, {:ok, state.run}, state}
+          {:ok, state} ->
+            {:reply, {:ok, state.run}, state}
+
+          {error, state} ->
+            stop_for_audit_error(state, error)
+        end
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -121,8 +141,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   def handle_call({:execution, attempt, operation}, _from, %{attempt: attempt} = state)
       when not is_nil(attempt) do
-    {result, state} = transition(operation, state)
-    {:reply, result, state}
+    respond_to_transition(transition(operation, state))
   end
 
   def handle_call({:execution, _attempt, _operation}, _from, state) do
@@ -157,20 +176,17 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   def terminate(_reason, %{task: %Task{pid: pid}}), do: Process.exit(pid, :kill)
   def terminate(_reason, _state), do: :ok
 
-  defp start_work(%{run: %{status: "pending"}} = state, :start, opts), do: prepare(state, opts)
-  defp start_work(%{run: %{status: "paused"}} = state, :resume, opts), do: prepare(state, opts)
-  defp start_work(state, :start, _opts), do: {:error, {:invalid_run_status, state.run.status}}
-  defp start_work(_state, :resume, _opts), do: {:error, :not_paused}
+  defp start_work(state, operation, opts) do
+    with :ok <- Execution.check_transition(operation, state.run.status) do
+      prepare(state, opts)
+    end
+  end
 
   defp prepare(state, opts) do
     run = state.run
     attempt = make_ref()
 
-    execution = %Execution{
-      driver: %EphemeralDriver{reference: run.execution_reference},
-      store: %EphemeralState{owner: self(), attempt: attempt},
-      audit: %Audit.None{}
-    }
+    execution = Execution.ephemeral(run, %EphemeralState{owner: self(), attempt: attempt})
 
     config = Keyword.get(opts, :config, state.config)
 
@@ -192,10 +208,16 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
             config: config
         }
 
-        {:ok, schedule(state, fn -> Dag.react(dag, input, []) end)}
+        with {:ok, state} <- record(state, [run]) do
+          {:ok, schedule(state, fn -> Dag.react(dag, input, []) end)}
+        end
 
       {:error, reason} ->
-        {:build_error, reason}
+        failed = %{run | status: "failed", finished_at: DateTime.utc_now(:second)}
+
+        with {:ok, _state} <- record(%{state | run: failed}, [failed]) do
+          {:build_error, reason}
+        end
     end
   end
 
@@ -237,7 +259,25 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
       end)
 
     %{state | run: run, task: nil, attempt: nil, execution: nil, approvals: approvals}
-    |> reply_waiter({:ok, run})
+  end
+
+  defp finish_suspension(state, status) do
+    suspended = suspend(state, status)
+    changes = [suspended.run | changed_steps(suspended, state)]
+
+    case record(suspended, changes) do
+      {:ok, state} ->
+        outcome = {:ok, state.run}
+        state = reply_waiter(state, outcome)
+
+        case status do
+          "cancelled" -> {:stop, :normal, outcome, state}
+          "paused" -> {:reply, outcome, state}
+        end
+
+      {error, state} ->
+        stop_for_audit_error(state, error)
+    end
   end
 
   defp mark_steps(state, status, now) do
@@ -262,7 +302,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   defp transition({:update_run, attrs}, state) do
     run = struct!(state.run, attrs)
-    {{:ok, run}, %{state | run: run}}
+    {{:ok, run}, %{state | run: run}, [run]}
   end
 
   defp transition(:steps, state), do: {steps(state), state}
@@ -289,16 +329,17 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
         })
       )
 
-    {{:ok, step}, put_step(state, step)}
+    {{:ok, step}, put_step(state, step), [step]}
   end
 
   defp transition({:finish_step, id, outcome}, state) do
     step = state.steps |> Map.fetch!(id) |> finish_step(outcome)
-    {{:ok, step}, put_step(state, step)}
+    {{:ok, step}, put_step(state, step), [step]}
   end
 
   defp transition(:fail_orphaned_steps, state) do
-    {:ok, mark_steps(state, "failed", DateTime.utc_now(:second))}
+    updated = mark_steps(state, "failed", DateTime.utc_now(:second))
+    {:ok, updated, changed_steps(updated, state)}
   end
 
   defp transition({:create_approval, attrs}, state) do
@@ -309,13 +350,55 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   defp transition({:step_event, id, event}, state) do
     with %StepRun{} = step <- Map.get(state.steps, id),
          {:ok, evidence} <- Workflows.step_event(id, state.run.id, event) do
-      events = Enum.uniq_by(step.trace_events ++ [evidence], & &1["id"])
-      step = %{step | trace_events: events}
-      {{:ok, step}, put_step(state, step)}
+      if Enum.any?(step.trace_events, &(&1["id"] == evidence["id"])) do
+        {{:ok, step}, state}
+      else
+        step = %{step | trace_events: step.trace_events ++ [evidence]}
+        {{:ok, step}, put_step(state, step), {:diagnostic, {:step_event, id, evidence}}}
+      end
     else
       nil -> {{:error, :step_not_found}, state}
       {:error, reason} -> {{:error, reason}, state}
     end
+  end
+
+  defp respond_to_transition({result, state}), do: {:reply, result, state}
+
+  defp respond_to_transition({result, state, {:diagnostic, entry}}) do
+    case record(state, [entry]) do
+      {:ok, state} -> {:reply, result, state}
+      {error, state} -> {:reply, error, state}
+    end
+  end
+
+  defp respond_to_transition({result, state, changes}) do
+    case record(state, changes) do
+      {:ok, state} -> {:reply, result, state}
+      {error, state} -> stop_for_audit_error(state, error)
+    end
+  end
+
+  defp record(state, []), do: {:ok, state}
+
+  defp record(state, changes) do
+    sequence = state.audit_sequence + 1
+    state = %{state | audit_sequence: sequence}
+
+    case AuditDestination.record_independent_transition(state.audit, state.run, sequence, changes) do
+      :ok -> {:ok, state}
+      {:error, _reason} = error -> {error, state}
+    end
+  end
+
+  defp stop_for_audit_error(state, error) do
+    Logger.error("[workflow] independent audit delivery failed", run_id: state.run.id)
+    {:stop, :normal, error, reply_waiter(state, error)}
+  end
+
+  defp changed_steps(updated, previous) do
+    updated
+    |> steps()
+    |> Enum.reject(&(&1 == Map.get(previous.steps, &1.id)))
   end
 
   defp steps(state), do: state.steps |> Map.values() |> Enum.sort_by(& &1.step_index)
@@ -346,12 +429,20 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   defp finish_step(step, :waiting), do: %{step | status: "waiting"}
 
-  defp decide(%{run: %{status: "waiting"}} = state, id, decision, actor) do
-    with %StepApproval{status: "pending"} = approval <- Map.get(state.approvals, id),
+  defp decide(%{task: nil} = state, id, decision, actor) do
+    approval = Map.get(state.approvals, id)
+
+    with :ok <- Workflows.validate_pending_review(state.run, approval),
          %StepRun{} = step <- waiting_step(state, approval.step_name) do
-      apply_decision(state, approval, step, decision, actor)
+      {_approval_attrs, outcome} = Workflows.review_decision(decision, actor)
+      step = finish_review_step(step, outcome, state)
+      state = put_step(state, step)
+      attrs = Workflows.review_run_attrs(decision, step.step_name, fn -> steps(state) end)
+      run = struct!(state.run, attrs)
+      {:ok, step, %{state | run: run, approvals: Map.delete(state.approvals, approval.id)}}
     else
-      _missing -> {:error, :already_decided}
+      nil -> {:error, :already_decided}
+      {:error, _reason} = error -> error
     end
   end
 
@@ -361,31 +452,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     Enum.find(steps(state), &(&1.step_name == name and &1.status == "waiting"))
   end
 
-  defp apply_decision(state, approval, step, {:approve, decision}, actor) do
-    results = %{approved: true, decision: decision, approved_by: actor}
+  defp finish_review_step(step, {:completed, results}, state) do
     results = Workflows.approved_step_results(steps(state), step, results)
-    state = put_step(state, finish_step(step, {:completed, results, []}))
-
-    {:resume,
-     %{
-       state
-       | run: %{state.run | status: "paused"},
-         approvals: Map.delete(state.approvals, approval.id)
-     }}
+    finish_step(step, {:completed, results, []})
   end
 
-  defp apply_decision(state, approval, step, {:reject, reason}, _actor) do
-    outcome = {:failed, %{rejected: true, reason: reason}, [], []}
-    state = put_step(state, finish_step(step, outcome))
-    summary = Workflows.build_rejection_log_summary(steps(state), step.step_name, reason)
-
-    run = %{
-      state.run
-      | status: "failed",
-        finished_at: DateTime.utc_now(:second),
-        log_summary: summary
-    }
-
-    {:rejected, %{state | run: run, approvals: Map.delete(state.approvals, approval.id)}}
-  end
+  defp finish_review_step(step, {:failed, errors}, _state),
+    do: finish_step(step, {:failed, errors, [], []})
 end

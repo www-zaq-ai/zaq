@@ -5,35 +5,144 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
   """
 
   @enforce_keys [:run_id]
-  defstruct [:run_id]
+  defstruct [:run_id, :attempt]
+
+  import Ecto.Query
+
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.WorkflowRun
+  alias Zaq.Repo
+
+  @doc "Locks the durable run row inside the calling transaction."
+  def lock_run(run_id) do
+    Repo.one(from run in WorkflowRun, where: run.id == ^run_id, lock: "FOR UPDATE")
+  end
+
+  @doc "Claims a pending or paused run only if its current state still matches the prepared run."
+  def claim(prepared, attempt) do
+    with {:ok, result} <- Repo.transaction(fn -> claim_current(prepared, attempt) end), do: result
+  end
+
+  defp claim_current(prepared, attempt) do
+    case lock_run(prepared.id) do
+      %{status: status, execution_attempt: prior} = run
+      when status in ["pending", "paused"] and status == prepared.status and
+             prior == prepared.execution_attempt and prior != attempt ->
+        claim_locked(run, prepared, attempt)
+
+      other ->
+        claim_error(prepared, other)
+    end
+  end
+
+  @doc "Reports why the requested start or resume can no longer claim the run."
+  def claim_error(_run, nil), do: {:error, :run_not_found}
+  def claim_error(%{status: "paused"}, _current), do: {:error, :not_paused}
+  def claim_error(_run, %{status: "pending"}), do: {:error, :workflow_already_starting}
+  def claim_error(_run, current), do: {:error, {:invalid_run_status, current.status}}
+
+  defp claim_locked(run, prepared, attempt) do
+    now = DateTime.utc_now(:second)
+
+    with {:ok, owned} <- run |> Ecto.Changeset.change(execution_attempt: attempt) |> Repo.update() do
+      case Workflows.update_run(owned, %{
+             status: "running",
+             started_at: run.started_at || now
+           }) do
+        {:ok, claimed} ->
+          {:ok,
+           %{
+             claimed
+             | source_event: prepared.source_event,
+               prepared_dag: prepared.prepared_dag,
+               prepared_dag_config: prepared.prepared_dag_config,
+               prepared_dag_attempt: prepared.prepared_dag_attempt
+           }}
+
+        {:error, reason} ->
+          Workflows.update_run(owned, %{status: "failed", finished_at: now})
+          {:error, reason}
+      end
+    end
+  end
+
+  @doc "Serializes an attempt's write with lifecycle transitions and rejects superseded attempts."
+  def guard(%__MODULE__{run_id: run_id, attempt: attempt}, write) do
+    case Repo.transaction(fn ->
+           require_current_attempt!(run_id, attempt)
+           write.()
+         end) do
+      {:ok, result} -> result
+      {:error, :stale_workflow_attempt} -> throw(:stale_workflow_attempt)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp require_current_attempt!(run_id, attempt) do
+    case lock_run(run_id) do
+      %{status: status, execution_attempt: ^attempt}
+      when status in ["running", "paused"] or (status == "pending" and is_nil(attempt)) ->
+        :ok
+
+      _stale ->
+        Repo.rollback(:stale_workflow_attempt)
+    end
+  end
 end
 
 defimpl Zaq.Engine.Workflows.ExecutionStore, for: Zaq.Engine.Workflows.DatabaseState do
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.DatabaseState
   alias Zaq.Engine.Workflows.WorkflowRun
 
   def get_run!(store), do: Workflows.get_run!(store.run_id)
-  def update_run(_store, run, attrs), do: Workflows.update_run(run, attrs)
+
+  def fetch_run(store) do
+    case Workflows.get_run(store.run_id) do
+      nil -> {:error, :run_not_found}
+      run -> {:ok, run}
+    end
+  end
+
+  def pending_approval(store), do: Workflows.get_pending_approval(store.run_id)
+
+  def apply_decision(store, approval_id, decision, actor),
+    do: Workflows.record_review_decision(store.run_id, approval_id, decision, actor)
+
+  def update_run(store, run, attrs),
+    do: DatabaseState.guard(store, fn -> Workflows.update_run(run, attrs) end)
+
   def steps(store), do: Workflows.list_step_runs(store.run_id)
   def find_step(store, name), do: Workflows.get_step_run_by_name(store.run_id, name)
   def terminal_step(store, name), do: Workflows.get_terminal_step_run(store.run_id, name)
 
   def start_step(store, attrs),
-    do: Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs)
+    do:
+      DatabaseState.guard(store, fn ->
+        Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs)
+      end)
 
-  def finish_step(_store, step, {:completed, results, logs}),
-    do: Workflows.complete_step_run(step, results, logs)
+  def finish_step(store, step, {:completed, results, logs}),
+    do: DatabaseState.guard(store, fn -> Workflows.complete_step_run(step, results, logs) end)
 
-  def finish_step(_store, step, {:failed, errors, logs, opts}),
-    do: Workflows.fail_step_run(step, errors, logs, opts)
+  def finish_step(store, step, {:failed, errors, logs, opts}),
+    do: DatabaseState.guard(store, fn -> Workflows.fail_step_run(step, errors, logs, opts) end)
 
-  def finish_step(_store, step, {:skipped, metadata}),
-    do: Workflows.skip_step_run(step, metadata)
+  def finish_step(store, step, {:skipped, metadata}),
+    do: DatabaseState.guard(store, fn -> Workflows.skip_step_run(step, metadata) end)
 
-  def finish_step(_store, step, :waiting), do: Workflows.wait_step_run(step)
-  def update_summary(store), do: Workflows.tick_log_summary(store.run_id)
-  def fail_orphaned_steps(store), do: Workflows.fail_orphaned_step_runs(store.run_id)
+  def finish_step(store, step, :waiting),
+    do: DatabaseState.guard(store, fn -> Workflows.wait_step_run(step) end)
 
-  def record_step_event(_store, step_id, event), do: Workflows.record_step_event(step_id, event)
-  def create_approval(_store, attrs), do: Workflows.create_approval(attrs)
+  def update_summary(store),
+    do: DatabaseState.guard(store, fn -> Workflows.tick_log_summary(store.run_id) end)
+
+  def fail_orphaned_steps(store),
+    do: DatabaseState.guard(store, fn -> Workflows.fail_orphaned_step_runs(store.run_id) end)
+
+  def record_step_event(store, step_id, event),
+    do: DatabaseState.guard(store, fn -> Workflows.record_step_event(step_id, event) end)
+
+  def create_approval(store, attrs),
+    do: DatabaseState.guard(store, fn -> Workflows.create_approval(attrs) end)
 end

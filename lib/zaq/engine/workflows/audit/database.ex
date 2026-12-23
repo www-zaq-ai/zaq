@@ -1,10 +1,11 @@
 defmodule Zaq.Engine.Workflows.Audit.Database do
-  @moduledoc "Retains audit evidence on the existing durable step records."
+  @moduledoc "Retains evidence in durable step records or independent ephemeral run history."
 
   defstruct []
 end
 
 defimpl Zaq.Engine.Workflows.AuditDestination, for: Zaq.Engine.Workflows.Audit.Database do
+  alias Zaq.Engine.Workflows.Audit.History
   alias Zaq.Engine.Workflows.ExecutionStore
 
   def step_logs(_destination, logs), do: logs
@@ -15,4 +16,7 @@ defimpl Zaq.Engine.Workflows.AuditDestination, for: Zaq.Engine.Workflows.Audit.D
       {:error, reason} -> {:error, reason}
     end
   end
+
+  def record_independent_transition(_destination, run, sequence, changes),
+    do: History.append(run, sequence, changes)
 end

@@ -25,7 +25,6 @@ defmodule Zaq.Engine.Workflows.EdgeStepStructCascadeE2ETest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @emit_module "Zaq.Engine.Workflows.Test.EmitStructRow"
   @condition_module "Zaq.Agent.Tools.Workflow.Condition"
@@ -100,7 +99,7 @@ defmodule Zaq.Engine.Workflows.EdgeStepStructCascadeE2ETest do
       test "gate has a Step.Run row (not silently skipped by a crashed mapping)" do
         run = struct_cascade_run(unquote(shape))
 
-        {:ok, _finished} = WorkflowRunAgent.execute(run)
+        {:ok, _finished} = Workflows.start_run(run)
 
         step_runs = Workflows.list_step_runs(run.id)
         gate_run = Enum.find(step_runs, &(&1.step_name == "gate"))
@@ -112,14 +111,14 @@ defmodule Zaq.Engine.Workflows.EdgeStepStructCascadeE2ETest do
       test "the run finalizes 'completed', not 'incomplete'" do
         run = struct_cascade_run(unquote(shape))
 
-        assert {:ok, finished} = WorkflowRunAgent.execute(run)
+        assert {:ok, finished} = Workflows.start_run(run)
         assert finished.status == "completed"
       end
 
       test "leaf ran" do
         run = struct_cascade_run(unquote(shape))
 
-        {:ok, _finished} = WorkflowRunAgent.execute(run)
+        {:ok, _finished} = Workflows.start_run(run)
 
         step_runs = Workflows.list_step_runs(run.id)
         leaf_run = Enum.find(step_runs, &(&1.step_name == "leaf"))
