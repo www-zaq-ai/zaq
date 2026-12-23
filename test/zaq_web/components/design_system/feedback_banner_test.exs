@@ -78,4 +78,26 @@ defmodule ZaqWeb.Components.DesignSystem.FeedbackBannerTest do
     assert html =~ "Store this key securely."
     refute html =~ "data-flash-dismiss"
   end
+
+  test "static iconless notes omit flash scrolling and dismissal" do
+    html =
+      render_component(&FeedbackBanner.feedback_banner/1,
+        id: "storage-warning",
+        kind: :warning,
+        message: "RAM storage is cleared on restart.",
+        note: true,
+        show_icon: false,
+        auto_dismiss: false,
+        dismissible: false
+      )
+
+    assert html =~ ~s(id="storage-warning")
+    assert html =~ ~s(role="note")
+    assert html =~ "zaq-warning"
+    assert html =~ "RAM storage is cleared on restart."
+    refute html =~ "zaq-feedback-icon"
+    refute html =~ "FlashAutoDismiss"
+    refute html =~ "data-auto-dismiss-duration"
+    refute html =~ "data-flash-dismiss"
+  end
 end

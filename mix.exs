@@ -41,7 +41,7 @@ defmodule Zaq.MixProject do
   def application do
     [
       mod: {Zaq.Application, []},
-      extra_applications: [:logger, :runtime_tools, :crypto]
+      extra_applications: [:logger, :runtime_tools, :crypto, :mnesia]
     ]
   end
 
@@ -150,6 +150,9 @@ defmodule Zaq.MixProject do
       # {:nostrum, "~> 0.10", only: [:dev, :prod]}
       {:jido_chat_telegram,
        github: "jat10/jido_chat_telegram", branch: "fix/telegram-replies-bug"},
+      {:jido_chat_whatsapp,
+       github: "jat10/jido_chat_whatsapp", branch: "feat/configurable-namespace-storage"},
+      {:qr_code, "~> 3.2.0"},
       {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
       {:zoi, "~> 0.20.0", override: true},

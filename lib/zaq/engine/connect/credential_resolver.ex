@@ -69,6 +69,21 @@ defmodule Zaq.Engine.Connect.CredentialResolver do
     end
   end
 
+  @doc """
+  Locks the canonical organization API-key grant for already locked connector
+  credentials. The caller owns the transaction and holds its credential lock.
+  """
+  @spec lock_org_api_key_grant(Credential.t()) :: Grant.t()
+  def lock_org_api_key_grant(
+        %Credential{auth_kind: "api_key", personal_credential_policy: :disabled} = credential
+      ) do
+    grant = slot(credential.id, "org", nil, :shared) || Repo.rollback(:global_credential_missing)
+    now = DateUtils.now([])
+    validate_selection(credential, grant, now)
+    _ = resolved(credential, grant, now)
+    grant
+  end
+
   defp credential_id(%Credential{id: id}), do: credential_id(id)
 
   defp credential_id(id) when is_integer(id) and id > 0 and id <= 9_223_372_036_854_775_807,
@@ -179,19 +194,19 @@ defmodule Zaq.Engine.Connect.CredentialResolver do
 
   defp global(c), do: slot(c.id, "org", nil) || Repo.rollback(:global_credential_missing)
 
-  defp slot(id, type, owner_id) do
+  defp slot(id, type, owner_id, lock_mode \\ :exclusive) do
     query =
       from g in Grant,
         where:
           g.credential_id == ^id and g.resource_type == "connect_credential" and
-            g.resource_id == ^to_string(id) and g.owner_type == ^type,
-        lock: "FOR UPDATE"
+            g.resource_id == ^to_string(id) and g.owner_type == ^type
 
     query =
       if is_nil(owner_id),
         do: where(query, [g], is_nil(g.owner_id)),
         else: where(query, [g], g.owner_id == ^owner_id)
 
+    query = if lock_mode == :shared, do: lock(query, "FOR SHARE"), else: lock(query, "FOR UPDATE")
     Repo.one(query)
   end
 

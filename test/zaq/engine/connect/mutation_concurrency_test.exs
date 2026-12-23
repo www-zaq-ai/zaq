@@ -6,6 +6,7 @@ defmodule Zaq.Engine.Connect.MutationConcurrencyTest do
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.{Credential, Grant}
   alias Zaq.Repo
+  alias Zaq.TestSupport.{CredentialCleanup, PostgresLocks}
 
   for operation <- [:replace, :revoke, :remove], occupied? <- [false, true] do
     test "independent committed #{operation} serializes behind credential lock (occupied: #{occupied?})" do
@@ -26,16 +27,7 @@ defmodule Zaq.Engine.Connect.MutationConcurrencyTest do
         end)
 
       on_exit(fn ->
-        Sandbox.unboxed_run(Repo, fn ->
-          Repo.delete_all(from c in Credential, where: c.id == ^config.id)
-
-          Repo.delete_all(
-            from j in Oban.Job,
-              where:
-                j.queue == "connect_credential_notifications" and
-                  fragment("args->>'credential_id' = ?", ^to_string(config.id))
-          )
-        end)
+        Sandbox.unboxed_run(Repo, fn -> CredentialCleanup.delete_credential(config.id) end)
       end)
 
       parent = self()
@@ -77,10 +69,11 @@ defmodule Zaq.Engine.Connect.MutationConcurrencyTest do
       refute first_backend == second_backend
 
       Sandbox.unboxed_run(Repo, fn ->
-        assert_blocked_by(
+        PostgresLocks.assert_blocked_by(
           second_backend,
           first_backend,
-          System.monotonic_time(:millisecond) + 3_000
+          System.monotonic_time(:millisecond) + 3_000,
+          message: "contender never entered a PostgreSQL lock wait behind the credential holder"
         )
       end)
 
@@ -103,22 +96,6 @@ defmodule Zaq.Engine.Connect.MutationConcurrencyTest do
             refute Repo.get(Grant, first.grant_id)
         end
       end)
-    end
-  end
-
-  # Observe PostgreSQL's actual lock graph before releasing the holder. A bounded
-  # observation loop is needed because a client-side ready message precedes the
-  # query; there is no production notification when PostgreSQL enters a lock wait.
-  # No sleeps, elapsed-time success assertions, or production test hooks are used.
-  defp assert_blocked_by(waiter, holder, deadline) do
-    %{rows: [[blocked?]]} =
-      Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [holder, waiter])
-
-    unless blocked? do
-      assert System.monotonic_time(:millisecond) < deadline,
-             "contender never entered a PostgreSQL lock wait behind the credential holder"
-
-      assert_blocked_by(waiter, holder, deadline)
     end
   end
 end
