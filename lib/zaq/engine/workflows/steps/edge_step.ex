@@ -128,7 +128,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
   end
 
   defp trace_store(nil, _context), do: nil
-  defp trace_store(run_id, context), do: Execution.from_context(context, run_id).store
+  defp trace_store(_run_id, context), do: Execution.from_context(context).store
 
   defp write_trace(nil, _edge_name, _source_index, _outcome), do: :ok
 

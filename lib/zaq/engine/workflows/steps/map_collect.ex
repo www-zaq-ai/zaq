@@ -42,7 +42,7 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollect do
 
   defp collect_errors(%{run_id: run_id} = context, prefix)
        when is_binary(run_id) and not is_nil(prefix) do
-    execution = Execution.from_context(context, run_id)
+    execution = Execution.from_context(context)
 
     execution.store
     |> ExecutionStore.steps()

@@ -3,6 +3,7 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
   use ExUnitProperties
 
   import Zaq.TestSupport.WorkflowAuditParity
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [replay_workflow: 1]
 
   alias Runic.Workflow, as: Dag
   alias Zaq.Accounts.People
@@ -22,31 +23,8 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
   alias Zaq.Engine.Workflows.Test.OkAction
   alias Zaq.Event
   alias Zaq.Permissions
-
-  defmodule BlockingAction do
-    use Zaq.Engine.Workflows.Action,
-      name: "workflow_execution_mode_blocking_action",
-      schema: [caller: [type: :any, required: true], tag: [type: :string], observed: [type: :any]],
-      output_schema: [done: [type: :boolean, required: true]]
-
-    @impl true
-    def run(%{caller: caller} = params, _context) do
-      caller =
-        if is_binary(caller),
-          do: caller |> String.to_charlist() |> :erlang.list_to_pid(),
-          else: caller
-
-      case params do
-        %{tag: tag, observed: observed} -> send(caller, {:step_observed, tag, observed, self()})
-        %{tag: tag} -> send(caller, {:tagged_step_started, tag, self()})
-        _ -> send(caller, {:step_started, self()})
-      end
-
-      receive do
-        :finish -> {:ok, %{done: true}}
-      end
-    end
-  end
+  alias Zaq.TestSupport.WorkflowExecutionFixtures.BlockingAction
+  alias Zaq.TestSupport.WorkflowReview
 
   setup do
     stub(Zaq.NodeRouterMock, :dispatch, fn event -> event end)
@@ -157,7 +135,7 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
     assert %{status: "pending"} = approval = Workflows.get_pending_approval(waiting)
 
     assert {:ok, %{status: "completed", log_summary: %{step_count: 2}}} =
-             Workflows.approve_step(waiting, approval, %{}, "reviewer")
+             WorkflowReview.decide(waiting, approval, {:approve, %{}}, "reviewer")
 
     assert {:error, :execution_expired} =
              EphemeralRun.call(waiting.execution_reference, :snapshot)
@@ -416,66 +394,21 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
 
       results =
         Enum.map(decisions, fn
-          :approve -> Workflows.approve_step(waiting, approval, %{}, "reviewer")
-          :reject -> Workflows.reject_step(waiting, approval, "Needs revision", "reviewer")
+          :approve ->
+            WorkflowReview.decide(waiting, approval, {:approve, %{}}, "reviewer")
+
+          :reject ->
+            WorkflowReview.decide(
+              waiting,
+              approval,
+              {:reject, "Needs revision"},
+              "reviewer"
+            )
         end)
 
       assert [{:ok, terminal} | replays] = results
       assert terminal.status == if(hd(decisions) == :approve, do: "completed", else: "failed")
       assert Enum.all?(replays, &match?({:error, _reason}, &1))
-    end
-  end
-
-  property "mixed workflow controls preserve the lifecycle model and fence old attempts", %{
-    event: event
-  } do
-    workflow = replay_workflow("review")
-
-    {:ok, person} =
-      People.create_person(%{full_name: "Lifecycle reviewer", email: "lifecycle@example.com"})
-
-    assert {:ok, _grant} =
-             Permissions.grant(workflow, %{person_id: person.id, access_rights: ["run"]})
-
-    controls = [
-      :approve,
-      :reject,
-      :pause,
-      :resume,
-      :cancel,
-      :finish,
-      :stale_cancel,
-      :stale_approve
-    ]
-
-    duplicates = [:approve, :reject, :resume, :stale_cancel]
-
-    check all(
-            cycles <- list_of(member_of(duplicates), min_length: 1, max_length: 3),
-            commands <- list_of(member_of(controls), min_length: 2, max_length: 10),
-            max_runs: 12
-          ) do
-      pause_cycles =
-        Enum.flat_map(cycles, &[&1, :pause, :stale_cancel, :pause, :resume, :stale_cancel])
-
-      for mode <- [:persisted, :ephemeral], prefix <- [[], [:approve | pause_cycles]] do
-        model = start_lifecycle_model(workflow, event, mode, person.id)
-        assert_lifecycle_model(model)
-
-        model =
-          Enum.reduce(
-            prefix ++ commands ++ [:finish, :cancel, :approve, :resume, :stale_cancel],
-            model,
-            fn command, model ->
-              next = apply_lifecycle_command(model, command)
-              assert_lifecycle_model(next)
-              next
-            end
-          )
-
-        assert model.status in [:completed, :cancelled, :failed]
-        assert is_nil(model.work)
-      end
     end
   end
 
@@ -487,7 +420,9 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
 
     [first, second] =
       for actor <- ["first", "second"] do
-        Task.async(fn -> Workflows.approve_step(waiting, approval, %{}, actor) end)
+        Task.async(fn ->
+          WorkflowReview.decide(waiting, approval, {:approve, %{}}, actor)
+        end)
       end
       |> Task.await_many()
 
@@ -519,7 +454,7 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
     approval = Workflows.get_pending_approval(run.id)
 
     assert {:ok, %{status: "completed"}} =
-             Workflows.approve_step(run.id, approval, %{}, "reviewer")
+             WorkflowReview.decide(run.id, approval, {:approve, %{}}, "reviewer")
 
     send(original_pid, :return_waiting)
     assert {:ok, %{status: "waiting"}} = Task.await(original)
@@ -540,10 +475,12 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
       })
 
     assert Workflows.get_pending_approval(waiting).id == selected.id
-    assert {:error, :already_decided} = Workflows.approve_step(waiting, stale, %{}, "reviewer")
+
+    assert {:error, :already_decided} =
+             WorkflowReview.decide(waiting, stale, {:approve, %{}}, "reviewer")
 
     assert {:ok, %{status: "completed"}} =
-             Workflows.approve_step(waiting, selected, %{}, "reviewer")
+             WorkflowReview.decide(waiting, selected, {:approve, %{}}, "reviewer")
   end
 
   test "ephemeral review uses the trusted actor, not a person ID in the request", %{event: event} do
@@ -563,6 +500,7 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
     request = %{
       action: "run.approve",
       execution_reference: run.execution_reference,
+      approval_id: Workflows.get_pending_approval(run).id,
       person_id: person.id
     }
 
@@ -680,12 +618,24 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
         case decision do
           :approve ->
             approve =
-              Task.async(fn -> Workflows.approve_step(waiting, approval, %{}, "reviewer") end)
+              Task.async(fn ->
+                WorkflowReview.decide(
+                  waiting,
+                  approval,
+                  {:approve, %{}},
+                  "reviewer"
+                )
+              end)
 
             assert_receive {:tagged_step_started, "last", downstream}, 2_000
 
             assert {:error, _reason} =
-                     Workflows.reject_step(waiting, approval, "Second decision", "reviewer")
+                     WorkflowReview.decide(
+                       waiting,
+                       approval,
+                       {:reject, "Second decision"},
+                       "reviewer"
+                     )
 
             send(downstream, :finish)
             assert {:ok, %{status: "completed"} = finished} = Task.await(approve)
@@ -693,7 +643,12 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
 
           :reject ->
             assert {:ok, %{status: "failed"} = finished} =
-                     Workflows.reject_step(waiting, approval, "Needs revision", "reviewer")
+                     WorkflowReview.decide(
+                       waiting,
+                       approval,
+                       {:reject, "Needs revision"},
+                       "reviewer"
+                     )
 
             finished
         end
@@ -1057,6 +1012,95 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
     workflow
   end
 
+  defp review_workflow do
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Review before finishing",
+        status: "draft",
+        nodes: [
+          %{name: "review", type: "action", module: inspect(HumanInTheLoop), index: 0},
+          %{name: "finish", type: "action", module: inspect(OkAction), index: 1}
+        ],
+        edges: [%{from: "review", to: "finish"}]
+      })
+
+    workflow
+  end
+end
+
+defmodule Zaq.Engine.Workflows.ExecutionLifecycleTest do
+  use Zaq.DataCase, async: true
+  use ExUnitProperties
+
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [replay_workflow: 1]
+
+  alias Zaq.Accounts.People
+  alias Zaq.Engine.Api
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.{Execution, PersistedDriver}
+  alias Zaq.Event
+  alias Zaq.Permissions
+
+  property "mixed workflow controls preserve the lifecycle model and fence old attempts" do
+    stub(Zaq.NodeRouterMock, :dispatch, fn event -> event end)
+
+    event = %Event{
+      request: nil,
+      next_hop: nil,
+      trace_id: Ecto.UUID.generate(),
+      assigns: %{input: %{}}
+    }
+
+    workflow = replay_workflow("review")
+
+    {:ok, person} =
+      People.create_person(%{full_name: "Lifecycle reviewer", email: "lifecycle@example.com"})
+
+    assert {:ok, _grant} =
+             Permissions.grant(workflow, %{person_id: person.id, access_rights: ["run"]})
+
+    controls = [
+      :approve,
+      :reject,
+      :pause,
+      :resume,
+      :cancel,
+      :finish,
+      :stale_cancel,
+      :stale_approve
+    ]
+
+    duplicates = [:approve, :reject, :resume, :stale_cancel]
+
+    check all(
+            cycles <- list_of(member_of(duplicates), min_length: 1, max_length: 3),
+            commands <- list_of(member_of(controls), min_length: 2, max_length: 10),
+            max_runs: 12
+          ) do
+      pause_cycles =
+        Enum.flat_map(cycles, &[&1, :pause, :stale_cancel, :pause, :resume, :stale_cancel])
+
+      for mode <- [:persisted, :ephemeral], prefix <- [[], [:approve | pause_cycles]] do
+        model = start_lifecycle_model(workflow, event, mode, person.id)
+        assert_lifecycle_model(model)
+
+        model =
+          Enum.reduce(
+            prefix ++ commands ++ [:finish, :cancel, :approve, :resume, :stale_cancel],
+            model,
+            fn command, model ->
+              next = apply_lifecycle_command(model, command)
+              assert_lifecycle_model(next)
+              next
+            end
+          )
+
+        assert model.status in [:completed, :cancelled, :failed]
+        assert is_nil(model.work)
+      end
+    end
+  end
+
   defp start_lifecycle_model(workflow, event, mode, reviewer_id) do
     caller =
       Task.async(fn -> Workflows.create_and_start_run(workflow, event, %{}, mode: mode) end)
@@ -1210,49 +1254,5 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
         assert {:error, :execution_expired} = Execution.resolve(model.reference)
         assert Workflows.get_run(model.run.id) == nil
     end
-  end
-
-  defp replay_workflow(scenario) do
-    caller = self() |> :erlang.pid_to_list() |> List.to_string()
-
-    first = %{
-      name: "first",
-      type: "action",
-      module: inspect(BlockingAction),
-      index: 0,
-      params: %{caller: caller, tag: "first"}
-    }
-
-    last = %{first | name: "last", index: 2, params: %{caller: caller, tag: "last"}}
-    review = %{name: "review", type: "action", module: inspect(HumanInTheLoop), index: 1}
-
-    {nodes, edges} =
-      case scenario do
-        "review" ->
-          {[first, review, last], [%{from: "first", to: "review"}, %{from: "review", to: "last"}]}
-
-        "pause" ->
-          {[first, last], [%{from: "first", to: "last"}]}
-      end
-
-    {:ok, workflow} =
-      Workflows.create_workflow(%{name: "Replay after #{scenario}", nodes: nodes, edges: edges})
-
-    workflow
-  end
-
-  defp review_workflow do
-    {:ok, workflow} =
-      Workflows.create_workflow(%{
-        name: "Review before finishing",
-        status: "draft",
-        nodes: [
-          %{name: "review", type: "action", module: inspect(HumanInTheLoop), index: 0},
-          %{name: "finish", type: "action", module: inspect(OkAction), index: 1}
-        ],
-        edges: [%{from: "review", to: "finish"}]
-      })
-
-    workflow
   end
 end

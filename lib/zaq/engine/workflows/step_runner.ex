@@ -109,7 +109,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     do: Map.get(params, "__map_error__") == true or Map.get(params, :__map_error__) == true
 
   defp run_step(params, context, run_id, step_index, mod, map_index, strategy, step_name) do
-    execution = Execution.from_context(context, run_id)
+    execution = Execution.from_context(context)
     check_pause!(execution.store)
 
     case ExecutionStore.terminal_step(execution.store, step_name) do

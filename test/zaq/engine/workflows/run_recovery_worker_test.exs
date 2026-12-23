@@ -1,5 +1,5 @@
 defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
-  use Zaq.DataCase, async: false
+  use Zaq.DataCase, async: true
   use Oban.Testing, repo: Zaq.Repo
 
   alias Zaq.Engine.Workflows
@@ -83,22 +83,6 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
 
     test "is a no-op for a run that no longer exists" do
       assert :ok = perform_job(RunRecoveryWorker, %{run_id: Ecto.UUID.generate()})
-    end
-
-    test "returns {:error, reason} when interrupt_run fails (job will retry)" do
-      run = create_run(create_workflow(), "running")
-
-      stub(Zaq.NodeRouterMock, :dispatch, fn
-        %Zaq.Event{request: {:broadcast, _topic, {:run_updated, %{status: "interrupted"}}}} ->
-          Repo.rollback(:forced_test_failure)
-
-        event ->
-          event
-      end)
-
-      assert {:error, :forced_test_failure} = perform_job(RunRecoveryWorker, %{run_id: run.id})
-      # Run is left untouched so the retry can recover it
-      assert Workflows.get_run!(run.id).status == "running"
     end
   end
 

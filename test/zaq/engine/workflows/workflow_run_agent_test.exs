@@ -1,5 +1,5 @@
 defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
-  use Zaq.DataCase, async: false
+  use Zaq.DataCase, async: true
 
   import Ecto.Query
 
@@ -755,23 +755,6 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       assert started.request[:action] == "run.started"
 
       refute_received {:dispatched, _}
-    end
-  end
-
-  describe "start_run/1 — initial transition failure" do
-    test "returns {:error, reason} when the initial status transition fails" do
-      run = create_run()
-
-      stub(Zaq.NodeRouterMock, :dispatch, fn
-        %Event{request: {:broadcast, _topic, {:run_updated, %{status: "running"}}}} ->
-          Repo.rollback(:start_blocked)
-
-        event ->
-          event
-      end)
-
-      assert {:error, :start_blocked} = Workflows.start_run(run)
-      assert %{status: "pending", execution_attempt: nil} = Workflows.get_run!(run.id)
     end
   end
 

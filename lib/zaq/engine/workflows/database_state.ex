@@ -6,10 +6,12 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
 
   @enforce_keys [:run_id]
   defstruct [:run_id, :attempt]
+  @type t :: %__MODULE__{}
 
   import Ecto.Query
 
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.RunNotifications
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Repo
 
@@ -20,7 +22,18 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
 
   @doc "Claims a pending or paused run only if its current state still matches the prepared run."
   def claim(prepared, attempt) do
-    with {:ok, result} <- Repo.transaction(fn -> claim_current(prepared, attempt) end), do: result
+    with {:ok, claimed} = result <- Repo.transact(fn -> claim_current(prepared, attempt) end) do
+      RunNotifications.broadcast_run(result)
+
+      {:ok,
+       %{
+         claimed
+         | source_event: prepared.source_event,
+           prepared_dag: prepared.prepared_dag,
+           prepared_dag_config: prepared.prepared_dag_config,
+           prepared_dag_attempt: prepared.prepared_dag_attempt
+       }}
+    end
   end
 
   defp claim_current(prepared, attempt) do
@@ -28,7 +41,7 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
       %{status: status, execution_attempt: prior} = run
       when status in ["pending", "paused"] and status == prepared.status and
              prior == prepared.execution_attempt and prior != attempt ->
-        claim_locked(run, prepared, attempt)
+        claim_locked(run, attempt)
 
       other ->
         claim_error(prepared, other)
@@ -41,29 +54,13 @@ defmodule Zaq.Engine.Workflows.DatabaseState do
   def claim_error(_run, %{status: "pending"}), do: {:error, :workflow_already_starting}
   def claim_error(_run, current), do: {:error, {:invalid_run_status, current.status}}
 
-  defp claim_locked(run, prepared, attempt) do
+  defp claim_locked(run, attempt) do
     now = DateTime.utc_now(:second)
 
-    with {:ok, owned} <- run |> Ecto.Changeset.change(execution_attempt: attempt) |> Repo.update() do
-      case Workflows.update_run(owned, %{
-             status: "running",
-             started_at: run.started_at || now
-           }) do
-        {:ok, claimed} ->
-          {:ok,
-           %{
-             claimed
-             | source_event: prepared.source_event,
-               prepared_dag: prepared.prepared_dag,
-               prepared_dag_config: prepared.prepared_dag_config,
-               prepared_dag_attempt: prepared.prepared_dag_attempt
-           }}
-
-        {:error, reason} ->
-          Workflows.update_run(owned, %{status: "failed", finished_at: now})
-          {:error, reason}
-      end
-    end
+    run
+    |> WorkflowRun.changeset(%{status: "running", started_at: run.started_at || now})
+    |> Ecto.Changeset.put_change(:execution_attempt, attempt)
+    |> Repo.update()
   end
 
   @doc "Serializes an attempt's write with lifecycle transitions and rejects superseded attempts."
@@ -109,30 +106,43 @@ defimpl Zaq.Engine.Workflows.ExecutionStore, for: Zaq.Engine.Workflows.DatabaseS
   def apply_decision(store, approval_id, decision, actor),
     do: Workflows.record_review_decision(store.run_id, approval_id, decision, actor)
 
-  def update_run(store, run, attrs),
-    do: DatabaseState.guard(store, fn -> Workflows.update_run(run, attrs) end)
+  def update_run(store, run, attrs) do
+    DatabaseState.guard(store, fn -> Workflows.update_run(run, attrs, notify: false) end)
+  end
 
   def steps(store), do: Workflows.list_step_runs(store.run_id)
   def find_step(store, name), do: Workflows.get_step_run_by_name(store.run_id, name)
   def terminal_step(store, name), do: Workflows.get_terminal_step_run(store.run_id, name)
 
-  def start_step(store, attrs),
-    do:
-      DatabaseState.guard(store, fn ->
-        Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs)
-      end)
+  def start_step(store, attrs) do
+    write_step(store, fn ->
+      Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs, notify: false)
+    end)
+  end
 
-  def finish_step(store, step, {:completed, results, logs}),
-    do: DatabaseState.guard(store, fn -> Workflows.complete_step_run(step, results, logs) end)
+  def finish_step(store, step, {:completed, results, logs}) do
+    write_step(store, fn -> Workflows.complete_step_run(step, results, logs, notify: false) end)
+  end
 
-  def finish_step(store, step, {:failed, errors, logs, opts}),
-    do: DatabaseState.guard(store, fn -> Workflows.fail_step_run(step, errors, logs, opts) end)
+  def finish_step(store, step, {:failed, errors, logs, opts}) do
+    write_step(store, fn ->
+      Workflows.fail_step_run(step, errors, logs, Keyword.put(opts, :notify, false))
+    end)
+  end
 
-  def finish_step(store, step, {:skipped, metadata}),
-    do: DatabaseState.guard(store, fn -> Workflows.skip_step_run(step, metadata) end)
+  def finish_step(store, step, {:skipped, metadata}) do
+    write_step(store, fn -> Workflows.skip_step_run(step, metadata, [], notify: false) end)
+  end
 
-  def finish_step(store, step, :waiting),
-    do: DatabaseState.guard(store, fn -> Workflows.wait_step_run(step) end)
+  def finish_step(store, step, :waiting) do
+    write_step(store, fn -> Workflows.wait_step_run(step, [], notify: false) end)
+  end
+
+  defp write_step(store, write) do
+    store
+    |> DatabaseState.guard(write)
+    |> Workflows.broadcast_step()
+  end
 
   def update_summary(store),
     do: DatabaseState.guard(store, fn -> Workflows.tick_log_summary(store.run_id) end)
@@ -141,7 +151,7 @@ defimpl Zaq.Engine.Workflows.ExecutionStore, for: Zaq.Engine.Workflows.DatabaseS
     do: DatabaseState.guard(store, fn -> Workflows.fail_orphaned_step_runs(store.run_id) end)
 
   def record_step_event(store, step_id, event),
-    do: DatabaseState.guard(store, fn -> Workflows.record_step_event(step_id, event) end)
+    do: Workflows.record_step_event(step_id, event, store)
 
   def create_approval(store, attrs),
     do: DatabaseState.guard(store, fn -> Workflows.create_approval(attrs) end)

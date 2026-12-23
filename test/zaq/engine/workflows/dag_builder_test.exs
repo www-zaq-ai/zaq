@@ -3,6 +3,7 @@ defmodule Zaq.Engine.Workflows.DagBuilderTest do
   use ExUnitProperties
 
   alias Zaq.Engine.Workflows.DagBuilder
+  alias Zaq.Engine.Workflows.Execution
 
   @fetch_module "Zaq.Engine.Workflows.Test.InboxWithResults"
   @ok_module "Zaq.Engine.Workflows.Test.OkAction"
@@ -786,7 +787,11 @@ defmodule Zaq.Engine.Workflows.DagBuilderTest do
 
   # A Batch map lowers a body pipeline that runs StepRunner-wrapped per fork; that
   # needs a run_id (without one, raw adjacent modules can have incompatible ports).
-  defp build_batch(steps), do: DagBuilder.build(steps, run_id: Ecto.UUID.generate())
+  defp build_batch(steps) do
+    run_id = Ecto.UUID.generate()
+    execution = Execution.persisted(run_id, "database", nil)
+    DagBuilder.build(steps, run_id: run_id, workflow_execution: execution)
+  end
 
   defp batch_steps(extra_params \\ %{}) do
     %{

@@ -12,9 +12,8 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   ## Lifecycle
 
   The sentinel's job ends the instant either:
-  - `done/1` is called — the run's own `execute/2` call reached a normal,
-    finalized outcome (completed, failed-via-`finalize/2`, waiting for
-    approval, or paused). None of those are orphans; stop watching.
+  - `done/1` is called — the persisted driver returned after settling the
+    run or its claim was rejected. Neither outcome needs orphan recovery.
   - the driver dies unexpectedly. The watcher rechecks the run's current
     status and attempt before interrupting it. Pause and cancellation commit
     their new state before terminating the driver.
@@ -43,33 +42,33 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   `{:ok, watcher_pid}` — pass it to `done/1` once the run's execution reaches a
   normal, finalized outcome.
   """
-  @spec watch(String.t(), pid(), Ecto.UUID.t() | nil) :: {:ok, pid()} | {:error, :watch_timeout}
+  @spec watch(String.t(), pid(), Ecto.UUID.t() | nil) :: {:ok, pid()} | {:error, term()}
   def watch(run_id, driver_pid, attempt)
       when is_binary(run_id) and is_pid(driver_pid) do
-    parent = self()
-    ack = make_ref()
+    ack = :erlang.alias([:reply])
 
-    {:ok, watcher_pid} =
-      Task.Supervisor.start_child(Zaq.TaskSupervisor, fn ->
-        mon_ref = Process.monitor(driver_pid)
-        send(parent, {ack, :watching})
-        await_outcome(run_id, attempt, mon_ref)
-      end)
-
-    receive do
-      {^ack, :watching} -> {:ok, watcher_pid}
+    try do
+      with {:ok, watcher_pid} <-
+             Task.Supervisor.start_child(Zaq.TaskSupervisor, fn ->
+               mon_ref = Process.monitor(driver_pid)
+               send(ack, {ack, :watching})
+               await_outcome(run_id, attempt, mon_ref)
+             end) do
+        receive do
+          {^ack, :watching} -> {:ok, watcher_pid}
+        after
+          @watch_timeout_ms ->
+            done(watcher_pid)
+            {:error, :watch_timeout}
+        end
+      end
     after
-      @watch_timeout_ms -> {:error, :watch_timeout}
+      :erlang.unalias(ack)
     end
   end
 
-  @doc """
-  Stops the watcher after the driver returns normally. Safe to call with `nil`
-  when the watcher could not be started.
-  """
-  @spec done(pid() | nil) :: :ok
-  def done(nil), do: :ok
-
+  @doc "Stops the watcher after the driver returns normally."
+  @spec done(pid()) :: :ok
   def done(watcher_pid) when is_pid(watcher_pid) do
     send(watcher_pid, :done)
     :ok

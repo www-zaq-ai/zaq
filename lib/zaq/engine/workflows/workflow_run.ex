@@ -66,6 +66,26 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
 
   def statuses, do: @statuses
 
+  @doc "Summarizes recorded steps for progress and terminal run outcomes."
+  def summarize_steps(step_runs, failed_steps) do
+    %{
+      step_count: length(step_runs),
+      failed_step_count: length(failed_steps),
+      failed_steps: failed_steps,
+      timeline:
+        Enum.map(step_runs, fn step ->
+          %{
+            step_name: step.step_name,
+            step_index: step.step_index,
+            status: step.status,
+            started_at: step.started_at,
+            finished_at: step.finished_at,
+            logs: step.logs || []
+          }
+        end)
+    }
+  end
+
   def changeset(run, attrs) do
     run
     |> cast(attrs, [

@@ -3,6 +3,7 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollectTest do
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Steps.MapCollect
+  alias Zaq.TestSupport.WorkflowExecutionFixtures
 
   setup do
     stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event -> event end)
@@ -68,7 +69,10 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollectTest do
         })
 
       {:ok, %{"results" => [%{"ok" => true}], "errors" => errors, "count" => 3}} =
-        MapCollect.run(%{input: [%{"ok" => true}], __map_prefix__: "m/"}, %{run_id: run.id})
+        MapCollect.run(
+          %{input: [%{"ok" => true}], __map_prefix__: "m/"},
+          WorkflowExecutionFixtures.execution_context(run.id, %{run_id: run.id})
+        )
 
       assert errors == [
                %{"index" => 0, "item" => nil, "reason" => nil},

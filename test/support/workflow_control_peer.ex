@@ -36,7 +36,7 @@ defmodule Zaq.TestSupport.WorkflowControlPeer do
     :ok
   end
 
-  def start(repo_config) do
+  def start(repo_config, task_supervisor_opts \\ []) do
     start_dependencies([])
     Application.put_env(:zaq, Repo, repo_config)
     Application.put_env(:zaq, :node_router, NodeRouter)
@@ -47,7 +47,7 @@ defmodule Zaq.TestSupport.WorkflowControlPeer do
           Repo,
           {Phoenix.PubSub, name: Zaq.PubSub},
           {Registry, keys: :unique, name: Workflows.RunRegistry},
-          {Task.Supervisor, name: Zaq.TaskSupervisor},
+          {Task.Supervisor, [name: Zaq.TaskSupervisor] ++ task_supervisor_opts},
           SignalListener
         ],
         strategy: :one_for_one,

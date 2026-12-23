@@ -304,7 +304,8 @@ defmodule Zaq.Engine.TriggerExecutionTest do
 
     assert {:ok, _trigger} = Workflows.update_trigger(first, %{enabled: false})
     assert EventRegistry.list_events()[ctx.event_name]
-    assert [workflow] = Workflows.list_workflows_for_trigger(ctx.event_name)
+    assert [{trigger, workflow}] = Workflows.list_trigger_workflows(ctx.event_name)
+    assert trigger.id == second.id
     assert workflow.id == ctx.workflow.id
 
     assert {:ok, _trigger} = Workflows.delete_trigger(second)

@@ -11,6 +11,7 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
   alias Zaq.Engine.Workflows.{
     DatabaseState,
     Execution,
+    RunNotifications,
     RunRegistry,
     RunWatcher,
     WorkflowRun,
@@ -41,32 +42,28 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
   end
 
   defp execute_claim(prepared, attempt, opts) do
-    watcher = start_watcher(prepared.id, attempt)
+    with {:ok, watcher} <- RunWatcher.watch(prepared.id, self(), attempt) do
+      result =
+        with {:ok, run} <- DatabaseState.claim(prepared, attempt) do
+          run_claimed(run, attempt, opts)
+        end
 
-    result =
-      with {:ok, run} <- DatabaseState.claim(prepared, attempt) do
-        if opts[:notify_started], do: Workflows.notify_run_started(prepared)
-        execution = Execution.persisted(run.id, run.audit_destination, attempt)
-        release = fn -> Registry.unregister(RunRegistry, run.id) end
-        WorkflowRunAgent.run_prepared(run, execution, release)
-      end
-
-    RunWatcher.done(watcher)
-    result
+      RunWatcher.done(watcher)
+      result
+    end
   end
 
-  defp start_watcher(run_id, attempt) do
-    case RunWatcher.watch(run_id, self(), attempt) do
-      {:ok, pid} ->
-        pid
+  defp run_claimed(run, attempt, opts) do
+    if opts[:notify_started], do: RunNotifications.started(run)
+    execution = Execution.persisted(run.id, run.audit_destination, attempt)
+    release = fn -> Registry.unregister(RunRegistry, run.id) end
+    WorkflowRunAgent.run_prepared(run, execution, release)
+  end
 
-      {:error, reason} ->
-        Logger.warning("[workflow] failed to start orphan watcher",
-          run_id: run_id,
-          reason: inspect(reason)
-        )
-
-        nil
+  @doc "Prepares the saved run's graph before claiming and entering the driver."
+  def prepare_and_execute(run, opts) do
+    with {:ok, prepared} <- Workflows.ensure_prepared_dag(run, Keyword.get(opts, :config)) do
+      execute_prepared(prepared, opts)
     end
   end
 
@@ -103,26 +100,19 @@ defimpl Zaq.Engine.Workflows.ExecutionDriver, for: Zaq.Engine.Workflows.Persiste
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.PersistedDriver
 
-  def start(driver, run, opts, :async) do
-    launch(fn -> start(driver, run, opts, :sync) end, run.id)
-  end
+  def start(_driver, run, opts, delivery),
+    do: drive(run, Keyword.put(opts, :notify_started, true), :start, delivery)
 
-  def start(_driver, run, opts, :sync) do
-    with :ok <- Execution.check_transition(:start, run.status),
-         {:ok, run} <- Workflows.ensure_prepared_dag(run, Keyword.get(opts, :config)) do
-      PersistedDriver.execute_prepared(run, Keyword.put(opts, :notify_started, true))
+  def resume(_driver, run, opts, delivery), do: drive(run, opts, :resume, delivery)
+
+  defp drive(run, opts, operation, :sync) do
+    with :ok <- Execution.check_transition(operation, run.status) do
+      PersistedDriver.prepare_and_execute(run, opts)
     end
   end
 
-  def resume(driver, run, opts, :async) do
-    launch(fn -> resume(driver, run, opts, :sync) end, run.id)
-  end
-
-  def resume(_driver, run, opts, :sync) do
-    with :ok <- Execution.check_transition(:resume, run.status),
-         {:ok, run} <- Workflows.ensure_prepared_dag(run, Keyword.get(opts, :config)) do
-      PersistedDriver.execute_prepared(run, opts)
-    end
+  defp drive(run, opts, operation, :async) do
+    launch(fn -> drive(run, opts, operation, :sync) end, run.id)
   end
 
   def pause(_driver, run) do

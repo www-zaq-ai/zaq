@@ -58,7 +58,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     with :ok <- DagBuilder.require_non_empty(body, {:map_body_required, name}),
          {:ok, body_specs} <- build_fork_specs(body, name, strategy, run_id, context),
          {:ok, post_specs} <- build_fork_specs(post, name, strategy, run_id, context) do
-      store = if run_id, do: Execution.from_context(context, run_id).store
+      store = if run_id, do: Execution.from_context(context).store
       spec = build_execution_spec(name, params, index, store, body_specs ++ post_specs)
 
       collect =

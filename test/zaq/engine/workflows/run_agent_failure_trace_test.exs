@@ -11,7 +11,7 @@ defmodule Zaq.Engine.Workflows.RunAgentFailureTraceTest do
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
-  alias Zaq.Engine.Workflows.StepRunner
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 1]
 
   defmodule FailedAgentRouter do
     def dispatch(event) do
@@ -73,7 +73,7 @@ defmodule Zaq.Engine.Workflows.RunAgentFailureTraceTest do
       input: "Browse and report"
     }
 
-    assert {:error, _} = StepRunner.run(params, %{})
+    assert {:error, _} = run_step(params)
     [step] = Workflows.list_step_runs(run.id)
     assert step.status == "failed"
     assert step.errors["reason"] == "agent_failed:llm_timeout"
@@ -118,16 +118,13 @@ defmodule Zaq.Engine.Workflows.RunAgentFailureTraceTest do
       log =
         capture_log(fn ->
           assert {:error, ^failure} =
-                   StepRunner.run(
-                     %{
-                       wrapped_module: DiagnosticFailureStep,
-                       run_id: run.id,
-                       step_name: "diagnostic_failure",
-                       step_index: 0,
-                       failure: failure
-                     },
-                     %{}
-                   )
+                   run_step(%{
+                     wrapped_module: DiagnosticFailureStep,
+                     run_id: run.id,
+                     step_name: "diagnostic_failure",
+                     step_index: 0,
+                     failure: failure
+                   })
         end)
 
       [step] = Workflows.list_step_runs(run.id)
@@ -150,18 +147,15 @@ defmodule Zaq.Engine.Workflows.RunAgentFailureTraceTest do
       )
 
     assert {:ok, %{"__map_error__" => true, "__map_index__" => 0} = result} =
-             StepRunner.run(
-               %{
-                 wrapped_module: DiagnosticFailureStep,
-                 run_id: run.id,
-                 step_name: "diagnostic_failure",
-                 step_index: 0,
-                 failure: failure,
-                 __map_index__: 0,
-                 __map_strategy__: :skip_and_continue
-               },
-               %{}
-             )
+             run_step(%{
+               wrapped_module: DiagnosticFailureStep,
+               run_id: run.id,
+               step_name: "diagnostic_failure",
+               step_index: 0,
+               failure: failure,
+               __map_index__: 0,
+               __map_strategy__: :skip_and_continue
+             })
 
     refute Map.has_key?(result, "observed")
     [step] = Workflows.list_step_runs(run.id)

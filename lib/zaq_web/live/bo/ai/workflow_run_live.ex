@@ -209,8 +209,10 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
   end
 
   def handle_event("resume_run", _params, socket) do
-    dispatch_control(socket, "run.resume", %{async: true})
-    {:noreply, socket}
+    case dispatch_control(socket, "run.resume", %{async: true}) do
+      :ok -> {:noreply, socket}
+      _error -> {:noreply, put_flash(socket, :error, "Failed to resume run.")}
+    end
   end
 
   def handle_event("retry_run", _params, socket) do
@@ -235,32 +237,31 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
     end
   end
 
-  def handle_event("approve_step", _params, socket) do
-    case dispatch_control(socket, "run.approve", review_attrs(socket)) do
-      {:ok, updated_run} ->
-        {:noreply, assign(socket, run: updated_run, approval: nil)}
-
-      _ ->
-        {:noreply, put_flash(socket, :error, "Failed to approve run.")}
-    end
+  def handle_event("approve_step", %{"approval_id" => id}, socket) do
+    dispatch_review(socket, "run.approve", %{approval_id: id}, "Failed to approve run.")
   end
 
-  def handle_event("reject_step", _params, socket) do
-    attrs = Map.put(review_attrs(socket), :reason, "Rejected via BO")
+  def handle_event("reject_step", %{"approval_id" => id}, socket) do
+    dispatch_review(
+      socket,
+      "run.reject",
+      %{approval_id: id, reason: "Rejected via BO"},
+      "Failed to reject run."
+    )
+  end
 
-    case dispatch_control(socket, "run.reject", attrs) do
-      {:ok, updated_run} ->
-        {:noreply, assign(socket, run: updated_run, approval: nil)}
+  def handle_event(event, _params, socket) when event in ["approve_step", "reject_step"] do
+    {:noreply, put_flash(socket, :error, "No pending review was selected.")}
+  end
 
-      _ ->
-        {:noreply, put_flash(socket, :error, "Failed to reject run.")}
+  defp dispatch_review(socket, action, attrs, error_message) do
+    case dispatch_control(socket, action, attrs) do
+      {:ok, updated_run} -> {:noreply, assign(socket, run: updated_run, approval: nil)}
+      _error -> {:noreply, put_flash(socket, :error, error_message)}
     end
   end
 
   # ── Private helpers ─────────────────────────────────────────────
-
-  defp review_attrs(%{assigns: %{approval: %{id: id}}}), do: %{approval_id: id}
-  defp review_attrs(_socket), do: %{}
 
   defp dispatch_control(socket, action, attrs \\ %{}) do
     run = socket.assigns.run
@@ -379,6 +380,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
           <button
             :if={@run.status == "waiting"}
             phx-click="approve_step"
+            phx-value-approval_id={@approval && @approval.id}
+            disabled={is_nil(@approval)}
             class="font-mono text-[0.82rem] px-4 py-2 rounded-lg border border-green-200 text-green-700 hover:bg-green-50 transition-colors"
           >
             Approve
@@ -386,6 +389,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
           <button
             :if={@run.status == "waiting"}
             phx-click="reject_step"
+            phx-value-approval_id={@approval && @approval.id}
+            disabled={is_nil(@approval)}
             class="font-mono text-[0.82rem] px-4 py-2 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 transition-colors"
           >
             Reject

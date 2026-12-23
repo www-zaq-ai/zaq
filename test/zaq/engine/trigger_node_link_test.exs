@@ -10,7 +10,7 @@ defmodule Zaq.Engine.TriggerNodeLinkTest do
 
       Zaq.TaskSupervisor
       |> Task.Supervisor.async_stream_nolink(
-        Workflows.list_workflows_for_trigger(event_name),
+        Workflows.list_trigger_workflows(event_name),
         &run_workflow(&1, event),
         ordered: false, on_timeout: :kill_task, timeout: :infinity
       )

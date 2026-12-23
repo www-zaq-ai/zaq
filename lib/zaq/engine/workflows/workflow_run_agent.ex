@@ -1,10 +1,12 @@
 defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   @moduledoc """
-  Executes a `WorkflowRun` by running its pre-built instrumented Runic DAG
-  synchronously to completion.
+  Drives a prepared persisted Runic graph and settles outcomes for both
+  execution modes.
 
   `Workflows` prepares the DAG and the persisted driver claims the run before
-  handing the prepared graph and execution context to this module.
+  handing the prepared graph and execution context to this module. The
+  ephemeral owner drives its own Runic cycles and calls `finish/4` when the
+  graph becomes quiescent.
 
   ## Execution flow
 
@@ -45,12 +47,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   | Action | When |
   |---|---|
   | `"run.started"` | After run is transitioned to `"running"` |
+  | `"run.waiting"` | After the waiting transition commits and the persisted driver releases control |
   | `"run.completed"` | After `finalize/2` marks the run `"completed"` |
   | `"run.incomplete"` | After `finalize/2` marks the run `"incomplete"` — quiescence reached with no terminal (leaf) step completed |
   | `"run.failed"` | After `finalize/2` marks the run `"failed"` (a *build* failure emits `run.failed` from the run module, before this module runs) |
 
   All events carry `%{action: action, run_id: id, workflow_id: wid}` in `request`.
-  Dispatch is fire-and-forget — failures do not affect run state.
+  Persisted transitions commit before their notifications are published.
 
   ## Usage
 
@@ -62,8 +65,8 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   alias Runic.Workflow
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
+  alias Zaq.Engine.Workflows.RunNotifications
   alias Zaq.Engine.Workflows.WorkflowRun
-  alias Zaq.Event
   alias Zaq.Types.WorkflowEvent
 
   @doc "Runs the prepared graph and releases driver control before publishing the outcome."
@@ -76,11 +79,15 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       trigger_type: run.source_event && fetch_trigger_type(run.source_event.assigns)
     )
 
-    dispatch_workflow_event("run.started", run)
+    RunNotifications.publish("run.started", run)
 
-    notify = fn action, run ->
+    notify = fn action, result ->
       release.()
-      dispatch_workflow_event(action, run)
+
+      with {:ok, updated_run} <- result do
+        RunNotifications.broadcast_run(result)
+        RunNotifications.publish(action, updated_run)
+      end
     end
 
     execute_dag_with_pause(dag, run, execution, started_ms, notify)
@@ -143,7 +150,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
         )
 
         result = ExecutionStore.update_run(store, run, %{status: "waiting"})
-        notify.("run.waiting", run)
+        notify.("run.waiting", result)
         result
 
       # A row stuck at "running" after execution means the action raised and
@@ -179,7 +186,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
             log_summary: log_summary
           })
 
-        notify.("run.failed", run)
+        notify.("run.failed", result)
         result
 
       # No step errored, yet no terminal (leaf) step of the authored DAG completed.
@@ -215,7 +222,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
             log_summary: log_summary
           })
 
-        notify.("run.incomplete", run)
+        notify.("run.incomplete", result)
         result
 
       true ->
@@ -235,7 +242,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
             log_summary: log_summary
           })
 
-        notify.("run.completed", run)
+        notify.("run.completed", result)
         result
     end
   end
@@ -308,23 +315,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   defp snapshot_field(_map, _key), do: nil
 
   defp build_log_summary(step_runs, failed_steps, duration_ms) do
-    %{
-      step_count: length(step_runs),
-      failed_step_count: length(failed_steps),
-      failed_steps: failed_steps,
-      duration_ms: duration_ms,
-      timeline:
-        Enum.map(step_runs, fn sr ->
-          %{
-            step_name: sr.step_name,
-            step_index: sr.step_index,
-            status: sr.status,
-            started_at: sr.started_at,
-            finished_at: sr.finished_at,
-            logs: sr.logs || []
-          }
-        end)
-    }
+    step_runs |> WorkflowRun.summarize_steps(failed_steps) |> Map.put(:duration_ms, duration_ms)
   end
 
   # Safely fetch the input from assigns, handling both atom and string keys
@@ -391,16 +382,4 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   defp fetch_trigger_type(assigns) do
     Zaq.MapUtils.fetch_either(assigns, :trigger_type, "trigger_type")
   end
-
-  defp dispatch_workflow_event(action, run) do
-    event =
-      Event.new(%{action: action, run_id: run.id, workflow_id: run.workflow_id}, :engine,
-        name: :workflow,
-        actor: run.source_event && run.source_event.actor
-      )
-
-    node_router().dispatch(event)
-  end
-
-  defp node_router, do: Application.get_env(:zaq, :node_router, Zaq.NodeRouter)
 end

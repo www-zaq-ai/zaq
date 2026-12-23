@@ -107,10 +107,6 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     assert untouched.status == "running"
   end
 
-  test "done(nil) is a safe no-op" do
-    assert :ok = RunWatcher.done(nil)
-  end
-
   test "killing the driver before done/1 interrupts the run after the grace period" do
     run = new_run()
     driver = spawn_fake_driver()

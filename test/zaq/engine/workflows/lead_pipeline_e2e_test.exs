@@ -31,6 +31,7 @@ defmodule Zaq.Engine.Workflows.LeadPipelineE2ETest do
   alias Zaq.Agent.Tools.Workflow.DispatchEvent
   alias Zaq.Engine.{TriggerNode, Workflows}
   alias Zaq.Engine.Workflows.Test.{UseCaseFixtures, UseCaseStubs}
+  alias Zaq.TestSupport.WorkflowReview
 
   @lead_event_key "engine:lead_identified"
   @craft_email_key "engine:craft_email"
@@ -301,7 +302,14 @@ defmodule Zaq.Engine.Workflows.LeadPipelineE2ETest do
 
       approval = Workflows.get_pending_approval(run.id)
       assert approval.step_name == "review_email"
-      assert {:ok, _} = Workflows.approve_step(run, approval, %{}, "reviewer@acme.com")
+
+      assert {:ok, _} =
+               WorkflowReview.decide(
+                 run,
+                 approval,
+                 {:approve, %{}},
+                 "reviewer@acme.com"
+               )
 
       completed = Workflows.get_run(run.id)
       assert completed.status == "completed"
@@ -322,7 +330,12 @@ defmodule Zaq.Engine.Workflows.LeadPipelineE2ETest do
       approval = Workflows.get_pending_approval(run.id)
 
       assert {:ok, _} =
-               Workflows.reject_step(run, approval, "not a fit", "reviewer@acme.com")
+               WorkflowReview.decide(
+                 run,
+                 approval,
+                 {:reject, "not a fit"},
+                 "reviewer@acme.com"
+               )
 
       failed = Workflows.get_run(run.id)
       assert failed.status == "failed"

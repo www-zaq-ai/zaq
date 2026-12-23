@@ -5,6 +5,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilderTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.FactLookup
   alias Zaq.Engine.Workflows.MapNodeBuilder
+  alias Zaq.TestSupport.WorkflowExecutionFixtures
 
   @capture_module "Zaq.Engine.Workflows.Test.CaptureValue"
 
@@ -156,7 +157,8 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilderTest do
         ]
       }
 
-      assert {:ok, spec} = MapNodeBuilder.build_spec("batch", params, 0, run.id)
+      context = WorkflowExecutionFixtures.execution_context(run.id)
+      assert {:ok, spec} = MapNodeBuilder.build_spec("batch", params, 0, run.id, context)
 
       facts =
         spec.extract.work.(%{

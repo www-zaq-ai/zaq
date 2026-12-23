@@ -131,6 +131,29 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
     assert History.workflow_id(run_id) == {:error, :audit_not_found}
   end
 
+  test "permanent workflow deletion removes independent audit for that workflow only", %{
+    workflow: workflow,
+    event: event
+  } do
+    opts = [mode: :ephemeral, audit_destination: :database]
+
+    assert {:ok, %{id: deleted_run_id}} =
+             Workflows.create_and_start_run(workflow, event, %{}, opts)
+
+    assert {:ok, another_workflow} =
+             Workflows.import_workflow(Workflows.export_workflow(workflow))
+
+    assert {:ok, %{id: retained_run_id}} =
+             Workflows.create_and_start_run(another_workflow, event, %{}, opts)
+
+    assert [_entry | _] = History.list(deleted_run_id, workflow.id)
+    assert [_entry | _] = retained_entries = History.list(retained_run_id, another_workflow.id)
+
+    assert {:ok, _deleted} = Workflows.delete_workflow(workflow)
+    assert [] == History.list(deleted_run_id, workflow.id)
+    assert ^retained_entries = History.list(retained_run_id, another_workflow.id)
+  end
+
   test "composed workflows preserve nested Action outcomes and retain only configured evidence",
        %{workflow: child, event: event} do
     {:ok, child} =

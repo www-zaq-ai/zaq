@@ -308,11 +308,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   defp transition(:steps, state), do: {steps(state), state}
 
   defp transition({:find_step, name}, state) do
-    {Enum.find(steps(state), &(&1.step_name == name)), state}
+    {latest_step(state, &(&1.step_name == name)), state}
   end
 
   defp transition({:terminal_step, name}, state) do
-    {Enum.find(steps(state), &(&1.step_name == name and &1.status in @terminal)), state}
+    {latest_step(state, &(&1.step_name == name and &1.status in @terminal)), state}
   end
 
   defp transition({:start_step, attrs}, state) do
@@ -402,6 +402,14 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp steps(state), do: state.steps |> Map.values() |> Enum.sort_by(& &1.step_index)
+
+  defp latest_step(state, matches?) do
+    state.steps
+    |> Map.values()
+    |> Enum.filter(matches?)
+    |> Enum.max_by(&{DateTime.to_unix(&1.inserted_at, :microsecond), &1.id}, fn -> nil end)
+  end
+
   defp put_step(state, step), do: %{state | steps: Map.put(state.steps, step.id, step)}
 
   defp finish_step(step, {:completed, results, logs}),
@@ -449,7 +457,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   defp decide(_state, _id, _decision, _actor), do: {:error, :not_waiting}
 
   defp waiting_step(state, name) do
-    Enum.find(steps(state), &(&1.step_name == name and &1.status == "waiting"))
+    latest_step(state, &(&1.step_name == name and &1.status == "waiting"))
   end
 
   defp finish_review_step(step, {:completed, results}, state) do

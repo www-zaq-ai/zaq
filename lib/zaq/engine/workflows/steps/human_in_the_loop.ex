@@ -10,8 +10,11 @@ defmodule Zaq.Engine.Workflows.Steps.HumanInTheLoop do
 
   Approval or rejection arrives as a `:workflow` event dispatched to the engine:
 
-      Event.new(%{action: "run.approve", run_id: id, person_id: pid, decision: %{}},
-                :engine, name: :workflow)
+      Event.new(%{action: "run.approve", run_id: id, approval_id: approval_id, decision: %{}},
+        :engine,
+        actor: actor,
+        opts: [action: :workflow, confidential: true]
+      )
 
   On approval, downstream steps receive the approval data as their input:
 
@@ -52,7 +55,7 @@ defmodule Zaq.Engine.Workflows.Steps.HumanInTheLoop do
       Map.get(context, :step_name) || raise ArgumentError, "step_name missing from context"
 
     approval_token = Ecto.UUID.generate()
-    execution = Execution.from_context(context, run_id)
+    execution = Execution.from_context(context)
 
     {:ok, _approval} =
       ExecutionStore.create_approval(execution.store, %{

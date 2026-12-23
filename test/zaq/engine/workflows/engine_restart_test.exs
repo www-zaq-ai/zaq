@@ -1,5 +1,5 @@
 defmodule Zaq.Engine.Workflows.EngineRestartTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :workflow_peers
 
   alias Zaq.Engine.Supervisor, as: EngineSupervisor
   alias Zaq.Engine.Telemetry.Collector
@@ -72,7 +72,12 @@ defmodule Zaq.Engine.Workflows.EngineRestartTest do
              :peer.call(peer, Workflows, :get_pending_approval, [persisted])
 
     assert {:ok, %{status: "completed"}} =
-             :peer.call(peer, Workflows, :approve_step, [persisted, approval, %{}, "reviewer"])
+             :peer.call(peer, Zaq.TestSupport.WorkflowReview, :decide, [
+               persisted,
+               approval,
+               {:approve, %{}},
+               "reviewer"
+             ])
   end
 
   defp start_engine_peer do

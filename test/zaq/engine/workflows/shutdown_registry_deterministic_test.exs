@@ -1,6 +1,8 @@
 defmodule Zaq.Engine.Workflows.ShutdownRegistryDeterministicTest do
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true, group: :workflow_peers
 
+  alias Ecto.Adapters.SQL.Sandbox
+  alias Zaq.Accounts.People
   alias Zaq.Engine.Supervisor, as: EngineSupervisor
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Audit.History
@@ -8,6 +10,7 @@ defmodule Zaq.Engine.Workflows.ShutdownRegistryDeterministicTest do
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.RegistryLookupProbe
+  alias Zaq.Repo
   alias Zaq.TestSupport.ResourceLifecyclePeer
   alias Zaq.TestSupport.WorkflowControlPeer
 
@@ -104,6 +107,15 @@ defmodule Zaq.Engine.Workflows.ShutdownRegistryDeterministicTest do
   end
 
   test "real remote ephemeral controls act only on their owner and expire after owner loss" do
+    relay_actor =
+      Sandbox.unboxed_run(Repo, &WorkflowControlPeer.create_operator/0)
+
+    on_exit(fn ->
+      Sandbox.unboxed_run(Repo, fn ->
+        {:ok, _deleted} = People.delete_person(relay_actor)
+      end)
+    end)
+
     cookie = Ecto.UUID.generate() |> String.to_charlist()
     owner_name = :peer.random_name()
     {owner, owner_node} = start_peer(cookie, owner_name)
@@ -120,6 +132,20 @@ defmodule Zaq.Engine.Workflows.ShutdownRegistryDeterministicTest do
 
     assert_remote_reviews(owner, relay, review, operator, outsider)
     assert_remote_cancellation(owner, relay, blocked, operator)
+
+    assert {:ok, _grant} =
+             :peer.call(owner, Zaq.Permissions, :grant, [
+               review,
+               %{person_id: relay_actor.id, access_rights: ["run"]}
+             ])
+
+    {forwarded, approval} = start_ephemeral_review(owner, review)
+
+    assert {:ok, %{status: "completed"}} =
+             dispatch(relay, forwarded, relay_actor.id, %{
+               action: "run.approve",
+               approval_id: approval.id
+             })
 
     {waiting, approval} = start_ephemeral_review(owner, review)
     request = %{action: "run.approve", approval_id: approval.id}
@@ -175,6 +201,30 @@ defmodule Zaq.Engine.Workflows.ShutdownRegistryDeterministicTest do
 
     assert attempt == other_run.execution_attempt
     assert {:ok, %{status: "cancelled"}} = :peer.call(relay, Workflows, :cancel_run, [other_run])
+  end
+
+  test "a persisted run does not claim or execute when the watcher cannot start" do
+    cookie = Ecto.UUID.generate() |> String.to_charlist()
+    {engine, _node} = start_peer(cookie)
+
+    assert :ok =
+             :peer.call(engine, WorkflowControlPeer, :start, [
+               Zaq.Repo.config(),
+               [max_children: 0]
+             ])
+
+    {review, _blocked, _operator, _outsider} =
+      :peer.call(engine, WorkflowControlPeer, :create_ephemeral_fixtures, [])
+
+    assert {:ok, run} =
+             :peer.call(engine, Workflows, :create_run, [review, Event.new(nil, :engine)])
+
+    assert {:error, :max_children} = :peer.call(engine, Workflows, :start_run, [run])
+
+    assert %{status: "pending", execution_attempt: nil} =
+             :peer.call(engine, Workflows, :get_run!, [run.id])
+
+    assert [] == :peer.call(engine, Workflows, :list_step_runs, [run.id])
   end
 
   defp assert_remote_reviews(owner, relay, workflow, operator, outsider) do

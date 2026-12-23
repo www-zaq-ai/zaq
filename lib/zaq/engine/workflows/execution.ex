@@ -20,7 +20,7 @@ defmodule Zaq.Engine.Workflows.Execution do
 
   @type run_reference :: WorkflowRun.t() | binary() | {node(), binary(), binary()}
 
-  def persisted(run_id, destination \\ "database", attempt \\ nil) do
+  def persisted(run_id, destination, attempt) do
     %__MODULE__{
       driver: %PersistedDriver{},
       store: %DatabaseState{run_id: run_id, attempt: attempt},
@@ -48,7 +48,7 @@ defmodule Zaq.Engine.Workflows.Execution do
   def resolve(run_id) when is_binary(run_id) do
     with {:ok, uuid} <- Ecto.UUID.cast(run_id),
          {:ok, run} <- ExecutionStore.fetch_run(%DatabaseState{run_id: uuid}) do
-      {:ok, %{persisted(run.id, run.audit_destination) | run: run}}
+      {:ok, %{persisted(run.id, run.audit_destination, run.execution_attempt) | run: run}}
     else
       :error -> {:error, :run_not_found}
       {:error, _reason} = error -> error
@@ -59,7 +59,7 @@ defmodule Zaq.Engine.Workflows.Execution do
     store = %EphemeralState{reference: reference}
 
     with {:ok, run} <- ExecutionStore.fetch_run(store) do
-      {:ok, ephemeral(run, store)}
+      {:ok, %{ephemeral(run, store) | run: run}}
     end
   end
 
@@ -68,7 +68,6 @@ defmodule Zaq.Engine.Workflows.Execution do
   @doc "Builds the dependencies for an ephemeral owner or a control addressed to it."
   def ephemeral(run, %EphemeralState{} = store) do
     %__MODULE__{
-      run: run,
       driver: %EphemeralDriver{reference: run.execution_reference},
       store: %{store | reference: run.execution_reference},
       audit: audit(run.audit_destination)
@@ -201,9 +200,10 @@ defmodule Zaq.Engine.Workflows.Execution do
     end
   end
 
-  def from_context(%{workflow_execution: %__MODULE__{} = execution}, _run_id), do: execution
+  def from_context(%{workflow_execution: %__MODULE__{} = execution}), do: execution
 
-  def from_context(_context, run_id), do: persisted(run_id)
+  def from_context(_context),
+    do: raise(ArgumentError, "saved workflow step requires an execution context")
 
   def map_over_limit(%__MODULE__{store: store}) do
     store

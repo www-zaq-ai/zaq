@@ -64,7 +64,8 @@ A driver monitor or graceful shutdown can interrupt the attempt it observed.
 The startup sweep recovers unclaimed runs only. After an abrupt node loss
 without a surviving monitor, a claim stays in place until the failed driver
 is confirmed stopped and the run is explicitly interrupted. A missing peer
-does not prove its driver stopped.
+does not prove its driver stopped. A driver must register its watcher before
+claiming a run.
 
 Persisted runs can choose `audit_destination: :none` at creation to omit step
 logs and nested Action evidence. Inputs and completed results are still stored
@@ -76,7 +77,8 @@ writes ordered lifecycle, step and nested Action evidence to
 payload, approval tokens or ownership information. They survive owner loss and
 are readable through the confidential Engine `:workflow` event
 `%{action: "run.audit", run_id: id}` by a caller with permission to run that
-workflow. They do not appear in persisted run lists or recovery scans.
+workflow. Permanent workflow deletion removes this evidence. It does not appear
+in persisted run lists or recovery scans.
 
 The ephemeral owner writes required evidence before it accepts further work.
 Transient database errors retry the same entry identity. If delivery still
@@ -376,9 +378,9 @@ pending → running → completed
 Workflow control requests and lifecycle notifications share the `:workflow`
 event. `run.pause`, `run.resume`, `run.cancel`, `run.approve`, and `run.reject`
 use the same confidential `NodeRouter` hop for both modes. Send a trusted actor
-with a durable `run_id` or the server-issued `execution_reference`. Include
-the current `approval_id` with a decision to prevent a delayed request from
-acting on a later review. The Engine routes node-local controls to the exact
+with a durable `run_id` or the server-issued `execution_reference`. Every decision
+requires the `approval_id` shown to the reviewer so a delayed request cannot
+act on a later review. The Engine routes node-local controls to the exact
 owner. An unreachable owner returns `:execution_unavailable`; a missing local
 ephemeral owner returns `:execution_expired`.
 
@@ -445,6 +447,8 @@ Set **Execution mode** and **Audit retention** in Back Office when creating
 or editing either trigger type. Existing triggers default to persisted runs.
 Inherited audit retention is `:database` for persisted runs and `:none` for
 ephemeral runs. Either execution mode can explicitly use `:database` or `:none`.
+Workflow exports include the trigger's `execution_mode` and `audit_destination`.
+A JSON `null` audit destination restores inheritance when imported.
 
 Trusted application callers can override either setting for a single event:
 

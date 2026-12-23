@@ -15,7 +15,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.StepRunner
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 1]
 
   alias Zaq.Ingestion.{
     Document,
@@ -1903,7 +1903,7 @@ defmodule Zaq.Channels.JidoConnectBridgeTest do
     assert {:ok, run} = Workflows.create_run(workflow, %{})
 
     step = %{wrapped_module: ListDocuments, run_id: run.id, step_name: "browse", step_index: 0}
-    assert {:ok, result} = StepRunner.run(Map.merge(step, params), %{})
+    assert {:ok, result} = run_step(Map.merge(step, params))
 
     assert Map.take(result, [:records, :pagination, :count]) ==
              Map.take(page, [:records, :pagination, :count])

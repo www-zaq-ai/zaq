@@ -36,6 +36,7 @@ defmodule Zaq.Engine.Workflows.SendLeadsEmailThreadingE2ETest do
   alias Zaq.Engine.Notifications.NotificationLog
   alias Zaq.Engine.{TriggerNode, Workflows}
   alias Zaq.Engine.Workflows.Test.{UseCaseFixtures, UseCaseStubs}
+  alias Zaq.TestSupport.WorkflowReview
 
   @craft_email_key "engine:craft_email"
   @topic "Acme × ZAQ — Q3 AI rollout"
@@ -189,7 +190,9 @@ defmodule Zaq.Engine.Workflows.SendLeadsEmailThreadingE2ETest do
     assert run, "no run is awaiting approval — the DAG stopped before review_email"
 
     approval = Workflows.get_pending_approval(run.id)
-    {:ok, _} = Workflows.approve_step(run, approval, %{}, "reviewer@acme.com")
+
+    {:ok, _} =
+      WorkflowReview.decide(run, approval, {:approve, %{}}, "reviewer@acme.com")
 
     run
   end
