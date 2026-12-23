@@ -104,7 +104,7 @@ defmodule Zaq.Agent.Tools.KnowledgeRetrievalPermissionsTest do
       context = Map.put(ctx.context, :source_filter, [public.document.source])
       assert {:ok, result} = search(unquote(mode), context)
       assert accessible_ids(result.chunks) == [public.chunk.id]
-      assert result.sources == [public.document.source]
+      assert result.sources == [%{"path" => public.document.source, "label" => "public.md"}]
 
       assert {:ok, fetched} = fetch(ctx.fixtures, context)
       assert accessible_ids(fetched.chunks) == [public.chunk.id]
@@ -276,7 +276,7 @@ defmodule Zaq.Agent.Tools.KnowledgeRetrievalPermissionsTest do
 
     assert accessible_ids(result.chunks) == [public.chunk.id]
     assert result.unavailable_ids == [private.chunk.id, missing, deleted.chunk.id]
-    assert result.sources == [public.document.source]
+    assert result.sources == [%{"path" => public.document.source, "label" => "public.md"}]
     refute inspect(result) =~ private.chunk.content
   end
 

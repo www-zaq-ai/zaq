@@ -307,27 +307,6 @@ defmodule Zaq.Engine.Workflows.Test.ContextCaptureAction do
   end
 end
 
-defmodule Zaq.Engine.Workflows.Test.WaitingAction do
-  @moduledoc false
-  use Jido.Action,
-    name: "test_waiting_action",
-    schema: [input: [type: :any]],
-    output_schema: [approved: [type: :boolean, required: true]]
-
-  @behaviour Zaq.Engine.Workflows.Action
-
-  @impl Zaq.Engine.Workflows.Action
-  def on_success(result, _context), do: {:ok, result}
-
-  @impl Zaq.Engine.Workflows.Action
-  def on_failure(_error, _context), do: :ok
-
-  @impl true
-  def run(_params, _context) do
-    {:error, {:waiting_for_human, "test-token-#{System.unique_integer()}"}}
-  end
-end
-
 defmodule Zaq.Engine.Workflows.Test.TimedAction do
   @moduledoc false
   use Jido.Action,
@@ -368,7 +347,7 @@ defmodule Zaq.Engine.Workflows.Test.InboxWithResults do
     name: "test_inbox_with_results",
     schema: [mailbox: [type: :string, default: "INBOX"]],
     output_schema: [
-      emails: [type: {:list, :map}, required: true],
+      emails: [type: {:list, {:map, :any, :any}}, required: true],
       count: [type: :integer, required: true]
     ]
 
@@ -419,7 +398,7 @@ defmodule Zaq.Engine.Workflows.Test.DraftReplyStub do
       emails: [type: :any, default: []],
       delay_ms: [type: :integer, default: 0]
     ],
-    output_schema: [drafts: [type: {:list, :map}, required: true]]
+    output_schema: [drafts: [type: {:list, {:map, :any, :any}}, required: true]]
 
   @behaviour Zaq.Engine.Workflows.Action
   @impl Zaq.Engine.Workflows.Action
@@ -490,7 +469,7 @@ defmodule Zaq.Engine.Workflows.Test.EnsurePersonStub do
   use Jido.Action,
     name: "test_ensure_person_stub",
     schema: [drafts: [type: :any, required: true]],
-    output_schema: [drafts: [type: {:list, :map}, required: true]]
+    output_schema: [drafts: [type: {:list, {:map, :any, :any}}, required: true]]
 
   @behaviour Zaq.Engine.Workflows.Action
   @impl Zaq.Engine.Workflows.Action
@@ -519,7 +498,7 @@ defmodule Zaq.Engine.Workflows.Test.SendReplyStub do
     output_schema: [
       sent: [type: :integer, required: true],
       failed: [type: :integer, required: true],
-      results: [type: {:list, :map}, required: true]
+      results: [type: {:list, {:map, :any, :any}}, required: true]
     ]
 
   @behaviour Zaq.Engine.Workflows.Action
@@ -600,7 +579,7 @@ defmodule Zaq.Engine.Workflows.Test.ListClients do
   use Jido.Action,
     name: "test_list_clients",
     schema: [source: [type: :string, required: false]],
-    output_schema: [clients: [type: :list, required: true]]
+    output_schema: [clients: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -625,8 +604,8 @@ defmodule Zaq.Engine.Workflows.Test.CategorizeBySize do
   @moduledoc false
   use Jido.Action,
     name: "test_categorize_by_size",
-    schema: [items: [type: :list, required: true]],
-    output_schema: [results: [type: :list, required: true]]
+    schema: [items: [type: {:list, {:map, :any, :any}}, required: true]],
+    output_schema: [results: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -655,10 +634,10 @@ defmodule Zaq.Engine.Workflows.Test.Sleep do
   use Jido.Action,
     name: "test_sleep",
     schema: [
-      results: [type: :list, required: true],
+      results: [type: {:list, :any}, required: true],
       duration_ms: [type: :integer, required: false, default: 200]
     ],
-    output_schema: [results: [type: :list, required: true]]
+    output_schema: [results: [type: {:list, :any}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -724,8 +703,8 @@ defmodule Zaq.Engine.Workflows.Test.FlattenClients do
   @moduledoc false
   use Jido.Action,
     name: "test_flatten_clients",
-    schema: [results: [type: :list, required: true]],
-    output_schema: [clients: [type: :list, required: true]]
+    schema: [results: [type: {:list, {:map, :any, :any}}, required: true]],
+    output_schema: [clients: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -750,7 +729,7 @@ defmodule Zaq.Engine.Workflows.Test.EmitItems do
   use Jido.Action,
     name: "test_emit_items",
     schema: [input: [type: :any]],
-    output_schema: [items: [type: :list, required: true]]
+    output_schema: [items: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -859,7 +838,7 @@ defmodule Zaq.Engine.Workflows.Test.EmitNumbers do
   use Jido.Action,
     name: "test_emit_numbers",
     schema: [input: [type: :any]],
-    output_schema: [nums: [type: :list, required: true]]
+    output_schema: [nums: [type: {:list, :integer}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -925,7 +904,7 @@ defmodule Zaq.Engine.Workflows.Test.EmitIndexedItems do
   use Jido.Action,
     name: "test_emit_indexed_items",
     schema: [count: [type: :integer, required: false, default: 3]],
-    output_schema: [items: [type: :list, required: true]]
+    output_schema: [items: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 
@@ -946,8 +925,8 @@ defmodule Zaq.Engine.Workflows.Test.RecordItemTime do
   """
   use Jido.Action,
     name: "test_record_item_time",
-    schema: [items: [type: :list, required: true]],
-    output_schema: [items: [type: :list, required: true]]
+    schema: [items: [type: {:list, {:map, :any, :any}}, required: true]],
+    output_schema: [items: [type: {:list, {:map, :any, :any}}, required: true]]
 
   use Zaq.Engine.Workflows.Action
 

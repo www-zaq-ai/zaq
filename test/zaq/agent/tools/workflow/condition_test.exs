@@ -2,9 +2,79 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Jido.AI.ToolAdapter
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Workflow.Condition
+  alias Zaq.Engine.Workflows.Action
 
   @ctx %{}
+
+  describe "validated Action contract" do
+    test "advertises maps and strings without making optional fields Batch inputs" do
+      schema = ToolAdapter.from_action(Condition).parameter_schema
+
+      assert schema.required == [:input]
+      assert %{anyOf: [%{type: :object}, %{type: :string}]} = schema.properties.input
+      assert %{type: :array, items: %{type: :object}} = schema.properties.conditions
+      assert {:ok, {:input, :item}} = Action.batch_field(Condition)
+    end
+
+    test "uses the root fallback and defaults when authored fields are omitted" do
+      assert {:ok, %{passed: true, input: %{"status" => "open"}}} =
+               ActionContract.execute(Condition, %{"status" => "open"}, @ctx)
+    end
+
+    test "passes through resolved maps, resolved strings and unmatched literal strings" do
+      fact = %{"active" => true}
+      context = %{__cascade__: %{"start" => %{"record" => fact, "label" => "ready"}}}
+
+      for {input, expected} <- [
+            {"start.record", fact},
+            {"start.label", "ready"},
+            {"literal", "literal"}
+          ] do
+        assert {:ok, %{passed: true, input: ^expected}} =
+                 ActionContract.execute(Condition, %{"input" => input}, context)
+      end
+    end
+
+    test "keeps routing output free of input for passing and failing JSONB rules" do
+      for {active, expected} <- [{true, true}, {false, false}] do
+        rules = [%{"key" => "active", "value" => true}]
+
+        assert {:ok, %{passed: ^expected} = result} =
+                 ActionContract.execute(
+                   Condition,
+                   %{
+                     "input" => %{"active" => active},
+                     "conditions" => rules,
+                     "on_fail" => "continue"
+                   },
+                   @ctx
+                 )
+
+        refute Map.has_key?(result, :input)
+        assert Map.get(result, :failed_conditions, []) == if(active, do: [], else: rules)
+      end
+    end
+
+    property "rejects unsupported resolved inputs before applying condition defaults" do
+      invalid = one_of([integer(), float(), boolean(), constant(nil), list_of(integer())])
+
+      check all(value <- invalid, mode <- member_of([:halt, :continue])) do
+        params = %{
+          input: "start.value",
+          on_fail: mode,
+          conditions: [%{"key" => "x", "value" => 1, "default" => 1}]
+        }
+
+        context = %{__cascade__: %{"start" => %{"value" => value}}}
+
+        assert {:error, "Condition input must resolve to a map or string"} =
+                 Condition.run(params, context)
+      end
+    end
+  end
 
   describe "run/2 — all conditions pass" do
     test "atom-keyed input" do

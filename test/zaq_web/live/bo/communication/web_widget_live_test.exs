@@ -500,6 +500,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
     create(view, "Unknown readiness")
+    view |> element("#generate-widget-key") |> render_click()
     config = Repo.get_by!(ChannelConfig, name: "Unknown readiness")
     on_exit(fn -> WebBridge.stop_runtime(%{id: config.id, provider: "web_widget"}) end)
     view |> element("#toggle-widget-#{config.id}") |> render_click()
@@ -524,6 +525,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
     create(view, "Ready widget")
+    view |> element("#generate-widget-key") |> render_click()
     config = Repo.get_by!(ChannelConfig, name: "Ready widget")
     on_exit(fn -> WebBridge.stop_runtime(%{id: config.id, provider: "web_widget"}) end)
     view |> element("#toggle-widget-#{config.id}") |> render_click()
@@ -580,6 +582,30 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     refute Repo.get!(ChannelConfig, config.id).enabled
   end
 
+  test "authentication key generation unlocks widget activation", %{conn: conn} do
+    configure_adapter()
+    assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
+
+    view |> element("#new-widget-config") |> render_click()
+    assert has_element?(view, "#widget-enabled[disabled]")
+    create(view, "Key required")
+    config = Repo.get_by!(ChannelConfig, name: "Key required")
+
+    assert has_element?(view, "#widget-enabled[disabled]")
+    assert has_element?(view, "#widget-enable-key-hint", "Generate an authentication key")
+    assert has_element?(view, "#toggle-widget-#{config.id}[disabled]")
+
+    render_click(view, "toggle_enabled", %{"id" => to_string(config.id)})
+    assert render(view) =~ "Generate an authentication key before enabling this widget."
+    refute Repo.get!(ChannelConfig, config.id).enabled
+
+    view |> element("#generate-widget-key") |> render_click()
+    assert has_element?(view, "#widget-enabled:not([disabled])")
+    refute has_element?(view, "#widget-enable-key-hint")
+    assert has_element?(view, "#toggle-widget-#{config.id}:not([disabled])")
+  end
+
   test "banner toggles only the target connector and allows disabling without prerequisites", %{
     conn: conn
   } do
@@ -626,6 +652,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     assert :ok = Zaq.System.set_global_base_url("https://zaq.example.test")
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
     create(view, "Toggle revision")
+    view |> element("#generate-widget-key") |> render_click()
     config = Repo.get_by!(ChannelConfig, name: "Toggle revision")
     view |> element("#close-widget-modal") |> render_click()
     config |> Ecto.Changeset.change(name: "Changed elsewhere") |> Repo.update!()

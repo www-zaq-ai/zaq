@@ -22,7 +22,15 @@ defmodule Zaq.Engine.ApiTest do
   defmodule StubConversations do
     def finalize_incoming(user_message_id, finalization_token, result, _opts) do
       send(self(), {:finalize_called, user_message_id, finalization_token, result})
-      {:ok, %{conversation_id: "conversation-1", assistant_message_id: "assistant-1"}}
+
+      {:ok,
+       %{
+         conversation_id: "conversation-1",
+         user_message_id: user_message_id,
+         assistant_message_id: "assistant-1",
+         origin: :committed,
+         outcome: %{status: :completed, body: result.answer, sources: [], error: false}
+       }}
     end
 
     def persist_message_history(incoming, message) do
@@ -133,7 +141,14 @@ defmodule Zaq.Engine.ApiTest do
     result = Api.handle_event(event, :finalize_incoming, nil)
 
     assert result.response ==
-             {:ok, %{conversation_id: "conversation-1", assistant_message_id: "assistant-1"}}
+             {:ok,
+              %{
+                conversation_id: "conversation-1",
+                user_message_id: "user-message-1",
+                assistant_message_id: "assistant-1",
+                origin: :committed,
+                outcome: %{status: :completed, body: "ok", sources: [], error: false}
+              }}
 
     assert_received {:finalize_called, "user-message-1", "finalization-token-1", ^outcome}
   end

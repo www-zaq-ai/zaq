@@ -265,6 +265,35 @@ defmodule Zaq.Channels.WebBridgeTest do
     assert delivery.consumer == :widget
   end
 
+  test "widget completion uses the finalized content and publishes only public citation fields" do
+    {_delivery, context} = widget_delivery()
+    path = "data_source/google_drive/1/file-id"
+    source = %{"index" => 1, "type" => "document", "path" => path, "label" => "Guide.pdf"}
+
+    outgoing = %Outgoing{
+      body: "See [1]",
+      provider: :web_widget,
+      channel_id: "native-chat",
+      routing_context: context,
+      metadata: %{
+        request_id: "request-1",
+        sources: [source]
+      }
+    }
+
+    assert {:ok, %{delivered: true}} = WebBridge.send_reply(outgoing, %{})
+
+    assert_receive {:web_response, "response.message.complete",
+                    %Response{
+                      payload: %{
+                        body: "See [1]",
+                        sources: [public_source]
+                      }
+                    }}
+
+    assert public_source == %{"index" => 1, "type" => "document", "label" => "Guide.pdf"}
+  end
+
   defp widget_delivery do
     topic = "widget:#{Ecto.UUID.generate()}"
     Phoenix.PubSub.subscribe(Zaq.PubSub, topic)

@@ -411,13 +411,23 @@ a folder. The BO Web browsing tab reuses the datasource folder picker under
 `/bo/system-config?tab=web_browsing`, saving through Engine events. It displays
 the configured allowlist and folder separately from Skills settings.
 
-The `web_browsing` action reads this policy before running any browser command;
-the model cannot provide `allowed_domains`. Deployments using the previous
+The `web_browsing` action reads this policy before running browser commands;
+closing a registered session does not require the policy to be available.
+The model cannot provide `allowed_domains`. Deployments using the previous
 `AGENT_BROWSER_ALLOWED_DOMAINS` environment restriction must save the same
 hostnames in global settings **before deployment**; the environment variable is
 no longer a policy source for the action. After changing allowed domains, restart every Agent container so existing
-`agent-browser` daemons cannot retain a previous policy. Screenshot destination
-changes will apply to the next capture without moving previously stored files.
+`agent-browser` daemons cannot retain a previous policy. Browser sessions are
+scoped to the request that opens them. Engine schedules cleanup when that
+request ends, including failure or cancellation. Use the same session within
+a request; bare workflow actions require a trusted native request context.
+Cleanup covers reachable sessions, with no recovery for Engine state loss or
+an unreachable daemon.
+ZAQ puts each session in a private socket directory under
+`AGENT_BROWSER_SOCKET_DIR` (`/tmp` by default on Unix). Use a short local path
+that leaves room for the session name within the socket path limit.
+Screenshot destination changes apply to the next capture without moving
+previously stored files.
 
 The `screenshot` command captures the current viewport of the current HTTP(S)
 page in the existing browser session. It reads the final URL (after redirects),

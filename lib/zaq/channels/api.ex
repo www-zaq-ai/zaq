@@ -201,14 +201,14 @@ defmodule Zaq.Channels.Api do
     with {:ok, outgoing} <- outgoing_from_event(event),
          {:ok, bridge} <- resolve_bridge(bridge_module, outgoing.provider),
          {:ok, connection_details} <- delivery_connection(bridge_module, outgoing, event.opts) do
-      formatted_outgoing =
+      outgoing_reply =
         outgoing
         |> publish_tool_steps()
         |> maybe_attach_status_message_id()
-        |> MessageFormatter.format_outgoing()
+        |> MessageFormatter.format_reply(bridge)
 
       response =
-        formatted_outgoing
+        outgoing_reply
         |> bridge.send_reply(connection_details)
         |> normalize_delivery_response()
 

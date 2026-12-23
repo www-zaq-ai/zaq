@@ -11,12 +11,13 @@ defmodule Zaq.Agent.Tools.KnowledgeSourcesTest do
              %{"source" => "public.md"},
              %{"source" => ""},
              %{}
-           ]) == ["public.md", "private.md"]
+           ]) == [%{"path" => "public.md"}, %{"path" => "private.md"}]
   end
 
   property "sources preserve first occurrence order without duplicates" do
     check all(paths <- list_of(string(:alphanumeric, min_length: 1, max_length: 30))) do
-      assert KnowledgeSources.from_chunks(Enum.map(paths, &%{"source" => &1})) == Enum.uniq(paths)
+      expected = paths |> Enum.uniq() |> Enum.map(&%{"path" => &1})
+      assert KnowledgeSources.from_chunks(Enum.map(paths, &%{"source" => &1})) == expected
     end
   end
 end

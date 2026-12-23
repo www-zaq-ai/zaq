@@ -1,6 +1,8 @@
 defmodule Zaq.Agent.Tools.Workflow.ToUtcDateTimeTest do
   use ExUnit.Case, async: true
 
+  alias Jido.AI.ToolAdapter
+  alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.Workflow.ToUtcDateTime
 
   test "converts an offset datetime to UTC" do
@@ -21,9 +23,32 @@ defmodule Zaq.Agent.Tools.Workflow.ToUtcDateTimeTest do
   end
 
   test "documents delay input with an example" do
-    delay_doc = ToUtcDateTime.schema() |> Keyword.fetch!(:delay) |> Keyword.fetch!(:doc)
+    schema = ToolAdapter.from_action(ToUtcDateTime).parameter_schema
+    assert %{type: :object, description: delay_doc} = schema.properties.delay
 
     assert delay_doc =~ "%{amount: 15, unit: \"minutes\"}"
+  end
+
+  test "advertises and validates the nested delay fields" do
+    schema = ToolAdapter.from_action(ToUtcDateTime).parameter_schema
+
+    assert %{properties: %{amount: %{type: :integer}, unit: %{enum: units}}} =
+             schema.properties.delay
+
+    assert "minute" in units
+    assert "minutes" in units
+    context = %{now: ~U[2026-07-15 12:00:00Z]}
+
+    for unit <- ["minute", "minutes"] do
+      params = %{"delay" => %{"amount" => 1, "unit" => unit}}
+
+      assert {:ok, %{datetime: "2026-07-15T12:01:00Z"}} =
+               ActionContract.execute(ToUtcDateTime, params, context)
+    end
+
+    for delay <- [%{"amount" => 0, "unit" => "minute"}, %{"amount" => 1, "unit" => "fortnight"}] do
+      assert {:error, _} = ActionContract.validate(ToUtcDateTime, %{"delay" => delay})
+    end
   end
 
   test "requires exactly one supported input" do

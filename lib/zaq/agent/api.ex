@@ -36,6 +36,7 @@ defmodule Zaq.Agent.Api do
   alias Zaq.Agent.Tools.DataSource.{CreateDocument, ListDocuments}
   alias Zaq.Channels.EventNames
   alias Zaq.Contracts.CredentialMutation
+  alias Zaq.Engine.Events, as: EngineEvents
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
   alias Zaq.Event
   alias Zaq.EventHop
@@ -106,6 +107,17 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, :processing_status, _context),
     do: %{event | response: RequestControl.processing_status(event), next_hop: nil}
+
+  def handle_event(%Event{} = event, :close_browser_session, _context) do
+    response =
+      if event.opts[:confidential] == true and is_map(event.request) do
+        Jido.Exec.run(Zaq.Agent.Tools.Web.CloseBrowserSession, event.request, %{}, max_retries: 0)
+      else
+        {:error, :invalid_cleanup_event}
+      end
+
+    %{event | response: response}
+  end
 
   def handle_event(%Event{request: params} = event, :list_documents, context)
       when is_map(params),
@@ -227,6 +239,19 @@ defmodule Zaq.Agent.Api do
 
   def handle_event(%Event{} = event, :system_config_agent_list_active_agents, _context) do
     %{event | response: Agent.list_active_agents()}
+  end
+
+  def handle_event(%Event{} = event, :authorize_scheduled_action, _context) do
+    response =
+      case event do
+        %Event{actor: %{configured_agent_id: id}, request: %{action_key: key}} ->
+          Agent.authorize_registered_tool(id, key)
+
+        _ ->
+          {:error, :action_not_authorized}
+      end
+
+    %{event | response: response}
   end
 
   def handle_event(%Event{} = event, :system_config_mcp_get_endpoint, _context) do
@@ -689,14 +714,9 @@ defmodule Zaq.Agent.Api do
       node_router_mod = Keyword.get(event.opts, :node_router, Zaq.NodeRouter)
 
       case prepare_response_context(node_router_mod, event, outgoing) do
-        {:ok, outgoing, persisted} ->
-          HistorySync.complete(
-            Keyword.get(event.opts, :history_session),
-            persisted,
-            outgoing
-          )
-
-          schedule_persisted_outgoing(event, outgoing, persisted)
+        {:ok, reply, finalized} ->
+          HistorySync.complete(Keyword.get(event.opts, :history_session), finalized, outgoing)
+          schedule_return_hop(event, reply)
 
         {:error, reason, outgoing} ->
           log_persist_failure(event, reason)
@@ -722,65 +742,25 @@ defmodule Zaq.Agent.Api do
     do: %{event | response: other}
 
   defp prepare_response_context(router, event, outgoing) do
-    case reserve_bound_response(router, event, outgoing, conversation_binding(event.assigns)) do
-      {:ok, outgoing} ->
-        case persist_response_context(router, event, outgoing) do
-          {:ok, persisted} -> {:ok, outgoing, persisted}
-          {:error, reason} -> {:error, reason, outgoing}
-        end
-
-      {:error, reason} ->
-        {:error, reason, outgoing}
-    end
-  end
-
-  defp reserve_bound_response(_router, _event, _outgoing, nil),
-    do: {:error, :invalid_conversation_binding}
-
-  defp reserve_bound_response(router, event, outgoing, binding) do
-    request = Map.take(binding, [:user_message_id, :execution_id, :finalization_token])
-
-    reservation =
-      Event.new(request, :engine,
-        actor: event.actor,
-        trace_id: event.trace_id,
-        opts: [action: :reserve_answer_identity, confidential: true]
-      )
-
-    case router.dispatch(reservation) do
-      %{response: {:ok, %{assistant_message_id: id}}} when is_binary(id) ->
-        bind_response_identity(outgoing, id)
-
-      %{response: {:error, reason}} ->
-        {:error, reason}
-
-      _ ->
-        {:error, :invalid_answer_reservation}
-    end
-  end
-
-  defp bind_response_identity(outgoing, id) do
-    existing = [
-      outgoing.metadata[:assistant_message_id],
-      outgoing.metadata["assistant_message_id"]
-    ]
-
-    with {:ok, ^id} <- Ecto.UUID.cast(id),
-         true <- Enum.all?(existing, &(is_nil(&1) or &1 == id)) do
-      metadata =
-        outgoing.metadata
-        |> Map.delete("assistant_message_id")
-        |> Map.put(:assistant_message_id, id)
-
-      {:ok, %{outgoing | metadata: metadata}}
+    with %{} = binding <- conversation_binding(event.assigns),
+         {:ok, id} <- EngineEvents.reserve_answer_identity(event, binding, router),
+         {:ok, reserved} <- Outgoing.bind_answer_identity(outgoing, id) do
+      finalize_response(router, event, binding, reserved)
     else
-      false -> {:error, :answer_identity_conflict}
-      _ -> {:error, :invalid_answer_reservation}
+      nil -> {:error, :invalid_conversation_binding, outgoing}
+      {:error, reason} -> {:error, reason, outgoing}
     end
   end
 
-  defp schedule_persisted_outgoing(event, outgoing, persisted),
-    do: schedule_return_hop(event, enrich_outgoing_with_persistence(outgoing, persisted))
+  defp finalize_response(router, event, binding, outgoing) do
+    with {:ok, finalized} <-
+           EngineEvents.finalize_incoming(event, binding, outgoing.metadata, router),
+         {:ok, reply} <- Outgoing.with_finalization(outgoing, finalized) do
+      {:ok, reply, finalized}
+    else
+      {:error, reason} -> {:error, reason, outgoing}
+    end
+  end
 
   defp log_persist_failure(%Event{} = event, reason) do
     Logger.error(
@@ -831,97 +811,6 @@ defmodule Zaq.Agent.Api do
         opts: Keyword.put(event.opts, :action, :deliver_outgoing)
     }
   end
-
-  defp persist_response_context(
-         node_router_mod,
-         %Event{} = event,
-         %Outgoing{} = outgoing
-       ) do
-    with {:ok, persist_event} <- finalization_event(event, outgoing),
-         {:ok, persisted} <-
-           normalize_persistence_response(
-             node_router_mod.dispatch(%{persist_event | assigns: event.assigns}).response
-           ),
-         :ok <- matching_persisted_identity(outgoing, persisted) do
-      {:ok, persisted}
-    end
-  end
-
-  defp matching_persisted_identity(outgoing, persisted) do
-    reserved = outgoing.metadata[:assistant_message_id]
-    stored = persisted[:assistant_message_id] || persisted["assistant_message_id"]
-
-    if is_nil(stored) or is_nil(reserved) or stored == reserved,
-      do: :ok,
-      else: {:error, :answer_identity_conflict}
-  end
-
-  defp normalize_persistence_response(response) do
-    case response do
-      :ok -> {:ok, %{}}
-      {:ok, persisted} when is_map(persisted) -> {:ok, persisted}
-      {:ok, _} -> {:ok, %{}}
-      {:error, reason} -> {:error, reason}
-      other -> {:error, {:invalid_persist_response, other}}
-    end
-  end
-
-  defp finalization_event(%Event{} = event, outgoing) do
-    case conversation_binding(event.assigns) do
-      %{user_message_id: user_message_id, finalization_token: finalization_token} ->
-        {:ok,
-         Event.new(
-           %{
-             user_message_id: user_message_id,
-             finalization_token: finalization_token,
-             execution_id: conversation_binding(event.assigns)[:execution_id],
-             outcome: outgoing.metadata
-           },
-           :engine,
-           actor: event.actor,
-           opts: [action: :finalize_incoming],
-           trace_id: event.trace_id
-         )}
-
-      nil ->
-        {:error, :invalid_conversation_binding}
-    end
-  end
-
-  defp enrich_outgoing_with_persistence(%Outgoing{} = outgoing, persisted)
-       when is_map(persisted) do
-    metadata =
-      outgoing.metadata
-      |> Map.delete(:trace_artifacts)
-      |> Map.delete("trace_artifacts")
-      |> maybe_put_persisted(
-        :conversation_id,
-        Map.get(persisted, :conversation_id) || Map.get(persisted, "conversation_id")
-      )
-      |> put_persisted_answer_identity(persisted)
-      |> maybe_put_persisted(
-        :user_message_id,
-        Map.get(persisted, :user_message_id) || Map.get(persisted, "user_message_id")
-      )
-
-    %{outgoing | metadata: metadata}
-  end
-
-  defp put_persisted_answer_identity(metadata, persisted) do
-    if Map.has_key?(persisted, :assistant_message_id) or
-         Map.has_key?(persisted, "assistant_message_id") do
-      Map.put(
-        metadata,
-        :persisted_assistant_message_id,
-        Map.get(persisted, :assistant_message_id) || Map.get(persisted, "assistant_message_id")
-      )
-    else
-      metadata
-    end
-  end
-
-  defp maybe_put_persisted(metadata, _key, nil), do: metadata
-  defp maybe_put_persisted(metadata, key, value), do: Map.put(metadata, key, value)
 
   defp guard_error_outgoing(%Incoming{} = incoming) do
     Outgoing.from_pipeline_result(incoming, %{

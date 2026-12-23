@@ -10,16 +10,11 @@ runtime, trust and delivery contract. BO's working consumer is
 
 ## Install an adapter-owned runtime
 
-### Included candidate package
+### Included package
 
-ZAQ pins `www-zaq-ai/web_widget` to the verified-profile and recipient-recovery candidate
-from [#30](https://github.com/www-zaq-ai/web_widget/pull/30), built on the supervised-host
-contract introduced by [#24](https://github.com/www-zaq-ai/web_widget/pull/24).
-[`mix.exs`](../../mix.exs) and
-[`mix.lock`](../../mix.lock) own the exact revision. This is an integration candidate,
-not an assertion that the changes have merged into `main`. After acceptance and merge, change the dependency
-selector in `mix.exs` from `ref` to `branch: "main"`, run
-`mix deps.update web_widget`, and validate the resulting lock revision again.
+ZAQ pins `www-zaq-ai/web_widget` to the upstream merge of the IPv4 readiness fallback
+([#39](https://github.com/www-zaq-ai/web_widget/pull/39)).
+[`mix.exs`](../../mix.exs) and [`mix.lock`](../../mix.lock) specify the exact revision.
 
 1. Run `mix deps.get` and compile/restart ZAQ. The package's bundled browser assets
    are served at `/web_widget/assets/`; no separate widget npm build, asset copy,

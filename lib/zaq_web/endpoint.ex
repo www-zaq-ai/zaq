@@ -46,6 +46,7 @@ defmodule ZaqWeb.Endpoint do
     from: :zaq,
     gzip: not code_reloading?,
     only: ZaqWeb.static_paths(),
+    only_matching: ~w(favicon-),
     # code_reloading? disabled to avoid crash on Jido studio with Process names carrying a `:`
     raise_on_missing_only: false
 

@@ -1,5 +1,6 @@
 defmodule Zaq.Ingestion.Python.RunnerTest do
   use ExUnit.Case, async: false
+  use ExUnitProperties
 
   import ExUnit.CaptureLog
 
@@ -277,6 +278,42 @@ defmodule Zaq.Ingestion.Python.RunnerTest do
         assert {:ok, output} = Runner.run(context.long_script_name, [])
         assert String.length(output) >= 20_000
       end
+    end
+  end
+
+  property "redacts diagnostic output and logs even when a key spans port chunks" do
+    scripts_dir = with_temp_scripts_dir()
+    script = "echo_diagnostics.py"
+
+    File.write!(Path.join(scripts_dir, script), """
+    import sys
+
+    key, prefix_length = sys.argv[1:]
+    print("⚠ provider rejected " + key + " (401)", file=sys.stderr)
+    print("x" * int(prefix_length) + key + " retry later")
+    """)
+
+    check all(
+            suffix <- string(:alphanumeric, min_length: 16, max_length: 32),
+            split_offset <- integer(1..15),
+            max_runs: 20
+          ) do
+      key = "test-key-#{suffix}"
+      prefix_length = 16_384 - split_offset
+
+      {result, log} =
+        with_log(fn ->
+          Runner.run(script, [key, Integer.to_string(prefix_length)], redact: key)
+        end)
+
+      assert {:ok, output} = result
+
+      assert output ==
+               "⚠ provider rejected [REDACTED] (401)\n" <>
+                 String.duplicate("x", prefix_length) <> "[REDACTED] retry later"
+
+      assert log =~ "⚠ provider rejected [REDACTED] (401)"
+      refute log =~ key
     end
   end
 

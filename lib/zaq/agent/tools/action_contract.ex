@@ -36,10 +36,9 @@ defmodule Zaq.Agent.Tools.ActionContract do
   not implement `validate_params/1`: `{:error, {:invalid_action, module, reason}}`.
   Validation failures are returned exactly as the action / Jido produce them.
 
-  Not every call site goes through this module on purpose (for example
-  `Zaq.Engine.Workflows.StepRunner` and back-office UI code call `run/2`
-  directly). New actions do not need a particular schema format: keep the
-  format used by the surrounding area; all three are supported here.
+  `Zaq.Engine.Workflows.StepRunner` uses `normalize/2` before executing via
+  `Jido.Exec` so the persisted workflow step remains the root of its trace.
+  New actions do not need a particular schema format: all three are supported.
   """
 
   alias Jido.Action.Schema, as: ActionSchema

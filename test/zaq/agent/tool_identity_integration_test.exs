@@ -56,8 +56,11 @@ defmodule Zaq.Agent.ToolIdentityIntegrationTest do
     assert_received {:llm_tool_call, "identity_probe", %{"probe" => true}}
     assert_received {:llm_tool_result, "identity_probe", %{"ok" => true, "result" => result}}
 
+    expected_actor =
+      actor |> Map.put(:configured_agent_id, agent.id) |> Jason.encode!() |> Jason.decode!()
+
     assert result == %{
-             "actor" => Jason.decode!(Jason.encode!(actor)),
+             "actor" => expected_actor,
              "has_flat_identity" => false
            }
 

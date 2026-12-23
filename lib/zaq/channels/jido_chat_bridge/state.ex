@@ -392,17 +392,21 @@ defmodule Zaq.Channels.JidoChatBridge.State do
   end
 
   defp build_chat(config, provider, handler_opts) do
-    bot_name = Settings.jido_chat_bot_name(config) || "zaq"
+    bot_name = Settings.jido_chat_bot_name(config)
 
     {:ok, adapter} = bridge_module().adapter_for(config.provider)
 
     chat =
       Chat.new(
-        user_name: bot_name,
+        user_name: bot_name || "zaq",
         adapters: %{provider => adapter}
       )
 
-    bridge_module().register_handlers(chat, config, handler_opts)
+    bridge_module().register_handlers(
+      chat,
+      config,
+      Map.put(handler_opts, :mention_name, bot_name)
+    )
   end
 
   defp bridge_module do

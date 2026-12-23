@@ -73,6 +73,28 @@ defmodule Zaq.Ingestion.KnowledgeChunksTest do
     end
   end
 
+  test "provider filenames are returned only for accessible source citations" do
+    path = "data_source/google_drive/1/file-id"
+
+    {:ok, doc} =
+      Document.create(%{
+        source: path,
+        title: "Indexed title",
+        metadata: %{"provider_name" => "Employee Handbook.pdf"}
+      })
+
+    first = chunk(doc, 1)
+
+    assert [%{"source_label" => "Employee Handbook.pdf"}] =
+             KnowledgeChunks.hydrate([match(first)], skip_permissions: true)
+
+    assert {:ok, %{chunks: [%{"source_label" => "Employee Handbook.pdf"}]}} =
+             KnowledgeChunks.fetch([first.id], skip_permissions: true)
+
+    assert [%{"source" => ^path} = denied] = KnowledgeChunks.hydrate([match(first)], [])
+    refute Map.has_key?(denied, "source_label")
+  end
+
   test "permission bypass requires literal true rather than a truthy context value" do
     doc = document()
     first = chunk(doc, 1)

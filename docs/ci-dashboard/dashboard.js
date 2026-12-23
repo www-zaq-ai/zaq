@@ -12,6 +12,13 @@ const fallbackLabels = {
   diff_unverified: "Diff unverified",
   empty_diff: "Empty diff",
   unmapped_paths: "Unmapped paths",
+  missing_commits: "Missing commit information",
+  merge_mismatch: "Tested merge did not match the event",
+  base_mismatch: "Could not verify a shared first-parent history for the bases",
+  ambiguous_ancestry: "No unique merge base",
+  malformed_diff: "Malformed Git diff",
+  unsupported_diff: "Unsupported Git change",
+  git_error: "Git could not read the diff",
 };
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
@@ -106,11 +113,33 @@ function showChecks(report) {
 }
 
 function showRuns(runs, selected) {
-  table("run-rows", runs.filter(run => selected === "all" || run.workflow === selected).map(run => [
-    runLink(run.id, run.pullRequest ? `PR #${run.pullRequest} · attempt ${run.attempt}` : `Run ${run.id} · attempt ${run.attempt}`),
-    workflows[run.workflow], date.format(new Date(run.createdAt)), run.mode,
-    fallbackLabels[run.fallback] ?? (run.impacts.join(", ") || "—"), `${minutes(run.elapsedSeconds)} min`,
-  ]), 6, "No runs for the selected workflow.");
+  table("run-rows", runs.filter(run => selected === "all" || run.workflow === selected).map(run => {
+    const impacts = run.impacts.map(impact => impact.replaceAll("_", " ")).join(", ");
+    const selection = fallbackLabels[run.diffFailure ?? run.fallback] ??
+      (run.fullValidation ? `Full validation required: ${impacts}` : impacts || "—");
+    return [
+      runLink(run.id, run.pullRequest ? `PR #${run.pullRequest} · attempt ${run.attempt}` : `Run ${run.id} · attempt ${run.attempt}`),
+      workflows[run.workflow], date.format(new Date(run.createdAt)), run.mode,
+      run.policyVersion === 1 ? selection : `Historical · ${selection}`,
+      `${minutes(run.elapsedSeconds)} min`,
+    ];
+  }), 6, "No runs for the selected workflow.");
+}
+
+function showSelection(selection) {
+  if (!selection) return;
+  text("selection-coverage", `Policy v1 evaluated ${number.format(selection.assessedRuns)} workflow runs. ` +
+    `${number.format(selection.eligibleRuns)} had proposed skips; ` +
+    `${number.format(selection.fullValidationRuns)} required full validation by policy. ` +
+    "Historical runs contribute observed timings only.");
+  get("selection-coverage").hidden = false;
+  const reasons = get("fallback-reasons");
+  for (const [reason, count] of Object.entries(selection.fallbackReasons).sort((a, b) => b[1] - a[1])) {
+    const item = document.createElement("li");
+    item.textContent = `${fallbackLabels[reason] ?? "Other fallback"}: ${number.format(count)}`;
+    reasons.append(item);
+  }
+  reasons.hidden = reasons.children.length === 0;
 }
 
 async function load() {
@@ -123,15 +152,17 @@ async function load() {
   const report = await response.json();
   if (report.version !== 1) throw new Error("Unknown report format");
   const { actualSeconds, proposedSavingsSeconds, missedFailures, missingWorkers } = report.totals;
+  const assessedSeconds = report.selection?.actualSeconds ?? actualSeconds;
   text("status", `Updated ${date.format(new Date(report.generatedAt))} UTC · Last ${report.windowDays} days`);
   text("total-runs", number.format(report.totalRuns));
   text("estimated-savings", `${minutes(proposedSavingsSeconds)} min` +
-    (actualSeconds ? ` (${number.format(100 * proposedSavingsSeconds / actualSeconds)}%)` : ""));
+    (assessedSeconds ? ` (${number.format(100 * proposedSavingsSeconds / assessedSeconds)}%)` : ""));
   text("missed-failures", number.format(missedFailures));
   text("fallbacks", number.format(report.fallbackRuns));
-  text("readiness", `${report.shadowRevisions} PR revisions with evidence from both workflows ` +
+  text("readiness", `${report.selection ? "Policy v1: " : ""}${report.shadowRevisions} PR revisions with evidence from both workflows ` +
     `(${report.shadowRuns} shadow workflow runs over ${report.shadowDays} days). ` +
     "Review target: at least 100 representative PR revisions over two weeks.");
+  showSelection(report.selection);
   text("data-coverage", `Latest ${report.scan.lookbackDays}-day scan: ${report.scan.missingEvidence} missing and ` +
     `${report.scan.invalidEvidence} invalid reports. ${missingWorkers} expected worker outcomes are missing in the reporting window.`);
   showWeeks(report.weeks);
