@@ -3,7 +3,7 @@ defmodule Storybook.Layouts.BoLayout do
 
   def description,
     do:
-      "Main back-office shell — collapsible sidebar, fixed header, flash support, and feature-gated navigation. Every BO LiveView must wrap its content in `bo_layout`."
+      "Main back-office shell — collapsible sidebar, fixed header, flash support, and navigation. Every BO LiveView must wrap its content in `bo_layout`."
 
   def render(assigns) do
     ~H"""
@@ -90,7 +90,6 @@ defmodule Storybook.Layouts.BoLayout do
         flash=&#123;@flash&#125;
         page_title="Dashboard"
         current_path=&#123;@current_path&#125;
-        features_version=&#123;@features_version&#125;
         &gt;
           &lt;!-- your page content here --&gt;
         &lt;/ZaqWeb.Components.BOLayout.bo_layout&gt;</code></pre>
@@ -181,13 +180,6 @@ defmodule Storybook.Layouts.BoLayout do
               required={false}
               default="5000"
               description="Delay before flash is dismissed (ms)."
-            />
-            <.attr_row
-              name="features_version"
-              type="integer"
-              required={false}
-              default="0"
-              description="Feature flag version for license-checking nav items."
             />
             <.attr_row
               name="update_badge_enabled"

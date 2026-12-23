@@ -4,7 +4,7 @@
 
 ZAQ is a single Elixir/OTP application with six routable roles. Role-specific
 supervisors and the web endpoint are enabled per node; shared infrastructure
-(Repo, PubSub, Oban, hooks and add-ons) starts outside those role-specific trees.
+(Repo, PubSub, Oban and hooks) starts outside those role-specific trees.
 The startup and dispatch maps live in `lib/zaq/application.ex`,
 `lib/zaq/node_roles.ex` and `lib/zaq/node_router.ex`.
 

@@ -279,7 +279,7 @@ Every BO page is wrapped in **`ZaqWeb.Components.BOLayout.bo_layout`** — the f
 | Component | `<.bo_layout>` / `<ZaqWeb.Components.BOLayout.bo_layout>` |
 | Storybook | `storybook/layouts/bo_layout.story.exs` |
 
-**Required assigns:** `current_user`, `flash`, `page_title`, `current_path` (request path for active nav), `features_version`.
+**Required assigns:** `current_user`, `flash`, `page_title`, `current_path` (request path for active nav).
 
 Page content goes in the inner slot — never reimplement sidebar, header, or nav chrome in a LiveView. `--zaq-layout-page-inset` applies to the main content region inside this shell.
 
@@ -289,7 +289,6 @@ Page content goes in the inner slot — never reimplement sidebar, header, or na
   flash={@flash}
   page_title="My Page"
   current_path={@current_path}
-  features_version={@features_version}
 >
   <%!-- page content only — no sidebar or outer chrome --%>
 </ZaqWeb.Components.BOLayout.bo_layout>
@@ -521,7 +520,6 @@ Shell classes consume semantic tokens and adapt in dark mode automatically.
 | Card shell (component) | `ZaqWeb.Components.DesignSystem.CardShell` | `card_shell/1` | Navigable or muted wrapper; primary / footer / secondary links |
 | Metric card | `ZaqWeb.Components.DesignSystem.MetricCard` | `metric_card/1` | KPI display |
 | Diagnostic card | `ZaqWeb.Components.DesignSystem.DiagnosticCard` | `diagnostic_card/1` | system health summary |
-| Addon upsell card | `ZaqWeb.Components.DesignSystem.AddonUpsellCard` | `addon_upsell_card/1` | feature gating / upsell |
 
 #### Navigation and status
 

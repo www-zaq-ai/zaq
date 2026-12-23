@@ -21,6 +21,10 @@ defmodule Zaq.Engine.Extension.Protocol do
   @manual "enrollment.manual.v1"
   @closure_auto "enrollment.closure.auto.v1"
   @enrollment_envelope_floor 65_536
+  @licensing "licensing.v1"
+  @licensing_fetch "licensing.fetch.v1"
+  @licensing_envelope_floor 65_536
+  @fetch_envelope_floor 98_304
   @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover, @enrollment]
 
   @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
@@ -87,14 +91,38 @@ defmodule Zaq.Engine.Extension.Protocol do
 
   def enrollment_features(_, _, _), do: []
 
+  @doc "Selects license operations whose Action replies fit the negotiated envelope."
+  def licensing_features(hello, %{max_reply_envelope_bytes: reply_limit}, limit)
+      when reply_limit >= @licensing_envelope_floor and limit >= @licensing_envelope_floor do
+    caps = hello.capabilities
+
+    if execution_timeout?(hello) and @licensing in caps do
+      [:base | fetch_feature(caps, min(reply_limit, limit))]
+    else
+      []
+    end
+  end
+
+  def licensing_features(_, _, _), do: []
+
+  defp fetch_feature(caps, limit) when limit >= @fetch_envelope_floor,
+    do: if(@licensing_fetch in caps, do: [:fetch], else: [])
+
+  defp fetch_feature(_, _), do: []
+
   defp offered_capabilities do
-    if max_envelope_bytes() >= @enrollment_envelope_floor,
-      do: @capabilities ++ [@manual, @closure_auto],
-      else: @capabilities
+    limit = max_envelope_bytes()
+    enrollment = if limit >= @enrollment_envelope_floor, do: [@manual, @closure_auto], else: []
+    licensing = if limit >= @licensing_envelope_floor, do: [@licensing], else: []
+    fetch = if limit >= @fetch_envelope_floor, do: [@licensing_fetch], else: []
+    @capabilities ++ enrollment ++ licensing ++ fetch
   end
 
   @doc "Wraps a typed enrollment request on the current negotiated stream."
   def enrollment_request(id, request), do: envelope(id, {:enrollment_request, request})
+
+  @doc "Wraps a typed licensing request on the current negotiated stream."
+  def license_request(id, request), do: envelope(id, {:license_request, request})
 
   @doc "Validates the managed identity from the negotiated authenticated stream."
   def managed(%GatewayHello{managed_tls: managed, capabilities: capabilities}, replacement) do

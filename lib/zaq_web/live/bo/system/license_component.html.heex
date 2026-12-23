@@ -1,0 +1,251 @@
+<div id={@id} class="space-y-4">
+  {render_slot(@inner_block, license_upload(assigns))}
+
+  <p :if={@busy} role="status" class="zaq-text-body-sm">
+    {case @busy do
+      :upload -> "Sending license to Gateway…"
+      :fetch -> "Gateway is fetching licenses…"
+      :inspect -> "Reading selected license…"
+      :list -> "Loading Gateway license history…"
+    end}
+  </p>
+  <FeedbackBanner.feedback_banner
+    :if={@notice}
+    id="license-notice"
+    kind={elem(@notice, 0)}
+    message={elem(@notice, 1)}
+    auto_dismiss={false}
+    dismissible={false}
+  />
+  <ul :if={@results != []} id="license-results" role="status" class="space-y-2 zaq-text-body-sm">
+    <li :for={result <- @results} class="flex flex-wrap items-center gap-2">
+      <% {label, tone} = outcome_badge(result.outcome) %>
+      <span class="break-all">{result.license_id}</span>
+      <Table.table_badge status={label} tone={tone} />
+    </li>
+  </ul>
+  <FeedbackBanner.feedback_banner
+    :if={@read_error}
+    id="license-history-error"
+    kind={:warning}
+    message={history_error(@read_error)}
+    auto_dismiss={false}
+    dismissible={false}
+  />
+  <Button.button
+    :if={@read_error && @read_error != :unauthorized}
+    variant={:tertiary}
+    phx-click="first"
+    phx-target={@myself}
+    disabled={not is_nil(@busy)}
+  >
+    Reload history
+  </Button.button>
+
+  <MasterDetailLayout.master_detail
+    show_detail={not is_nil(@detail)}
+    detail_id="gateway-license-detail"
+    container_class="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]"
+    master_when_detail_class="min-w-0"
+    master_when_no_detail_class="min-w-0 lg:col-span-2"
+    detail_class={
+      if @detail && @detail.item.effective,
+        do: "min-w-0 order-first lg:order-none",
+        else: "min-w-0"
+    }
+  >
+    <:master>
+      <CardShell.card_shell id="gateway-license-history" variant={:muted} class="space-y-3">
+        <div
+          id="gateway-license-history-header"
+          class="flex flex-wrap items-center justify-between gap-3"
+        >
+          <h2 class="zaq-text-h3">Loaded on this Gateway</h2>
+          <Button.button
+            id="gateway-license-fetch"
+            variant={:secondary}
+            phx-click="fetch"
+            phx-target={@myself}
+            disabled={not ready?(assigns) or not @page.fetch_supported or not is_nil(@busy)}
+          >
+            Fetch licenses
+          </Button.button>
+        </div>
+        <p :if={@page && not @page.fetch_supported} class="zaq-text-caption">
+          Fetch is unavailable on this Gateway connection.
+        </p>
+        <p :if={@page && @read_error} class="zaq-text-caption">
+          Last loaded snapshot; it may be out of date.
+        </p>
+        <p :if={@detail_unavailable?} role="status" class="zaq-text-body-sm">
+          Could not load the current license’s add-ons. Choose View add-ons to try again.
+        </p>
+        <p
+          :if={
+            @page && @page.items != [] && !@detail && !@busy && !@read_error &&
+              !@detail_unavailable?
+          }
+          class="zaq-text-body-sm"
+        >
+          Choose View add-ons to see a license’s entitlements.
+        </p>
+        <Table.table :if={@page} id="gateway-license-list" wrapper_class="overflow-x-auto">
+          <:head>
+            <Table.table_head_row>
+              <Table.table_cell element={:th}>License</Table.table_cell>
+              <Table.table_cell element={:th}>Status</Table.table_cell>
+              <Table.table_cell element={:th}>Expires</Table.table_cell>
+            </Table.table_head_row>
+          </:head>
+          <:body>
+            <Table.table_empty :if={@page.items == []} colspan={3}>
+              No licenses in this snapshot.
+            </Table.table_empty>
+            <Table.table_row
+              :for={item <- @page.items}
+              variant={
+                if @detail && @detail.item.license_id == item.license_id,
+                  do: :selected,
+                  else: :default
+              }
+            >
+              <% {label, tone} = state_badge(item.state) %>
+              <Table.table_cell>
+                <div class="flex flex-col items-start">
+                  <span>{String.slice(item.license_id, 0, 8)}…{String.slice(
+                    item.license_id,
+                    -4,
+                    4
+                  )}</span>
+                  <Button.button
+                    variant={:tertiary}
+                    phx-click="inspect"
+                    phx-target={@myself}
+                    phx-value-id={item.license_id}
+                    disabled={not ready?(assigns) or not is_nil(@busy)}
+                    aria-label={"View add-ons for license #{item.license_id}"}
+                    aria-pressed={
+                      not is_nil(@detail) and @detail.item.license_id == item.license_id
+                    }
+                  >
+                    View add-ons
+                  </Button.button>
+                </div>
+              </Table.table_cell>
+              <Table.table_cell>
+                <Table.table_badge status={label} tone={tone} />
+              </Table.table_cell>
+              <Table.table_cell>{license_datetime(item.expires_at)}</Table.table_cell>
+            </Table.table_row>
+          </:body>
+        </Table.table>
+        <nav
+          :if={@page && (@cursor || @page.next_cursor)}
+          aria-label="License history pages"
+          class="flex gap-2"
+        >
+          <Button.button
+            :if={@cursor}
+            variant={:ghost}
+            phx-click="first"
+            phx-target={@myself}
+            disabled={not is_nil(@busy)}
+          >
+            First page
+          </Button.button>
+          <Button.button
+            :if={@page.next_cursor}
+            variant={:secondary}
+            phx-click="next"
+            phx-target={@myself}
+            disabled={not ready?(assigns) or not is_nil(@busy)}
+          >
+            Next page
+          </Button.button>
+        </nav>
+      </CardShell.card_shell>
+    </:master>
+    <:detail>
+      <CardShell.card_shell id="selected-gateway-license" variant={:muted} class="space-y-3">
+        <% item = @detail.item %>
+        <h2 class="zaq-text-h3">
+          {if item.effective,
+            do: "Add-ons for the current license",
+            else: "Add-ons for selected license"}
+        </h2>
+        <% {label, tone} = state_badge(item.state) %>
+        <div class="flex flex-wrap items-center gap-2" role="status">
+          <Table.table_badge status={label} tone={tone} />
+          <span class="zaq-text-body-sm">
+            {if item.effective,
+              do: "Effective in this snapshot",
+              else: "Not effective in this snapshot"}
+          </span>
+        </div>
+        <dl class="space-y-2 zaq-text-body-sm">
+          <dt class="zaq-text-caption">License ID</dt>
+          <dd class="break-all">{item.license_id}</dd>
+          <dt class="zaq-text-caption">Starts</dt>
+          <dd>{license_datetime(item.not_before)}</dd>
+          <dt class="zaq-text-caption">Expires</dt>
+          <dd>{license_datetime(item.expires_at)}</dd>
+          <dt :if={item.predecessor_id} class="zaq-text-caption">Predecessor</dt>
+          <dd :if={item.predecessor_id} class="break-all">{item.predecessor_id}</dd>
+        </dl>
+        <h3 class="zaq-text-h4">Included entitlements</h3>
+        <% groups = entitlement_groups(@detail.entitlements) %>
+        <% warning = compatibility_warning(Map.get(groups, :unavailable, [])) %>
+        <FeedbackBanner.feedback_banner
+          :if={warning}
+          id="license-compatibility-warning"
+          kind={:warning}
+          message={warning}
+          auto_dismiss={false}
+          dismissible={false}
+        />
+        <p :if={@detail.entitlements == %{}} class="zaq-text-body-sm">
+          No entitlements reported.
+        </p>
+        <section
+          :for={
+            {group, title} <- [
+              supported: "Supported",
+              unavailable: "Unavailable",
+              not_reported: "Not reported"
+            ]
+          }
+          :if={Map.has_key?(groups, group)}
+          aria-labelledby={"license-entitlements-#{group}"}
+          class="space-y-2"
+        >
+          <h4 id={"license-entitlements-#{group}"} class="zaq-text-body-sm font-semibold">
+            {title}
+          </h4>
+          <dl class="space-y-2 zaq-text-body-sm">
+            <div :for={{name, entry} <- Map.fetch!(groups, group)} class="space-y-1">
+              <% {label, tone} = compatibility_badge(entry.compatibility) %>
+              <dt class="flex flex-wrap items-center gap-2 break-all">
+                <strong>{name}</strong>
+                <Table.table_badge status={label} tone={tone} />
+              </dt>
+              <dd>
+                v{entry.version} · {if entry.required,
+                  do: "Declared required",
+                  else: "Declared optional"}
+                <dl>
+                  <div
+                    :for={{parameter, value} <- Enum.sort(entry.parameters)}
+                    class="flex flex-wrap justify-between gap-x-3 break-all"
+                  >
+                    <dt>{parameter}</dt>
+                    <dd><code>{inspect(value, printable_limit: :infinity)}</code></dd>
+                  </div>
+                </dl>
+              </dd>
+            </div>
+          </dl>
+        </section>
+      </CardShell.card_shell>
+    </:detail>
+  </MasterDetailLayout.master_detail>
+</div>

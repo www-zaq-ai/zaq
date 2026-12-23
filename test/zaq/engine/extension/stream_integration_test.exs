@@ -12,12 +12,24 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     GatewayEnvelope,
     GatewayHello,
     HealthResponse,
-    ProtocolError
+    LicenseFileResult,
+    LicenseImportResult,
+    LicensePage,
+    ProtocolError,
+    UploadLicense
   }
 
   alias Zaq.ExtensionGateway
 
   @moduletag capture_log: true
+  @license_hello {:hello,
+                  %GatewayHello{
+                    selected_version: 1,
+                    capabilities:
+                      ~w(health.v1 actions.v1 actions.execution-timeout.v1 licensing.v1),
+                    max_envelope_bytes: 65_536,
+                    action_limits: ActionProtocol.offer(65_536)
+                  }}
 
   setup context do
     directory = Path.join(System.tmp_dir!(), "zs-#{System.unique_integer([:positive])}")
@@ -103,6 +115,82 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
 
     assert {:error, :unsupported} = Extension.enrollment(:status, %{}, server: runtime)
     refute_receive {:gateway_enrollment_request, ^gateway, _, _}
+  end
+
+  @tag hello: @license_hello
+  test "a maximum upload is correlated, late replies cannot satisfy list, and fetch is gated",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context, licensing_timeout_ms: 500)
+    await_health(runtime, :healthy)
+
+    bytes = String.duplicate("opaque!!", 4_096)
+
+    upload =
+      Task.async(fn -> Extension.licensing(:upload, %{artifact: bytes}, server: runtime) end)
+
+    assert_receive {:gateway_license_request, ^gateway, upload_id,
+                    %{operation: {:upload, %UploadLicense{artifact: ^bytes}}}},
+                   1_000
+
+    assert {:error, :busy} = Extension.licensing(:list, %{}, server: runtime)
+    assert {:error, :unsupported} = Extension.licensing(:fetch, %{}, server: runtime)
+    assert {:error, :outcome_unknown} = Task.await(upload)
+
+    list = Task.async(fn -> Extension.licensing(:list, %{}, server: runtime) end)
+    assert_receive {:gateway_license_request, ^gateway, list_id, %{operation: {:list, _}}}, 1_000
+
+    ExtensionGateway.reply_to_license(
+      gateway,
+      upload_id,
+      {:upload,
+       %LicenseImportResult{
+         results: [
+           %LicenseFileResult{license_id: Ecto.UUID.generate(), outcome: :ACTIVATED}
+         ]
+       }}
+    )
+
+    assert Task.yield(list, 0) == nil
+    ExtensionGateway.reply_to_license(gateway, list_id, {:list, %LicensePage{snapshot: "one"}})
+    assert {:ok, %{items: [], fetch_supported: false}} = Task.await(list)
+    refute_receive {:gateway_license_request, ^gateway, _, %{operation: {:upload, _}}}
+  end
+
+  @tag hello: @license_hello
+  test "an upload interrupted by a disconnect is not sent again on the replacement stream",
+       %{
+         gateway: gateway,
+         directory: directory
+       } = context do
+    runtime = start_runtime(context, reconnect_interval_ms: 20)
+    await_health(runtime, :healthy)
+
+    upload =
+      Task.async(fn -> Extension.licensing(:upload, %{artifact: "opaque"}, server: runtime) end)
+
+    assert_receive {:gateway_license_request, ^gateway, _, %{operation: {:upload, _}}}, 1_000
+    ExtensionGateway.stop(gateway)
+    assert {:error, :outcome_unknown} = Task.await(upload)
+
+    new_gateway = ExtensionGateway.start!(directory, hello: @license_hello)
+    assert_receive {:gateway_request, ^new_gateway, _, _}, 2_000
+    await_health(runtime, :healthy)
+    list = Task.async(fn -> Extension.licensing(:list, %{}, server: runtime) end)
+    assert_receive {:gateway_license_request, ^new_gateway, id, %{operation: {:list, _}}}, 1_000
+    ExtensionGateway.reply_to_license(new_gateway, id, {:list, %LicensePage{snapshot: "new"}})
+    assert {:ok, %{snapshot: "new"}} = Task.await(list)
+    refute_receive {:gateway_license_request, ^new_gateway, _, %{operation: {:upload, _}}}
+  end
+
+  test "a peer without licensing support receives no license commands",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+
+    assert {:error, :unsupported} =
+             Extension.licensing(:upload, %{artifact: "opaque"}, server: runtime)
+
+    refute_receive {:gateway_license_request, ^gateway, _, _}
   end
 
   test "gateway can send an unsupported future operation while no probe is outstanding",

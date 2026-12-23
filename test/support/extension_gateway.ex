@@ -4,7 +4,7 @@ defmodule Zaq.ExtensionGateway do
   use GenServer, restart: :temporary
 
   alias GRPC.Server.Adapters.Cowboy.{Handler, Router}
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayHello
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{GatewayEnvelope, GatewayHello, LicenseReply}
   alias Zaq.ExtensionGateway.{Certificates, Server}
 
   defdelegate certificates!(directory), to: Certificates, as: :generate!
@@ -27,6 +27,14 @@ defmodule Zaq.ExtensionGateway do
   def push(gateway, frame) do
     stream = GenServer.call(gateway, :stream)
     GRPC.Server.send_reply(stream, frame)
+  end
+
+  def reply_to_license(gateway, id, outcome) do
+    push(gateway, %GatewayEnvelope{
+      request_id: id,
+      protocol_version: 1,
+      payload: {:license_reply, %LicenseReply{outcome: outcome}}
+    })
   end
 
   def push_wire(gateway, bytes) do

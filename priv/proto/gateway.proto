@@ -28,6 +28,7 @@ message ZaqEnvelope {
     HandoverPair handover_drained = 32;
     HandoverPair handover_close_ack = 33;
     EnrollmentRequest enrollment_request = 40;
+    LicenseRequest license_request = 41;
   }
 }
 
@@ -45,6 +46,7 @@ message GatewayEnvelope {
     HandoverPair handover_drained = 32;
     HandoverPair handover_close = 33;
     EnrollmentReply enrollment_reply = 40;
+    LicenseReply license_reply = 41;
   }
 }
 
@@ -62,6 +64,138 @@ message GatewayHello {
   uint32 max_envelope_bytes = 3;
   ActionLimits action_limits = 4;
   ManagedTlsHello managed_tls = 5;
+}
+
+// licensing.v1 on the active stream; Fetch also needs licensing.fetch.v1.
+// The envelope ID correlates each attempt. A reconnect never replays requests.
+message LicenseRequest {
+  uint32 timeout_ms = 1;
+  oneof operation {
+    UploadLicense upload = 10;
+    FetchLicenses fetch = 11;
+    ListLicenses list = 12;
+    InspectLicense inspect = 13;
+  }
+}
+
+message UploadLicense {
+  bytes artifact = 1; // Exact .zaqlic bytes, at most 32,768.
+}
+message FetchLicenses {}
+message ListLicenses {
+  optional string snapshot = 1;
+  optional string cursor = 2;
+}
+message InspectLicense {
+  string snapshot = 1;
+  string license_id = 2;
+}
+
+message LicenseReply {
+  // Echo the request operation via the matching outcome. Errors are correlated
+  // via the envelope ID, and never carry raw artifacts or internal messages.
+  oneof outcome {
+    LicenseImportResult upload = 10;
+    LicenseImportResult fetch = 11;
+    LicensePage list = 12;
+    LicenseDetail inspect = 13;
+    LicenseError error = 14;
+  }
+}
+
+message LicenseImportResult {
+  repeated LicenseFileResult results = 1; // Exactly one for upload; 0–2 for fetch.
+}
+
+message LicenseFileResult {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    UNCHANGED = 1;
+    STAGED = 2;
+    ACTIVATED = 3;
+    INVALID = 4;
+    CONFLICT = 5;
+    BLOCKED = 6;
+    UNAVAILABLE = 7;
+    OUTCOME_UNKNOWN = 8;
+  }
+  string license_id = 1;
+  Outcome outcome = 2;
+}
+
+message LicensePage {
+  string snapshot = 1;
+  repeated LicenseSummary items = 2; // At most 20 in stable Gateway-defined order.
+  optional string next_cursor = 3;
+}
+
+message LicenseSummary {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    SCHEDULED = 1;
+    AWAITING_ONLINE = 2;
+    ACTIVE = 3;
+    SUPERSEDED = 4;
+    EXPIRED = 5;
+    BLOCKED = 6;
+    CONFLICT = 7;
+    REPLACEMENT_PENDING = 8;
+  }
+  string license_id = 1;
+  State state = 2;
+  optional int64 not_before = 3; // UTC Unix seconds.
+  optional int64 expires_at = 4; // Exclusive, UTC Unix seconds.
+  bool effective = 5;
+  optional string predecessor_id = 6;
+}
+
+message LicenseDetail {
+  string snapshot = 1;
+  LicenseSummary item = 2;
+  map<string, LicenseEntitlement> entitlements = 3;
+}
+
+message LicenseEntitlement {
+  enum Compatibility {
+    COMPATIBILITY_UNSPECIFIED = 0;
+    SUPPORTED = 1;
+    UNKNOWN = 2;
+    UNSUPPORTED_VERSION = 3;
+    INVALID_PARAMETERS = 4;
+  }
+
+  uint32 version = 1;
+  bool required = 2;
+  map<string, LicenseParameter> parameters = 3;
+  Compatibility compatibility = 4;
+}
+
+message LicenseParameter {
+  oneof value {
+    bool boolean_value = 1;
+    sint64 integer_value = 2;
+    double number_value = 3;
+    string string_value = 4;
+  }
+}
+
+message LicenseError {
+  enum Code {
+    CODE_UNSPECIFIED = 0;
+    DENIED = 1;
+    UNAVAILABLE = 2;
+    CONFLICT = 3;
+    INVALID = 4;
+    NOT_FOUND = 5;
+    RATE_LIMITED = 6;
+    TIME_INTEGRITY = 7;
+    STALE = 8;
+    BUSY = 9;
+    UNSUPPORTED = 10;
+    OUTCOME_UNKNOWN = 11;
+    NOT_BOUND = 12;
+  }
+  Code code = 1;
 }
 
 // A replacement claim is authorized by Ready on the predecessor, not by Hello.

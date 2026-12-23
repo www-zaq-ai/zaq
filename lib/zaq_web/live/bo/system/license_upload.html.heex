@@ -1,0 +1,73 @@
+<div id="license-delivery" class="space-y-3">
+  <h3
+    class="zaq-text-caption font-mono uppercase tracking-wider"
+    style="color: var(--zaq-text-color-body-tertiary);"
+  >
+    Already have a license?
+  </h3>
+  <% selected = List.first(@uploads.license.entries) %>
+  <form
+    id="gateway-license-upload"
+    phx-target={@myself}
+    phx-change="validate_upload"
+    phx-submit="upload"
+    class="mx-auto flex max-w-md flex-wrap items-center justify-center gap-3"
+  >
+    <label
+      id="gateway-license-picker"
+      for={@uploads.license.ref}
+      class="relative flex min-w-0 flex-1 basis-52 items-center gap-2 rounded-lg border border-dashed px-4 py-2.5 text-left focus-within:ring-2 focus-within:ring-[var(--zaq-border-color-accent)]"
+      style="border-color: var(--zaq-border-color-default); color: var(--zaq-text-color-body-secondary);"
+    >
+      <span class="shrink-0" aria-hidden="true">
+        <.icon name="hero-arrow-up-tray" class="zaq-icon-sm" />
+      </span>
+      <span class="zaq-text-caption min-w-0 break-all font-mono" aria-hidden="true">
+        {if selected, do: selected.client_name, else: "Select .zaqlic file…"}
+      </span>
+      <.live_file_input
+        upload={@uploads.license}
+        accept=".zaqlic"
+        disabled={not ready?(assigns) or not is_nil(@busy)}
+        class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+        aria-label="Select .zaqlic file"
+        aria-describedby="license-file-hint"
+      />
+    </label>
+    <Button.button
+      type="submit"
+      variant={:secondary}
+      disabled={not ready?(assigns) or not is_nil(@busy) or is_nil(selected)}
+    >
+      Upload license
+    </Button.button>
+  </form>
+
+  <p id="license-file-hint" class="zaq-text-caption">
+    One .zaqlic file up to 32 KiB. Online-only and offline licenses are accepted.
+  </p>
+  <p :for={error <- upload_errors(@uploads.license)} class="zaq-field-error" role="alert">
+    {upload_error(error)}
+  </p>
+  <div
+    :for={entry <- @uploads.license.entries}
+    class="flex flex-wrap items-center justify-center gap-2"
+  >
+    <Button.button
+      variant={:ghost}
+      phx-click="remove_upload"
+      phx-target={@myself}
+      phx-value-ref={entry.ref}
+      disabled={not is_nil(@busy)}
+    >
+      Remove file
+    </Button.button>
+    <p
+      :for={error <- upload_errors(@uploads.license, entry)}
+      class="zaq-field-error"
+      role="alert"
+    >
+      {upload_error(error)}
+    </p>
+  </div>
+</div>

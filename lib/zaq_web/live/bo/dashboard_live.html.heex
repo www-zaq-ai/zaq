@@ -3,84 +3,72 @@
   flash={@flash}
   page_title="Dashboard"
   current_path={@current_path}
-  features_version={@features_version}
   auto_dismiss={false}
 >
   <.metric_overview metric_cards={@metric_cards} />
 
-  <div class="grid grid-cols-3 gap-6">
+  <div class="grid grid-cols-2 items-start gap-6 lg:grid-cols-3">
     <.services_status_table services={@services} />
-
-    <%!-- Add-ons Card --%>
-    <div data-testid="dashboard-addons-section">
-      <p class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-3">Add-ons</p>
-      <%= if @addon_data do %>
-        <div class="bg-white rounded-xl border border-black/10 p-5 space-y-4">
+    <section
+      class="col-span-2 space-y-3 lg:col-span-1"
+      data-testid="dashboard-addons-section"
+      aria-labelledby="dashboard-addons-heading"
+    >
+      <h2 id="dashboard-addons-heading" class="zaq-text-caption font-mono uppercase">Add-ons</h2>
+      <%= if is_map(@addon_summary) do %>
+        <% days = days_left(@addon_summary.expires_at) %>
+        <CardShell.card_shell id="dashboard-addons-card" class="space-y-4">
           <div class="flex items-center gap-3">
-            <div class="w-9 h-9 rounded-lg bg-emerald-100 grid place-items-center">
-              <svg
-                class="w-[18px] h-[18px] text-emerald-600"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                viewBox="0 0 24 24"
-              >
-                <path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="10" />
-              </svg>
-            </div>
-            <div>
-              <p class="font-mono text-sm font-bold text-black">
-                {@addon_data["company_name"]}
-              </p>
-              <p class="font-mono text-[0.65rem] text-black/40">{@addon_data["license_key"]}</p>
+            <span
+              aria-hidden="true"
+              class="grid size-9 shrink-0 place-items-center rounded-lg"
+              style="background: var(--zaq-surface-color-success); color: var(--zaq-text-color-body-success);"
+            >
+              <.icon name="hero-check-circle" class="zaq-icon-md" />
+            </span>
+            <div class="min-w-0">
+              <p class="zaq-text-body-sm font-mono font-bold">Active Gateway license</p>
+              <p class="zaq-text-caption break-all font-mono">{@addon_summary.id}</p>
             </div>
           </div>
-          <div class="border-t border-black/5 pt-3 space-y-2">
-            <div class="flex justify-between">
-              <p class="font-mono text-[0.7rem] text-black/40">Features</p>
-              <p class="font-mono text-[0.7rem] text-black">
-                {length(@addon_data["features"])}
-              </p>
+          <dl
+            class="space-y-2 border-t pt-3 font-mono zaq-text-caption"
+            style="border-color: var(--zaq-border-color-default);"
+          >
+            <div class="flex justify-between gap-2">
+              <dt>Entitlements</dt>
+              <dd>{@addon_summary.count}</dd>
             </div>
-            <div class="flex justify-between">
-              <p class="font-mono text-[0.7rem] text-black/40">Days Left</p>
-              <p class={[
-                "font-mono text-[0.7rem] font-bold",
-                cond do
-                  @days_left == nil -> "text-black"
-                  @days_left <= 30 -> "text-red-600"
-                  @days_left <= 90 -> "text-amber-600"
-                  true -> "text-emerald-600"
-                end
-              ]}>
-                {@days_left}
-              </p>
+            <div class="flex justify-between gap-2">
+              <dt>Days Left</dt>
+              <dd class="font-bold" style={"color: #{expiry_color(days)};"}>{days}</dd>
             </div>
-          </div>
+          </dl>
           <.extension_health health={@extension_health} />
           <.link
             href={~p"/bo/addons"}
-            class="block text-center font-mono text-[0.75rem] text-[#03b6d4] hover:underline"
+            class="block text-center font-mono zaq-text-caption hover:underline"
+            style="color: var(--zaq-text-color-body-accent);"
             data-testid="addon-summary-cta"
           >
             View Add-ons
           </.link>
-        </div>
+        </CardShell.card_shell>
       <% else %>
-        <.addon_upsell_card
-          variant={:inline}
-          title="No Add-ons"
-          message="Running in basic mode"
+        <% {title, message} = addon_card_copy(@addon_summary, @extension_health) %>
+        <AddonUpsellCard.addon_upsell_card
+          title={title}
+          message={message}
           link_href={~p"/bo/addons"}
         >
           <:icon>
-            <.icon name="hero-exclamation-triangle" class="w-5 h-5" />
+            <.icon name="hero-exclamation-triangle" class="zaq-icon-md" />
           </:icon>
           <:status>
             <.extension_health health={@extension_health} />
           </:status>
-        </.addon_upsell_card>
+        </AddonUpsellCard.addon_upsell_card>
       <% end %>
-    </div>
+    </section>
   </div>
 </ZaqWeb.Components.BOLayout.bo_layout>

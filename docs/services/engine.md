@@ -103,9 +103,8 @@ for request/actor preservation and the distinction from legacy generic invoke ca
 to the local gateway. During credential renewal it opens one replacement
 connection and drains the old stream after cutover. Health probes use the
 existing streams.
-Health is connectivity only: it does not enable features, validate a license, or
-change `Zaq.Addons.FeatureStore`. Gateway failures do not block ZAQ startup or
-ordinary open-source operation.
+Health reports connectivity. It does not validate licenses or grant entitlements.
+Gateway failures do not block ZAQ startup or ordinary open-source operation.
 
 Set `ZAQ_EXTENSION_SHARED_ROOT` to the absolute path to the Gateway publication
 directory on each participating Engine node. ZAQ reads `current/manifest`
@@ -120,8 +119,10 @@ differ between containers.
 In **System Configuration → Gateway enrollment**, a super admin can prepare the
 installation fingerprint, submit the installation ID and token from authenticated
 Portal setup, and check or resume a saved attempt. The page reads status on
-opening; use **Check status** for subsequent results and **Resume enrollment**
-to retry the original request. After a definitive rejection and credential
+opening and for up to 30 seconds after **Start enrollment** or **Resume
+enrollment** reports an unsettled result. Automatic checks read status only.
+Use **Check status** after those checks end, or **Resume enrollment** to
+explicitly retry the original request. After a definitive rejection and credential
 cleanup, enter a fresh token and correct the installation ID if needed. The
 prepared fingerprint is retained. Engine checks the current operator on each
 confidential request and sends it on the existing authenticated Extension
@@ -275,11 +276,45 @@ from ordinary tests. With the pinned compiler installed, run them explicitly:
 mix test test/tooling/extension_proto_test.exs --include protobuf
 ```
 
+#### Back Office Gateway licensing
+
+The **Gateway licenses** section under **Settings → Add-ons** is available to
+super admins. It uses the
+confidential `:extension_licensing` Engine Event on the active authenticated
+stream. The Gateway verifies uploaded `.zaqlic` bytes and owns activation,
+authorization, history and the effective entitlement decision. The page lists
+loaded licenses and inspects a selected snapshot without changing it.
+
+- `licensing.v1` enables Upload, List and Inspect. It requires `actions.v1`,
+  `actions.execution-timeout.v1` and at least 65,536 bytes for both the
+  negotiated envelope and complete Action reply.
+- `licensing.fetch.v1` also requires the base capability and at least 98,304
+  bytes in both limits. A peer should select it only when Gateway-to-Portal
+  retrieval is ready. The Gateway uses `general.http_request` to retrieve
+  applicable files; ZAQ does not own the signed Portal exchanges.
+- Upload sends at most 32,768 exact bytes. List returns up to 20 summaries;
+  subsequent pages and Inspect refer to the same Gateway-issued snapshot.
+  A stale snapshot requires a fresh List. Inspect preserves typed entitlement
+  values and displays each compatibility result reported by Gateway. Older
+  Gateways that omit compatibility display **Not reported**. Compatibility
+  and the declared `required` flag do not determine the license state or
+  effective rights in ZAQ.
+- List and Inspect have a 10-second budget, Upload 30 seconds, and Fetch 35
+  seconds (including transport around the Gateway's 30-second retrieval
+  budget). When a sent mutation loses its reply, the UI reloads history and
+  reports uncertainty; reconnect never resends the command.
+
+The Gateway's opaque license settings use encrypted reads and writes in its
+[private settings namespace](extension-actions.md#gateway-owned-settings),
+in keys separate from enrollment. A settings write atomically replaces one
+row; it does not prevent stale writers or make multiple rows transactional.
+The Gateway owns serialized publication and recovery. Confirm compatible peer
+revisions with an issued file and restart before enabling the flow.
+
 #### Self-contained gateway tests
 
-The commercial gateway is external to this repository and is deployed only on
-installations with at least one enabled add-on. It is not a developer or normal
-CI prerequisite. Default tests use `Zaq.ExtensionGateway`, an Elixir gRPC server
+The commercial gateway is external to this repository. It is not a developer
+or normal CI prerequisite. Default tests use `Zaq.ExtensionGateway`, an Elixir gRPC server
 derived from the generated service. They call the production client over private
 temporary Unix sockets with ephemeral certificates, TLS 1.3, mandatory mTLS and
 `h2` ALPN. OpenSSL generates the test identities; no production credentials,

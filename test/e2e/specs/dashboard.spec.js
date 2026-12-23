@@ -3,7 +3,6 @@ const {
   gotoBackOfficeLive,
   loginToBackOffice,
   resetE2EState,
-  createE2EAddonPackage,
   waitForLiveViewSettled,
 } = require("../support/bo");
 
@@ -79,42 +78,19 @@ test.describe("BO Dashboard", () => {
     );
   });
 
-  test("add-ons empty state", async ({ page, request }) => {
+  test("Gateway health and the Add-ons link are both visible", async ({ page, request }) => {
     await resetE2EState(request);
     await loginToBackOffice(page);
     await gotoBackOfficeLive(page, "/bo/dashboard");
     await waitForLiveViewSettled(page);
 
+    await expect(page.locator("#dashboard-extension-health")).toBeVisible();
     const addons = page.getByTestId("dashboard-addons-section");
-    await expect(addons.getByText("Add-ons", { exact: true })).toBeVisible();
-    await expect(addons.getByText("No Add-ons")).toBeVisible();
+    await expect(addons.getByRole("heading", { name: "Add-ons" })).toBeVisible();
+    await expect(addons.getByText("No Add-ons", { exact: true })).toBeVisible();
     await expect(addons.getByText("Running in basic mode")).toBeVisible();
-    const emptyCta = addons.getByTestId("addon-upsell-cta");
-    await expect(emptyCta).toBeVisible();
-    await expect(emptyCta).toHaveText("View Add-ons");
-    await expect(emptyCta).toHaveAttribute("href", "/bo/addons");
-  });
-
-  test("add-ons loaded state", async ({ page, request }) => {
-    await resetE2EState(request);
-
-    const future = new Date(Date.now() + 45 * 86_400_000).toISOString();
-    await createE2EAddonPackage(request, {
-      company_name: "E2E Addon Co",
-      license_key: "lic-e2e-dashboard",
-      expires_at: future,
-      features: [{ name: "ontology" }, { name: "reports" }],
-    });
-
-    await loginToBackOffice(page);
-    await gotoBackOfficeLive(page, "/bo/dashboard");
-
-    await expect(page.getByText("E2E Addon Co")).toBeVisible();
-    await expect(page.getByText("lic-e2e-dashboard")).toBeVisible();
-
-    const loadedCta = page.getByTestId("addon-summary-cta");
-    await expect(loadedCta).toBeVisible();
-    await expect(loadedCta).toHaveText("View Add-ons");
-    await expect(loadedCta).toHaveAttribute("href", "/bo/addons");
+    await expect(addons.locator("#dashboard-extension-health")).toBeVisible();
+    await expect(addons.getByRole("link", { name: "View Add-ons" })).toHaveAttribute("href", "/bo/addons");
+    await expect(page.locator("#header-settings-license-link")).toHaveAttribute("href", "/bo/addons");
   });
 });

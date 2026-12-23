@@ -9,6 +9,7 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
 
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.ActionProtocol
+  alias Zaq.Engine.Extension.Health
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionReceipt,
@@ -676,6 +677,8 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(context.conn, %{user_id: user.id})
     {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
+    assert_receive {:"$gen_call", health, :snapshot}
+    GenServer.reply(health, %Health{status: :healthy})
     assert_receive {:"$gen_call", from, {:enrollment, _deadline, %{operation: {:status, _}}}}
     GenServer.reply(from, {:error, :outcome_unknown})
     assert render_async(view) =~ "Status could not be read. Check status again."
@@ -742,6 +745,16 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     end)
   end
 
+  test "Gateway Enrollment shows detailed connectivity", %{conn: conn, gateway: gateway} do
+    {view, id} = mount_view(conn, gateway)
+    reply(gateway, id, :UNPREPARED)
+    render_async(view)
+
+    assert has_element?(view, "#enrollment-extension-health", "Health RPC:")
+    assert has_element?(view, "#enrollment-extension-health", "Last checked:")
+    assert has_element?(view, "#enrollment-extension-health", "Response time:")
+  end
+
   test "an administrator prepares, submits once, and resumes the saved attempt", context do
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(context.conn, %{user_id: user.id})
@@ -786,7 +799,13 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     )
 
     assert render_async(view) =~ "Enrollment accepted"
+    assert has_element?(view, "#gateway-enrollment-progress", "Checking for enrollment updates")
 
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}, 2_000
+    reply(gateway, id, :OUTCOME_UNKNOWN, identity: identity(), operation_id: request.operation_id)
+    assert render_async(view) =~ "Portal outcome unknown"
+
+    assert has_element?(view, "#gateway-enrollment-resume[disabled]")
     view |> element("#gateway-enrollment-status") |> render_click()
     assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
     reply(gateway, id, :OUTCOME_UNKNOWN, identity: identity(), operation_id: request.operation_id)
@@ -795,9 +814,44 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     view |> element("#gateway-enrollment-resume") |> render_click()
     assert_receive {:gateway_enrollment_request, ^gateway, id, {:resume, resume}}
     assert resume.operation_id == request.operation_id
+
+    reply(gateway, id, :OUTCOME_UNKNOWN,
+      identity: identity(),
+      operation_id: request.operation_id,
+      failure: %EnrollmentError{code: :INVALID_BINDING}
+    )
+
+    assert render_async(view) =~ "Gateway could not verify the Portal binding"
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}, 2_000
     reply(gateway, id, :ENROLLED, identity: identity(), operation_id: request.operation_id)
     assert render_async(view) =~ "Enrolled"
     refute has_element?(view, "#gateway-enrollment-start")
+    refute_receive {:gateway_enrollment_request, ^gateway, _, _}, 1_000
+  end
+
+  test "automatic status refresh stops after the retry budget and leaves manual status enabled",
+       %{conn: conn, gateway: gateway} do
+    operation = Ecto.UUID.generate()
+    fields = [operation_id: operation, identity: identity()]
+    {view, _progress} = mount_with_status(conn, gateway, :OUTCOME_UNKNOWN, fields)
+
+    view |> element("#gateway-enrollment-resume") |> render_click()
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:resume, _}}
+    reply(gateway, id, :OUTCOME_UNKNOWN, fields)
+
+    for _ <- 1..6 do
+      assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}, 10_000
+      reply(gateway, id, :OUTCOME_UNKNOWN, fields)
+    end
+
+    assert render_async(view) =~ "Select Check status to see the result."
+    assert has_element?(view, "#gateway-enrollment-status:not([disabled])")
+    refute_receive {:gateway_enrollment_request, ^gateway, _, _}, 1_000
+
+    view |> element("#gateway-enrollment-status") |> render_click()
+    assert_receive {:gateway_enrollment_request, ^gateway, id, {:status, _}}
+    reply(gateway, id, :ENROLLED, fields)
+    assert render_async(view) =~ "Enrolled"
   end
 
   test "a non-super-admin cannot open the page or send an enrollment event", context do

@@ -2,14 +2,19 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
   @moduledoc "Back Office controls for preparing, monitoring and recovering Portal enrollment."
   use ZaqWeb, :live_view
 
+  import ZaqWeb.Components.ExtensionHealth, only: [extension_health: 1]
+
   alias Phoenix.LiveView.JS
   alias Zaq.{Event, NodeRouter}
   alias ZaqWeb.Components.DesignSystem.{Button, CardShell, Input, SecretInput}
   alias ZaqWeb.Live.BO.AI.BOActor
+  alias ZaqWeb.Live.BO.ExtensionHealthPolling
 
   @resumable_phases [:PENDING, :OUTCOME_UNKNOWN, :BINDING_WRITE_PENDING]
   @replacement_phases [:REJECTED, :CLOSED]
   @response_file_limit 16_384
+  @status_refresh_delays [250, 750, 1_500, 3_000, 5_000, 8_000]
+  @status_refresh_timeout 30_000
 
   @impl true
   def mount(_params, _session, socket) do
@@ -20,6 +25,8 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
           progress: nil,
           error: nil,
           busy: nil,
+          submitted_operation_id: nil,
+          status_refresh: nil,
           form_operation_id: Ecto.UUID.generate()
         )
         |> allow_upload(:enrollment_response,
@@ -28,6 +35,7 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
           max_file_size: @response_file_limit,
           validator: &validate_response_entry/1
         )
+        |> ExtensionHealthPolling.attach()
 
       {:ok, if(connected?(socket), do: request(socket, :status), else: socket)}
     else
@@ -40,6 +48,10 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
     do: {:noreply, socket}
 
   def handle_event("status", _params, socket), do: {:noreply, request(socket, :status)}
+
+  def handle_event(event, _params, %{assigns: %{status_refresh: refresh}} = socket)
+      when event in ["start", "resume"] and not is_nil(refresh),
+      do: {:noreply, socket}
 
   def handle_event("prepare", _params, socket) do
     if can_prepare?(socket.assigns),
@@ -99,26 +111,144 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
   def handle_event(_event, _params, socket), do: {:noreply, socket}
 
   @impl true
-  def handle_async(:gateway_enrollment, {:ok, {:ok, progress}}, socket) do
-    socket = discard_old_upload(socket, progress)
+  def handle_info(
+        {:refresh_enrollment_status, ref},
+        %{assigns: %{status_refresh: %{ref: ref}, busy: nil}} = socket
+      ) do
+    {:noreply, dispatch_request(socket, :status, %{}, {:automatic_enrollment_status, ref})}
+  end
 
+  def handle_info(
+        {:enrollment_status_deadline, ref},
+        %{assigns: %{status_refresh: %{ref: ref}}} = socket
+      ) do
     socket =
-      if progress.phase in [:REJECTED, :CLOSED] and
-           progress.operation_id == socket.assigns.form_operation_id,
-         do: assign(socket, :form_operation_id, Ecto.UUID.generate()),
-         else: socket
+      if socket.assigns.busy == :status do
+        socket
+        |> cancel_async({:automatic_enrollment_status, ref})
+        |> show_error(:outcome_unknown)
+      else
+        socket
+      end
 
-    {:noreply, assign(socket, progress: progress, busy: nil, error: nil)}
+    {:noreply, stop_status_refresh(socket)}
+  end
+
+  def handle_info({message, _ref}, socket)
+      when message in [:refresh_enrollment_status, :enrollment_status_deadline],
+      do: {:noreply, socket}
+
+  @impl true
+  def handle_async(:gateway_enrollment, {:ok, {:ok, progress}}, socket) do
+    socket =
+      maybe_refresh_status(socket, settling?(progress, socket.assigns.submitted_operation_id))
+
+    {:noreply, put_progress(socket, progress)}
   end
 
   def handle_async(:gateway_enrollment, {:ok, {:error, :unauthorized}}, socket),
     do: {:noreply, push_navigate(socket, to: ~p"/bo/system-config")}
 
-  def handle_async(:gateway_enrollment, {:ok, {:error, reason}}, socket),
-    do: {:noreply, show_error(socket, reason)}
+  def handle_async(:gateway_enrollment, {:ok, {:error, reason}}, socket) do
+    socket = maybe_refresh_status(socket, reason in [:outcome_unknown, :invalid_reply])
+    {:noreply, show_error(socket, reason)}
+  end
 
-  def handle_async(:gateway_enrollment, {:exit, _reason}, socket),
-    do: {:noreply, show_error(socket, :outcome_unknown)}
+  def handle_async(:gateway_enrollment, {:exit, _reason}, socket) do
+    socket = maybe_refresh_status(socket, true)
+    {:noreply, show_error(socket, :outcome_unknown)}
+  end
+
+  def handle_async(
+        {:automatic_enrollment_status, ref},
+        result,
+        %{assigns: %{status_refresh: %{ref: ref}}} = socket
+      ),
+      do: {:noreply, finish_status_read(socket, result)}
+
+  def handle_async({:automatic_enrollment_status, _ref}, _result, socket), do: {:noreply, socket}
+
+  defp put_progress(socket, progress) do
+    socket = discard_old_upload(socket, progress)
+
+    socket =
+      if progress.phase in @replacement_phases and
+           progress.operation_id == socket.assigns.form_operation_id,
+         do: assign(socket, :form_operation_id, Ecto.UUID.generate()),
+         else: socket
+
+    assign(socket, progress: progress, busy: nil, error: nil)
+  end
+
+  defp maybe_refresh_status(%{assigns: %{busy: action}} = socket, true)
+       when action in [:start, :resume] do
+    ref = make_ref()
+
+    deadline =
+      Process.send_after(self(), {:enrollment_status_deadline, ref}, @status_refresh_timeout)
+
+    socket
+    |> assign(:status_refresh, %{
+      ref: ref,
+      deadline: deadline,
+      operation_id: socket.assigns.submitted_operation_id,
+      delays: @status_refresh_delays
+    })
+    |> schedule_status_read()
+  end
+
+  defp maybe_refresh_status(socket, _), do: socket
+
+  defp schedule_status_read(%{assigns: %{status_refresh: %{delays: []}}} = socket),
+    do: stop_status_refresh(socket)
+
+  defp schedule_status_read(%{assigns: %{status_refresh: refresh}} = socket) do
+    [delay | remaining] = refresh.delays
+    Process.send_after(self(), {:refresh_enrollment_status, refresh.ref}, delay)
+    assign(socket, :status_refresh, %{refresh | delays: remaining})
+  end
+
+  defp stop_status_refresh(%{assigns: %{status_refresh: nil}} = socket), do: socket
+
+  defp stop_status_refresh(%{assigns: %{status_refresh: refresh}} = socket) do
+    Process.cancel_timer(refresh.deadline)
+    assign(socket, :status_refresh, nil)
+  end
+
+  defp finish_status_read(socket, {:ok, {:ok, %{operation_id: nil, phase: phase}}})
+       when phase in [:UNPREPARED, :PREPARED],
+       do: socket |> assign(:busy, nil) |> schedule_status_read()
+
+  defp finish_status_read(socket, {:ok, {:ok, progress}}) do
+    socket = put_progress(socket, progress)
+
+    if settling?(progress, socket.assigns.status_refresh.operation_id),
+      do: schedule_status_read(socket),
+      else: stop_status_refresh(socket)
+  end
+
+  defp finish_status_read(socket, {:ok, {:error, :unauthorized}}),
+    do: socket |> stop_status_refresh() |> push_navigate(to: ~p"/bo/system-config")
+
+  defp finish_status_read(socket, {:ok, {:error, %{code: :BUSY}}}),
+    do: finish_status_read(socket, {:ok, {:error, :busy}})
+
+  defp finish_status_read(socket, {:ok, {:error, reason}})
+       when reason in [:busy, :unavailable, :outcome_unknown, :invalid_reply],
+       do: socket |> show_error(reason) |> schedule_status_read()
+
+  defp finish_status_read(socket, {:ok, {:error, reason}}),
+    do: socket |> show_error(reason) |> stop_status_refresh()
+
+  defp finish_status_read(socket, {:exit, _reason}),
+    do: finish_status_read(socket, {:ok, {:error, :outcome_unknown}})
+
+  defp settling?(%{phase: phase, operation_id: id, failure: failure}, id)
+       when is_binary(id) and phase in @resumable_phases do
+    not match?(%{code: code} when code in [:PORTAL_AUTHENTICATION, :PORTAL_FORBIDDEN], failure)
+  end
+
+  defp settling?(_, _), do: false
 
   defp show_error(socket, reason) do
     operation = socket.assigns.busy
@@ -132,6 +262,13 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
   end
 
   defp request(socket, operation, params \\ %{}) do
+    socket
+    |> stop_status_refresh()
+    |> assign(error: nil, submitted_operation_id: params[:operation_id])
+    |> dispatch_request(operation, params, :gateway_enrollment)
+  end
+
+  defp dispatch_request(socket, operation, params, task) do
     event =
       params
       |> Map.put(:operation, operation)
@@ -141,8 +278,8 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLive do
       )
 
     socket
-    |> assign(busy: operation, error: nil)
-    |> start_async(:gateway_enrollment, fn -> NodeRouter.dispatch(event).response end)
+    |> assign(:busy, operation)
+    |> start_async(task, fn -> NodeRouter.dispatch(event).response end)
   end
 
   defp import_response(socket, id) do

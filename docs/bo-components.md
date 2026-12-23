@@ -16,7 +16,6 @@ Every BO LiveView template **must** open with `<ZaqWeb.Components.BOLayout.bo_la
   flash={@flash}
   page_title="My Page"
   current_path={@current_path}
-  features_version={@features_version}
 >
   <%!-- page content here --%>
 </ZaqWeb.Components.BOLayout.bo_layout>
@@ -42,7 +41,7 @@ Standard BO content cards follow this shell (see `DESIGN.md` for tokens):
 </div>
 ```
 
-Use `BOLayout.diagnostic_card/1`, `BOLayout.config_row/1`, and `BOLayout.feature_gate/1` for common card sub-patterns rather than reimplementing them inline. See `lib/zaq_web/components/bo_layout.ex` for their attr signatures.
+Use `BOLayout.diagnostic_card/1` and `BOLayout.config_row/1` for common card sub-patterns rather than reimplementing them inline. See `lib/zaq_web/components/bo_layout.ex` for their attr signatures.
 
 ---
 

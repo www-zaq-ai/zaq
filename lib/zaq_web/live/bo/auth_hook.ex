@@ -33,26 +33,7 @@ defmodule ZaqWeb.Live.BO.AuthHook do
     if user.must_change_password and socket.view != ZaqWeb.Live.BO.System.ChangePasswordLive do
       {:halt, push_navigate(socket, to: ~p"/bo/change-password")}
     else
-      {:cont, setup_addons_hook(socket, user)}
+      {:cont, assign(socket, :current_user, user)}
     end
-  end
-
-  defp setup_addons_hook(socket, user) do
-    if connected?(socket) do
-      Phoenix.PubSub.subscribe(Zaq.PubSub, "addons:updated")
-    end
-
-    socket
-    |> assign(:current_user, user)
-    |> assign(:features_version, 0)
-    |> attach_hook(:addons_updated, :handle_info, &handle_addons_updated/2)
-  end
-
-  defp handle_addons_updated(:addons_updated, socket) do
-    {:cont, assign(socket, :features_version, socket.assigns.features_version + 1)}
-  end
-
-  defp handle_addons_updated(_msg, socket) do
-    {:cont, socket}
   end
 end

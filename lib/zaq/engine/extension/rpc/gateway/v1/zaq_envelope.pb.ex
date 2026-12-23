@@ -54,4 +54,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ZaqEnvelope do
     json_name: "enrollmentRequest",
     oneof: 0
   )
+
+  field(:license_request, 41,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.LicenseRequest,
+    json_name: "licenseRequest",
+    oneof: 0
+  )
 end

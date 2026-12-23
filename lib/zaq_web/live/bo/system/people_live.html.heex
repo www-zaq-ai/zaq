@@ -3,7 +3,6 @@
   page_title="People"
   current_path={@current_path}
   flash={@flash}
-  features_version={@features_version}
 >
   <.delete_confirm_bar
     :if={@confirm_delete && !Map.has_key?(@confirm_delete, :person_ids)}

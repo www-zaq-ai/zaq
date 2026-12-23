@@ -66,8 +66,7 @@ config :mime, :types, %{
   "audio/flac" => ["flac"],
   "audio/mp4" => ["m4a"],
   "audio/ogg" => ["oga", "ogg"],
-  "application/jsonc" => ["jsonc"],
-  "application/vnd.zaq-license" => ["zaq-license"]
+  "application/jsonc" => ["jsonc"]
 }
 
 config :zaq, Oban,

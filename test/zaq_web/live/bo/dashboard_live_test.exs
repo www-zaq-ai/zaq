@@ -7,9 +7,18 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
 
   alias Zaq.Accounts
   alias Zaq.Accounts.User
-  alias Zaq.Addons.FeatureStore
   alias Zaq.Engine.Extension
+  alias Zaq.Engine.Extension.ActionProtocol
   alias Zaq.Engine.Extension.Health
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    GatewayHello,
+    LicenseDetail,
+    LicenseEntitlement,
+    LicensePage,
+    LicenseSummary
+  }
+
   alias Zaq.Event
   alias Zaq.ExtensionGateway
   alias Zaq.Repo
@@ -21,12 +30,6 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     user = user_fixture(%{username: "testadmin"})
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
     conn = conn |> init_test_session(%{user_id: user.id})
-    FeatureStore.clear()
-
-    on_exit(fn ->
-      FeatureStore.clear()
-    end)
-
     %{conn: conn, user: user}
   end
 
@@ -258,14 +261,14 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     end
   end
 
-  defp start_extension_health_fixture do
+  defp start_extension_health_fixture(gateway_opts \\ []) do
     directory =
       Path.join(System.tmp_dir!(), "dashboard-extension-#{System.unique_integer([:positive])}")
 
     on_exit(fn -> File.rm_rf!(directory) end)
 
     settings = ExtensionGateway.certificates!(directory)
-    gateway = ExtensionGateway.start!(directory)
+    gateway = ExtensionGateway.start!(directory, gateway_opts)
     on_exit(fn -> ExtensionGateway.stop(gateway) end)
     owner = self()
     calls = :atomics.new(1, [])
@@ -312,7 +315,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     end)
 
     Application.put_env(:zaq, :extension_runtime, runtime)
-    :ok
+    gateway
   end
 
   defp assert_healthy_extension_health(view) do
@@ -355,7 +358,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   end
 
   describe "mount" do
-    test "loads optional gateway status through the real Engine Event without changing basic mode",
+    test "loads Gateway health and links to Add-ons without exposing license details",
          %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/dashboard")
       render_async(view)
@@ -366,30 +369,104 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
                "Unconfigured"
              )
 
+      assert has_element?(view, "[data-testid='dashboard-addons-section'] h2", "Add-ons")
+      assert has_element?(view, "[data-testid='dashboard-addons-section']", "No Add-ons")
+
       assert has_element?(
                view,
                "[data-testid='dashboard-addons-section']",
                "Running in basic mode"
              )
+
+      assert has_element?(
+               view,
+               "[data-testid='dashboard-addons-section'] #dashboard-extension-health"
+             )
+
+      assert has_element?(
+               view,
+               "[data-testid='dashboard-addons-section'] a[href='/bo/addons']",
+               "View Add-ons"
+             )
+
+      refute has_element?(view, "#gateway-licenses")
+      assert has_element?(view, "#header-settings-license-link[href='/bo/addons']")
     end
 
-    test "gateway health is separate from installed add-on details", %{conn: conn} do
-      :ok =
-        FeatureStore.store(
-          %{
-            "company_name" => "Independent add-on",
-            "features" => [],
-            "license_key" => "installed"
-          },
-          []
-        )
+    test "shows the effective Gateway license summary and keeps health inside the card",
+         %{conn: conn} do
+      gateway = start_licensing_gateway()
+      {:ok, view, _html} = live(super_admin_conn(conn), ~p"/bo/dashboard")
+      now = System.os_time(:second)
 
-      {:ok, view, _html} = live(conn, ~p"/bo/dashboard")
-      render_async(view)
+      active = %LicenseSummary{
+        license_id: Ecto.UUID.generate(),
+        state: :ACTIVE,
+        not_before: now - 86_400,
+        expires_at: now + 46 * 86_400 - 60,
+        effective: true
+      }
 
-      assert has_element?(view, "#dashboard-extension-health[data-status='unconfigured']")
-      assert has_element?(view, "[data-testid='dashboard-addons-section']", "Independent add-on")
+      upcoming = %{active | license_id: Ecto.UUID.generate(), state: :SCHEDULED, effective: false}
+
+      assert_receive {:gateway_license_request, ^gateway, call, %{operation: {:list, _}}}, 2_000
+
+      ExtensionGateway.reply_to_license(
+        gateway,
+        call,
+        {:list, %LicensePage{snapshot: "snapshot", items: [upcoming], next_cursor: "next"}}
+      )
+
+      assert_receive {:gateway_license_request, ^gateway, call,
+                      %{operation: {:list, %{snapshot: "snapshot", cursor: "next"}}}},
+                     2_000
+
+      ExtensionGateway.reply_to_license(
+        gateway,
+        call,
+        {:list, %LicensePage{snapshot: "snapshot", items: [active]}}
+      )
+
+      assert_receive {:gateway_license_request, ^gateway, call,
+                      %{operation: {:inspect, %{snapshot: "snapshot", license_id: id}}}},
+                     2_000
+
+      assert id == active.license_id
+
+      detail = %LicenseDetail{
+        snapshot: "snapshot",
+        item: active,
+        entitlements: %{"gateway.offline" => %LicenseEntitlement{version: 1}}
+      }
+
+      ExtensionGateway.reply_to_license(gateway, call, {:inspect, detail})
+      assert render_async(view) =~ "Active Gateway license"
+      assert has_element?(view, "#dashboard-addons-card", id)
+      assert has_element?(view, "#dashboard-addons-card dt", "Entitlements")
+      assert has_element?(view, "#dashboard-addons-card dd", "1")
+      assert has_element?(view, "#dashboard-addons-card dd[style*='body-warning']", "45")
+      assert has_element?(view, "#dashboard-addons-card #dashboard-extension-health")
       assert has_element?(view, "[data-testid='addon-summary-cta'][href='/bo/addons']")
+    end
+
+    test "a configured Gateway does not reveal license details to a non-super-admin", %{
+      conn: conn
+    } do
+      gateway = start_licensing_gateway()
+      {:ok, view, _html} = live(conn, ~p"/bo/dashboard")
+
+      assert render_async(view) =~ "License details are available to super admins."
+      refute has_element?(view, "#dashboard-addons-card")
+      refute_receive {:gateway_license_request, ^gateway, _, _}
+    end
+
+    test "an available Gateway without licensing is not shown as having no add-ons", %{conn: conn} do
+      start_extension_health_fixture()
+      {:ok, view, _html} = live(super_admin_conn(conn), ~p"/bo/dashboard")
+
+      assert render_async(view) =~ "License status unavailable"
+      refute has_element?(view, "[data-testid='dashboard-addons-section']", "No Add-ons")
+      assert has_element?(view, "[data-testid='addon-upsell-cta'][href='/bo/addons']")
     end
 
     test "renders the dashboard", %{conn: conn} do
@@ -463,42 +540,6 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
       {:ok, _view, html} = live(conn, ~p"/bo/dashboard")
       # ZaqWeb.Endpoint is running in test, so bo should be active
       assert html =~ "Back Office"
-    end
-
-    test "renders add-ons card with computed days left for valid expiry", %{conn: conn} do
-      future = DateTime.add(DateTime.utc_now(), 45 * 86_400, :second) |> DateTime.to_iso8601()
-
-      :ok =
-        FeatureStore.store(
-          %{
-            "company_name" => "Acme",
-            "license_key" => "lic-123",
-            "expires_at" => future,
-            "features" => [%{"name" => "ontology"}]
-          },
-          []
-        )
-
-      {:ok, _view, html} = live(conn, ~p"/bo/dashboard")
-      assert html =~ "Acme"
-      assert html =~ "Days Left"
-    end
-
-    test "handles invalid add-on expiry timestamp", %{conn: conn} do
-      :ok =
-        FeatureStore.store(
-          %{
-            "company_name" => "Acme",
-            "license_key" => "lic-123",
-            "expires_at" => "not-a-date",
-            "features" => []
-          },
-          []
-        )
-
-      {:ok, _view, html} = live(conn, ~p"/bo/dashboard")
-      assert html =~ "Acme"
-      assert html =~ "Days Left"
     end
   end
 
@@ -768,6 +809,22 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
 
   defp set_portal_consent(user, consent) do
     Repo.update_all(from(u in User, where: u.id == ^user.id), set: [portal_consent: consent])
+  end
+
+  defp start_licensing_gateway do
+    hello = %GatewayHello{
+      selected_version: 1,
+      capabilities: ~w(health.v1 actions.v1 actions.execution-timeout.v1 licensing.v1),
+      max_envelope_bytes: 262_144,
+      action_limits: ActionProtocol.offer(262_144)
+    }
+
+    start_extension_health_fixture(hello: {:hello, hello})
+  end
+
+  defp super_admin_conn(conn) do
+    user = super_admin_fixture(%{must_change_password: false})
+    init_test_session(conn, %{user_id: user.id})
   end
 end
 

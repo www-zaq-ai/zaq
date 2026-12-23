@@ -147,8 +147,6 @@ defmodule ZaqWeb.Router do
       live "/skills", Live.BO.AI.SkillsLive
       live "/ingestion", Live.BO.AI.IngestionLive
       live "/ingestion/:provider", Live.BO.AI.IngestionLive
-      live "/ontology", Live.BO.AI.OntologyLive
-      live "/knowledge-gap", Live.BO.AI.KnowledgeGapLive
 
       # Channels — index (landing page with both sections)
       live "/channels", Live.BO.Communication.ChannelsIndexLive, :index
@@ -235,7 +233,6 @@ defmodule ZaqWeb.Router do
       # docs/exec-plans/active/2026-04-20-fix-e2e-flakiness.md.
       post "/reset", E2EController, :reset_all
       post "/telemetry/llm-performance", E2EController, :seed_llm_performance
-      post "/addon-package", E2EController, :seed_addon_package
       post "/system-config", E2EController, :set_system_config
       post "/mcp-endpoints", E2EController, :create_mcp_endpoint
       post "/agents", E2EController, :create_agent

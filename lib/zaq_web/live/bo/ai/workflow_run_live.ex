@@ -356,7 +356,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLive do
       flash={@flash}
       page_title={"Run #{short_id(@run.id)}"}
       current_path={@current_path}
-      features_version={@features_version}
     >
       <:page_tag>
         <.run_status_badge status={@run.status} />

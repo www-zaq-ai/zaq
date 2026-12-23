@@ -7,9 +7,7 @@ defmodule ZaqWeb.Components.BOLayout do
   use Phoenix.Component
 
   import ZaqWeb.CoreComponents, only: [theme_toggle: 1]
-  import ZaqWeb.Components.DesignSystem.AddonUpsellCard, only: [addon_upsell_card: 1]
 
-  alias Zaq.Addons.FeatureStore
   alias Zaq.System
   alias ZaqWeb.Components.ChannelIcons
   alias ZaqWeb.Components.DesignSystem.{FeedbackBanner, PageHeader}
@@ -35,7 +33,6 @@ defmodule ZaqWeb.Components.BOLayout do
   attr :flash, :map, default: %{}
   attr :auto_dismiss, :boolean, default: true
   attr :auto_dismiss_duration, :integer, default: 5000
-  attr :features_version, :integer, default: 0
   attr :update_badge_enabled, :boolean, default: nil
 
   attr :portal_consent_live_enabled, :boolean,
@@ -61,7 +58,7 @@ defmodule ZaqWeb.Components.BOLayout do
         version -> to_string(version)
       end
 
-    nav_sections = nav_sections(assigns.current_path, assigns.features_version)
+    nav_sections = nav_sections(assigns.current_path)
 
     update_badge_enabled =
       case assigns.update_badge_enabled do
@@ -329,7 +326,6 @@ defmodule ZaqWeb.Components.BOLayout do
                 icon={item.icon}
                 label={item.label}
                 active={item.active}
-                locked={Map.get(item, :locked, false)}
               />
             </.nav_section>
           <% end %>
@@ -610,6 +606,7 @@ defmodule ZaqWeb.Components.BOLayout do
                 <a
                   id="header-settings-license-link"
                   href={~p"/bo/addons"}
+                  aria-current={@current_path == ~p"/bo/addons" && "page"}
                   class="zaq-text-body-sm zaq-dropdown-menu-item flex items-center gap-2.5 rounded-lg px-3 py-2"
                   style="color: var(--zaq-text-color-body-default);"
                 >
@@ -681,7 +678,6 @@ defmodule ZaqWeb.Components.BOLayout do
     attr :icon, :string, required: true
     attr :label, :string, required: true
     attr :active, :boolean
-    attr :locked, :boolean
   end
 
   defp nav_section(assigns) do
@@ -729,32 +725,12 @@ defmodule ZaqWeb.Components.BOLayout do
           <div class="nav-item-wrap">
             <a
               href={item.href}
-              class={[
-                if(Map.get(item, :locked),
-                  do: "zaq-sidebar-nav-item-locked",
-                  else:
-                    if(item.active,
-                      do: "zaq-sidebar-nav-item-active",
-                      else: "zaq-sidebar-nav-item"
-                    )
-                )
-              ]}
+              class={if(item.active, do: "zaq-sidebar-nav-item-active", else: "zaq-sidebar-nav-item")}
             >
               <.nav_icon icon={item.icon} />
               <span class="nav-label zaq-text-body-sm transition-all duration-200 whitespace-nowrap flex-1">
                 {item.label}
               </span>
-              <svg
-                :if={Map.get(item, :locked)}
-                class="nav-label w-3 h-3 flex-shrink-0 opacity-50"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                viewBox="0 0 24 24"
-              >
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-              </svg>
             </a>
             <div class="nav-tooltip zaq-text-body-sm zaq-sidebar-nav-tooltip">{item.label}</div>
           </div>
@@ -818,48 +794,7 @@ defmodule ZaqWeb.Components.BOLayout do
     """
   end
 
-  @doc """
-  Renders a centered "feature not enabled" gate card.
-
-  ## Attributes
-
-    * `:feature_name` - Human-readable feature name shown in the description.
-    * `:message` - Optional override for the description line.
-  """
-  attr :feature_name, :string, required: true
-  attr :message, :string, default: nil
-
-  def feature_gate(assigns) do
-    assigns =
-      update(assigns, :message, fn
-        nil ->
-          "The #{String.downcase(assigns.feature_name)} feature is not enabled by your current add-ons. Contact your administrator."
-
-        msg ->
-          msg
-      end)
-
-    ~H"""
-    <div class="flex items-center justify-center min-h-[60vh]">
-      <.addon_upsell_card
-        variant={:gate}
-        title="Feature Not Enabled"
-        message={@message}
-        link_href={~p"/bo/addons"}
-      >
-        <:icon>
-          <ZaqWeb.CoreComponents.icon name="hero-exclamation-triangle" class="w-5 h-5" />
-        </:icon>
-      </.addon_upsell_card>
-    </div>
-    """
-  end
-
-  defp feature_locked?(feature, _features_version) do
-    not FeatureStore.feature_loaded?(feature)
-  end
-
-  defp nav_sections(current_path, features_version) do
+  defp nav_sections(current_path) do
     [
       %{
         id: "section-ai",
@@ -915,20 +850,6 @@ defmodule ZaqWeb.Components.BOLayout do
             icon: "people",
             label: "People Directory",
             active: String.starts_with?(current_path, "/bo/people")
-          },
-          %{
-            href: ~p"/bo/ontology",
-            icon: "ontology",
-            label: "Ontology",
-            active: String.starts_with?(current_path, "/bo/ontology"),
-            locked: feature_locked?("ontology", features_version)
-          },
-          %{
-            href: ~p"/bo/knowledge-gap",
-            icon: "knowledge_gap",
-            label: "Knowledge Gap",
-            active: current_path == "/bo/knowledge-gap",
-            locked: feature_locked?("knowledge_gap", features_version)
           }
         ]
       },
@@ -967,9 +888,7 @@ defmodule ZaqWeb.Components.BOLayout do
     String.starts_with?(current_path, "/bo/ai") or
       String.starts_with?(current_path, "/bo/prompt") or
       String.starts_with?(current_path, "/bo/ingestion") or
-      String.starts_with?(current_path, "/bo/people") or
-      String.starts_with?(current_path, "/bo/ontology") or
-      current_path == "/bo/knowledge-gap"
+      String.starts_with?(current_path, "/bo/people")
   end
 
   defp ai_section_active?(current_path) do

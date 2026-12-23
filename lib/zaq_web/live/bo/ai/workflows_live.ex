@@ -310,7 +310,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
       page_title="Workflows"
       page_subtitle="Automated multi-step processes triggered by events or schedules."
       current_path={@current_path}
-      features_version={@features_version}
     >
       <div class="space-y-4">
         <%!-- Filters + actions card --%>

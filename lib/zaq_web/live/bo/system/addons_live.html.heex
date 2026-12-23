@@ -3,452 +3,53 @@
   flash={@flash}
   page_title="Add-ons"
   current_path={@current_path}
-  features_version={@features_version}
 >
-  <.extension_health id="addons-extension-health" health={@extension_health} variant={:detailed} />
+  <div class="space-y-8">
+    <.live_component
+      :let={license_upload}
+      :if={@manage_licenses?}
+      module={LicenseComponent}
+      id="gateway-licenses"
+      operator_id={@current_user.id}
+    >
+      <.addons_intro>{license_upload}</.addons_intro>
+    </.live_component>
+    <.addons_intro :if={not @manage_licenses?} />
 
-  <%= if @addon_data do %>
-    <!-- Add-ons enabled state -->
-    <div class="space-y-6">
-      <!-- Upload new add-on package -->
-      <div
-        class="rounded-xl border p-6"
-        style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
-      >
-        <p
-          class="font-mono text-[0.7rem] uppercase tracking-wider mb-4"
-          style="color: var(--zaq-text-color-body-tertiary);"
+    <section aria-labelledby="addons-available-heading" class="space-y-3">
+      <h2 id="addons-available-heading" class="zaq-text-h2">Available with Add-ons</h2>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <CardShell.card_shell
+          :for={addon <- @addon_examples}
+          id={"addon-example-#{addon.id}"}
+          class="flex items-start"
         >
-          Update Add-ons
-        </p>
-        <.form
-          for={%{}}
-          id="addon-package-update-form"
-          phx-submit="upload_addon"
-          phx-change="validate"
-        >
-          <div class="flex items-center gap-4">
-            <label
-              class="flex-1 flex items-center gap-3 px-4 py-3 rounded-lg border border-dashed cursor-pointer hover:border-[var(--zaq-border-color-default)] transition-colors"
-              style="border-color: var(--zaq-border-color-default);"
-            >
-              <svg
-                class="w-4 h-4 flex-shrink-0"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.8"
-                viewBox="0 0 24 24"
-                style="color: var(--zaq-text-color-body-tertiary);"
-              >
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-              <span
-                class="font-mono text-[0.75rem]"
-                style="color: var(--zaq-text-color-body-secondary);"
-              >
-                {case @uploads.addon_package.entries do
-                  [entry | _] -> entry.client_name
-                  [] -> "Select .zaq-license add-on package…"
-                end}
-              </span>
-              <.live_file_input upload={@uploads.addon_package} class="sr-only" />
-            </label>
-            <ZaqWeb.Components.DesignSystem.Button.button
-              type="submit"
-              variant={:secondary}
-              class="zaq-focus-visible flex-shrink-0"
-            >
-              Upload Package
-            </ZaqWeb.Components.DesignSystem.Button.button>
-          </div>
-          <div class="mt-2 space-y-1">
-            <%= for entry <- @uploads.addon_package.entries,
-                    err <- upload_errors(@uploads.addon_package, entry) do %>
-              <p
-                class="font-mono text-[0.75rem]"
-                style="color: var(--zaq-text-color-body-danger);"
-              >
-                {upload_entry_error(err)}
-              </p>
-            <% end %>
-            <%= if @upload_error do %>
-              <p
-                class="font-mono text-[0.75rem]"
-                style="color: var(--zaq-text-color-body-danger);"
-              >
-                {@upload_error}
-              </p>
-            <% end %>
-          </div>
-        </.form>
-      </div>
-      <!-- Add-on status card -->
-      <div
-        class="rounded-xl border p-6"
-        style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
-      >
-        <div class="flex items-center justify-between mb-6">
-          <div class="flex items-center gap-3">
-            <div
-              class="w-10 h-10 rounded-lg grid place-items-center"
-              style="background-color: var(--zaq-surface-color-success);"
-            >
-              <svg
-                class="w-5 h-5"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                viewBox="0 0 24 24"
-                style="color: var(--zaq-text-color-body-success);"
-              >
-                <path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="10" />
-              </svg>
-            </div>
-            <div>
-              <p
-                class="font-mono text-sm font-bold"
-                style="color: var(--zaq-text-color-body-default);"
-              >
-                Add-ons Active
-              </p>
-              <p
-                class="font-mono text-[0.7rem]"
-                style="color: var(--zaq-text-color-body-tertiary);"
-              >
-                {@addon_data["license_key"]}
-              </p>
-            </div>
-          </div>
-          <span
-            class="font-mono text-[0.7rem] px-3 py-1 rounded-full"
-            style="background-color: var(--zaq-surface-color-success); color: var(--zaq-text-color-body-success);"
-          >
-            Active
+          <span aria-hidden="true" class="shrink-0" style="color: var(--zaq-icon-color-accent);">
+            <.icon name={addon.icon} class="zaq-icon-md" />
           </span>
-        </div>
-
-        <div class="grid grid-cols-4 gap-6">
-          <div>
-            <p
-              class="font-mono text-[0.65rem] uppercase tracking-wider mb-1"
-              style="color: var(--zaq-text-color-body-tertiary);"
-            >
-              Company
-            </p>
-            <p class="font-mono text-sm" style="color: var(--zaq-text-color-body-default);">
-              {@addon_data["company"]["name"]}
-            </p>
+          <div class="space-y-1">
+            <h3 class="zaq-text-h3">{addon.name}</h3>
+            <p class="zaq-text-body-sm">{addon.description}</p>
           </div>
-          <div>
-            <p
-              class="font-mono text-[0.65rem] uppercase tracking-wider mb-1"
-              style="color: var(--zaq-text-color-body-tertiary);"
-            >
-              Expires
-            </p>
-            <p class="font-mono text-sm" style="color: var(--zaq-text-color-body-default);">
-              {format_date(@addon_data["expires_at"])}
-            </p>
-          </div>
-          <div>
-            <p
-              class="font-mono text-[0.65rem] uppercase tracking-wider mb-1"
-              style="color: var(--zaq-text-color-body-tertiary);"
-            >
-              Loaded Modules
-            </p>
-            <p class="font-mono text-sm" style="color: var(--zaq-text-color-body-default);">
-              {length(@loaded_modules)}
-            </p>
-          </div>
-          <div>
-            <p
-              class="font-mono text-[0.65rem] uppercase tracking-wider mb-1"
-              style="color: var(--zaq-text-color-body-tertiary);"
-            >
-              Time Left
-            </p>
-            <p class={[
-              "font-mono text-sm font-bold",
-              cond do
-                seconds_left(@addon_data["expires_at"]) == nil ->
-                  "text-[var(--zaq-text-color-body-default)]"
-
-                seconds_left(@addon_data["expires_at"]) <= 2_592_000 ->
-                  "text-[var(--zaq-text-color-body-danger)]"
-
-                seconds_left(@addon_data["expires_at"]) <= 7_776_000 ->
-                  "text-[var(--zaq-text-color-body-warning)]"
-
-                true ->
-                  "text-[var(--zaq-text-color-body-success)]"
-              end
-            ]}>
-              {format_time_left(seconds_left(@addon_data["expires_at"]))}
-            </p>
-          </div>
-        </div>
+        </CardShell.card_shell>
       </div>
+    </section>
 
-      <!-- Enabled Features -->
-      <div>
-        <p
-          class="font-mono text-[0.7rem] uppercase tracking-wider mb-3"
-          style="color: var(--zaq-text-color-body-tertiary);"
-        >
-          Enabled Features
-        </p>
-        <div class="grid grid-cols-2 gap-4">
-          <div
-            :for={feature <- @enabled_features}
-            class="rounded-xl border p-5 flex items-start gap-4"
-            style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
-          >
-            <div
-              class="w-9 h-9 rounded-lg grid place-items-center flex-shrink-0"
-              style="background-color: var(--zaq-surface-color-accent);"
-            >
-              <.feature_icon icon={feature.icon} active={true} />
-            </div>
-            <div>
-              <div class="flex items-center gap-2">
-                <p
-                  class="font-mono text-sm font-bold"
-                  style="color: var(--zaq-text-color-body-default);"
-                >
-                  {feature.name}
-                </p>
-                <span
-                  class="font-mono text-[0.6rem] px-2 py-0.5 rounded"
-                  style="background-color: var(--zaq-surface-color-success); color: var(--zaq-text-color-body-success);"
-                >
-                  Active
-                </span>
-              </div>
-              <p
-                class="font-mono text-[0.75rem] mt-1"
-                style="color: var(--zaq-text-color-body-secondary);"
-              >
-                {feature[:description]}
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-      <!-- Disabled features — upgrade -->
-      <div :if={@disabled_features != []}>
-        <p
-          class="font-mono text-[0.7rem] uppercase tracking-wider mb-3"
-          style="color: var(--zaq-text-color-body-tertiary);"
-        >
-          Available to Enable
-        </p>
-        <div class="grid grid-cols-2 gap-4">
-          <div
-            :for={feature <- @disabled_features}
-            class="rounded-xl border border-dashed p-5 flex items-start gap-4 opacity-60"
-            style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
-          >
-            <div
-              class="w-9 h-9 rounded-lg grid place-items-center flex-shrink-0"
-              style="background-color: var(--zaq-surface-color-base);"
-            >
-              <.feature_icon icon={feature.icon} />
-            </div>
-            <div>
-              <div class="flex items-center gap-2">
-                <p
-                  class="font-mono text-sm font-bold"
-                  style="color: var(--zaq-text-color-body-default);"
-                >
-                  {feature.name}
-                </p>
-                <span
-                  class="font-mono text-[0.6rem] px-2 py-0.5 rounded"
-                  style="background-color: var(--zaq-surface-color-base); color: var(--zaq-text-color-body-tertiary);"
-                >
-                  Not Enabled
-                </span>
-              </div>
-              <p
-                class="font-mono text-[0.75rem] mt-1"
-                style="color: var(--zaq-text-color-body-secondary);"
-              >
-                {feature.description}
-              </p>
-            </div>
-          </div>
-        </div>
-        <div class="mt-4 text-center">
-          <ZaqWeb.Components.DesignSystem.Button.button
-            href="mailto:sales@zaq.ai?subject=Add-on%20Upgrade%20Request"
-            variant={:secondary}
-            class="zaq-focus-visible"
-          >
-            Contact Sales to Upgrade
-          </ZaqWeb.Components.DesignSystem.Button.button>
-        </div>
-      </div>
-    </div>
-  <% else %>
-    <!-- No add-ons — marketing page -->
-    <div class="space-y-8">
-      <!-- Hero -->
-      <div
-        class="rounded-xl border p-8 text-center"
-        style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
+    <CardShell.card_shell
+      id="addons-sales"
+      as={:div}
+      class="flex flex-wrap items-center justify-between"
+    >
+      <p class="zaq-text-body-sm">
+        Contact our team to learn which add-ons are available for your organization.
+      </p>
+      <Button.button
+        id="addons-contact-sales"
+        variant={:secondary}
+        href="mailto:sales@zaq.ai?subject=Add-on%20Request"
       >
-        <div
-          class="w-14 h-14 rounded-2xl grid place-items-center mx-auto mb-4"
-          style="background-color: var(--zaq-surface-color-accent);"
-        >
-          <svg
-            class="w-7 h-7"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.8"
-            viewBox="0 0 24 24"
-            style="color: var(--zaq-text-color-body-accent);"
-          >
-            <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-            <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-          </svg>
-        </div>
-        <h2
-          class="font-mono text-xl font-bold mb-2"
-          style="color: var(--zaq-text-color-body-default);"
-        >
-          Unlock the full power of ZAQ
-        </h2>
-        <p
-          class="font-mono text-sm max-w-md mx-auto"
-          style="color: var(--zaq-text-color-body-secondary);"
-        >
-          Your instance is running in basic mode. Request add-ons to enable premium features
-          including advanced AI capabilities, integrations, and more.
-        </p>
-        <ZaqWeb.Components.DesignSystem.Button.button
-          href="mailto:sales@zaq.ai?subject=Add-on%20Request&body=Company%20Name:%0AContact%20Name:%0ANumber%20of%20Users:%0A"
-          variant={:primary}
-          class="zaq-focus-visible mt-6"
-        >
-          Request Add-ons
-        </ZaqWeb.Components.DesignSystem.Button.button>
-        <div class="mt-6 pt-6 border-t" style="border-color: var(--zaq-border-color-default);">
-          <p
-            class="font-mono text-[0.7rem] uppercase tracking-wider mb-3"
-            style="color: var(--zaq-text-color-body-tertiary);"
-          >
-            Already have an add-on package?
-          </p>
-          <.form
-            for={%{}}
-            id="addon-package-activation-form"
-            phx-submit="upload_addon"
-            phx-change="validate"
-          >
-            <div class="flex items-center gap-3 max-w-sm mx-auto">
-              <label
-                class="flex-1 flex items-center gap-2 px-4 py-2.5 rounded-lg border border-dashed cursor-pointer hover:border-[var(--zaq-border-color-default)] transition-colors"
-                style="border-color: var(--zaq-border-color-default);"
-              >
-                <svg
-                  class="w-4 h-4 flex-shrink-0"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  viewBox="0 0 24 24"
-                  style="color: var(--zaq-text-color-body-tertiary);"
-                >
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" />
-                </svg>
-                <span
-                  class="font-mono text-[0.75rem]"
-                  style="color: var(--zaq-text-color-body-secondary);"
-                >
-                  {case @uploads.addon_package.entries do
-                    [entry | _] -> entry.client_name
-                    [] -> "Select .zaq-license add-on package…"
-                  end}
-                </span>
-                <.live_file_input upload={@uploads.addon_package} class="sr-only" />
-              </label>
-              <ZaqWeb.Components.DesignSystem.Button.button
-                type="submit"
-                variant={:secondary}
-                class="zaq-focus-visible flex-shrink-0"
-              >
-                Activate
-              </ZaqWeb.Components.DesignSystem.Button.button>
-            </div>
-            <%= if @upload_error do %>
-              <p
-                class="font-mono text-[0.75rem] mt-2"
-                style="color: var(--zaq-text-color-body-danger);"
-              >
-                {@upload_error}
-              </p>
-            <% end %>
-          </.form>
-        </div>
-      </div>
-
-      <!-- Feature Grid -->
-      <div>
-        <p
-          class="font-mono text-[0.7rem] uppercase tracking-wider mb-3"
-          style="color: var(--zaq-text-color-body-tertiary);"
-        >
-          Available with Add-ons
-        </p>
-        <div class="grid grid-cols-2 gap-4">
-          <div
-            :for={feature <- @zaq_features}
-            class="rounded-xl border p-5 flex items-start gap-4"
-            style="background-color: var(--zaq-surface-color-raised); border-color: var(--zaq-border-color-default);"
-          >
-            <div
-              class="w-9 h-9 rounded-lg grid place-items-center flex-shrink-0"
-              style="background-color: var(--zaq-surface-color-base);"
-            >
-              <.feature_icon icon={feature.icon} />
-            </div>
-            <div>
-              <p
-                class="font-mono text-sm font-bold"
-                style="color: var(--zaq-text-color-body-default);"
-              >
-                {feature.name}
-              </p>
-              <p
-                class="font-mono text-[0.75rem] mt-1"
-                style="color: var(--zaq-text-color-body-secondary);"
-              >
-                {feature.description}
-              </p>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- CTA Footer -->
-      <div class="bg-[#3c4b64] rounded-xl p-6 flex items-center justify-between">
-        <div>
-          <p class="font-mono text-sm font-bold text-white">Ready to get started?</p>
-          <p class="font-mono text-[0.75rem] text-white/50 mt-1">
-            Contact our team to receive your add-on package and unlock all features.
-          </p>
-        </div>
-        <ZaqWeb.Components.DesignSystem.Button.button
-          href="mailto:sales@zaq.ai?subject=Add-on%20Request"
-          variant={:tertiary}
-          class="zaq-focus-visible flex-shrink-0"
-        >
-          Contact Sales
-        </ZaqWeb.Components.DesignSystem.Button.button>
-      </div>
-    </div>
-  <% end %>
+        Contact Sales
+      </Button.button>
+    </CardShell.card_shell>
+  </div>
 </ZaqWeb.Components.BOLayout.bo_layout>

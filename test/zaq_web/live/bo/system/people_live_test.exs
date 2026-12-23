@@ -1065,7 +1065,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
 
     socket =
       %Phoenix.LiveView.Socket{assigns: %{__changed__: %{}, flash: %{}}}
-      |> Phoenix.Component.assign(current_user: user, features_version: 0)
+      |> Phoenix.Component.assign(current_user: user)
 
     {:ok, socket} = PeopleLive.mount(%{}, %{}, socket)
 

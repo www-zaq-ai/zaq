@@ -16,9 +16,10 @@ defmodule ZaqWeb.RouterTest do
     %{conn: conn, authed_conn: authed_conn}
   end
 
-  test "knowledge-gap live route mounts", %{authed_conn: conn} do
-    assert {:ok, _view, html} = live(conn, ~p"/bo/knowledge-gap")
-    assert html =~ "Knowledge Gap"
+  test "legacy BO routes are removed" do
+    for path <- ["/bo/knowledge-gap", "/bo/ontology", "/bo/licenses"] do
+      assert :error = Phoenix.Router.route_info(ZaqWeb.Router, "GET", path, "localhost")
+    end
   end
 
   test "channels data source provider live route mounts", %{authed_conn: conn} do
