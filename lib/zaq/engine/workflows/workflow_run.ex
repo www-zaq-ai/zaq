@@ -66,6 +66,18 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
 
   def statuses, do: @statuses
 
+  @doc "Failure details for work stopped by an invocation deadline."
+  def execution_timeout_error do
+    %{reason: "execution_timeout", message: "The workflow execution deadline was exceeded."}
+  end
+
+  @doc "Builds a terminal run transition after its in-flight steps have been settled."
+  def execution_timeout_attrs(step_runs, now) do
+    failed_steps = for step <- step_runs, step.status == "failed", do: step.step_name
+    summary = step_runs |> summarize_steps(failed_steps) |> Map.put(:reason, "execution_timeout")
+    %{status: "failed", finished_at: now, log_summary: summary}
+  end
+
   @doc "Summarizes recorded steps for progress and terminal run outcomes."
   def summarize_steps(step_runs, failed_steps) do
     %{

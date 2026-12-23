@@ -344,6 +344,86 @@ defmodule Zaq.Engine.Workflows do
   end
 
   @doc """
+  Records expiry after the invocation's worker has stopped.
+
+  A claim must match the expired attempt. A pending unclaimed run is writable
+  only if this invocation created it. A committed outcome takes precedence.
+  """
+  def record_execution_timeout(run_id, attempt, created?) do
+    result =
+      Repo.transact(fn ->
+        run_id
+        |> DatabaseState.lock_run()
+        |> expire_locked_run(attempt, created?)
+      end)
+
+    case result do
+      {:ok, {:expired, run, steps}} ->
+        Enum.each(steps, &broadcast_step({:ok, &1}))
+        RunNotifications.broadcast_run({:ok, run})
+        RunNotifications.publish("run.failed", run)
+        {:ok, :expired}
+
+      other ->
+        other
+    end
+  end
+
+  defp expire_locked_run(
+         %{status: "running", execution_attempt: attempt} = run,
+         attempt,
+         _created?
+       )
+       when not is_nil(attempt),
+       do: fail_expired_run(run)
+
+  defp expire_locked_run(%{status: "pending", execution_attempt: nil} = run, _attempt, true),
+    do: fail_expired_run(run)
+
+  defp expire_locked_run(%{status: "paused"} = run, attempt, _created?)
+       when not is_nil(attempt),
+       do: {:ok, run}
+
+  defp expire_locked_run(%{status: status, execution_attempt: attempt} = run, attempt, _created?)
+       when status in ["completed", "failed", "incomplete", "waiting", "cancelled", "interrupted"] do
+    expiry_or_outcome(run)
+  end
+
+  defp expire_locked_run(%{status: status, execution_attempt: nil} = run, _attempt, true)
+       when status in ["failed", "cancelled"],
+       do: expiry_or_outcome(run)
+
+  defp expire_locked_run(_unchanged, _attempt, _created?), do: {:ok, :expired}
+
+  defp expiry_or_outcome(%{status: "failed", log_summary: %{"reason" => "execution_timeout"}}),
+    do: {:ok, :expired}
+
+  defp expiry_or_outcome(run), do: {:ok, run}
+
+  defp fail_expired_run(run) do
+    steps = list_step_runs(run.id)
+    {active, settled} = Enum.split_with(steps, &(&1.status in ["running", "waiting"]))
+
+    with {:ok, failed} <- fail_timed_out_steps(active),
+         steps = Enum.sort_by(settled ++ failed, & &1.step_index),
+         attrs = WorkflowRun.execution_timeout_attrs(steps, DateTime.utc_now(:second)),
+         {:ok, updated} <- update_run(run, attrs, notify: false) do
+      {:ok, {:expired, updated, failed}}
+    end
+  end
+
+  defp fail_timed_out_steps(steps) do
+    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, failed} ->
+      case fail_step_run(step, WorkflowRun.execution_timeout_error(), step.logs || [],
+             notify: false
+           ) do
+        {:ok, updated} -> {:cont, {:ok, [updated | failed]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  @doc """
   Resumes a paused workflow run from where it stopped.
 
   Delegates execution to the run's driver. `StepRunner` skips any step whose
