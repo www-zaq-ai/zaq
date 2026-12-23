@@ -23,15 +23,17 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
   defstruct []
 
   @doc "Claims and executes a prepared run in the calling process."
-  def execute_prepared(%WorkflowRun{prepared_dag: nil}, _opts),
+  def execute_prepared(run, opts, watcher \\ nil)
+
+  def execute_prepared(%WorkflowRun{prepared_dag: nil}, _opts, _watcher),
     do: {:error, :missing_prepared_dag}
 
-  def execute_prepared(%WorkflowRun{prepared_dag_attempt: attempt} = run, opts)
+  def execute_prepared(%WorkflowRun{prepared_dag_attempt: attempt} = run, opts, watcher)
       when is_binary(attempt) do
     case Registry.register(RunRegistry, run.id, attempt) do
       {:ok, _registry} ->
         try do
-          execute_claim(run, attempt, opts)
+          execute_claim(run, attempt, opts, watcher)
         after
           Registry.unregister(RunRegistry, run.id)
         end
@@ -41,15 +43,23 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
     end
   end
 
-  defp execute_claim(prepared, attempt, opts) do
+  defp execute_claim(prepared, attempt, opts, nil) do
     with {:ok, watcher} <- RunWatcher.watch(prepared.id, self(), attempt) do
-      result =
-        with {:ok, run} <- DatabaseState.claim(prepared, attempt) do
-          run_claimed(run, attempt, opts)
-        end
-
+      result = claim_and_run(prepared, attempt, opts)
       RunWatcher.done(watcher)
       result
+    end
+  end
+
+  defp execute_claim(prepared, attempt, opts, watcher) do
+    with :ok <- RunWatcher.watch_isolated(watcher, attempt) do
+      claim_and_run(prepared, attempt, opts)
+    end
+  end
+
+  defp claim_and_run(prepared, attempt, opts) do
+    with {:ok, run} <- DatabaseState.claim(prepared, attempt) do
+      run_claimed(run, attempt, opts)
     end
   end
 
@@ -61,9 +71,9 @@ defmodule Zaq.Engine.Workflows.PersistedDriver do
   end
 
   @doc "Prepares the saved run's graph before claiming and entering the driver."
-  def prepare_and_execute(run, opts) do
+  def prepare_and_execute(run, opts, watcher \\ nil) do
     with {:ok, prepared} <- Workflows.ensure_prepared_dag(run, Keyword.get(opts, :config)) do
-      execute_prepared(prepared, opts)
+      execute_prepared(prepared, opts, watcher)
     end
   end
 
@@ -98,7 +108,10 @@ defimpl Zaq.Engine.Workflows.ExecutionDriver, for: Zaq.Engine.Workflows.Persiste
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.Invocation
   alias Zaq.Engine.Workflows.PersistedDriver
+  alias Zaq.Engine.Workflows.RunWatcher
+  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   def start(_driver, run, opts, delivery),
     do: drive(run, Keyword.put(opts, :notify_started, true), :start, delivery)
@@ -107,12 +120,37 @@ defimpl Zaq.Engine.Workflows.ExecutionDriver, for: Zaq.Engine.Workflows.Persiste
 
   defp drive(run, opts, operation, :sync) do
     with :ok <- Execution.check_transition(operation, run.status) do
-      PersistedDriver.prepare_and_execute(run, opts)
+      drive_sync(run, opts, opts[:invocation])
     end
   end
 
   defp drive(run, opts, operation, :async) do
-    launch(fn -> drive(run, opts, operation, :sync) end, run.id)
+    launch(
+      fn ->
+        with :ok <- Execution.check_transition(operation, run.status) do
+          PersistedDriver.prepare_and_execute(run, opts)
+        end
+      end,
+      run.id
+    )
+  end
+
+  defp drive_sync(run, opts, %Invocation{return: :output} = invocation),
+    do: drive_isolated(run, opts, invocation)
+
+  defp drive_sync(run, opts, %Invocation{deadline_ms: deadline_ms} = invocation)
+       when not is_nil(deadline_ms),
+       do: drive_isolated(run, opts, invocation)
+
+  defp drive_sync(run, opts, _invocation), do: PersistedDriver.prepare_and_execute(run, opts)
+
+  defp drive_isolated(run, opts, invocation) do
+    outcome =
+      RunWatcher.isolate(run.id, fn watcher ->
+        PersistedDriver.prepare_and_execute(run, opts, watcher)
+      end)
+
+    WorkflowRunAgent.reply(outcome, invocation, fn -> Workflows.list_step_runs(run.id) end)
   end
 
   def pause(_driver, run) do

@@ -26,6 +26,10 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
   unconditionally on that unwind, orphan-recovery would be defeated for
   exactly the case it exists to catch. `PersistedDriver` calls `done/1` only
   after a normal return.
+
+  For an isolated synchronous invocation, the watcher monitors the caller and
+  owns the execution task from preparation onward. The task must acknowledge
+  its prepared attempt with the watcher before claiming it.
   """
 
   require Logger
@@ -74,6 +78,74 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
     :ok
   end
 
+  @doc "Runs an opt-in synchronous invocation separately from the calling process."
+  def isolate(run_id, drive) do
+    caller = self()
+
+    watcher =
+      Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+        supervise_driver(run_id, caller, drive)
+      end)
+
+    case Task.yield(watcher, :infinity) do
+      {:ok, outcome} -> outcome
+      {:exit, reason} -> {:error, {:workflow_watcher_exited, reason}}
+    end
+  end
+
+  @doc "Confirms that the isolated driver is monitored before it takes its exact claim."
+  def watch_isolated(watcher, attempt) do
+    tag = :erlang.alias([:reply])
+
+    try do
+      send(watcher, {:watch, self(), tag, attempt})
+
+      receive do
+        {^tag, :watching} -> :ok
+      after
+        @watch_timeout_ms -> {:error, :watch_timeout}
+      end
+    after
+      :erlang.unalias(tag)
+    end
+  end
+
+  defp supervise_driver(run_id, caller, drive) do
+    Process.flag(:trap_exit, true)
+    caller_ref = Process.monitor(caller)
+    watcher = self()
+    worker = Task.Supervisor.async(Zaq.TaskSupervisor, fn -> drive.(watcher) end)
+    await_isolated(run_id, caller_ref, worker, nil)
+  end
+
+  defp await_isolated(run_id, caller_ref, %Task{ref: ref, pid: pid} = worker, attempt) do
+    receive do
+      {:watch, ^pid, tag, new_attempt} ->
+        send(tag, {tag, :watching})
+        await_isolated(run_id, caller_ref, worker, new_attempt)
+
+      {^ref, outcome} ->
+        Process.demonitor(ref, [:flush])
+        outcome
+
+      {:DOWN, ^caller_ref, :process, _caller, _reason} ->
+        Task.shutdown(worker, :brutal_kill)
+        if attempt, do: handle_driver_down(run_id, attempt, :caller_terminated)
+
+      {:DOWN, ^ref, :process, ^pid, reason} ->
+        isolated_exit(run_id, attempt, reason)
+    end
+  end
+
+  defp isolated_exit(run_id, attempt, reason) do
+    case attempt && handle_driver_down(run_id, attempt, reason) do
+      {:ok, %{status: "paused", execution_attempt: nil} = run} -> {:ok, run}
+      {:ok, %{execution_attempt: ^attempt} = run} -> {:ok, run}
+      {:error, _reason} = error -> error
+      _unclaimed -> {:error, {:workflow_worker_exited, reason}}
+    end
+  end
+
   defp await_outcome(run_id, attempt, mon_ref) do
     receive do
       :done ->
@@ -104,10 +176,15 @@ defmodule Zaq.Engine.Workflows.RunWatcher do
               describe_exit_reason(reason)
         )
 
-        :ok
+      %{status: status, execution_attempt: ^attempt} = run
+      when status in ["completed", "failed", "incomplete", "waiting", "cancelled", "interrupted"] ->
+        {:ok, run}
 
-      _ ->
-        :ok
+      %{status: "paused", execution_attempt: nil} = run ->
+        {:ok, run}
+
+      _other ->
+        :unclaimed
     end
   end
 
