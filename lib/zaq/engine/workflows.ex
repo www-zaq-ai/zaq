@@ -27,6 +27,7 @@ defmodule Zaq.Engine.Workflows do
     Execution,
     ExecutionDriver,
     ExecutionStore,
+    Invocation,
     ResultCheckpoint,
     RunNotifications,
     StepApproval,
@@ -91,11 +92,24 @@ defmodule Zaq.Engine.Workflows do
   def start_run_async(reference, opts \\ []), do: start_execution(reference, opts, :async)
 
   defp start_execution(reference, opts, launch) do
-    with {:ok, execution} <- Execution.resolve(reference),
-         :ok <- Execution.validate_options(execution.run, opts) do
-      ExecutionDriver.start(execution.driver, execution.run, opts, launch)
+    with {:ok, invocation} <- Invocation.new(opts, launch) do
+      drive_execution(reference, opts, invocation, :start, launch)
     end
   end
+
+  defp drive_execution(reference, opts, invocation, operation, launch) do
+    with {:ok, execution} <- Execution.resolve(reference),
+         :ok <- Execution.validate_options(execution.run, opts) do
+      driver_opts = Keyword.put(opts, :invocation, invocation)
+      drive(execution, driver_opts, operation, launch)
+    end
+  end
+
+  defp drive(execution, opts, :start, launch),
+    do: ExecutionDriver.start(execution.driver, execution.run, opts, launch)
+
+  defp drive(execution, opts, :resume, launch),
+    do: ExecutionDriver.resume(execution.driver, execution.run, opts, launch)
 
   @doc "Applies an authorized workflow control to the resolved execution."
   def control_run(execution, %{action: "run.pause"}, _reviewer),
@@ -151,8 +165,9 @@ defmodule Zaq.Engine.Workflows do
   @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, term()}
   def create_and_start_run(%Workflow{} = workflow, source_event, context \\ %{}, opts \\ []) do
-    with {:ok, run} <- create_run(workflow, source_event, context, opts) do
-      start_run(run, opts)
+    with {:ok, invocation} <- Invocation.new(opts, :sync),
+         {:ok, run} <- create_run(workflow, source_event, context, opts) do
+      drive_execution(run, opts, invocation, :start, :sync)
     end
   end
 
@@ -348,9 +363,8 @@ defmodule Zaq.Engine.Workflows do
   def resume_run_async(reference, opts \\ []), do: resume_execution(reference, opts, :async)
 
   defp resume_execution(reference, opts, launch) do
-    with {:ok, execution} <- Execution.resolve(reference),
-         :ok <- Execution.validate_options(execution.run, opts) do
-      ExecutionDriver.resume(execution.driver, execution.run, opts, launch)
+    with {:ok, invocation} <- Invocation.new(opts, launch) do
+      drive_execution(reference, opts, invocation, :resume, launch)
     end
   end
 
