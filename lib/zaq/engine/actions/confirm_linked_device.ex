@@ -16,6 +16,7 @@ defmodule Zaq.Engine.Actions.ConfirmLinkedDevice do
 
   import Ecto.Query
   alias Ecto.Adapters.SQL
+  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.{ChannelConfig, Connect}
   alias Zaq.Repo
 
@@ -30,20 +31,24 @@ defmodule Zaq.Engine.Actions.ConfirmLinkedDevice do
 
   def run(_, _), do: {:error, :unauthorized}
 
-  defp save(%{
-         attempt_id: attempt,
-         provider: provider,
-         account: %{external_id: external_id} = account,
-         credentials: records,
-         owner_id: owner_id
-       })
+  defp save(
+         %{
+           attempt_id: attempt,
+           provider: provider,
+           account: %{external_id: external_id} = account,
+           credentials: records,
+           owner_id: owner_id
+         } = request
+       )
        when is_binary(attempt) and is_binary(provider) and is_binary(external_id) and
               is_integer(owner_id) and is_map(records) and map_size(records) > 0 do
     with {:ok, _} <- Ecto.UUID.cast(attempt),
          true <- byte_size(provider) > 0 and byte_size(provider) <= 64,
-         true <- byte_size(external_id) > 0 and byte_size(external_id) <= 255 do
+         true <- byte_size(external_id) > 0 and byte_size(external_id) <= 255,
+         :ok <- Settings.validate_storage_mode(provider, request) do
       persist(attempt, provider, owner_id, account, records)
     else
+      {:error, :unsupported_storage_mode} = error -> error
       _ -> {:error, :invalid_identity}
     end
   end

@@ -1908,6 +1908,45 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     Map.new(configs, fn config -> {config.id, true} end)
   end
 
+  attr :id, :string, required: true
+  attr :name, :string, required: true
+
+  defp whatsapp_storage_fields(assigns) do
+    assigns = assign(assigns, :storage_mode, Settings.defaults(:whatsapp)["storage_mode"])
+
+    ~H"""
+    <fieldset id={@id} class="zaq-layout-stack">
+      <legend class="zaq-field-label-uppercase zaq-text-caption">Session storage</legend>
+      <input type="hidden" name={@name} value={@storage_mode} />
+      <div class="zaq-layout-inline">
+        <strong class="zaq-text-body" style="color: var(--zaq-text-color-body-default)">RAM</strong>
+        <ZaqWeb.Components.DesignSystem.Switch.switch
+          id={@id <> "-switch"}
+          mode={:enum}
+          value={@storage_mode}
+          off_value={@storage_mode}
+          on_value="persistent"
+          off_label="Database storage"
+          form_hidden={false}
+          disabled
+        />
+        <span class="zaq-text-body" style="color: var(--zaq-text-color-body-tertiary)">
+          Database <span class="zaq-text-body-sm">(Coming soon)</span>
+        </span>
+      </div>
+      <ZaqWeb.Components.DesignSystem.FeedbackBanner.feedback_banner
+        id={@id <> "-warning"}
+        kind={:warning}
+        message="Restarting ZAQ or Mnesia clears RAM sessions, sender keys, device lists and identity mappings. Message delivery or decryption may be affected until this state is rebuilt. Your linked account credentials remain in encrypted storage."
+        note
+        show_icon={false}
+        auto_dismiss={false}
+        dismissible={false}
+      />
+    </fieldset>
+    """
+  end
+
   defp open_linked_device(socket, config, opts \\ []) do
     provider = socket.assigns.provider
     actor = BOActor.build(socket.assigns.current_user)

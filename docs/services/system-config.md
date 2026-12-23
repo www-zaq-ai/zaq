@@ -788,8 +788,9 @@ When adding a new key/token/password field:
 ## Connector session state
 
 Connector credential documents use canonical encrypted org `api_key` grants as
-opaque runtime state, not outbound HTTP bearer tokens or OAuth device tokens.
-Connector settings hold references, never protocol secrets. Retain the database
+opaque runtime state. WhatsApp stores individual encrypted record rows using
+a protected index key in the grant. Connector settings hold references;
+protocol secrets remain in encrypted storage. Retain the database
 and its encryption key across application/container restarts. Authorization,
 binding checks and record operations follow the
 [Engine document contract](engine.md#connector-credential-documents).

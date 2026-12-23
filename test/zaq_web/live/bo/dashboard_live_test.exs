@@ -15,7 +15,25 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   alias Zaq.Repo
   alias Zaq.TestSupport.DashboardServicePeer
 
-  setup %{conn: conn} do
+  setup %{conn: conn} = tags do
+    if tags[:dashboard_real_peer] && not Node.alive?() do
+      :ok
+    else
+      setup_dashboard(conn)
+    end
+  end
+
+  @tag timeout: 120_000, dashboard_real_peer: true
+  test "discovers a running ingestion supervisor on a real peer and refreshes after node down",
+       %{conn: conn} do
+    if Node.alive?() do
+      assert_real_peer(conn)
+    else
+      run_real_peer_in_named_vm()
+    end
+  end
+
+  defp setup_dashboard(conn) do
     Zaq.PortalStubs.stub_portal_reachable()
 
     user = user_fixture(%{username: "testadmin"})
@@ -30,17 +48,8 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     %{conn: conn, user: user}
   end
 
-  @tag timeout: 120_000
-  test "discovers a running ingestion supervisor on a real peer and refreshes after node down",
-       %{conn: conn} do
-    original_distribution? = Node.alive?()
+  defp assert_real_peer(conn) do
     original_node = node()
-
-    on_exit(fn ->
-      if not original_distribution? and Node.alive?() do
-        assert :ok = :net_kernel.stop()
-      end
-    end)
 
     original_discovery_overrides = %{
       node_list_fun: Application.get_env(:zaq, :dashboard_live_node_list_fun),
@@ -55,16 +64,12 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
       restore_dashboard_runtime_env(original_discovery_overrides)
     end)
 
-    if not original_distribution? do
-      {_output, 0} = System.cmd("epmd", ["-daemon"])
-      name = String.to_atom("dashboard_origin_#{System.unique_integer([:positive])}")
-      {:ok, _} = :net_kernel.start([name, :shortnames])
-    end
-
     assert Node.alive?()
     assert Node.list() == []
 
-    peer_name = String.to_atom("dashboard_peer_#{System.unique_integer([:positive])}")
+    peer_name =
+      String.to_atom("dashboard_peer_#{System.pid()}_#{System.unique_integer([:positive])}")
+
     paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
 
     {:ok, peer, peer_node} =
@@ -91,9 +96,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
 
           assert is_pid(Process.whereis(Zaq.Ingestion.Supervisor))
         after
-          if original_distribution? do
-            assert node() == original_node
-          end
+          assert node() == original_node
         end
       end
     end)
@@ -119,6 +122,40 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
     Phoenix.PubSub.local_broadcast(Zaq.PubSub, "node:events", {:node_down, peer_node})
     render(view)
     assert_dashboard_ingestion_row(view, nil, "Disabled")
+  end
+
+  defp run_real_peer_in_named_vm do
+    # Start distribution before the application so Mnesia keeps one node identity.
+    script = """
+    true = Node.alive?()
+    {:ok, _} = Application.ensure_all_started(:zaq)
+    ExUnit.start(autorun: false)
+    Code.require_file("test/test_helper.exs")
+    ExUnit.configure(include: [:dashboard_real_peer], exclude: [:test], seed: #{ExUnit.configuration()[:seed]})
+    Code.require_file(#{inspect(__ENV__.file)})
+
+    case ExUnit.run() do
+      %{failures: 0, total: total, excluded: excluded, skipped: 0}
+      when total - excluded == 1 -> :ok
+      result -> raise "Expected one passing dashboard peer test, got " <> inspect(result)
+    end
+    """
+
+    name = "dashboard_origin_#{System.pid()}_#{System.unique_integer([:positive])}"
+    cookie = "dashboard_" <> Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+
+    {output, status} =
+      System.cmd("mix", ["run", "--no-start", "--no-compile", "--no-deps-check", "-e", script],
+        env: [
+          {"MIX_ENV", "test"},
+          {"PHX_SERVER", nil},
+          {"ELIXIR_ERL_OPTIONS", "-sname #{name} -setcookie #{cookie}"},
+          {"ERL_FLAGS", "+S 4:4"}
+        ],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
   end
 
   defp assert_dashboard_ingestion_row(view, peer_node, status) do

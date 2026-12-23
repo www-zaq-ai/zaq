@@ -1,39 +1,34 @@
 defmodule Zaq.Engine.Connect.CredentialDocuments do
   @moduledoc """
-  Atomic encrypted documents for trusted connector runtimes.
+  Atomic encrypted storage for trusted connector runtimes.
 
   This domain API requires a previously provisioned, bidirectional association:
-  the connector's `credential_document_id` setting and an API-key credential with
-  metadata `auth_profile_id: credential_document_v1`, `subject: channel_config:<id>`.
-  Explicit `:bind` provisioning creates the association once. Protocol serialization
-  belongs to callers. No provider types, runtime profiles or automatic credential
-  reactivation live here; record operations never recreate a missing grant.
+  the connector's credential_document_id setting and an API-key credential with
+  the expected storage profile and subject. Explicit :bind provision creates
+  the association once. Protocol serialization belongs to callers.
 
-  Cross-role callers use the confidential synchronous `:credential_document`
+  Cross-role callers use the confidential synchronous :credential_document
   Engine action with explicit trusted runtime authorization. Binding IDs alone
-  are not authorization for exposing this privileged domain API to users/tools.
+  do not authorize access. Every operation revalidates the connector, credential
+  and canonical grant; missing or revoked grants are never recreated.
 
-  Connector, credential and grant locks cover read/validate/merge/write. Canonical
-  Connect resolution and mutations retain usability, encryption and transactional
-  notification contracts. Identical writes are silent. Missing records return
-  `:error`; missing grants, corrupt state and infrastructure failures are errors.
-  Operations compose with an outer Engine transaction, whose caller owns commit.
-  The routed operation returns only after its transaction commits.
+  WhatsApp uses per-record storage with shared authorization locks and exclusive
+  connector locks for namespace/account cleanup. Other providers retain version
+  1 aggregate documents with exclusive locks and a 16 MiB document limit.
+  Version 1 WhatsApp bindings require explicit development re-pairing.
 
-  `:put_many` merges a map of `{namespace, key} => binary` records in one grant
-  replacement and notification. It shares the single-write validation and limits;
-  invalid batches leave the document unchanged and identical batches are silent.
-
-  Version 1 is JSON with `version` and `records` (namespace/key/Base64 value).
-  Documents are bounded to 16 MiB, binary values to 1 MiB and UTF-8 addresses to
-  512 bytes. This data is private runtime state, never HTTP authentication.
+  Binary values are limited to 1 MiB and UTF-8 addresses to 512 bytes. Missing
+  records return :error; unusable bindings, corrupt state and infrastructure
+  failures return errors. Batches and mutation notifications are transactional;
+  identical writes are silent. The routed operation returns only after commit.
   """
 
   import Ecto.Query
 
+  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
-  alias Zaq.Engine.Connect.{Credential, Grant}
+  alias Zaq.Engine.Connect.{Credential, CredentialRecords, CredentialResolver, Grant}
   alias Zaq.Repo
 
   @max_document_bytes 16 * 1024 * 1024
@@ -53,29 +48,84 @@ defmodule Zaq.Engine.Connect.CredentialDocuments do
   defp transact(request) do
     case Repo.transaction(fn -> execute_locked(request) end, timeout: @timeout) do
       {:ok, result} -> result
+      {:error, {reason, "org"}} -> {:error, reason}
       {:error, reason} -> {:error, reason}
     end
   end
 
   defp execute_locked(%{binding: binding} = request) do
-    config =
-      Repo.one(
-        from c in ChannelConfig, where: c.id == ^binding.channel_config_id, lock: "FOR UPDATE"
-      )
+    provider =
+      Map.get_lazy(request, :expected_provider, fn ->
+        Repo.one(
+          from c in ChannelConfig, where: c.id == ^binding.channel_config_id, select: c.provider
+        )
+      end)
 
+    shared? = provider == "whatsapp" and request.op not in [:clear, :delete_namespace]
+
+    config =
+      from(c in ChannelConfig, where: c.id == ^binding.channel_config_id)
+      |> lock_row(shared?)
+      |> Repo.one()
+
+    ensure_connector(config, request)
+    ensure(config.provider == provider, :invalid_provider)
+    execute_bound(config, binding, request, shared?)
+  end
+
+  defp execute_locked(%{op: :bind, channel_config_id: id} = request) do
+    config = Repo.one(from c in ChannelConfig, where: c.id == ^id, lock: "FOR UPDATE")
+    ensure_connector(config, request)
+    credential_id = config.settings["credential_document_id"]
+
+    {config, credential_id} =
+      if credential_id do
+        {config, credential_id}
+      else
+        {saved_config, saved_id} = provision(config)
+        ensure_connector(saved_config, request)
+        {saved_config, saved_id}
+      end
+
+    binding = %{channel_config_id: id, credential_id: credential_id}
+    check = %{op: :list_keys, namespace: "__binding_check__"}
+    execute_bound(config, binding, check, config.provider == "whatsapp")
+    {:ok, binding}
+  end
+
+  defp ensure_connector(config, request) do
     ensure(
       match?(%ChannelConfig{enabled: true, archived_at: nil}, config),
       :connector_unavailable
     )
 
     ensure_provider(config, request)
-    ensure(config.settings["credential_document_id"] == binding.credential_id, :invalid_binding)
+    ensure_storage_mode(config)
+  end
+
+  defp execute_bound(config, binding, request, shared?) do
+    ensure(
+      config.id == binding.channel_config_id and
+        config.settings["credential_document_id"] == binding.credential_id,
+      :invalid_binding
+    )
 
     credential =
-      Repo.one(from c in Credential, where: c.id == ^binding.credential_id, lock: "FOR UPDATE")
+      from(c in Credential, where: c.id == ^binding.credential_id)
+      |> lock_row(shared?)
+      |> Repo.one()
 
     ensure(valid_credential?(credential, config), :invalid_binding)
 
+    if config.provider == "whatsapp" do
+      grant = CredentialResolver.lock_org_api_key_grant(credential)
+      CredentialRecords.execute(credential.id, grant, request)
+    else
+      operate_document(credential, request)
+    end
+  end
+
+  defp operate_document(credential, request) do
     resolved = resolve(credential.id)
     grant = Repo.get!(Grant, resolved.grant_id)
     records = decode(resolved.authentication.api_key)
@@ -97,21 +147,6 @@ defmodule Zaq.Engine.Connect.CredentialDocuments do
     result
   end
 
-  defp execute_locked(%{op: :bind, channel_config_id: id} = request) do
-    config = Repo.one(from c in ChannelConfig, where: c.id == ^id, lock: "FOR UPDATE")
-
-    ensure(
-      match?(%ChannelConfig{enabled: true, archived_at: nil}, config),
-      :connector_unavailable
-    )
-
-    ensure_provider(config, request)
-    credential_id = config.settings["credential_document_id"] || provision(config)
-    binding = %{channel_config_id: id, credential_id: credential_id}
-    execute_locked(%{binding: binding, op: :list_keys, namespace: "__binding_check__"})
-    {:ok, binding}
-  end
-
   defp provision(config) do
     case Connect.save_credential_configuration(
            nil,
@@ -122,31 +157,41 @@ defmodule Zaq.Engine.Connect.CredentialDocuments do
              secret_binding: :grant,
              personal_credential_policy: :disabled,
              metadata: %{
-               "auth_profile_id" => "credential_document_v1",
+               "auth_profile_id" => auth_profile(config.provider),
                "subject" => "channel_config:#{config.id}"
              }
            },
-           {:replace, %{api_key: Jason.encode!(%{version: 1, records: %{}})}}
+           {:replace, %{api_key: initial_document(config.provider)}}
          ) do
       {:ok, saved} ->
-        config
-        |> Ecto.Changeset.change(
-          settings: Map.put(config.settings, "credential_document_id", saved.credential_id)
-        )
-        |> Repo.update!()
+        saved_config =
+          config
+          |> Ecto.Changeset.change(
+            settings: Map.put(config.settings, "credential_document_id", saved.credential_id)
+          )
+          |> Repo.update!(returning: true)
 
-        saved.credential_id
+        {saved_config, saved.credential_id}
 
       {:error, _} ->
         Repo.rollback(:credential_unavailable)
     end
   end
 
+  defp auth_profile("whatsapp"), do: "credential_document_v2"
+  defp auth_profile(_), do: "credential_document_v1"
+
+  defp initial_document("whatsapp"), do: CredentialRecords.initial_document()
+  defp initial_document(_), do: Jason.encode!(%{version: 1, records: %{}})
+
+  defp lock_row(query, true), do: lock(query, "FOR SHARE")
+  defp lock_row(query, false), do: lock(query, "FOR UPDATE")
+
   defp valid_credential?(%Credential{} = credential, config) do
     credential.auth_kind == "api_key" and credential.secret_binding == :grant and
       credential.personal_credential_policy == :disabled and
       credential.provider == config.provider and
-      credential.metadata["auth_profile_id"] == "credential_document_v1" and
+      credential.metadata["auth_profile_id"] == auth_profile(config.provider) and
       credential.metadata["subject"] == "channel_config:#{config.id}"
   end
 
@@ -275,6 +320,13 @@ defmodule Zaq.Engine.Connect.CredentialDocuments do
 
   defp operate(%{op: :delete_namespace, namespace: namespace}, records),
     do: {:ok, Map.delete(records, namespace)}
+
+  defp ensure_storage_mode(config) do
+    case Settings.validate_storage_mode(config) do
+      :ok -> :ok
+      {:error, reason} -> Repo.rollback(reason)
+    end
+  end
 
   defp ensure_provider(config, request) do
     ensure(

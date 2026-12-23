@@ -1094,8 +1094,12 @@ defmodule Zaq.Engine.ChannelConfigTest do
     settings = %{"owner_id" => 4, "jido_chat" => %{"bot_name" => "Support"}}
     saved = create_reply_policy_config!("whatsapp", settings)
 
-    assert saved.settings ==
-             put_in(settings["jido_chat"]["room_reply_policy"], "mention_required")
+    expected =
+      settings
+      |> put_in(["jido_chat", "room_reply_policy"], "mention_required")
+      |> Map.put("storage_mode", "ram")
+
+    assert saved.settings == expected
 
     assert Settings.jido_chat_room_reply_policy(ChannelConfig.to_runtime_config(saved)) ==
              :mention_required
@@ -1128,10 +1132,15 @@ defmodule Zaq.Engine.ChannelConfigTest do
       updated =
         saved |> ChannelConfig.changeset(%{settings: %{"custom" => "updated"}}) |> Repo.update!()
 
-      assert updated.settings == %{
-               "custom" => "updated",
-               "jido_chat" => %{"room_reply_policy" => "default"}
-             }
+      expected = %{
+        "custom" => "updated",
+        "jido_chat" => %{"room_reply_policy" => "default"}
+      }
+
+      expected =
+        if provider == "whatsapp", do: Map.put(expected, "storage_mode", "ram"), else: expected
+
+      assert updated.settings == expected
 
       updated =
         updated
@@ -1300,7 +1309,8 @@ defmodule Zaq.Engine.ChannelConfigTest do
                "room_reply_policy" => "mention_required",
                "ingress" => %{"sync_history" => true, "sync_full_history" => false}
              },
-             "other" => "new"
+             "other" => "new",
+             "storage_mode" => "ram"
            }
   end
 

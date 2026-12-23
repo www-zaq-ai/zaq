@@ -1207,6 +1207,11 @@
         Use the status indicator to check this account’s connection or reconnect.
         <span :if={@provider == "whatsapp"}>History sync is disabled.</span>
       </p>
+      <.whatsapp_storage_fields
+        :if={@provider == "whatsapp"}
+        id="whatsapp-edit-storage"
+        name="form[settings][storage_mode]"
+      />
       <div :if={@kind != :data_source and @authentication_flow != :linked_device} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Instance URL
@@ -1810,6 +1815,11 @@
       max_width_class="zaq-modal--width-md"
     >
       <p class="zaq-text-body">{@linked_device_modal.name}</p>
+      <.whatsapp_storage_fields
+        :if={@provider == "whatsapp" and is_nil(@linked_device_modal.config_id)}
+        id="whatsapp-pairing-storage"
+        name="storage_mode"
+      />
       <ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in
         id="linked-device"
         attempt={@linked_device_status || %{status: "unavailable"}}

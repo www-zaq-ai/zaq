@@ -213,18 +213,17 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsTest do
   } do
     expires = DateTime.add(DateTime.utc_now(:second), 3600)
 
-    assert {:ok, _} =
-             Connect.replace_credential_grant(binding.credential_id, :org, %{
-               api_key: ~s({"version":1,"records":{}}),
-               expires_at: expires
-             })
+    grant = Repo.get_by!(Grant, credential_id: binding.credential_id)
+    Repo.update!(Ecto.Changeset.change(grant, expires_at: expires))
 
     assert :ok = put(binding, "a", "b", "kept")
     count = Repo.aggregate(Oban.Job, :count)
     assert :ok = put(binding, "a", "b", "kept")
     assert :ok = request(binding, :delete, %{namespace: "a", key: "missing"})
     assert Repo.aggregate(Oban.Job, :count) == count
-    assert Repo.get_by!(Grant, credential_id: binding.credential_id).expires_at == expires
+    saved_grant = Repo.get!(Grant, grant.id)
+    assert saved_grant.expires_at == expires
+    assert saved_grant.api_key == grant.api_key
   end
 
   test "invalid and oversized writes leave previous records intact", %{binding: binding} do
@@ -269,7 +268,16 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsTest do
     end
   end
 
-  test "document capacity failure is atomic", %{binding: binding} do
+  test "document capacity failure is atomic" do
+    assert {:ok, config} =
+             ChannelConfig.create(
+               %{provider: "telegram", name: "Aggregate capacity", kind: "retrieval"},
+               adapter_authentication: true
+             )
+
+    assert {:ok, binding} =
+             Connect.credential_document(%{op: :bind, channel_config_id: config.id})
+
     value = :binary.copy(<<255>>, 1_048_576)
     records = Map.new(1..11, &{to_string(&1), Base.encode64(value)})
     document = Jason.encode!(%{version: 1, records: %{session: records}})
@@ -314,24 +322,14 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsConcurrencyTest do
   alias Ecto.Adapters.SQL.Sandbox
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
-  alias Zaq.Engine.Connect.Credential
   alias Zaq.Repo
+  alias Zaq.TestSupport.{CredentialCleanup, PostgresLocks}
 
   setup do
     binding = Sandbox.unboxed_run(Repo, &credential_document_fixture/0)
 
     on_exit(fn ->
-      Sandbox.unboxed_run(Repo, fn ->
-        Repo.delete_all(from c in ChannelConfig, where: c.id == ^binding.channel_config_id)
-        Repo.delete_all(from c in Credential, where: c.id == ^binding.credential_id)
-
-        Repo.delete_all(
-          from j in Oban.Job,
-            where:
-              j.queue == "connect_credential_notifications" and
-                fragment("args->>'credential_id' = ?", ^to_string(binding.credential_id))
-        )
-      end)
+      Sandbox.unboxed_run(Repo, fn -> CredentialCleanup.delete_connector_document(binding) end)
     end)
 
     %{binding: binding}
@@ -381,10 +379,11 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsConcurrencyTest do
       refute first_backend == second_backend
 
       Sandbox.unboxed_run(Repo, fn ->
-        assert_blocked_by(
+        PostgresLocks.assert_blocked_by(
           second_backend,
           first_backend,
-          System.monotonic_time(:millisecond) + 3_000
+          System.monotonic_time(:millisecond) + 3_000,
+          message: "writer never waited for the connector transaction"
         )
       end)
 
@@ -411,7 +410,7 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsConcurrencyTest do
 
   test "outer rollback erases both document mutation and its notification", %{binding: binding} do
     Sandbox.unboxed_run(Repo, fn ->
-      count = Repo.aggregate(notification_query(binding), :count)
+      count = Repo.aggregate(CredentialCleanup.notification_jobs(binding.credential_id), :count)
 
       assert {:error, :abort} =
                Repo.transaction(fn ->
@@ -420,7 +419,9 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsConcurrencyTest do
                end)
 
       assert :error = operation(binding, :get, "uncommitted")
-      assert Repo.aggregate(notification_query(binding), :count) == count
+
+      assert Repo.aggregate(CredentialCleanup.notification_jobs(binding.credential_id), :count) ==
+               count
     end)
   end
 
@@ -439,26 +440,6 @@ defmodule Zaq.Engine.Connect.CredentialDocumentsConcurrencyTest do
 
   defp operation(binding, op, key, value \\ nil),
     do: document(binding, op, %{namespace: "session", key: key, value: value})
-
-  defp notification_query(binding) do
-    from j in Oban.Job,
-      where:
-        j.queue == "connect_credential_notifications" and
-          fragment("args->>'credential_id' = ?", ^to_string(binding.credential_id))
-  end
-
-  # Observe the actual PostgreSQL lock graph, not a sleep or shared sandbox connection.
-  defp assert_blocked_by(waiter, holder, deadline) do
-    %{rows: [[blocked?]]} =
-      Repo.query!("SELECT $1::integer = ANY(pg_blocking_pids($2::integer))", [holder, waiter])
-
-    unless blocked? do
-      assert System.monotonic_time(:millisecond) < deadline,
-             "writer never waited for the connector transaction"
-
-      assert_blocked_by(waiter, holder, deadline)
-    end
-  end
 end
 
 defmodule Zaq.Engine.Connect.SessionMaterialContractTest do

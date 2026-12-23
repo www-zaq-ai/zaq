@@ -73,8 +73,22 @@ defmodule Zaq.Engine.ChannelConfig do
     |> maybe_require_widget_base_url_on_persist()
     |> maybe_validate_imap_smtp_dependency_on_persist()
     |> put_room_reply_policy()
+    |> put_storage_mode()
     |> maybe_encrypt_token()
     |> reject_archived_reactivation()
+  end
+
+  defp put_storage_mode(changeset) do
+    provider = get_field(changeset, :provider)
+    settings = get_field(changeset, :settings)
+
+    case Settings.normalize_storage_mode(provider, settings) do
+      {:ok, normalized} ->
+        put_change(changeset, :settings, normalized)
+
+      {:error, :unsupported_storage_mode} ->
+        add_error(changeset, :settings, "Unsupported WhatsApp storage mode.")
+    end
   end
 
   defp maybe_validate_live_updates(changeset) do

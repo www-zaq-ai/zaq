@@ -15,6 +15,7 @@ defmodule Zaq.Engine.ConnectorLifecycle do
   No database row lock is held across Channels or credential-storage callbacks.
   """
 
+  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.{ChannelConfig, DataSources}
   alias Zaq.Event
   alias Zaq.NodeRouter
@@ -87,7 +88,8 @@ defmodule Zaq.Engine.ConnectorLifecycle do
          %ChannelConfig{archived_at: nil} = config <- ChannelConfig.get(id),
          :ok <- validate_scope(config, provider, kind),
          :ok <- validate_revision(config, expected),
-         :ok <- authorize_enable(config, enabled, opts) do
+         :ok <- authorize_enable(config, enabled, opts),
+         :ok <- validate_storage_mode(config, enabled) do
       set_enabled_current(config, enabled, expected, actor, opts)
     else
       {:error, _} = error -> error
@@ -105,6 +107,12 @@ defmodule Zaq.Engine.ConnectorLifecycle do
   end
 
   defp authorize_enable(_, _, _), do: :ok
+
+  defp validate_storage_mode(config, true) do
+    Settings.validate_storage_mode(config)
+  end
+
+  defp validate_storage_mode(_config, false), do: :ok
 
   defp set_enabled_current(config, enabled, expected, actor, opts) do
     with {:ok, saved, runtime} <- transition_config(config, enabled, expected, actor, opts) do
@@ -248,9 +256,11 @@ defmodule Zaq.Engine.ConnectorLifecycle do
   def runtime_context(%{channel_config_id: id, provider: provider, kind: kind}) do
     with {:ok, id} <- cast_id(id),
          %ChannelConfig{enabled: true, archived_at: nil} = config <- ChannelConfig.get(id),
-         :ok <- validate_scope(config, provider, kind) do
+         :ok <- validate_scope(config, provider, kind),
+         :ok <- validate_storage_mode(config, true) do
       {:ok, runtime_config(config)}
     else
+      {:error, :unsupported_storage_mode} = error -> error
       _ -> {:error, :connector_unavailable}
     end
   end

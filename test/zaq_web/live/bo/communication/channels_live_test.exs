@@ -459,6 +459,57 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
       %{conn: init_test_session(conn, %{user_id: admin.id})}
     end
 
+    test "WhatsApp pairing and saved edit show RAM, an unavailable Database option, and restart warning",
+         %{conn: conn} do
+      BridgeFake.put(
+        :capability_snapshot,
+        {:ok, %{resolved: %{authentication_flow: :linked_device}}}
+      )
+
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+      view |> element("#new-config-button") |> render_click()
+
+      assert_storage_mode(view, "whatsapp-pairing-storage")
+      view |> element("#linked-device-pairing button", "Close") |> render_click()
+
+      config = insert_channel_config(%{provider: "whatsapp"})
+      {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+      view |> element("#edit-config-#{config.id}") |> render_click()
+      assert_storage_mode(view, "whatsapp-edit-storage")
+
+      render_hook(view, "save", %{"form" => %{"settings" => %{"storage_mode" => "persistent"}}})
+      assert has_element?(view, "#config-form")
+      assert render(view) =~ "Unsupported WhatsApp storage mode."
+      assert Repo.get!(ChannelConfig, config.id).settings == config.settings
+
+      render_hook(view, "save", %{"form" => %{"settings" => %{"storage_mode" => "ram"}}})
+      refute has_element?(view, "#config-form")
+      assert Repo.get!(ChannelConfig, config.id).settings["storage_mode"] == "ram"
+
+      view |> element("#edit-config-#{config.id}") |> render_click()
+      assert_storage_mode(view, "whatsapp-edit-storage")
+    end
+
+    test "unprivileged new pairing and other providers do not expose WhatsApp storage controls",
+         %{conn: conn} do
+      BridgeFake.put(
+        :capability_snapshot,
+        {:ok, %{resolved: %{authentication_flow: :linked_device}}}
+      )
+
+      operator = user_fixture(%{must_change_password: false})
+      session = init_test_session(conn, %{user_id: operator.id})
+      {:ok, denied, _} = live(session, ~p"/bo/channels/retrieval/whatsapp")
+      render_hook(denied, "open_modal", %{"action" => "new"})
+      refute has_element?(denied, "#whatsapp-pairing-storage")
+      assert render(denied) =~ "Only super admins can link a device account."
+
+      {:ok, other, _} = live(conn, ~p"/bo/channels/retrieval/mattermost")
+      other |> element("#new-config-button") |> render_click()
+      refute has_element?(other, "#whatsapp-pairing-storage")
+      refute has_element?(other, "#whatsapp-edit-storage")
+    end
+
     test "Edit rejects forged lifecycle transitions for admins and ordinary operators", %{
       conn: conn
     } do
@@ -3314,6 +3365,34 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     html = render(view)
     refute html =~ "Runtime sync failed"
     refute html =~ "Runtime sync returned unexpected result"
+  end
+
+  defp assert_storage_mode(view, id) do
+    name =
+      if id == "whatsapp-edit-storage", do: "form[settings][storage_mode]", else: "storage_mode"
+
+    assert has_element?(
+             view,
+             "##{id} input[type=hidden][name='#{name}'][value=ram]:not([disabled])"
+           )
+
+    assert has_element?(view, "##{id}-switch[role=switch][aria-checked=false][disabled]")
+    refute has_element?(view, "##{id}-switch[checked]")
+    refute has_element?(view, "##{id} input[type=radio]")
+    assert has_element?(view, "##{id}", "RAM")
+    assert has_element?(view, "##{id}", "Database")
+    assert has_element?(view, "##{id}", "Coming soon")
+
+    assert has_element?(
+             view,
+             "##{id}-warning[role=note]",
+             "Restarting ZAQ or Mnesia clears RAM sessions"
+           )
+
+    assert has_element?(view, "##{id}-warning", "credentials remain in encrypted storage")
+    refute has_element?(view, "##{id}-warning svg")
+    refute has_element?(view, "##{id}-warning[phx-hook]")
+    refute has_element?(view, "##{id}-warning [data-flash-dismiss]")
   end
 
   defp insert_channel_config(attrs) do

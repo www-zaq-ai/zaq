@@ -25,6 +25,19 @@ defmodule Storybook.Components.Feedback.Flash do
           auto_dismiss: false,
           dismissible: false
         }
+      },
+      %Variation{
+        id: :static_note,
+        description: "Iconless static note",
+        attributes: %{
+          id: "storage-warning",
+          kind: :warning,
+          message: "RAM storage is cleared when ZAQ restarts.",
+          note: true,
+          show_icon: false,
+          auto_dismiss: false,
+          dismissible: false
+        }
       }
     ]
   end

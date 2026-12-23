@@ -571,13 +571,13 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
 
   alias Jido.Chat.Authentication.Request
   alias Jido.Chat.WhatsApp.Adapter
-  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Split}
+  alias Jido.Chat.WhatsApp.Storage.{Mnesia, Policy, Split}
   alias Jido.Chat.WhatsApp.Transport.GuardedStorage
   alias Split, as: Storage
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
-  alias Zaq.Engine.Connect.Grant
+  alias Zaq.Engine.Connect.{CredentialRecord, Grant}
   alias Zaq.Event
   alias Zaq.NodeRouter
 
@@ -731,10 +731,45 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
     assert_received {:amarula, :error, :storage_failed}
   end
 
+  test "delivery options resolve only the selected trusted storage policy" do
+    config = connector()
+    {:ok, binding} = bind(config.id)
+
+    details =
+      JidoChatBridge.resolve_connection_details(config, %{
+        profile: "spoofed",
+        storage: {Split, []},
+        storage_mode: :persistent,
+        volatile_namespaces: ["tctoken"],
+        sink_mfa: {__MODULE__, :unused, []}
+      })
+
+    assert details.profile == Adapter.connection_profile(binding)
+    assert details.storage_mode == :ram
+    assert {Split, storage_opts} = details.storage
+
+    assert storage_opts[:volatile_namespaces] ==
+             Policy.ram_namespaces()
+
+    assert {JidoChatBridge, :from_listener, [_, capability]} = storage_opts[:sink_mfa]
+    assert is_reference(capability)
+
+    invalid = %{config | settings: Map.put(config.settings, "storage_mode", "persistent")}
+
+    refute Map.has_key?(
+             JidoChatBridge.resolve_connection_details(invalid, %{profile: "spoofed"}),
+             :profile
+           )
+  end
+
   test "messaging updates stay in RAM without changing the credential or its notifications" do
     {storage, profile, binding} = storage()
     assert :ok = Storage.put(storage, profile, :creds, :self, %{paired: true})
     grant = Repo.get_by!(Grant, credential_id: binding.credential_id)
+
+    record =
+      Repo.get_by!(CredentialRecord, credential_id: binding.credential_id, namespace: "creds")
+
     jobs = Repo.aggregate(Oban.Job, :count)
 
     for namespace <- [:session, :sender_key] do
@@ -748,9 +783,14 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
     end
 
     assert Repo.get!(Grant, grant.id) == grant
+    assert Repo.get!(CredentialRecord, record.id) == record
     assert Repo.aggregate(Oban.Job, :count) == jobs
+
     assert :ok = Storage.put(storage, profile, :creds, :self, %{paired: true, prekeys: [1]})
-    refute Repo.get!(Grant, grant.id).api_key == grant.api_key
+    assert {:ok, %{paired: true, prekeys: [1]}} = Storage.get(storage, profile, :creds, :self)
+    assert Repo.get!(Grant, grant.id) == grant
+    refute Repo.get!(CredentialRecord, record.id).ciphertext == record.ciphertext
+    assert Repo.aggregate(Oban.Job, :count) == jobs + 1
   end
 
   test "RAM callbacks retain current-binding checks and isolate accounts" do
@@ -780,7 +820,7 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
     assert {:error, :credential_revoked} = Storage.list_keys(other, other_profile, :session)
   end
 
-  test "preparation removes legacy sessions without changing pairing or current RAM state" do
+  test "preparation preserves durable sessions, pairing and current RAM state" do
     {storage, profile, binding} = storage()
     assert :ok = Storage.put(storage, profile, :creds, :self, %{paired: true})
     assert :ok = Storage.put(storage, profile, :app_state_sync_key, "sync", "retained")
@@ -791,8 +831,8 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
                document(binding, :put, %{namespace: namespace, key: "legacy", value: "old"})
     end
 
-    assert :ok = Storage.prepare(storage)
     jobs = Repo.aggregate(Oban.Job, :count)
+    assert :ok = Storage.prepare(storage)
     assert :ok = Storage.prepare(storage)
     assert Repo.aggregate(Oban.Job, :count) == jobs
     assert {:ok, %{paired: true}} = Storage.get(storage, profile, :creds, :self)
@@ -800,8 +840,11 @@ defmodule Zaq.Channels.JidoChatBridge.StorageTest do
     assert {:ok, "current"} = Storage.get(storage, profile, :session, "peer")
 
     for namespace <- ["session", "sender_key"] do
-      assert {:ok, []} =
+      assert {:ok, ["legacy"]} =
                document(binding, :list_keys, %{namespace: namespace})
+
+      assert {:ok, "old"} =
+               document(binding, :get, %{namespace: namespace, key: "legacy"})
     end
   end
 

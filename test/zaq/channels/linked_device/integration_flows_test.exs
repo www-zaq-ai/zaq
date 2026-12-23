@@ -96,6 +96,71 @@ defmodule Zaq.Channels.LinkedDevice.OnboardingTest do
     assert config.settings["account"]["external_id"] == "+15550001"
   end
 
+  test "fresh paired storage preserves durable records and RAM allocation across a listener restart",
+       %{actor: actor} do
+    alias Jido.Chat.WhatsApp.Storage.Policy
+
+    assert {:ok, %{ref: session}} = sign_in({:begin, %{owner: self()}}, actor)
+    on_exit(fn -> sign_in({:cancel, session}, actor) end)
+    assert_receive {:whatsapp_connected_config, options}
+    assert :ok = Transport.scan(options.profile, qr(session, actor))
+    scope = Amarula.Storage.scope(options.storage)
+    allocation = Policy.allocation()
+
+    for namespace <- allocation.ram ++ (allocation.durable -- ["creds"]) do
+      assert :ok = Amarula.Storage.put(scope, options.profile, namespace, :key, namespace)
+    end
+
+    assert :ok = Amarula.Storage.put(scope, options.profile, :tctoken, :other, "second-token")
+    assert await_status(session, actor, "confirm")
+
+    assert {:ok, %{completion: %{runtime_pending: false} = saved}} =
+             sign_in({:confirm, session, account_id(session, actor)}, actor)
+
+    config = Repo.get!(ChannelConfig, saved.id)
+    on_exit(fn -> JidoChatBridge.stop_runtime(config) end)
+    assert_receive {:whatsapp_connected_config, restored}
+
+    binding = %{
+      channel_config_id: config.id,
+      credential_id: config.settings["credential_document_id"]
+    }
+
+    for namespace <- allocation.ram do
+      assert {:ok, []} = document(binding, :list_keys, %{namespace: namespace})
+    end
+
+    for namespace <- allocation.durable do
+      assert {:ok, keys} = document(binding, :list_keys, %{namespace: namespace})
+      assert length(keys) == if(namespace == "tctoken", do: 2, else: 1)
+    end
+
+    # Startup must retain any durable record in a namespace allocated to RAM.
+    assert :ok =
+             document(binding, :put, %{
+               namespace: "session",
+               key: "preserved",
+               value: "durable-record"
+             })
+
+    assert :ok = JidoChatBridge.stop_runtime(config)
+    assert :ok = JidoChatBridge.start_runtime(config)
+    assert_receive {:whatsapp_connected_config, restarted}
+    assert restarted.profile == restored.profile
+
+    assert {:ok, "durable-record"} =
+             document(binding, :get, %{namespace: "session", key: "preserved"})
+
+    scope = Amarula.Storage.scope(restarted.storage)
+    assert {:ok, %{paired: true}} = Amarula.Storage.get(scope, restarted.profile, :creds, :self)
+
+    for namespace <- allocation.ram ++ (allocation.durable -- ["creds"]) do
+      assert {:ok, ^namespace} = Amarula.Storage.get(scope, restarted.profile, namespace, :key)
+    end
+
+    assert {:ok, "second-token"} = Amarula.Storage.get(scope, restarted.profile, :tctoken, :other)
+  end
+
   test "confirmation rejects an account changed since it was displayed", %{actor: actor} do
     assert {:ok, %{ref: session}} = sign_in({:begin, %{owner: self()}}, actor)
     assert_receive {:whatsapp_connected_config, options}
@@ -169,6 +234,16 @@ defmodule Zaq.Channels.LinkedDevice.OnboardingTest do
         timeout: 1_000,
         label: "replacement account identity"
       )
+
+  test "forged unsupported storage mode is rejected before provisional startup", %{actor: actor} do
+    count = Repo.aggregate(ChannelConfig, :count)
+
+    assert {:error, :unsupported_storage_mode} =
+             sign_in({:begin, %{owner: self(), storage_mode: "persistent"}}, actor)
+
+    refute_received {:whatsapp_connected_config, _}
+    assert Repo.aggregate(ChannelConfig, :count) == count
+  end
 
   test "owner scoping and cancellation remove provisional sessions", %{actor: actor} do
     assert {:ok, %{ref: session}} = sign_in({:begin, %{owner: self()}}, actor)
@@ -883,6 +958,31 @@ defmodule Zaq.Channels.LinkedDevice.WhatsAppFullFlowTest do
     assert captured.conversation_id == nil
     refute Repo.get_by(ExecutionRecord, user_message_id: captured.id)
     refute_received {:whatsapp_model_input, _}
+  end
+
+  test "saved restart restores the selected account for direct and group traffic",
+       %{config: config, profile: profile} = context do
+    assert_receive {:whatsapp_connected_config, connection}
+    assert connection.profile == profile
+    await_pairing(config)
+    assert {:ok, %{qr: qr}} = JidoChatBridge.channel_ingress_status(config)
+    assert :ok = Transport.scan(profile, qr)
+
+    assert eventually(fn ->
+             match?({:ok, %{phase: :connected}}, JidoChatBridge.channel_ingress_status(config))
+           end)
+
+    assert :ok = JidoChatBridge.stop_runtime(config)
+    assert :ok = JidoChatBridge.start_runtime(config)
+    assert_receive {:whatsapp_connected_config, restarted}
+    assert restarted.profile == profile
+
+    assert eventually(fn ->
+             match?({:ok, %{phase: :connected}}, JidoChatBridge.channel_ingress_status(config))
+           end)
+
+    run_message(context, @peer_jid, [])
+    run_message(context, "15550003@g.us", [@self_jid])
   end
 
   test "replayed history cannot start agent replies while live messages still work", context do

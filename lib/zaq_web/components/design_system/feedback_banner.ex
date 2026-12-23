@@ -12,25 +12,39 @@ defmodule ZaqWeb.Components.DesignSystem.FeedbackBanner do
   attr :id, :string, default: nil
   attr :auto_dismiss, :boolean, default: true
   attr :dismissible, :boolean, default: true
+  attr :show_icon, :boolean, default: true
+  attr :note, :boolean, default: false, doc: "static accessible note without flash behavior"
   attr :auto_dismiss_duration, :integer, default: 5000
 
   def feedback_banner(assigns) do
-    assigns = assign(assigns, :id, assigns.id || "flash-#{assigns.kind}")
+    role =
+      cond do
+        assigns.note -> "note"
+        assigns.kind == :error -> "alert"
+        true -> "status"
+      end
+
+    assigns =
+      assigns
+      |> assign(:id, assigns.id || "flash-#{assigns.kind}")
+      |> assign(:role, role)
 
     ~H"""
     <div
       id={@id}
-      role={if @kind == :error, do: "alert", else: "status"}
+      role={@role}
       class={[
         "zaq-feedback-banner zaq-text-body",
         @kind == :error && "zaq-danger",
         @kind == :warning && "zaq-warning",
         @kind == :info && "zaq-success"
       ]}
-      phx-hook="FlashAutoDismiss"
-      data-auto-dismiss-duration={if @auto_dismiss, do: @auto_dismiss_duration, else: 0}
+      phx-hook={unless @note, do: "FlashAutoDismiss"}
+      data-auto-dismiss-duration={
+        unless @note, do: if(@auto_dismiss, do: @auto_dismiss_duration, else: 0)
+      }
     >
-      <span class="zaq-feedback-icon" aria-hidden="true">
+      <span :if={@show_icon} class="zaq-feedback-icon" aria-hidden="true">
         <svg
           :if={@kind == :info}
           fill="none"
@@ -61,7 +75,7 @@ defmodule ZaqWeb.Components.DesignSystem.FeedbackBanner do
       </span>
       <span class="zaq-feedback-body">{flash_body(@message)}</span>
       <button
-        :if={@dismissible}
+        :if={@dismissible and not @note}
         type="button"
         phx-click="lv:clear-flash"
         phx-value-key={@kind}

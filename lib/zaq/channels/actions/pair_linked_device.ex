@@ -13,6 +13,7 @@ defmodule Zaq.Channels.Actions.PairLinkedDevice do
     output_schema: Zoi.object(%{result: Zoi.any()})
 
   alias Zaq.Channels.CommunicationBridge
+  alias Zaq.ConnectorConfig.Settings
 
   def run(
         %{request: %{provider: provider} = request},
@@ -25,13 +26,22 @@ defmodule Zaq.Channels.Actions.PairLinkedDevice do
 
   def run(_, _), do: {:error, :unauthorized}
 
-  defp authenticate(%{command: command}, provider, id, actor, opts),
-    do:
+  defp authenticate(%{command: command} = request, provider, id, actor, opts) do
+    with :ok <- Settings.validate_storage_mode(provider, request),
+         :ok <- validate_begin_mode(provider, command) do
       CommunicationBridge.sign_in(
         command,
         %{provider: provider, owner_id: id, actor: actor},
         opts
       )
+    end
+  end
 
   defp authenticate(_, _, _, _, _), do: {:error, :invalid_request}
+
+  defp validate_begin_mode(provider, {:begin, params}) when is_map(params) do
+    Settings.validate_storage_mode(provider, params)
+  end
+
+  defp validate_begin_mode(_provider, _command), do: :ok
 end

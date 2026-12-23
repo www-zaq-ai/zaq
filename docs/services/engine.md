@@ -447,44 +447,51 @@ There is no separate public confirmation-save facade; runtime callers use the
 existing trusted completion Action. Credential document contracts remain unchanged.
 
 [`Connect.CredentialDocuments`](../../lib/zaq/engine/connect/credential_documents.ex)
-provides atomic namespaced record operations over an encrypted canonical org
+provides atomic namespaced record operations for an encrypted canonical org
 `api_key` grant. Engine's synchronous `:credential_document` event requires both
 `confidential: true` and explicit trusted `credential_document_runtime: true`.
 It executes the runtime-only `CredentialDocument` Action through `Jido.Exec`.
-These flags are an internal caller contract, not authentication for arbitrary
-NodeRouter callers; BO, agent tools and workflows must not expose this primitive.
+These flags are an internal caller contract. BO, agent tools and workflows must
+not expose this primitive.
 
 The request carries `binding: %{channel_config_id: id, credential_id: id}` and
-`op: :get | :put | :put_many | :delete | :delete_namespace | :clear | :list_keys`, with `namespace`, `key` and binary
-`value` where applicable. The connector's `settings["credential_document_id"]`
-must match a grant-bound API-key credential of the same provider, with disabled
-personal policy and metadata `auth_profile_id: "credential_document_v1"`,
-`subject: "channel_config:<id>"`. The operation checks both sides on every call. Runtime sinks may also supply an
-`expected_provider`; Engine rejects a mismatch before provisioning or accessing records.
-Only the reference is stored in connector settings; document values remain encrypted.
+`op: :get | :put | :put_many | :delete | :delete_namespace | :clear | :list_keys`,
+with `namespace`, `key` and binary `value` where applicable. The connector's
+`settings["credential_document_id"]` must match a grant-bound API-key credential
+of the same provider, with disabled personal policy and metadata
+`subject: "channel_config:<id>"`. The expected `auth_profile_id` is
+`credential_document_v2` for WhatsApp and `credential_document_v1` for other
+providers. Runtime sinks supply `expected_provider` to reject provider mismatches.
 
-One transaction locks the connector, credential and canonical grant before reading
-and merging. Disabled/archived connectors and revoked, expired, absent or unusable
-grants fail closed. Writes reuse canonical grant replacement and preserve grant
-expiry. Changes enqueue the existing secret-free mutation notification in the same
-transaction; identical puts and absent deletes do not enqueue jobs. Routed success
-follows commit. In-process callers composing an outer transaction own its commit.
-`put_many` accepts `records: %{{namespace, key} => binary_value}` and merges the
-entire batch with one grant replacement and notification. Every record and the
-resulting document must satisfy the same limits as single writes; invalid batches
-are atomic and identical batches are silent. Pairing confirmation uses this operation
-after Channels obtains encoded records from the adapter package. Engine does not
-serialize provider protocol terms.
-`delete_namespace` atomically removes all records in one namespace, leaving other
-namespaces intact; removing an absent namespace is a silent no-op. Namespace
-selection and storage migration policy belong to the adapter.
+WhatsApp's canonical encrypted grant contains an independent random index key.
+Each durable entry uses one encrypted row in `connect_credential_records` with
+credential ID, namespace and keyed digest of the record key. Authenticated
+encryption protects the original key and value. A keyed value digest supports
+silent identical writes. Connector, credential and grant share locks allow
+concurrent reads and writes to distinct records while fencing disablement,
+revocation and grant removal. Individual upserts are atomic; batches use a stable
+record order and one transaction. Explicit namespace deletion, account clear and
+binding provisioning take an exclusive connector lock to order all outstanding
+operations. Version 1 WhatsApp development accounts require explicit re-pairing
+with a fresh binding. Startup never deletes or converts legacy records.
+The record-table rollback refuses while durable rows remain. Stop listeners
+before rolling back ZAQ; retain the database and encryption key.
+
+Other providers retain version 1 aggregate encrypted JSON documents and exclusive
+connector, credential and grant locks. Their 16 MiB aggregate limit remains.
+All records have 1 MiB binary value and 512-byte UTF-8 address limits.
+Both paths reject disabled/archived connectors and revoked, expired, absent or
+unusable grants. Each changed operation or batch enqueues the existing secret-free
+mutation notification in the same transaction; identical writes and absent deletes
+are silent. Routed success follows commit. In-process callers composing an outer
+transaction own its commit. `put_many` accepts
+`records: %{{namespace, key} => binary_value}` and applies the complete batch
+atomically. Namespace selection belongs to the adapter.
 
 Missing records return `:error`; unusable credentials, malformed documents and
-storage failures return sanitized `{:error, reason}` results. Versioned JSON stores
-Base64 binary values, bounded to 1 MiB per value and 16 MiB per document, with
-512-byte UTF-8 namespace/key limits. Consumers must treat the document as private
-runtime state, never as outbound HTTP authentication. See the module contract for
-return shapes and limits.
+storage failures return sanitized `{:error, reason}`. The host retains record
+encryption and authorization, and the adapter owns protocol serialization. Treat
+all document state as private runtime data.
 
 `op: :bind` with `channel_config_id` provisions the association under the connector
 lock through canonical Connect configuration/grant persistence. Existing bindings
@@ -513,6 +520,10 @@ introduce or change these reserved fields. Confirmation initializes identity;
 credential provisioning writes the binding through its existing trusted operation.
 User-owned settings retain replacement semantics. Regression tests cover metadata
 omission and tampering, and reads through the original binding after BO settings edits.
+WhatsApp creation and ordinary edits persist the RAM-only `storage_mode` setting.
+Missing legacy preferences resolve to RAM. Grouped configuration and confirmation
+reject unsupported modes before persistence. Runtime context and enablement
+revalidate that preference before startup.
 
 Communication Edit forms reject enabled-state changes at validation and persistence.
 Operators use the existing Enable/Disable controls, which retain authorization,

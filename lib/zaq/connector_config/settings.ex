@@ -1,6 +1,9 @@
 defmodule Zaq.ConnectorConfig.Settings do
   @moduledoc "Shared write-time provider defaults, enable restrictions, settings merging and stored connector projections."
 
+  @whatsapp_storage_mode :ram
+  @persisted_storage_mode Atom.to_string(@whatsapp_storage_mode)
+
   @doc "Returns the enable restriction shared by Engine authorization and BO presentation."
   @spec enable_disabled_reason(map(), map() | nil) :: String.t() | nil
   def enable_disabled_reason(%{provider: provider, enabled: false}, user)
@@ -22,6 +25,7 @@ defmodule Zaq.ConnectorConfig.Settings do
   @spec defaults(atom() | String.t() | nil) :: map()
   def defaults(provider) when provider in [:whatsapp, "whatsapp"] do
     %{
+      "storage_mode" => @persisted_storage_mode,
       "jido_chat" => %{
         "room_reply_policy" => "mention_required",
         "ingress" => %{"sync_history" => false, "sync_full_history" => false}
@@ -30,6 +34,63 @@ defmodule Zaq.ConnectorConfig.Settings do
   end
 
   def defaults(_provider), do: %{}
+
+  @doc "Resolves the supported storage mode from a trusted connector snapshot."
+  @spec storage_mode(map()) :: {:ok, :ram | nil} | {:error, :unsupported_storage_mode}
+  def storage_mode(%{provider: provider} = config),
+    do: storage_mode(provider, Map.get(config, :settings))
+
+  def storage_mode(_config), do: {:ok, nil}
+
+  @doc "Resolves a provider's storage mode from input fields or saved settings."
+  @spec storage_mode(atom() | String.t() | nil, term()) ::
+          {:ok, :ram | nil} | {:error, :unsupported_storage_mode}
+  def storage_mode(provider, settings) when provider in [:whatsapp, "whatsapp"] do
+    settings = if is_nil(settings), do: %{}, else: settings
+
+    if is_map(settings) and
+         Enum.all?(Map.take(settings, ["storage_mode", :storage_mode]), fn {_, value} ->
+           value in [@persisted_storage_mode, @whatsapp_storage_mode]
+         end) do
+      {:ok, @whatsapp_storage_mode}
+    else
+      {:error, :unsupported_storage_mode}
+    end
+  end
+
+  def storage_mode(_provider, _settings), do: {:ok, nil}
+
+  @doc "Validates the storage mode on a connector snapshot without changing it."
+  @spec validate_storage_mode(map()) :: :ok | {:error, :unsupported_storage_mode}
+  def validate_storage_mode(config) do
+    with {:ok, _mode} <- storage_mode(config), do: :ok
+  end
+
+  @doc "Validates the storage mode in provider input without changing the fields."
+  @spec validate_storage_mode(atom() | String.t() | nil, term()) ::
+          :ok | {:error, :unsupported_storage_mode}
+  def validate_storage_mode(provider, fields) do
+    with {:ok, _mode} <- storage_mode(provider, fields), do: :ok
+  end
+
+  @doc "Normalizes a managed connector's storage mode for persistence, retaining unrelated settings."
+  @spec normalize_storage_mode(atom() | String.t() | nil, term()) ::
+          {:ok, term()} | {:error, :unsupported_storage_mode}
+  def normalize_storage_mode(provider, settings) do
+    case storage_mode(provider, settings) do
+      {:ok, nil} ->
+        {:ok, settings}
+
+      {:ok, @whatsapp_storage_mode} ->
+        {:ok,
+         (settings || %{})
+         |> Map.delete(:storage_mode)
+         |> Map.put("storage_mode", @persisted_storage_mode)}
+
+      {:error, _} = error ->
+        error
+    end
+  end
 
   @doc "Merges nested maps; explicit scalar, list and null values replace previous values."
   @spec merge(term(), term()) :: term()

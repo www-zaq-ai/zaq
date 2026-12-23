@@ -114,8 +114,9 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   defp cleanup_saved_connection(%{settings: settings} = config, adapter) when is_map(settings) do
     with true <- function_exported?(adapter, :cleanup_connection, 2),
+         {:ok, storage_opts} <- storage_options(config),
          {:ok, binding} <- profile_binding(config, false) do
-      case adapter.cleanup_connection(binding, sink_mfa: storage_sink(config)) do
+      case adapter.cleanup_connection(binding, [sink_mfa: storage_sink(config)] ++ storage_opts) do
         :ok -> :ok
         {:error, reason} when is_atom(reason) -> {:error, reason}
         _ -> {:error, :cleanup_failed}
@@ -136,7 +137,8 @@ defmodule Zaq.Channels.JidoChatBridge do
   @spec authenticate(atom() | String.t(), map(), term(), map(), keyword()) ::
           {:ok, map()} | {:error, term()}
   def authenticate(provider, request, owner_id, actor, opts) do
-    with {:ok, adapter} <- adapter_for(provider, opts) do
+    with {:ok, adapter} <- adapter_for(provider, opts),
+         {:ok, storage_opts} <- storage_options(%{provider: provider}) do
       opts =
         if request.op == :begin do
           [
@@ -148,7 +150,7 @@ defmodule Zaq.Channels.JidoChatBridge do
               skip_permissions: opts[:skip_permissions] == true
             },
             sink_mfa: storage_sink(%{provider: provider})
-          ]
+          ] ++ storage_opts
         else
           []
         end
@@ -1600,7 +1602,17 @@ defmodule Zaq.Channels.JidoChatBridge do
       |> Keyword.put(:adapter_options, adapter_options(config.provider))
       |> Keyword.put(:connection_options, Map.get(config, :authentication_connection_options))
 
-    Adapter.prepare_connection(adapter, opts)
+    with {:ok, storage_opts} <- storage_options(config) do
+      Adapter.prepare_connection(adapter, Keyword.merge(opts, storage_opts))
+    end
+  end
+
+  defp storage_options(config) do
+    case Settings.storage_mode(config) do
+      {:ok, nil} -> {:ok, []}
+      {:ok, mode} -> {:ok, [storage_mode: mode]}
+      {:error, _} = error -> error
+    end
   end
 
   defp adapter_runtime_opts(provider_config),
@@ -1654,6 +1666,7 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <-
            (Code.ensure_loaded?(adapter) and function_exported?(adapter, :connection_identity, 1)) ||
              {:error, :unsupported},
+         :ok <- Settings.validate_storage_mode(config),
          {:ok, binding} <- profile_binding(config) do
       Adapter.connection_identity(adapter, binding)
     end
@@ -1664,14 +1677,33 @@ defmodule Zaq.Channels.JidoChatBridge do
   @doc "Resolves adapter-owned delivery options for the selected connector."
   @impl Zaq.Channels.Bridge
   def resolve_connection_details(config, details) do
+    details =
+      if config.provider in [:whatsapp, "whatsapp"] do
+        Map.drop(details, [
+          :profile,
+          :storage,
+          :storage_root,
+          :conn,
+          :connection,
+          :storage_mode,
+          :volatile_namespaces,
+          :sink_mfa
+        ])
+      else
+        details
+      end
+
     with {:ok, adapter} <- adapter_for(config.provider),
          true <-
            Code.ensure_loaded?(adapter) and function_exported?(adapter, :connection_options, 2),
+         {:ok, storage_opts} <- storage_options(config),
          {:ok, binding} <- profile_binding(config),
          {:ok, opts} <-
-           Adapter.connection_options(adapter, binding, [
-             {:sink_mfa, storage_sink(config)} | Map.to_list(details)
-           ]) do
+           Adapter.connection_options(
+             adapter,
+             binding,
+             Keyword.merge([sink_mfa: storage_sink(config)] ++ Map.to_list(details), storage_opts)
+           ) do
       Map.merge(details, Map.new(opts))
     else
       _ -> details
@@ -2102,7 +2134,8 @@ defmodule Zaq.Channels.JidoChatBridge do
     %{
       provider: Map.get(config, :provider) || Map.get(config, "provider"),
       url: Map.get(config, :url) || Map.get(config, "url"),
-      token: Map.get(config, :token) || Map.get(config, "token")
+      token: Map.get(config, :token) || Map.get(config, "token"),
+      storage_mode: Settings.storage_mode(config)
     }
   end
 

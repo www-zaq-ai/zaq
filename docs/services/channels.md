@@ -51,6 +51,16 @@ and authorization, and [shared extension contracts](#shared-adapter-extension-co
 for the adapter boundary. Provider-specific onboarding, transport settings and
 recovery remain adapter-owned.
 
+WhatsApp connectors persist `settings["storage_mode"] = "ram"` and older
+snapshots default to RAM. Channels passes the resolved mode to adapter pairing,
+saved preparation, delivery option resolution and offline cleanup. The adapter's
+single policy selects namespaces for temporary snapshots, RAM seeding, saved
+startup and reconnects; ZAQ exposes no namespace controls. Unsupported modes
+fail before activation. Operators see a disabled RAM-only switch with Database marked Coming soon
+and a persistent warning explaining session loss and possible delivery effects after restart.
+Linked account credentials remain encrypted in Engine storage. Ordinary startup
+only verifies bindings and RAM readiness; explicit logout performs cleanup.
+
 For normalization, identity resolution and confirmed delivery call chains across
 roles, see the [message lifecycle sequences](message-lifecycle.md).
 
