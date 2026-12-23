@@ -59,6 +59,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     # Jido nodes capture this attempt during preparation. The driver claims the
     # same attempt before executing them, and a resume prepares a fresh attempt.
     field :prepared_dag_attempt, Ecto.UUID, virtual: true
+    field :prepared_dag_deadline_ms, :integer, virtual: true
     field :execution_reference, :any, virtual: true
 
     timestamps(type: :utc_datetime)

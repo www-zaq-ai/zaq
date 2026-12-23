@@ -26,6 +26,20 @@ defmodule Zaq.Engine.Workflows.Invocation do
   def remaining_ms(%__MODULE__{deadline_ms: deadline_ms}, now_ms),
     do: max(deadline_ms - now_ms, 0)
 
+  @doc "Stops the current workflow operation before it can start or accept more work."
+  def check_deadline!(%__MODULE__{} = invocation) do
+    if remaining_ms(invocation) == 0, do: throw(:execution_deadline_exceeded), else: :ok
+  end
+
+  @doc "Caps the Action's local timeout without extending the invocation budget."
+  def step_timeout(%__MODULE__{} = invocation, timeout_ms) do
+    case remaining_ms(invocation) do
+      :infinity -> timeout_ms
+      0 -> throw(:execution_deadline_exceeded)
+      remaining -> min(timeout_ms || remaining, remaining)
+    end
+  end
+
   defp option(opts, key, default) do
     case Keyword.get_values(opts, key) do
       [] -> {:ok, default}

@@ -99,9 +99,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   defp execute_dag_with_pause(dag, run, execution, started_ms, notify) do
     input = initial_input(run)
 
-    checkpoint = fn _workflow -> pause_checkpoint!(execution.store) end
+    checkpoint = fn _workflow ->
+      pause_checkpoint!(execution.store)
+      Invocation.check_deadline!(execution.invocation)
+    end
 
     try do
+      Invocation.check_deadline!(execution.invocation)
       # Runic schedules Batch forks in hash order even in this single-process
       # driver. Iterate explicitly sequences items inside its execution step.
       Workflow.react_until_satisfied(dag, input, checkpoint: checkpoint)
@@ -115,6 +119,9 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
 
       :throw, :stale_workflow_attempt ->
         {:error, :stale_workflow_attempt}
+
+      :throw, :execution_deadline_exceeded ->
+        {:error, :execution_deadline_exceeded}
     end
   end
 
@@ -130,6 +137,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
 
   @doc "Determines and records the outcome once Runic has no more eligible nodes."
   def finish(execution, run, started_ms, notify) do
+    Invocation.check_deadline!(execution.invocation)
     result = finalize(execution.store, run, started_ms, notify)
 
     case Execution.map_over_limit(execution) do

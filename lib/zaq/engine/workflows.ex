@@ -175,29 +175,36 @@ defmodule Zaq.Engine.Workflows do
   Guarantees the run carries an executable `prepared_dag`, so the agent only has
   to *run* it (it never builds a DAG).
 
-  Reuses the in-memory DAG for a pending run with matching configuration.
+  Reuses the in-memory DAG for a pending run with matching configuration and deadline.
   Resume rebuilds the DAG with a fresh attempt, even if the caller still holds
   the original prepared graph. A build failure marks the run `failed`,
   dispatches `run.failed`, and returns `{:error, reason}`.
   """
-  @spec ensure_prepared_dag(WorkflowRun.t(), module() | nil) ::
+  @spec ensure_prepared_dag(WorkflowRun.t(), module() | nil, Invocation.t()) ::
           {:ok, WorkflowRun.t()} | {:error, term()}
+  def ensure_prepared_dag(run, config, invocation \\ %Invocation{})
+
   def ensure_prepared_dag(
         %WorkflowRun{
           status: "pending",
           prepared_dag: dag,
           prepared_dag_config: config,
-          prepared_dag_attempt: attempt
+          prepared_dag_attempt: attempt,
+          prepared_dag_deadline_ms: deadline_ms
         } = run,
-        config
+        config,
+        %Invocation{deadline_ms: deadline_ms} = invocation
       )
       when not is_nil(dag) and not is_nil(attempt) and attempt != run.execution_attempt,
-      do: {:ok, run}
+      do: checked_prepared_dag(run, invocation)
 
-  def ensure_prepared_dag(%WorkflowRun{} = run, config) do
-    case prepare_dag(run, config) do
+  def ensure_prepared_dag(%WorkflowRun{} = run, config, invocation) do
+    case prepare_dag(run, config, invocation) do
       {:ok, run} ->
         {:ok, run}
+
+      {:error, :execution_deadline_exceeded} = expiry ->
+        expiry
 
       {:error, reason} ->
         Logger.error("[workflow] run failed to start",
@@ -223,6 +230,12 @@ defmodule Zaq.Engine.Workflows do
 
         {:error, reason}
     end
+  end
+
+  defp checked_prepared_dag(run, invocation) do
+    if Invocation.remaining_ms(invocation) == 0,
+      do: {:error, :execution_deadline_exceeded},
+      else: {:ok, run}
   end
 
   defp record_build_failure(run, attrs) do
@@ -819,18 +832,26 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  defp prepare_dag(%WorkflowRun{} = run, config) do
+  defp prepare_dag(%WorkflowRun{} = run, config, invocation \\ %Invocation{}) do
     attempt = Ecto.UUID.generate()
-    execution = Execution.persisted(run.id, run.audit_destination, attempt)
+    execution = Execution.persisted(run.id, run.audit_destination, attempt, invocation)
 
-    with {:ok, dag} <-
+    with {:ok, _run} <- checked_prepared_dag(run, invocation),
+         {:ok, dag} <-
            DagBuilder.build(run.steps_snapshot,
              run_id: run.id,
              config: config,
              workflow_execution: execution
            ) do
-      {:ok,
-       %{run | prepared_dag: dag, prepared_dag_config: config, prepared_dag_attempt: attempt}}
+      prepared = %{
+        run
+        | prepared_dag: dag,
+          prepared_dag_config: config,
+          prepared_dag_attempt: attempt,
+          prepared_dag_deadline_ms: invocation.deadline_ms
+      }
+
+      checked_prepared_dag(prepared, invocation)
     end
   end
 

@@ -38,5 +38,11 @@ defmodule Zaq.Engine.Workflows.RunNotifications do
   defp router, do: Application.get_env(:zaq, :node_router, Zaq.NodeRouter)
 
   defp snapshot(run),
-    do: %{run | prepared_dag: nil, prepared_dag_config: nil, prepared_dag_attempt: nil}
+    do: %{
+      run
+      | prepared_dag: nil,
+        prepared_dag_config: nil,
+        prepared_dag_attempt: nil,
+        prepared_dag_deadline_ms: nil
+    }
 end

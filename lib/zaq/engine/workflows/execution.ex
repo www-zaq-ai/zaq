@@ -11,20 +11,22 @@ defmodule Zaq.Engine.Workflows.Execution do
   alias Zaq.Engine.Workflows.EphemeralDriver
   alias Zaq.Engine.Workflows.EphemeralState
   alias Zaq.Engine.Workflows.ExecutionStore
+  alias Zaq.Engine.Workflows.Invocation
   alias Zaq.Engine.Workflows.PersistedDriver
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
 
   @enforce_keys [:driver, :store, :audit]
-  defstruct [:driver, :store, :audit, :run]
+  defstruct [:driver, :store, :audit, :run, invocation: %Invocation{}]
 
   @type run_reference :: WorkflowRun.t() | binary() | {node(), binary(), binary()}
 
-  def persisted(run_id, destination, attempt) do
+  def persisted(run_id, destination, attempt, invocation \\ %Invocation{}) do
     %__MODULE__{
       driver: %PersistedDriver{},
       store: %DatabaseState{run_id: run_id, attempt: attempt},
-      audit: audit(destination)
+      audit: audit(destination),
+      invocation: invocation
     }
   end
 
@@ -36,7 +38,8 @@ defmodule Zaq.Engine.Workflows.Execution do
         | source_event: prepared.source_event,
           prepared_dag: prepared.prepared_dag,
           prepared_dag_config: prepared.prepared_dag_config,
-          prepared_dag_attempt: prepared.prepared_dag_attempt
+          prepared_dag_attempt: prepared.prepared_dag_attempt,
+          prepared_dag_deadline_ms: prepared.prepared_dag_deadline_ms
       }
 
       {:ok, %{execution | run: run}}

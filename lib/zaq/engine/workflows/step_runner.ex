@@ -69,6 +69,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   alias Zaq.Engine.Workflows.Conditions.WaitingForApproval
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
+  alias Zaq.Engine.Workflows.Invocation
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.Types.WorkflowEvent
@@ -111,6 +112,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   defp run_step(params, context, run_id, step_index, mod, map_index, strategy, step_name) do
     execution = Execution.from_context(context)
     check_pause!(execution.store)
+    Invocation.check_deadline!(execution.invocation)
 
     case ExecutionStore.terminal_step(execution.store, step_name) do
       %StepRun{status: "completed"} = step ->
@@ -238,15 +240,34 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   defp call_action(mod, action_params, context, timeout_ms) do
     task = Task.async(fn -> call_action(mod, action_params, context, nil) end)
 
-    case Task.yield(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
+    case yield_action(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
       nil -> {:error, :timeout}
     end
   end
 
+  @max_receive_ms 4_294_967_295
+
+  defp yield_action(task, timeout_ms)
+       when is_integer(timeout_ms) and timeout_ms > @max_receive_ms do
+    started_ms = System.monotonic_time(:millisecond)
+
+    Task.yield(task, @max_receive_ms) ||
+      yield_action(task, max(started_ms + timeout_ms - System.monotonic_time(:millisecond), 0))
+  end
+
+  defp yield_action(task, timeout_ms), do: Task.yield(task, timeout_ms)
+
+  defp call_budgeted_action(mod, params, context, timeout_ms) do
+    invocation = context.workflow_execution.invocation
+    result = call_action(mod, params, context, Invocation.step_timeout(invocation, timeout_ms))
+    Invocation.check_deadline!(invocation)
+    result
+  end
+
   # Map retries are workflow policy. Jido's own retries are disabled.
   defp call_with_strategy(HumanInTheLoop, params, context, timeout, _strategy) do
-    call_action(HumanInTheLoop, params, context, timeout)
+    call_budgeted_action(HumanInTheLoop, params, context, timeout)
   end
 
   defp call_with_strategy(mod, params, context, timeout, strategy)
@@ -255,11 +276,11 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   end
 
   defp call_with_strategy(mod, params, context, timeout, _strategy) do
-    call_action(mod, params, context, timeout)
+    call_budgeted_action(mod, params, context, timeout)
   end
 
   defp retry_call(mod, params, context, timeout, attempts_left) do
-    case call_action(mod, params, context, timeout) do
+    case call_budgeted_action(mod, params, context, timeout) do
       {:error, %InvalidInputError{}} = failure ->
         failure
 
@@ -328,6 +349,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         with {:ok, normalized_params} <- ActionContract.normalize(mod, action_params) do
           call_with_strategy(mod, normalized_params, enriched_context, timeout_ms, strategy)
         end
+
+      Invocation.check_deadline!(execution.invocation)
 
       case workflow_result(result) do
         {:ok, result, logs: action_logs} ->
