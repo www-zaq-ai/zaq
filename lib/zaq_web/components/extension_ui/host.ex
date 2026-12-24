@@ -12,7 +12,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   alias Zaq.Engine.Extension
   alias ZaqWeb.Components.{BOModal, Drawer}
   alias ZaqWeb.Components.DesignSystem.Button
-  alias ZaqWeb.Components.ExtensionUI.{Client, Renderer, Submission}
+  alias ZaqWeb.Components.ExtensionUI.{Client, Renderer, Submission, Uploads}
 
   @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
   def watch_catalog(socket, component_ids) do
@@ -104,6 +104,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           target={@myself}
           blocked={@pending != nil || @drawer != nil || @confirmation != nil}
           spent={@main.spent}
+          secret_revision={@main.secret_revision}
+          field_errors={@main.field_errors}
+          uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
         />
       </div>
@@ -125,6 +128,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           target={@myself}
           blocked={@pending != nil || @confirmation != nil}
           spent={@drawer.spent}
+          secret_revision={@drawer.secret_revision}
+          field_errors={@drawer.field_errors}
+          uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
         />
       </Drawer.drawer>
@@ -157,11 +163,23 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     <.feedback_banner
       :if={@receipt}
       id={"#{@id}-receipt"}
-      kind={elem(@receipt, 0)}
-      message={elem(@receipt, 1)}
+      kind={@receipt.kind}
+      message={@receipt.message}
       auto_dismiss={false}
       dismissible={false}
     />
+    <ol
+      :if={@receipt && @receipt.items != []}
+      aria-label={gettext("Change results")}
+      class="zaq-layout-stack-tight"
+    >
+      <li :for={item <- @receipt.items} class="zaq-text-body-sm">
+        {gettext("Item %{number}: %{status}",
+          number: item.ordinal,
+          status: item_status(item.item_status)
+        )}
+      </li>
+    </ol>
     """
   end
 
@@ -188,17 +206,19 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       phx-mounted={JS.focus(to: "##{@id}-confirmation-cancel")}
       phx-remove={JS.focus(to: @return_focus)}
     >
-      <div class="zaq-modal-body">
-        <p id={"#{@id}-confirmation-prompt"} class="zaq-text-body">{@confirmation.prompt}</p>
-      </div>
-      <div class="zaq-modal-confirm-actions">
-        <Button.button id={"#{@id}-confirmation-cancel"} variant={:secondary} phx-click={@cancel}>
-          {gettext("Cancel")}
-        </Button.button>
-        <Button.button variant={:primary} danger={@confirmation.destructive?} phx-click={@accept}>
-          {@confirmation.label}
-        </Button.button>
-      </div>
+      <.focus_wrap id={"#{@id}-confirmation-focus"}>
+        <div class="zaq-modal-body">
+          <p id={"#{@id}-confirmation-prompt"} class="zaq-text-body">{@confirmation.prompt}</p>
+        </div>
+        <div class="zaq-modal-confirm-actions">
+          <Button.button id={"#{@id}-confirmation-cancel"} variant={:secondary} phx-click={@cancel}>
+            {gettext("Cancel")}
+          </Button.button>
+          <Button.button variant={:primary} danger={@confirmation.destructive?} phx-click={@accept}>
+            {@confirmation.label}
+          </Button.button>
+        </div>
+      </.focus_wrap>
     </BOModal.modal_shell>
     """
   end
@@ -227,11 +247,32 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def handle_event("extension-submit", %{"control" => submitter} = params, socket) do
     with {:ok, surface, entry, form_id} <- gesture(socket, params),
          {:ok, id} <- parse_node_id(submitter),
-         {:ok, %{form_id: ^form_id, control: %{submit: :FORM_VALUES}}} <- control(entry, id),
-         {:ok, values} <- Submission.values(entry.view, form_id, Map.get(params, "fields", %{})) do
-      {:noreply, interact(socket, surface, entry, id, {:node, id}, {:values, values}, true)}
+         {:ok, %{form_id: ^form_id, control: %{submit: mode}}} <- control(entry, id) do
+      socket =
+        update(socket, surface, fn entry ->
+          %{entry | secret_revision: entry.secret_revision + 1, field_errors: %{}}
+        end)
+
+      case submission(socket, entry, form_id, mode, params) do
+        {:ok, submission} ->
+          {:noreply, interact(socket, surface, entry, id, {:node, id}, submission, true)}
+
+        :error ->
+          {:noreply, put_error(socket, :invalid_argument)}
+      end
     else
-      _ -> {:noreply, put_error(socket, :invalid_argument)}
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("extension-upload-remove", %{"ref" => ref} = params, socket) do
+    with {:ok, _surface, entry, id} <- gesture(socket, params),
+         {name, _binding} <- Map.get(entry.uploads, id),
+         {complete, pending} <- uploaded_entries(socket, name),
+         true <- Enum.any?(complete ++ pending, &(&1.ref == ref)) do
+      {:noreply, cancel_upload(socket, name, ref)}
+    else
+      _ -> {:noreply, socket}
     end
   end
 
@@ -285,6 +326,27 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     do: %{user_id: id, bo_session_nonce: nonce, ui_session: ui_session}
 
   defp actor(_user, _ui_session), do: nil
+
+  defp submission(_socket, entry, form_id, :FORM_VALUES, params) do
+    fields = Map.get(params, "fields", %{})
+    protected = Map.get(params, "protected_secret", %{})
+
+    case Submission.values(entry.view, form_id, fields, protected) do
+      {:ok, values} -> {:ok, {:values, values}}
+      :error -> :error
+    end
+  end
+
+  defp submission(socket, entry, form_id, :FORM_FILE, params) do
+    with false <- Map.has_key?(params, "fields") or Map.has_key?(params, "protected_secret"),
+         {:ok, payload} <- Uploads.consume(socket, entry, form_id) do
+      {:ok, {:file_payload, payload}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp submission(_socket, _entry, _form_id, _mode, _params), do: :error
 
   defp reload(socket, request) do
     socket
@@ -380,9 +442,20 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp apply_result(socket, _pending, _result), do: put_error(socket, :unavailable)
 
   defp install(socket, surface, %{view: view} = entry, origin) do
+    socket = clear_uploads(socket, socket.assigns[surface])
+
     if Renderer.supported?(view) do
+      {socket, uploads} = Uploads.install(socket, surface_id(socket.assigns.id, surface), view)
+
       entry =
-        Map.merge(entry, %{token: Ecto.UUID.generate(), return_focus: origin, spent: MapSet.new()})
+        Map.merge(entry, %{
+          token: Ecto.UUID.generate(),
+          return_focus: origin,
+          spent: MapSet.new(),
+          secret_revision: 0,
+          field_errors: %{},
+          uploads: uploads
+        })
 
       assign(socket, surface, entry)
     else
@@ -397,6 +470,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     socket
     |> record_receipt(reply.receipt)
     |> maybe_spend_control(pending, reply.receipt)
+    |> put_field_errors(pending, reply.fields)
     |> apply_effect(pending, reply.effect)
     |> put_notice(reply.notice)
   end
@@ -460,7 +534,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp discard_result(socket, {:ok, {actor, server, {:error, :outcome_unknown}}}) do
     if {actor, server} == {socket.assigns.actor, socket.assigns.server} do
-      assign(socket, :receipt, {:warning, outcome_unknown()})
+      record_receipt(socket, %{status: :MUTATION_STATUS_OUTCOME_UNKNOWN, items: []})
     else
       socket
     end
@@ -470,8 +544,14 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp release_view(socket, nil), do: socket
 
-  defp release_view(socket, entry),
-    do: cleanup(socket, %{operation: :close, instance: entry.instance})
+  defp release_view(socket, entry) do
+    socket
+    |> clear_uploads(entry)
+    |> cleanup(%{operation: :close, instance: entry.instance})
+  end
+
+  defp clear_uploads(socket, %{uploads: uploads}), do: Uploads.clear(socket, uploads)
+  defp clear_uploads(socket, _entry), do: socket
 
   defp maybe_spend_control(socket, _pending, nil), do: socket
   defp maybe_spend_control(socket, pending, _receipt), do: spend_control(socket, pending)
@@ -516,10 +596,32 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end
   end
 
+  defp put_field_errors(socket, _pending, []), do: socket
+
+  defp put_field_errors(socket, %{surface: surface, node_id: id}, fields) do
+    update(socket, surface, fn entry ->
+      {:ok, %{form_id: form_id}} = control(entry, id)
+      by_binding = Map.new(fields, &{&1.binding_id, &1.field_code})
+
+      errors =
+        for %{node: node} <- Map.values(Submission.inputs(entry.view, form_id)),
+            code = Map.get(by_binding, node.binding.id),
+            into: %{} do
+          {node.node_id, [field_error_message(code)]}
+        end
+
+      %{entry | field_errors: errors}
+    end)
+  end
+
+  defp field_error_message(:FIELD_CODE_REQUIRED), do: gettext("This field is required.")
+  defp field_error_message(:FIELD_CODE_TOO_LARGE), do: gettext("This value is too large.")
+  defp field_error_message(:FIELD_CODE_INVALID), do: gettext("This value is invalid.")
+
   defp record_receipt(socket, nil), do: socket
 
-  defp record_receipt(socket, %{status: status}) do
-    receipt =
+  defp record_receipt(socket, %{status: status, items: items}) do
+    {kind, message} =
       case status do
         :MUTATION_STATUS_APPLIED -> {:info, gettext("Changes applied.")}
         :MUTATION_STATUS_UNCHANGED -> {:info, gettext("No changes were applied.")}
@@ -528,8 +630,21 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         :MUTATION_STATUS_OUTCOME_UNKNOWN -> {:warning, outcome_unknown()}
       end
 
-    assign(socket, :receipt, receipt)
+    assign(socket, :receipt, %{
+      kind: kind,
+      message: message,
+      items: Enum.sort_by(items, & &1.ordinal)
+    })
   end
+
+  defp item_status(:ITEM_STATUS_APPLIED), do: gettext("Applied")
+  defp item_status(:ITEM_STATUS_STAGED), do: gettext("Staged")
+  defp item_status(:ITEM_STATUS_UNCHANGED), do: gettext("Unchanged")
+  defp item_status(:ITEM_STATUS_INVALID), do: gettext("Invalid")
+  defp item_status(:ITEM_STATUS_CONFLICT), do: gettext("Conflict")
+  defp item_status(:ITEM_STATUS_BLOCKED), do: gettext("Blocked")
+  defp item_status(:ITEM_STATUS_UNAVAILABLE), do: gettext("Unavailable")
+  defp item_status(:ITEM_STATUS_OUTCOME_UNKNOWN), do: gettext("Outcome unknown")
 
   defp put_notice(socket, nil), do: socket
 
@@ -542,7 +657,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp put_notice(socket, %{text: text}), do: assign(socket, :feedback, {:info, text})
 
   defp put_error(socket, reason) when reason in [:unauthorized, :ERROR_CODE_DENIED] do
-    assign(socket, main: nil, drawer: nil, confirmation: nil, feedback: nil, receipt: nil)
+    socket |> clear_views() |> assign(:receipt, nil)
   end
 
   defp put_error(socket, reason) when reason in [:stale, :ERROR_CODE_STALE] do

@@ -4,6 +4,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
 
+  alias Zaq.Accounts
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiDiscover, UiTarget, UiVersionedKey}
   alias Zaq.ExtensionGateway.Rust
@@ -151,19 +152,165 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#folded details")
   end
 
+  @tag :ui_interactions_fixture
+  test "submits protected text and a bounded file through their own controls", %{conn: conn} do
+    server = start_gateway(Renderer.offers(), :interactions)
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+
+    form_id = "#checkpoint-main-node-2"
+    password = "#{form_id} input[type=password]"
+    marker = "synthetic-þ-checkpoint"
+    assert has_element?(view, "#{form_id}[phx-auto-recover=ignore]")
+    assert has_element?(view, "#{password}[name='protected_secret[3]']")
+    assert has_element?(view, "#{password}[id$='-value-0']")
+    refute has_element?(view, "#{password}[value]:not([value=''])")
+
+    view
+    |> form(form_id, %{fields: %{"4" => "false"}, protected_secret: %{"3" => marker}})
+    |> put_submitter("#{form_id} button[type=submit]")
+    |> render_submit()
+
+    refute render_async(view, 2_000) =~ marker
+    assert has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+    assert has_element?(view, "#{form_id} button[type=submit][disabled]")
+    assert has_element?(view, "#{password}[id$='-value-1']")
+    refute has_element?(view, "#{password}[value]:not([value=''])")
+
+    upload_form = "#checkpoint-main-node-6"
+
+    invalid =
+      file_input(view, upload_form, "checkpoint-main-node-7", [
+        %{name: "probe.txt", content: "x", type: "application/octet-stream"}
+      ])
+
+    assert {:error, _} = render_upload(invalid, "probe.txt")
+
+    assert has_element?(
+             view,
+             "#{upload_form} [role=alert]",
+             "Choose a file with the requested extension."
+           )
+
+    view |> element("#{upload_form} button", "Remove file") |> render_click()
+    refute has_element?(view, "#{upload_form}", "probe.txt")
+
+    upload =
+      file_input(view, upload_form, "checkpoint-main-node-7", [
+        %{name: "probe.zaqlic", content: <<0, 255>>, type: "application/octet-stream"}
+      ])
+
+    assert render_upload(upload, "probe.zaqlic") =~ "probe.zaqlic"
+    refute has_element?(view, "#{upload_form} button[type=submit][disabled]")
+
+    view
+    |> form(upload_form)
+    |> put_submitter("#{upload_form} button[type=submit]")
+    |> render_submit()
+
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#{upload_form} button[type=submit][disabled]")
+    refute render(view) =~ "probe.zaqlic"
+  end
+
+  @tag :ui_interactions_fixture
+  test "confirmation requires a fresh gesture and receipt items remain distinct", %{conn: conn} do
+    server = start_gateway(Renderer.offers(), :interactions)
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+    view |> element("#checkpoint button", "confirm") |> render_click()
+    render_async(view, 2_000)
+    assert has_element?(view, "#checkpoint [role=alertdialog]", "Continue?")
+    view |> element("#checkpoint [role=alertdialog] button", "Cancel") |> render_click()
+    render_async(view, 2_000)
+    refute has_element?(view, "#checkpoint [role=alertdialog]")
+    refute has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+    view |> element("#checkpoint button", "confirm") |> render_click()
+    render_async(view, 2_000)
+    view |> element("#checkpoint [role=alertdialog] button", "Confirm") |> render_click()
+    render_async(view, 2_000)
+    assert has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+
+    view |> element("#checkpoint button", "fetch-blocked") |> render_click()
+    render_async(view, 2_000)
+    assert has_element?(view, "#checkpoint ol li", "Item 1: Staged")
+    assert has_element?(view, "#checkpoint ol li", "Item 2: Blocked")
+
+    view |> element("#checkpoint button", "fetch-unknown") |> render_click()
+    render_async(view, 2_000)
+    assert has_element?(view, "#checkpoint ol li", "Item 1: Staged")
+    assert has_element?(view, "#checkpoint ol li", "Item 2: Outcome unknown")
+  end
+
+  @tag :ui_interactions_fixture
+  test "invalidation preserves a pending receipt and authorization loss withholds it", %{
+    conn: conn
+  } do
+    {server, gateway} = start_peer(Renderer.offers(), :interactions)
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+    assert {:ok, {generation, revision}, _catalog} = Extension.ui_catalog(server: server)
+
+    view |> element("#checkpoint button", "pending") |> render_click()
+    await_gateway(gateway, "UI interactions pending")
+    assert Rust.invalidate_catalog(gateway)
+
+    wait_for_catalog(server, 250, fn {current_generation, current_revision} ->
+      current_generation == generation and current_revision > revision
+    end)
+
+    assert Rust.release_interaction(gateway)
+    await_gateway(gateway, "UI interactions released: true")
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#checkpoint ol li", "Item 1: Applied")
+    assert has_element?(view, "#checkpoint button", "pending")
+
+    view |> element("#checkpoint button", "pending") |> render_click()
+    await_gateway(gateway, "UI interactions pending")
+    staff = staff_fixture()
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
+    assert Rust.release_interaction(gateway)
+    await_gateway(gateway, "UI interactions released: true")
+    render_async(view, 2_000)
+
+    refute has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+    refute has_element?(view, "#checkpoint button", "pending")
+  end
+
   defp render_surface(conn, server, user, mounts) do
     live_isolated(conn, Surface,
       session: %{"assigns" => %{server: server, current_user: user, mounts: mounts}}
     )
   end
 
-  defp start_gateway(offers) do
+  defp start_gateway(offers, checkpoint \\ :inventory) do
+    {server, _gateway} = start_peer(offers, checkpoint)
+    server
+  end
+
+  defp start_peer(offers, checkpoint) do
     root = Path.join(System.tmp_dir!(), "znb-#{System.unique_integer([:positive])}")
+    {fixture, test} = fixture(checkpoint)
 
     gateway =
       Rust.start!(root,
-        binary: System.fetch_env!("GATEWAY_UI_INVENTORY_FIXTURE"),
-        args: ["--ignored", "--exact", "zaq_ui_inventory_fixture", "--nocapture"]
+        binary: System.fetch_env!(fixture),
+        args: ["--ignored", "--exact", test, "--nocapture"],
+        notify: self()
       )
 
     on_exit(fn ->
@@ -183,7 +330,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       sections: ["system"],
       icons: ["settings"],
       drawer_slots: ["addons.drawer"],
-      editable_slots: ["system-config.tabs"]
+      editable_slots: ["system-config.tabs"],
+      file_extensions: [".zaqlic"]
     ]
 
     server =
@@ -192,20 +340,37 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         id: root
       )
 
-    wait_for_catalog(server, 250)
-    server
+    wait_for_catalog(server, 250, fn _context -> true end)
+    {server, gateway}
   end
 
-  defp wait_for_catalog(_server, 0), do: flunk("Gateway did not install its inventory catalog")
+  defp fixture(:inventory), do: {"GATEWAY_UI_INVENTORY_FIXTURE", "zaq_ui_inventory_fixture"}
 
-  defp wait_for_catalog(server, attempts) do
-    case Extension.ui_catalog(server: server) do
-      {:ok, _, _} ->
-        :ok
+  defp fixture(:interactions) do
+    {"GATEWAY_UI_INTERACTIONS_FIXTURE",
+     "ui_tests::scoped_tests::checkpoint::zaq_ui_interactions_fixture"}
+  end
 
-      _ ->
+  defp wait_for_catalog(_server, 0, _ready?), do: flunk("Gateway did not install its catalog")
+
+  defp wait_for_catalog(server, attempts, ready?) do
+    with {:ok, context, _catalog} <- Extension.ui_catalog(server: server),
+         true <- ready?.(context) do
+      :ok
+    else
+      _error ->
         Process.sleep(20)
-        wait_for_catalog(server, attempts - 1)
+        wait_for_catalog(server, attempts - 1, ready?)
+    end
+  end
+
+  defp await_gateway(gateway, marker, previous \\ "") do
+    receive do
+      {:gateway_binary_output, ^gateway, output} ->
+        output = previous <> output
+        if not String.contains?(output, marker), do: await_gateway(gateway, marker, output)
+    after
+      2_000 -> flunk("Gateway did not report #{marker}")
     end
   end
 

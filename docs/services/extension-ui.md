@@ -113,6 +113,13 @@ named link has a page target and cannot carry a control. Drawers opened by a
 table read or from the Dashboard inherit the read-only restriction, including
 on replacement.
 
+Native forms send password fields under a Phoenix-filtered parameter name.
+The host encodes their exact UTF-8 bytes separately from ordinary values and
+replaces the input after each submit. It does not keep the entered value in
+LiveView assigns or recover it after reconnection. File pickers retain a
+temporary upload for the current form; only a bound submit consumes its
+bytes. Closing a view discards its pending uploads.
+
 Confirmation uses a dedicated scoped accept handle. The host owns the
 dialog and Cancel sends nothing. Accept requires a fresh authorized user
 gesture with no submission, including an empty one. A reply can carry one

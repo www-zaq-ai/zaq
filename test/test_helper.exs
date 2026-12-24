@@ -12,6 +12,7 @@ ExUnit.start(
     :handover_fixture,
     :ui_catalog_fixture,
     :ui_inventory_fixture,
+    :ui_interactions_fixture,
     :protobuf
   ],
   capture_log: true

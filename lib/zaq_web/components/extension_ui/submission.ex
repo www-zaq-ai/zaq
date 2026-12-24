@@ -5,26 +5,60 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
   IDs and values again before forwarding them to Gateway.
   """
 
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiArgument, UiFormValues, UiSelection, UiValue}
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    UiArgument,
+    UiFormValues,
+    UiPayload,
+    UiSelection,
+    UiValue
+  }
 
   @doc "Encodes submitted fields from a validated native form."
-  def values(view, form_id, fields) when is_map(fields) and map_size(fields) <= 32 do
-    inputs = collect_fields(view.graph.nodes, form_id, %{})
+  def values(view, form_id, fields, protected \\ %{})
+
+  def values(view, form_id, fields, protected)
+      when is_map(fields) and is_map(protected) and map_size(fields) + map_size(protected) <= 32 do
+    inputs = inputs(view, form_id)
     bindings = view.forms[form_id].bindings
 
-    Enum.reduce_while(fields, {:ok, %UiFormValues{}}, fn {key, value}, {:ok, values} ->
+    with {:ok, arguments} <- encode_fields(fields, inputs, bindings, false),
+         {:ok, payloads} <- encode_fields(protected, inputs, bindings, true) do
+      {:ok, %UiFormValues{fields: arguments, protected_text: payloads}}
+    end
+  end
+
+  def values(_view, _form_id, _fields, _protected), do: :error
+
+  @doc "Returns the input nodes belonging to the validated form."
+  def inputs(view, form_id), do: collect_fields(view.graph.nodes, form_id, %{})
+
+  defp encode_fields(fields, inputs, bindings, protected?) do
+    Enum.reduce_while(fields, {:ok, []}, fn {key, value}, {:ok, encoded} ->
       with %{node: %{binding: %{id: id}}, profile: profile} <- Map.get(inputs, key),
-           %{protected?: false} <- Map.get(bindings, id),
-           {:ok, encoded} <- encode(profile.binding, value) do
-        field = %UiArgument{id: id, value: %UiValue{value: encoded}}
-        {:cont, {:ok, %{values | fields: [field | values.fields]}}}
+           %{protected?: ^protected?} <- Map.get(bindings, id),
+           {:ok, field} <- encode_field(id, profile, value, protected?) do
+        {:cont, {:ok, [field | encoded]}}
       else
         _ -> {:halt, :error}
       end
     end)
   end
 
-  def values(_view, _form_id, _fields), do: :error
+  defp encode_field(id, _profile, value, true)
+       when is_binary(value) and byte_size(value) <= 4096 do
+    if String.valid?(value),
+      do: {:ok, %UiPayload{binding_id: id, kind: :PAYLOAD_KIND_PROTECTED_TEXT, data: value}},
+      else: :error
+  end
+
+  defp encode_field(id, profile, value, false) do
+    case encode(profile.binding, value) do
+      {:ok, encoded} -> {:ok, %UiArgument{id: id, value: %UiValue{value: encoded}}}
+      :error -> :error
+    end
+  end
+
+  defp encode_field(_id, _profile, _value, _protected?), do: :error
 
   defp collect_fields(nodes, id, fields) do
     case Map.fetch!(nodes, id) do

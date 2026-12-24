@@ -13,7 +13,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.UiVersionedKey
   alias Zaq.Engine.Extension.UI.View
-  alias ZaqWeb.Components.DesignSystem.{Button, StatusPill, Table}
+  alias ZaqWeb.Components.DesignSystem.{Button, SecretInput, StatusPill, Table}
   alias ZaqWeb.Components.IconRegistry
 
   @icons %{"settings" => {"section", "system"}}
@@ -44,11 +44,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   attr :blocked, :boolean, default: false
   attr :spent, :any, default: nil
   attr :timezone, :string, default: nil
+  attr :uploads, :map, default: %{}
+  attr :secret_revision, :integer, default: 0
+  attr :field_errors, :map, default: %{}
 
   def graph(assigns) do
     context =
       assigns
-      |> Map.take([:view, :id, :token, :target, :blocked, :spent, :timezone])
+      |> Map.take([
+        :view,
+        :id,
+        :token,
+        :target,
+        :blocked,
+        :spent,
+        :timezone,
+        :uploads,
+        :secret_revision,
+        :field_errors
+      ])
       |> Map.merge(%{bindings: bindings(), header?: false})
 
     assigns = assign(assigns, context: context, supported?: supported?(assigns.view))
@@ -88,6 +102,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       {"zaq.display.icon", 1} => &display_icon/1,
       {"zaq.display.divider", 1} => &divider/1,
       {"zaq.field.checkbox", 1} => &checkbox_field/1,
+      {"zaq.field.password", 1} => &password_field/1,
+      {"zaq.field.file", 1} => &file_field/1,
       {"zaq.field.radio", 1} => &choice_field(&1, false),
       {"zaq.field.segmented-radio", 1} => &choice_field(&1, true),
       {"zaq.form.standard", 1} => &form_node/1,
@@ -312,7 +328,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp button_node(assigns, variant, destructive?) do
-    submit? = assigns.node.control.submit == :FORM_VALUES
+    submit? = assigns.node.control.submit in [:FORM_VALUES, :FORM_FILE]
     spent? = assigns.context.spent && MapSet.member?(assigns.context.spent, assigns.node.node_id)
 
     assigns =
@@ -340,11 +356,17 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp form_node(assigns) do
+    mode = assigns.context.view.forms[assigns.node.node_id].submit
+    assigns = assign(assigns, file?: mode == :FORM_FILE)
+
     ~H"""
     <.form
       for={%{}}
       id={@dom_id}
       class="zaq-layout-stack"
+      phx-target={@context.target}
+      phx-auto-recover="ignore"
+      phx-change={if(@file?, do: node_event("extension-upload-change", @context, @node.node_id))}
       phx-submit={node_event("extension-submit", @context, @node.node_id)}
     >
       <h3 :if={@node.content} class="zaq-text-h3">{@node.content.label}</h3>
@@ -362,6 +384,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         label={@node.content.label}
         checked={match?(%{value: {:boolean_value, true}}, @node.binding.initial)}
         disabled={@context.blocked}
+        errors={Map.get(@context.field_errors, @node.node_id, [])}
         aria-describedby={if(@node.content.hint, do: "#{@dom_id}-hint")}
       />
       <span :if={@node.content.hint} id={"#{@dom_id}-hint"} class="zaq-text-body-sm">
@@ -370,6 +393,68 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     </div>
     """
   end
+
+  defp password_field(assigns) do
+    ~H"""
+    <div id={"#{@dom_id}-entry-#{@context.secret_revision}"}>
+      <SecretInput.secret_input
+        id={"#{@dom_id}-value-#{@context.secret_revision}"}
+        name={"protected_secret[#{@node.node_id}]"}
+        label={@node.content.label}
+        hint={@node.content.hint}
+        errors={Map.get(@context.field_errors, @node.node_id, [])}
+        autocomplete="new-password"
+        required={@node.binding.required == true}
+        disabled={@context.blocked}
+      />
+    </div>
+    """
+  end
+
+  defp file_field(assigns) do
+    assigns = assign(assigns, :upload, Map.fetch!(assigns.context.uploads, assigns.dom_id))
+
+    ~H"""
+    <div class="zaq-layout-stack-tight">
+      <label for={@upload.ref} class="zaq-text-body-sm">{@node.content.label}</label>
+      <.live_file_input upload={@upload} accept={@node.binding.extension} disabled={@context.blocked} />
+      <p :if={@node.content.hint} class="zaq-text-caption">{@node.content.hint}</p>
+      <div :for={entry <- @upload.entries} class="zaq-layout-inline">
+        <span class="zaq-text-caption">{entry.client_name}</span>
+        <Button.button
+          variant={:secondary}
+          disabled={@context.blocked}
+          phx-click={
+            JS.push("extension-upload-remove",
+              target: @context.target,
+              value: %{node: @node.node_id, view: @context.token, ref: entry.ref}
+            )
+          }
+        >
+          {gettext("Remove file")}
+        </Button.button>
+        <p :for={error <- upload_errors(@upload, entry)} class="zaq-field-error" role="alert">
+          {upload_error(error)}
+        </p>
+      </div>
+      <p :for={error <- upload_errors(@upload)} class="zaq-field-error" role="alert">
+        {upload_error(error)}
+      </p>
+      <p
+        :for={error <- Map.get(@context.field_errors, @node.node_id, [])}
+        class="zaq-field-error"
+        role="alert"
+      >
+        {error}
+      </p>
+    </div>
+    """
+  end
+
+  defp upload_error(:too_many_files), do: gettext("Choose only one file.")
+  defp upload_error(:too_large), do: gettext("This file exceeds the allowed size.")
+  defp upload_error(:invalid_size), do: gettext("Choose a nonempty file within the size limit.")
+  defp upload_error(_error), do: gettext("Choose a file with the requested extension.")
 
   defp choice_field(assigns, segmented?) do
     selected =

@@ -33,6 +33,7 @@ defmodule Zaq.ExtensionGateway.Rust do
 
   def rotate(owner), do: GenServer.call(owner, {:command, "rotate\n"})
   def invalidate_catalog(owner), do: GenServer.call(owner, {:command, "invalidate\n"})
+  def release_interaction(owner), do: GenServer.call(owner, {:command, "release\n"})
 
   def stop(owner) do
     GenServer.stop(owner)

@@ -11,6 +11,7 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     UiDiscover,
     UiManifest,
     UiNode,
+    UiPayload,
     UiProvider,
     UiRegion,
     UiSelection,
@@ -120,13 +121,53 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     end
   end
 
-  test "offers include the implemented exact versions and exclude protected text and upload" do
+  test "protected text preserves explicit empty and UTF-8 bytes in a separate submission channel" do
+    catalog = catalog(Renderer.offers())
+
+    nodes = [
+      %UiNode{node_id: 1, renderer_key: "zaq.form.standard", regions: [body([2])]},
+      %UiNode{
+        node_id: 2,
+        renderer_key: "zaq.field.password",
+        content: %UiContent{label: "Access value"},
+        binding: %UiBinding{
+          id: "access",
+          value_kind: :UI_VALUE_KIND_STRING,
+          role: :BINDING_ROLE_VALUE_INPUT,
+          confidential: true
+        }
+      }
+    ]
+
+    assert {:ok, view} = View.validate(wire(nodes), catalog, "inventory", :editable, [])
+    assert {:ok, %{fields: [], protected_text: []}} = Submission.values(view, 1, %{})
+
+    for value <- ["", " a\u0301 é \t"] do
+      assert {:ok,
+              %{
+                fields: [],
+                protected_text: [
+                  %UiPayload{
+                    binding_id: "access",
+                    kind: :PAYLOAD_KIND_PROTECTED_TEXT,
+                    data: ^value
+                  }
+                ]
+              }} = Submission.values(view, 1, %{}, %{"2" => value})
+    end
+
+    assert :error = Submission.values(view, 1, %{"2" => "ordinary"}, %{"2" => "protected"})
+    assert :error = Submission.values(view, 1, %{}, %{"2" => <<0xFF>>})
+    assert :error = Submission.values(view, 1, %{}, %{"2" => String.duplicate("x", 4097)})
+  end
+
+  test "offers include the exact file and accordion profiles and exclude text profiles" do
     offers = Renderer.offers()
     assert %UiVersionedKey{key: "zaq.group.accordion", version: 1} in offers
+    assert %UiVersionedKey{key: "zaq.field.file", version: 1} in offers
 
     refute Enum.any?(offers, fn offer ->
-             offer.version != 1 or
-               offer.key in ~w(zaq.field.text zaq.field.textarea zaq.field.file)
+             offer.version != 1 or offer.key in ~w(zaq.field.text zaq.field.textarea)
            end)
   end
 
