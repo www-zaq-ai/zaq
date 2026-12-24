@@ -406,7 +406,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
                   %{"key" => "score", "op" => "lte", "value" => 10},
                   %{"key" => "score.missing", "op" => "eq", "value" => 1},
                   %{"key" => "state", "op" => "in", "value" => ["new", "open"]},
-                  %{"key" => "custom", "op" => "matches", "value" => "x"},
                   %{"key" => "empty_field", "op" => "empty"},
                   %{"key" => "name", "op" => "not_empty"},
                   %{"key" => "due", "type" => "date", "op" => "gt", "value" => "2026-01-01"},
@@ -414,7 +413,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
                   %{"key" => "due", "type" => "date", "op" => "lte", "value" => "2026-12-31"},
                   %{"key" => "due", "type" => "date", "op" => "eq", "value" => "2026-07-12"},
                   %{"key" => "due", "type" => "date", "op" => "neq", "value" => "2026-07-13"},
-                  %{"key" => "due", "type" => "date", "op" => "matches", "value" => "2026"},
                   %{
                     "key" => "window",
                     "type" => "datetime",
@@ -430,6 +428,18 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
         })
 
       run = run_fixture(workflow, %{status: "incomplete"})
+
+      # Historical snapshots may contain rule operators no longer accepted at save time.
+      snapshots =
+        update_in(run.steps_snapshot, ["nodes", Access.at(1), "params", "conditions"], fn rules ->
+          rules ++
+            [
+              %{"key" => "custom", "op" => "matches", "value" => "x"},
+              %{"key" => "due", "type" => "date", "op" => "matches", "value" => "2026"}
+            ]
+        end)
+
+      run = run |> Ecto.Changeset.change(steps_snapshot: snapshots) |> Repo.update!()
 
       step_run_fixture(run, %{
         step_name: "source",

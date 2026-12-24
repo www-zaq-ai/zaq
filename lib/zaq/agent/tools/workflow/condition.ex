@@ -1,12 +1,13 @@
 defmodule Zaq.Agent.Tools.Workflow.Condition do
   @moduledoc """
-  Checks that all specified key/value conditions hold on an input map.
+  Matches field comparisons against an input map, with nested all/any groups.
+  An empty outer group matches in `all` mode and fails in `any` mode.
 
   The behaviour on success and failure depends on `on_fail`:
 
-  - `:halt` (default) — the **linear-guard** mode. All conditions pass →
+  - `:halt` (default) — the **linear-guard** mode. The condition matches →
     `{:ok, %{passed: true, input: input}}` (the input is passed through so the next
-    step in the chain can read it). One or more fail → `{:error, reason}` where
+    step in the chain can read it). Otherwise → `{:error, reason}` where
     `reason` is a human-readable sentence naming each failed field, its expected
     value, and the actual value — e.g.
     `Condition not met: position must equal "CFO" but was "CTO"` — which stops the
@@ -28,10 +29,17 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   ## Condition format
 
   Each condition is a map with a `"key"` and `"value"` entry, plus an optional
-  `"op"` (defaults to `"eq"`) and optional `"type"`:
+  `"op"` (defaults to `"eq"`) and optional `"type"`. The outer `match` defaults
+  to `"all"`. To nest a group, include `"match"` (`"all"` or `"any"`) and a
+  non-empty `"conditions"` list in place of a comparison:
 
-      %{"key" => "active", "value" => true}
-      %{"key" => "flagged", "value" => false}
+      %{"match" => "any", "conditions" => [
+        %{"key" => "active", "value" => true},
+        %{"key" => "flagged", "value" => false}
+      ]}
+
+  Missing facts do not match without a non-nil `"default"`. An explicitly nil
+  fact can satisfy `"empty"` or equality to nil, but cannot establish `"neq"`.
 
   ## Date conditions
 
@@ -61,9 +69,11 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   @input_types [Zoi.map(), Zoi.string()]
   @resolved_input_schema Zoi.union(@input_types)
 
+  @behaviour Zaq.Engine.Workflows.Node
+
   use Zaq.Engine.Workflows.Action,
     name: "condition",
-    description: "Checks that all key/value conditions hold on an input map.",
+    description: "Matches field comparisons against an input map using all/any groups.",
     schema:
       Zoi.object(%{
         input:
@@ -77,7 +87,12 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
         conditions:
           Zoi.list(Zoi.map(),
             description:
-              ~s|Rules with "key" and "value". The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
+              ~s|Comparisons with "key" and "value", or nested groups with "match" and a non-empty "conditions" array. The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
+          )
+          |> Zoi.optional(),
+        match:
+          Zoi.enum([:all, :any],
+            description: "Require all comparisons or any comparison. Defaults to all."
           )
           |> Zoi.optional(),
         on_fail:
@@ -90,7 +105,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
       }),
     output_schema:
       Zoi.object(%{
-        passed: Zoi.boolean(description: "True if all conditions matched."),
+        passed: Zoi.boolean(description: "True if the condition matched."),
         input:
           Zoi.union(@input_types,
             description:
@@ -118,18 +133,146 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   @impl Jido.Action
   def run(params, context) do
     case Zoi.parse(@resolved_input_schema, resolve_input(params, context)) do
-      {:ok, input} -> evaluate(input, params, context)
-      {:error, _} -> {:error, "Condition input must resolve to a map or string"}
+      {:ok, input} ->
+        with {:ok, match, conditions} <- validate_definition(params) do
+          evaluate(input, params, context, match, conditions)
+        end
+
+      {:error, _} ->
+        {:error, "Condition input must resolve to a map or string"}
     end
   end
 
-  defp evaluate(input, params, context) do
-    # Keep these defaults here: Zoi defaults mark fields as required for Batch delivery.
-    conditions = Map.get(params, :conditions, [])
-    on_fail = normalize_on_fail(Map.get(params, :on_fail))
+  @impl Zaq.Engine.Workflows.Node
+  def validate(%{"params" => params}) do
+    case validate_definition(params) do
+      {:ok, _, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
+
+  # Zoi defaults would mark the fields as required inputs for Batch.
+  defp validate_definition(params) do
+    match = normalize_match(field(params, :match, :all))
+    conditions = field(params, :conditions, [])
+
+    with :ok <- validate_group(match, conditions, "conditions", true) do
+      {:ok, match, conditions}
+    end
+  end
+
+  defp validate_group(nil, _conditions, path, _allow_empty?),
+    do: invalid_definition(path, ~s(match must be "all" or "any"))
+
+  defp validate_group(_match, conditions, path, _allow_empty?) when not is_list(conditions),
+    do: invalid_definition(path, "expected a list of rules")
+
+  defp validate_group(_match, [], path, false),
+    do: invalid_definition(path, "a group requires at least one rule")
+
+  defp validate_group(_match, conditions, path, _allow_empty?) do
+    conditions
+    |> Enum.with_index(1)
+    |> Enum.reduce_while(:ok, fn {condition, index}, :ok ->
+      case validate_rule(condition, "#{path}[#{index}]") do
+        :ok -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_rule(rule, path) when is_map(rule) and not is_struct(rule) do
+    if group?(rule) do
+      if only_fields?(rule, [:match, :conditions]) do
+        validate_group(
+          normalize_match(field(rule, :match)),
+          field(rule, :conditions),
+          path <> ".conditions",
+          false
+        )
+      else
+        invalid_definition(path, "a group may only contain match and conditions")
+      end
+    else
+      validate_comparison(rule, path)
+    end
+  end
+
+  defp validate_rule(_rule, path), do: invalid_definition(path, "expected a rule object")
+
+  defp validate_comparison(rule, path) do
+    key = field(rule, :key)
+    op = field(rule, :op) || :eq
+    type = field(rule, :type)
+
+    cond do
+      not only_fields?(rule, [:key, :op, :type, :value, :default]) ->
+        invalid_definition(path, "unexpected comparison fields")
+
+      not field_key?(key) ->
+        invalid_definition(path, "expected a field key")
+
+      type not in [nil, "date", "datetime", :date, :datetime] ->
+        invalid_definition(path, "unsupported comparison type")
+
+      not has_field?(rule, :value) and op not in [:empty, :not_empty, "empty", "not_empty"] ->
+        invalid_definition(path, "expected a comparison value")
+
+      true ->
+        validate_operand(rule, path, key, op, type)
+    end
+  end
+
+  defp field_key?(nil), do: false
+  defp field_key?(key), do: is_binary(key) or is_atom(key)
+
+  defp validate_operand(rule, path, key, op, type) do
+    # EdgeCondition uses ordinary membership even when the comparison has a date type.
+    type = if op in [:in, "in"], do: nil, else: type
+    key = to_string(key)
+
+    validation =
+      EdgeCondition.changeset(%{
+        field: String.trim(key),
+        op: op,
+        value: field(rule, :value),
+        type: type
+      })
+
+    case validation do
+      %{valid?: true} ->
+        :ok
+
+      %{errors: [{name, {reason, _}} | _]} ->
+        invalid_definition(path, "#{name} #{reason}")
+    end
+  end
+
+  defp invalid_definition(path, reason),
+    do: {:error, "Invalid condition definition at #{path}: #{reason}"}
+
+  defp only_fields?(rule, fields) do
+    keys =
+      Enum.map(Map.keys(rule), fn
+        key when is_atom(key) -> Atom.to_string(key)
+        key -> key
+      end)
+
+    Enum.uniq(keys) == keys and keys -- Enum.map(fields, &Atom.to_string/1) == []
+  end
+
+  defp normalize_match(match) when match in [:all, "all"], do: :all
+  defp normalize_match(match) when match in [:any, "any"], do: :any
+  defp normalize_match(_match), do: nil
+
+  defp group?(rule), do: has_field?(rule, :match) or has_field?(rule, :conditions)
+
+  defp evaluate(input, params, context, match, conditions) do
+    on_fail = normalize_on_fail(field(params, :on_fail))
     eval_map = eval_map(input, context)
 
-    failed = Enum.reject(conditions, &condition_passes?(&1, eval_map, context[:config]))
+    failed = failed_rules(match, conditions, eval_map, context[:config])
+    passed = failed == [] and (match == :all or conditions != [])
 
     Logger.debug("[condition] evaluated",
       run_id: Map.get(context, :run_id),
@@ -144,29 +287,70 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
       # evaluated data stays reachable downstream via cascade (`<node>.input.*`) and
       # the persistent `start.*` namespace — node evaluates, edges route.
       on_fail == :continue ->
-        {:ok, routing_result(failed)}
+        {:ok, routing_result(passed, failed)}
 
-      failed == [] ->
+      passed ->
         {:ok, %{passed: true, input: input}}
 
       true ->
-        {:error,
-         "Condition not met: " <> Enum.map_join(failed, "; ", &describe_failure(&1, eval_map))}
+        {:error, "Condition not met: " <> describe_failures(match, failed, eval_map)}
     end
   end
 
-  defp routing_result([]), do: %{passed: true}
-  defp routing_result(failed), do: %{passed: false, failed_conditions: failed}
+  defp failed_rules(match, conditions, eval_map, config) do
+    conditions
+    |> Enum.reduce_while([], fn rule, failures ->
+      case failed_rule(rule, eval_map, config) do
+        nil when match == :any -> {:halt, []}
+        nil -> {:cont, failures}
+        failed -> {:cont, [failed | failures]}
+      end
+    end)
+    |> Enum.reverse()
+  end
+
+  defp failed_rule(rule, eval_map, config) do
+    if group?(rule) do
+      match = normalize_match(field(rule, :match))
+
+      case failed_rules(match, field(rule, :conditions), eval_map, config) do
+        [] -> nil
+        failures -> %{"match" => Atom.to_string(match), "conditions" => failures}
+      end
+    else
+      unless condition_passes?(rule, eval_map, config), do: rule
+    end
+  end
+
+  defp routing_result(true, _failed), do: %{passed: true}
+  defp routing_result(false, failed), do: %{passed: false, failed_conditions: failed}
+
+  defp describe_failures(:any, [], _eval_map), do: "no alternatives were configured"
+
+  defp describe_failures(match, failed, eval_map) do
+    clauses =
+      Enum.map_join(failed, "; ", fn rule ->
+        if group?(rule) do
+          group_match = normalize_match(field(rule, :match))
+
+          "#{group_match} of (#{describe_failures(group_match, field(rule, :conditions), eval_map)})"
+        else
+          describe_failure(rule, eval_map)
+        end
+      end)
+
+    if match == :any, do: "none matched: " <> clauses, else: clauses
+  end
 
   # Builds one human-readable clause per failed condition, e.g.
   # `position must equal "CFO" but was "CTO"`. Names the field, what was expected,
   # and the actual value, so the run-view error is self-explanatory.
   defp describe_failure(condition, eval_map) do
-    field = get_field(condition, "key") || "field"
-    op = (get_field(condition, "op") || "eq") |> to_op()
-    type = get_field(condition, "type")
-    expected = get_field(condition, "value")
-    actual = actual_value(condition, eval_map)
+    field = field(condition, :key)
+    op = (field(condition, :op) || :eq) |> to_op()
+    type = field(condition, :type)
+    expected = field(condition, :value)
+    actual = actual_value(condition, eval_map, op)
 
     if type in ["date", "datetime"] and op not in [:empty, :not_empty] do
       "#{field} #{date_op_phrase(op)} #{render(expected)} but was #{render(actual)}"
@@ -175,10 +359,10 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
     end
   end
 
-  defp actual_value(condition, eval_map) do
-    case FactLookup.fetch(eval_map, get_field(condition, "key")) do
+  defp actual_value(condition, eval_map, op) do
+    case comparison_value(condition, eval_map, op) do
       {:ok, value} -> value
-      :error -> get_field(condition, "default")
+      :error -> nil
     end
   end
 
@@ -231,7 +415,8 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
     end
   end
 
-  defp root_input(params), do: Map.drop(params, [:conditions, :on_fail])
+  defp root_input(params),
+    do: Map.drop(params, [:conditions, :on_fail, :match, "conditions", "on_fail", "match"])
 
   # Resolve a dotted `input` reference against the run cascade. Falls back to the raw
   # string when it does not resolve, so an unrelated literal never crashes the run
@@ -271,29 +456,34 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   defp normalize_on_fail(_value), do: :halt
 
   defp condition_passes?(condition, eval_map, config) do
-    key = get_field(condition, "key")
-    value = get_field(condition, "value")
-    op = (get_field(condition, "op") || "eq") |> to_op()
-    opts = [type: get_field(condition, "type"), config: config]
+    op = (field(condition, :op) || :eq) |> to_op()
+    opts = [type: field(condition, :type), config: config]
 
-    case FactLookup.fetch(eval_map, key) do
-      {:ok, actual} ->
-        EdgeCondition.evaluate(op, actual, value, opts)
-
-      :error ->
-        default = get_field(condition, "default")
-        not is_nil(default) and EdgeCondition.evaluate(op, default, value, opts)
+    case comparison_value(condition, eval_map, op) do
+      {:ok, actual} -> EdgeCondition.evaluate(op, actual, field(condition, :value), opts)
+      :error -> false
     end
   end
 
-  defp get_field(map, string_key) do
-    case Map.fetch(map, string_key) do
-      {:ok, v} -> v
-      :error -> Map.get(map, String.to_existing_atom(string_key))
+  defp comparison_value(condition, eval_map, op) do
+    case FactLookup.fetch(eval_map, field(condition, :key)) do
+      {:ok, nil} when op == :neq -> fallback_value(condition)
+      {:ok, _} = found -> found
+      :error -> fallback_value(condition)
     end
-  rescue
-    ArgumentError -> nil
   end
+
+  defp fallback_value(condition) do
+    case field(condition, :default) do
+      nil -> :error
+      value -> {:ok, value}
+    end
+  end
+
+  defp field(map, key, default \\ nil),
+    do: Map.get(map, Atom.to_string(key), Map.get(map, key, default))
+
+  defp has_field?(map, key), do: Map.has_key?(map, key) or Map.has_key?(map, Atom.to_string(key))
 
   defp to_op(op) when is_atom(op), do: op
   defp to_op(op) when is_binary(op), do: String.to_existing_atom(op)

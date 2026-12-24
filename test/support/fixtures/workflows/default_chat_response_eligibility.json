@@ -1,0 +1,38 @@
+{
+  "name": "Default Chat Response Eligibility",
+  "nodes": [
+    {
+      "name": "eligible",
+      "type": "action",
+      "module": "Zaq.Agent.Tools.Workflow.Condition",
+      "index": 0,
+      "params": {
+        "match": "any",
+        "on_fail": "continue",
+        "conditions": [
+          {"key": "is_dm", "value": true},
+          {"key": "explicit_bot_mention", "value": true},
+          {"key": "verified_reply_to_bot", "value": true},
+          {"match": "all", "conditions": [
+            {"key": "is_thread_reply", "value": true},
+            {"key": "bot_authored_thread_root", "value": true}
+          ]},
+          {"match": "all", "conditions": [
+            {"key": "is_thread_reply", "value": false},
+            {"key": "configured_pattern_match", "value": true}
+          ]},
+          {"match": "all", "conditions": [
+            {"key": "is_thread_reply", "value": false},
+            {"key": "adapter_reported_mention", "value": true}
+          ]},
+          {"match": "all", "conditions": [
+            {"key": "is_thread_reply", "value": true},
+            {"key": "adapter_reported_mention", "value": true},
+            {"key": "bot_identity_configured", "value": false}
+          ]}
+        ]
+      }
+    }
+  ],
+  "edges": []
+}
