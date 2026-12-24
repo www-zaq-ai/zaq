@@ -61,7 +61,10 @@ subject to the restrictions of their enclosing view and regions. Adding a
 renderer that reuses the existing records requires registry and renderer
 support, with no change to the protobuf. Renderer selection grants no access.
 The [joint contract decision][profiles] records the initial profiles and
-validation rules; `zaq-lcn.22` tracks the host validator.
+validation rules. `Zaq.Engine.Extension.UI.Registry` holds the host profiles.
+The catalog validator checks declarations against the host offers, and the view
+validator checks the bounded graph, native composition, bindings and inherited
+scope before returning controls. These checks do not authorize an operator.
 
 Discover and Manifest each allow 64 renderer entries. The host validates a
 view within the negotiated envelope limit, with at most 256 nodes, eight
