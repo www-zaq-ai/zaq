@@ -19,6 +19,7 @@ defmodule Zaq.Engine.Workflows.Execution do
   @enforce_keys [:driver, :store, :audit]
   defstruct [:driver, :store, :audit, :run, invocation: %Invocation{}]
 
+  @type t :: %__MODULE__{}
   @type run_reference :: WorkflowRun.t() | binary() | {node(), binary(), binary()}
 
   def persisted(run_id, destination, attempt, invocation \\ %Invocation{}) do

@@ -272,16 +272,7 @@ defmodule Zaq.Engine.Workflows do
           error: inspect(reason)
         )
 
-        attrs = %{
-          status: "failed",
-          finished_at: DateTime.utc_now(:second),
-          log_summary: %{
-            error: format_build_error(reason),
-            failed_step_count: 0,
-            failed_steps: [],
-            step_count: 0
-          }
-        }
+        attrs = WorkflowRun.build_failure_attrs(reason)
 
         case record_build_failure(run, attrs, invocation) do
           {:ok, _failed} ->
@@ -343,18 +334,12 @@ defmodule Zaq.Engine.Workflows do
   def record_cancellation(%WorkflowRun{} = run) do
     Repo.transaction(fn ->
       run = lock_control_run(run, :cancel)
+      now = DateTime.utc_now(:second)
 
       {:ok, cancelled_run} =
-        update_run(run, %{status: "cancelled", finished_at: DateTime.utc_now(:second)},
-          notify: false
-        )
+        update_run(run, %{status: "cancelled", finished_at: now}, notify: false)
 
-      from(sr in StepRun,
-        where:
-          sr.workflow_run_id == ^run.id and
-            sr.status in ["pending", "running", "waiting", "paused"]
-      )
-      |> Repo.update_all(set: [status: "cancelled", updated_at: DateTime.utc_now(:second)])
+      interrupt_steps(run.id, :cancel, now)
 
       cancelled_run
     end)
@@ -388,12 +373,7 @@ defmodule Zaq.Engine.Workflows do
         run = lock_control_run(run, :pause)
         {:ok, run} = run |> Ecto.Changeset.change(execution_attempt: nil) |> Repo.update()
         {:ok, paused_run} = update_run(run, %{status: "paused"}, notify: false)
-        now = DateTime.utc_now(:second)
-
-        from(sr in StepRun,
-          where: sr.workflow_run_id == ^run.id and sr.status == "running"
-        )
-        |> Repo.update_all(set: [status: "paused", finished_at: now, updated_at: now])
+        interrupt_steps(run.id, :pause, DateTime.utc_now(:second))
 
         paused_run
       end)
@@ -939,12 +919,7 @@ defmodule Zaq.Engine.Workflows do
     execution = Execution.persisted(run.id, run.audit_destination, attempt, invocation)
 
     with {:ok, _run} <- checked_prepared_dag(run, invocation),
-         {:ok, dag} <-
-           DagBuilder.build(run.steps_snapshot,
-             run_id: run.id,
-             config: config,
-             workflow_execution: execution
-           ) do
+         {:ok, dag} <- DagBuilder.build_run(run, config, execution) do
       prepared = %{
         run
         | prepared_dag: dag,
@@ -1264,29 +1239,16 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec fail_orphaned_step_runs(String.t(), keyword()) :: :ok
   def fail_orphaned_step_runs(run_id, opts \\ []) do
-    reason = Keyword.get(opts, :reason, "orphaned_step")
-
-    message =
-      Keyword.get(
-        opts,
-        :message,
-        "This step never reported an outcome — it was left running by an earlier, " <>
-          "incomplete execution attempt."
-      )
-
-    now = DateTime.utc_now(:second)
-
-    from(sr in StepRun, where: sr.workflow_run_id == ^run_id and sr.status == "running")
-    |> Repo.update_all(
-      set: [
-        status: "failed",
-        errors: %{reason: reason, message: message},
-        finished_at: now,
-        updated_at: now
-      ]
-    )
-
+    interrupt_steps(run_id, :orphan, DateTime.utc_now(:second), opts)
     :ok
+  end
+
+  defp interrupt_steps(run_id, kind, now, opts \\ []) do
+    {statuses, attrs} = StepRun.interruption(kind, now, opts)
+    updates = attrs |> Map.put(:updated_at, now) |> Map.to_list()
+
+    from(sr in StepRun, where: sr.workflow_run_id == ^run_id and sr.status in ^statuses)
+    |> Repo.update_all(set: updates)
   end
 
   # --- Step runs ---
@@ -1442,12 +1404,7 @@ defmodule Zaq.Engine.Workflows do
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
   def complete_step_run(%StepRun{} = step_run, results, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{
-      status: "completed",
-      results: results,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    })
+    |> StepRun.changeset(StepRun.outcome_attrs({:completed, results, logs}))
     |> Ecto.Changeset.put_change(:result_checkpoint, ResultCheckpoint.metadata(results))
     |> Repo.update()
     |> maybe_broadcast(opts, &broadcast_step/1)
@@ -1463,21 +1420,8 @@ defmodule Zaq.Engine.Workflows do
   @spec fail_step_run(StepRun.t(), map(), [map()], keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
   def fail_step_run(%StepRun{} = step_run, errors, logs \\ [], opts \\ []) do
-    attrs = %{
-      status: Keyword.get(opts, :status, "failed"),
-      errors: errors,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    }
-
-    attrs =
-      case Keyword.fetch(opts, :results) do
-        {:ok, results} -> Map.put(attrs, :results, results)
-        :error -> attrs
-      end
-
     step_run
-    |> StepRun.changeset(attrs)
+    |> StepRun.changeset(StepRun.outcome_attrs({:failed, errors, logs, opts}))
     |> Repo.update()
     |> maybe_broadcast(opts, &broadcast_step/1)
   end
@@ -1487,12 +1431,7 @@ defmodule Zaq.Engine.Workflows do
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
   def skip_step_run(%StepRun{} = step_run, metadata \\ %{}, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{
-      status: "skipped",
-      results: metadata,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    })
+    |> StepRun.changeset(StepRun.outcome_attrs({:skipped, metadata, logs}))
     |> Repo.update()
     |> maybe_broadcast(opts, &broadcast_step/1)
   end
@@ -1502,7 +1441,7 @@ defmodule Zaq.Engine.Workflows do
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
   def wait_step_run(%StepRun{} = step_run, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{status: "waiting", logs: logs})
+    |> StepRun.changeset(StepRun.outcome_attrs({:waiting, logs}))
     |> Repo.update()
     |> maybe_broadcast(opts, &broadcast_step/1)
   end
@@ -1635,15 +1574,6 @@ defmodule Zaq.Engine.Workflows do
   defp finish_review_step(step, {:failed, errors}),
     do: fail_step_run(step, errors, [], notify: false)
 
-  # Reads the most recent completed step before `step_index` and returns its
-  # accumulated cascade. Each completed action step stores its full cumulative
-  # cascade, so the most recent one holds all prior step data.
-  #
-  # Edge guard steps share their source action's `step_index` but complete with
-  # empty results (no `__cascade__`). Selecting strictly by `step_index` would
-  # tie an action with its outgoing edge and pick non-deterministically, dropping
-  # the cascade when the edge wins. Instead, scan completed steps newest-first
-  # and take the first that actually carries a cascade.
   defp completed_steps_before(run_id, step_index) do
     from(sr in StepRun,
       where:
@@ -1654,13 +1584,16 @@ defmodule Zaq.Engine.Workflows do
     |> Repo.all()
   end
 
-  @doc "Adds an accepted review decision to the cascade restored from earlier steps."
+  @doc """
+  Adds a review decision to the cascade from earlier completed steps.
+
+  The store supplies eligible steps ordered by descending step index and
+  insertion time. Guard steps can share an action's index but have no cascade,
+  so use the first step that carries one.
+  """
   def approved_step_results(prior_steps, waiting_step, results) do
     prior_cascade =
-      prior_steps
-      |> Enum.filter(&(&1.step_index < waiting_step.step_index and &1.status == "completed"))
-      |> Enum.sort_by(&{&1.step_index, DateTime.to_unix(&1.inserted_at, :microsecond)}, :desc)
-      |> Enum.find_value(%{}, fn
+      Enum.find_value(prior_steps, %{}, fn
         %StepRun{results: saved} = step when is_map(saved) ->
           replayed = StepRun.replay_results(step)
           Map.get(replayed, "__cascade__", Map.get(replayed, :__cascade__))
@@ -1721,7 +1654,7 @@ defmodule Zaq.Engine.Workflows do
       from sr in StepRun,
         where:
           sr.workflow_run_id == ^run_id and sr.step_name == ^step_name and
-            sr.status in ["completed", "failed", "failed_fatal", "skipped", "waiting"],
+            sr.status in ^StepRun.replay_statuses(),
         order_by: [desc: sr.inserted_at, desc: sr.id],
         limit: 1
     )
@@ -2056,45 +1989,6 @@ defmodule Zaq.Engine.Workflows do
   # tuples, which only existed because Batch/Iterate ran as one opaque step.
 
   defp node_router, do: Application.get_env(:zaq, :node_router, Zaq.NodeRouter)
-
-  # Renders a DAG build error into a human-readable run `log_summary` message.
-  # Reachable only via code drift (save-time validation rejects unrunnable
-  # workflows); kept for operator-facing clarity on those rare runs.
-  defp format_build_error(:invalid_steps),
-    do: "Workflow steps configuration is invalid or missing."
-
-  defp format_build_error(:empty_dag),
-    do: "Workflow has no nodes configured."
-
-  defp format_build_error({:unknown_node_type, type}),
-    do: "Unknown node type \"#{type}\". Expected \"action\" or \"agent\"."
-
-  defp format_build_error({:unknown_module, nil}),
-    do: "A node is missing its module configuration."
-
-  defp format_build_error({:unknown_module, mod}),
-    do: "Module not found: \"#{mod}\". Check that the module name is spelled correctly."
-
-  defp format_build_error({:unknown_node, name}),
-    do: "An edge references node \"#{name}\" which does not exist."
-
-  defp format_build_error({:invalid_edge_condition, _}),
-    do: "An edge has an invalid condition configuration."
-
-  defp format_build_error({:invalid_start_edge, to}),
-    do:
-      ~s(The "start" edge to node "#{to}" must declare a mapping or condition; ) <>
-        "a no-op start edge would shadow the node without transforming the trigger payload."
-
-  defp format_build_error({:duplicate_start_edge, to}),
-    do: ~s(Multiple "start" edges target node "#{to}"; at most one is allowed per node.)
-
-  defp format_build_error({:contract_violation, mod, missing}),
-    do:
-      "Module #{inspect(mod)} does not satisfy the Action contract. Missing: #{inspect(missing)}."
-
-  defp format_build_error(reason),
-    do: inspect(reason)
 
   # Fans a workflow UI broadcast out through the Channels role instead of touching
   # `Phoenix.PubSub` from the engine context. Channels owns the real re-broadcast

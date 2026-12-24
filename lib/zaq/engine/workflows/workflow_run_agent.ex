@@ -1,16 +1,12 @@
 defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
   @moduledoc """
-  Drives a prepared persisted Runic graph and settles outcomes for both
-  execution modes.
-
-  `Workflows` prepares the DAG and the persisted driver claims the run before
-  handing the prepared graph and execution context to this module. The
-  ephemeral owner drives its own Runic cycles and calls `finish/4` when the
-  graph becomes quiescent.
+  Drives a prepared Runic graph and settles outcomes for either execution mode.
+  The driver owns the worker's lifetime. The execution store records run and
+  step state, and the persisted driver publishes lifecycle notifications.
 
   ## Execution flow
 
-  1. Reads `run.prepared_dag`. Each instrumented action uses `StepRunner` to
+  1. Receives the prepared graph and execution context. Each instrumented action uses `StepRunner` to
      record its lifecycle and outcome.
   2. Extracts the initial fact from `run.source_event.assigns[:input]` (or string
      key equivalent after a JSONB round-trip), defaulting to `%{}` if absent. The
@@ -27,30 +23,30 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
 
   ## Pause / Resume
 
-  A `:checkpoint` function is passed to `react_until_satisfied/3`. After each
-  react cycle it re-reads the `WorkflowRun` row; if the status is `"paused"` it
-  throws `:pause_requested`, which is caught and returned as `{:ok, paused_run}`.
+  At checkpoints, execution checks the run's status and the invocation deadline.
+  A paused run returns `{:ok, paused_run}`. The driver settles work stopped by
+  a control request or deadline.
   To resume, call `Workflows.resume_run/2` — `StepRunner` skips completed steps
   so execution continues from the first incomplete step.
 
   ## Crash safety
 
-  If a step raises, `StepRunner` marks its `StepRun` row as `"failed"` before
-  re-raising. `finalize/2` treats any `"running"` or `"failed"` rows as failures and
+  If a step raises, `StepRunner` records the failure before
+  re-raising. Finalization treats any `"running"` or `"failed"` steps as failures and
   marks the run accordingly. Unexpected crashes in Runic itself propagate naturally
   to the caller — they are not silently swallowed.
 
   ## Lifecycle Events
 
-  Dispatches the following `:workflow` events via `NodeRouter`:
+  For persisted runs, dispatches the following `:workflow` events via `NodeRouter`:
 
   | Action | When |
   |---|---|
   | `"run.started"` | After run is transitioned to `"running"` |
   | `"run.waiting"` | After the waiting transition commits and the persisted driver releases control |
-  | `"run.completed"` | After `finalize/2` marks the run `"completed"` |
-  | `"run.incomplete"` | After `finalize/2` marks the run `"incomplete"` — quiescence reached with no terminal (leaf) step completed |
-  | `"run.failed"` | After `finalize/2` marks the run `"failed"` (a *build* failure emits `run.failed` from the run module, before this module runs) |
+  | `"run.completed"` | After finalization marks the run `"completed"` |
+  | `"run.incomplete"` | After finalization marks the run `"incomplete"` — quiescence reached with no terminal (leaf) step completed |
+  | `"run.failed"` | After finalization marks the run `"failed"` (`Workflows` publishes preparation failures separately) |
 
   All events carry `%{action: action, run_id: id, workflow_id: wid}` in `request`.
   Persisted transitions commit before their notifications are published.
@@ -93,11 +89,12 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
       end
     end
 
-    execute_dag_with_pause(dag, run, execution, started_ms, notify)
+    execute_dag(dag, run, execution, started_ms, notify)
   end
 
-  defp execute_dag_with_pause(dag, run, execution, started_ms, notify) do
-    input = initial_input(run)
+  @doc "Executes a prepared graph and records its outcome through the supplied execution store."
+  def execute_dag(dag, run, execution, started_ms, notify \\ fn _, _ -> :ok end) do
+    input = fetch_input(run.source_event)
 
     checkpoint = fn _workflow ->
       pause_checkpoint!(execution.store)
@@ -132,11 +129,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgent do
     end
   end
 
-  @doc "Builds the initial Runic fact from the run's source event."
-  def initial_input(%WorkflowRun{source_event: event}), do: fetch_input(event)
-
-  @doc "Determines and records the outcome once Runic has no more eligible nodes."
-  def finish(execution, run, started_ms, notify) do
+  defp finish(execution, run, started_ms, notify) do
     Invocation.check_deadline!(execution.invocation)
     result = finalize(execution.store, run, started_ms, notify)
 

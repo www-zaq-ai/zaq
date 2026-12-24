@@ -1,5 +1,5 @@
 defmodule Zaq.Engine.Workflows.PersistedInvocationTest do
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: true, group: :workflow_invocation_deadlines
 
   import Mox
 

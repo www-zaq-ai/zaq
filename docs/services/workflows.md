@@ -1,6 +1,6 @@
 # Workflows Service
 
-DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows are defined as a graph of steps (nodes + edges) stored as JSONB, validated at save time, snapshotted at run creation, and executed synchronously by `WorkflowRunAgent` from a pre-built DAG. Iteration is an internal engine `map` primitive (Runic `FanOut`/`FanIn`) reached through the `Batch` action — never an authorable node type; workflows may also reference other workflows inline via composition.
+DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows are defined as a graph of steps (nodes + edges) stored as JSONB, validated at save time, and snapshotted at run creation. Both execution modes use `WorkflowRunAgent` to drive the prepared DAG. Iteration is an internal engine `map` primitive (Runic `FanOut`/`FanIn`) reached through the `Batch` action — never an authorable node type; workflows may also reference other workflows inline via composition.
 
 ---
 
@@ -11,11 +11,11 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 | `Zaq.Engine.Workflows` | Public context API for workflow definitions, triggers, and run operations |
 | `Zaq.Engine.Workflows.Workflow` | Schema: workflow definition (steps JSONB, status, settings). `changeset/2` runs full save-time validation of nodes, edges, conditions, triggers |
 | `Zaq.Engine.Workflows.WorkflowRun` | Schema: single run instance (snapshots, status, source_event). Virtual field `prepared_dag` carries the executable DAG in-memory (dropped on DB reload) |
-| `Zaq.Engine.Workflows.Step.Run` | Schema: per-step execution record (crash-safe cursor); DB table `workflow_action_results`; statuses: `running`, `paused`, `waiting`, `completed`, `failed`, `failed_fatal`, `skipped` |
+| `Zaq.Engine.Workflows.Step.Run` | Shared per-step execution record and lifecycle rules. Persisted runs store these records in `workflow_action_results`; ephemeral runs keep them in memory. |
 | `Zaq.Engine.Workflows.Step.Node` | Embedded schema for DAG nodes (file `steps/node.ex`); validates JSONB at changeset time and enforces the module contract — action/agent modules must resolve and satisfy the `Action` contract; translator modules exporting `enrich/2` (e.g. `Batch`) are exempt |
 | `Zaq.Engine.Workflows.Step.Edge` | Embedded schema for DAG edges (file `steps/edge.ex`); validates condition op against `EdgeCondition.ops()` |
 | `Zaq.Engine.Workflows.Trigger` | Schema (file `triggers/trigger.ex`): trigger config — `event_name` (string) + `enabled` (boolean); purely event-name-driven |
-| `Zaq.Engine.Workflows.WorkflowRunAgent` | Execution-only engine (file `workflow_run_agent.ex`) — runs the pre-built DAG carried on `run.prepared_dag`; never builds one. Returns `{:error, :missing_prepared_dag}` if a run arrives without one |
+| `Zaq.Engine.Workflows.WorkflowRunAgent` | Drives a prepared DAG and finalizes the outcome through the active execution store. |
 | `Zaq.Engine.Workflows.ExecutionDriver` | Selects the execution lifetime. `PersistedDriver` runs inline or in the existing supervised task; `EphemeralDriver` addresses a temporary run owner. |
 | `Zaq.Engine.Workflows.ExecutionStore` | Reads and changes run and step state. `DatabaseState` uses the existing rows; an ephemeral run owns its state in memory. |
 | `Zaq.Engine.Workflows.AuditDestination` | Controls diagnostic logs and nested Action evidence independently of replay state. |
@@ -145,36 +145,22 @@ failure to write it does not change the Action outcome.
 Deploy the audit entries migration before using independent Database audit.
 Rolling the migration back removes those inspection records.
 
-DAG preparation for persisted runs is owned by `Workflows`. A build failure
-marks the run `failed` and dispatches `run.failed` before `run.started` can be
-emitted. The persisted driver claims the run before handing the prepared DAG
-to `WorkflowRunAgent`.
+DAG preparation uses the same snapshot builder in both modes. A build failure
+records a failed run with a preparation summary before any step starts.
+Persisted execution can reuse a matching prepared graph and claims the run
+before executing it. The ephemeral owner starts one supervised worker for the
+prepared graph and remains available to handle pause, cancel, and deadline
+settlement.
 
 ```
-Trigger fires → Workflows.create_run/4   # snapshot steps + settings → WorkflowRun (pending)
-                                          # Composition.expand/2 splices "workflow" nodes inline
-                                          # prepared_dag populated in-memory (best-effort)
-  └─> Workflows.start_run/2
-         ├─ ensure_prepared_dag/2
-        │    ├─ reuse run.prepared_dag if present, else DagBuilder.build(steps_snapshot, run_id: run.id)
-        │    └─ [build failure] → update_run "failed" + dispatch "run.failed" → {:error, reason}  (no run.started)
-         ├─ PersistedDriver claims the run and publishes {:run_started, run}
-         └─> WorkflowRunAgent.run_prepared/3
-              ├─ dispatch "run.started"
-              ├─ Runic.Workflow.react_until_satisfied(prepared_dag, input, checkpoint: ...)
-              │    └─ StepRunner.run/2 (per step; map forks each write their own Step.Run)
-              │         ├─ checkpoint re-reads run; if status == "paused" → throw(:pause_requested)
-              │         ├─ if terminal Step.Run exists → return stored result
-              │         ├─ insert Step.Run  status: "running"
-              │         ├─ normalize Action params and execute via Jido.Exec
-              │         └─ update Step.Run  status: "completed" | "failed"
-              ├─ catch :pause_requested → return paused run (no dispatch)
-              └─ finalize/2
-                   ├─ any Step.Run "waiting"  → run = "waiting" + dispatch "run.waiting"
-                   ├─ any Step.Run "failed" or "running" → run = "failed" + dispatch "run.failed"
-                   ├─ no leaf (terminal) node completed → run = "incomplete" + dispatch "run.incomplete"
-                   └─ a leaf node completed → run = "completed" + dispatch "run.completed"
+Create run → snapshot steps and settings
+  └─ Start run → prepare graph for the active attempt
+       └─ WorkflowRunAgent → Runic traversal with pause and deadline checkpoints
+            ├─ StepRunner → replay or record a step through the execution store
+            └─ Finalize → waiting, failed, incomplete, or completed
 ```
+
+Persisted runs also publish lifecycle events after their transitions commit.
 
 ---
 

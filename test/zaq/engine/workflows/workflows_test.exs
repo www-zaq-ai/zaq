@@ -1515,7 +1515,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
   describe "StepRun.statuses/0" do
     test "returns the expected status list" do
       assert StepRun.statuses() ==
-               ~w(running paused waiting completed failed failed_fatal skipped)
+               ~w(running paused waiting completed failed failed_fatal skipped cancelled)
     end
   end
 

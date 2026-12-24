@@ -1,5 +1,5 @@
 defmodule Zaq.Engine.Workflows.InvocationParityTest do
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: true, group: :workflow_invocation_deadlines
 
   import Mox
   import Zaq.TestSupport.WorkflowExecutionFixtures, only: [replay_workflow: 1]

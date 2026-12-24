@@ -67,6 +67,20 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
 
   def statuses, do: @statuses
 
+  @doc "Builds a failed run transition when the snapshot could not produce an executable graph."
+  def build_failure_attrs(reason) do
+    %{
+      status: "failed",
+      finished_at: DateTime.utc_now(:second),
+      log_summary: %{
+        error: format_build_error(reason),
+        failed_step_count: 0,
+        failed_steps: [],
+        step_count: 0
+      }
+    }
+  end
+
   @doc "Failure details for work stopped by an invocation deadline."
   def execution_timeout_error do
     %{reason: "execution_timeout", message: "The workflow execution deadline was exceeded."}
@@ -116,4 +130,39 @@ defmodule Zaq.Engine.Workflows.WorkflowRun do
     |> validate_inclusion(:audit_destination, ["database", "none"])
     |> foreign_key_constraint(:workflow_id)
   end
+
+  defp format_build_error(:invalid_steps),
+    do: "Workflow steps configuration is invalid or missing."
+
+  defp format_build_error(:empty_dag),
+    do: "Workflow has no nodes configured."
+
+  defp format_build_error({:unknown_node_type, type}),
+    do: "Unknown node type \"#{type}\". Expected \"action\" or \"agent\"."
+
+  defp format_build_error({:unknown_module, nil}),
+    do: "A node is missing its module configuration."
+
+  defp format_build_error({:unknown_module, mod}),
+    do: "Module not found: \"#{mod}\". Check that the module name is spelled correctly."
+
+  defp format_build_error({:unknown_node, name}),
+    do: "An edge references node \"#{name}\" which does not exist."
+
+  defp format_build_error({:invalid_edge_condition, _}),
+    do: "An edge has an invalid condition configuration."
+
+  defp format_build_error({:invalid_start_edge, to}),
+    do:
+      ~s(The "start" edge to node "#{to}" must declare a mapping or condition; ) <>
+        "a no-op start edge would shadow the node without transforming the trigger payload."
+
+  defp format_build_error({:duplicate_start_edge, to}),
+    do: ~s(Multiple "start" edges target node "#{to}"; at most one is allowed per node.)
+
+  defp format_build_error({:contract_violation, mod, missing}),
+    do:
+      "Module #{inspect(mod)} does not satisfy the Action contract. Missing: #{inspect(missing)}."
+
+  defp format_build_error(reason), do: inspect(reason)
 end

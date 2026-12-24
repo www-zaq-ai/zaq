@@ -2,6 +2,7 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
   use Zaq.DataCase, async: false
 
   import Zaq.TestSupport.WorkflowAuditParity
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [replay_workflow: 1]
 
   alias Zaq.Accounts.People
   alias Zaq.Engine.Api
@@ -14,6 +15,67 @@ defmodule Zaq.Engine.Workflows.IndependentAuditTest do
   alias Zaq.Permissions
   alias Zaq.TestSupport.NestedActionProbe
   alias Zaq.TestSupport.WorkflowExecutionFixtures.BlockingAction
+
+  test "an empty draft fails preparation in both modes before any steps start" do
+    {:ok, workflow} =
+      Workflows.create_workflow(%{name: "Empty draft", status: "draft", nodes: [], edges: []})
+
+    event = Event.new(%{}, :engine)
+    {:ok, persisted} = Workflows.create_run(workflow, event)
+
+    {:ok, ephemeral} =
+      Workflows.create_run(workflow, event, %{}, mode: :ephemeral, audit_destination: :database)
+
+    assert {:error, :empty_dag} = Workflows.start_run(persisted)
+    assert {:error, :empty_dag} = Workflows.start_run(ephemeral, return: :output)
+
+    assert %{
+             status: "failed",
+             started_at: nil,
+             log_summary: %{"error" => "Workflow has no nodes configured.", "step_count" => 0}
+           } = Workflows.get_run!(persisted.id)
+
+    assert [%{"kind" => "run", "status" => "pending"}, %{"kind" => "run", "status" => "failed"}] =
+             History.list(ephemeral.id, workflow.id) |> Enum.flat_map(& &1.changes)
+  end
+
+  test "both modes finish cancelled steps and preserve completed steps" do
+    workflow = replay_workflow("pause")
+    event = Event.new(%{}, :engine)
+
+    for mode <- [:persisted, :ephemeral] do
+      opts = [mode: mode, audit_destination: :database]
+      {:ok, run} = Workflows.create_run(workflow, event, %{}, opts)
+
+      assert :ok = Workflows.start_run_async(run)
+      assert_receive {:tagged_step_started, "first", first}, 3_000
+      send(first, :finish)
+      assert_receive {:tagged_step_started, "last", _last}, 3_000
+
+      assert {:ok, %{status: "cancelled", finished_at: finished_at}} = Workflows.cancel_run(run)
+      assert_cancellation(mode, run, finished_at)
+    end
+  end
+
+  defp assert_cancellation(:persisted, run, finished_at) do
+    assert [
+             %{step_name: "first", status: "completed"},
+             %{step_name: "last", status: "cancelled", finished_at: ^finished_at}
+           ] = Workflows.list_step_runs(run.id)
+  end
+
+  defp assert_cancellation(:ephemeral, run, finished_at) do
+    steps =
+      run.id
+      |> History.list(run.workflow_id)
+      |> Enum.flat_map(& &1.changes)
+      |> Enum.filter(&(&1["kind"] == "step"))
+      |> Map.new(&{&1["step_name"], &1})
+
+    finished_at = DateTime.to_iso8601(finished_at)
+    assert %{"status" => "completed"} = steps["first"]
+    assert %{"status" => "cancelled", "finished_at" => ^finished_at} = steps["last"]
+  end
 
   defmodule EvidenceAction do
     @moduledoc false

@@ -2,15 +2,14 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   @moduledoc """
   Owns a workflow's volatile state through execution, pause and review.
 
-  At most one Runic cycle runs at a time. A worker sends transitions to this
-  process synchronously; it never owns a copy of the mutable step history.
+  One supervised worker executes the graph per attempt. It sends transitions
+  to the owner synchronously, so the owner can fence writes after stopping it.
   """
 
   use GenServer, restart: :temporary
 
   require Logger
 
-  alias Runic.Workflow, as: Dag
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.AuditDestination
   alias Zaq.Engine.Workflows.DagBuilder
@@ -23,14 +22,11 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Engine.Workflows.WorkflowRunAgent
 
-  @terminal ~w(completed failed failed_fatal skipped waiting)
-
   defstruct [
     :run,
     :attempt,
     :task,
     :waiter,
-    :started_ms,
     :execution,
     :config,
     :audit,
@@ -92,7 +88,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   def handle_call(:pause, _from, state) do
     case Execution.check_transition(:pause, state.run.status) do
       :ok ->
-        finish_suspension(state, "paused")
+        finish_suspension(state, :pause)
 
       {:error, _reason} = error ->
         {:reply, error, state}
@@ -102,7 +98,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   def handle_call(:cancel, _from, state) do
     case Execution.check_transition(:cancel, state.run.status) do
       :ok ->
-        finish_suspension(state, "cancelled")
+        finish_suspension(state, :cancel)
 
       {:error, _reason} = error ->
         {:reply, error, state}
@@ -184,17 +180,12 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     end
   end
 
-  def handle_info({ref, :execution_deadline_exceeded}, %{task: %{ref: ref}} = state) do
+  def handle_info({ref, {:error, :execution_deadline_exceeded}}, %{task: %{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     expire_invocation(%{state | task: nil})
   end
 
-  def handle_info({ref, {:continue, dag}}, %{task: %{ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
-    {:noreply, schedule(state, fn -> Dag.react(dag, []) end)}
-  end
-
-  def handle_info({ref, {:done, outcome}}, %{task: %{ref: ref}} = state) do
+  def handle_info({ref, outcome}, %{task: %{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
     finish_outcome(%{state | task: nil, attempt: nil, execution: nil}, outcome)
   end
@@ -270,11 +261,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp build_dag(state) do
-    DagBuilder.build(state.run.steps_snapshot,
-      run_id: state.run.id,
-      config: state.config,
-      workflow_execution: state.execution
-    )
+    DagBuilder.build_run(state.run, state.config, state.execution)
   end
 
   defp continue_prepared(outcome, state) do
@@ -286,51 +273,34 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp finish_preparation({:ok, dag}, state) do
-    input = WorkflowRunAgent.initial_input(state.run)
-
     run = %{
       state.run
       | status: "running",
         started_at: state.run.started_at || DateTime.utc_now(:second)
     }
 
-    state = %{state | run: run, started_ms: System.monotonic_time(:millisecond)}
+    started_ms = System.monotonic_time(:millisecond)
 
-    with {:ok, state} <- record(state, [run]) do
-      {:ok, schedule(state, fn -> Dag.react(dag, input, []) end)}
+    with {:ok, state} <- record(%{state | run: run}, [run]) do
+      {:ok, start_execution(state, dag, started_ms)}
     end
   end
 
   defp finish_preparation({:error, reason}, state) do
-    failed = %{state.run | status: "failed", finished_at: DateTime.utc_now(:second)}
+    failed = struct!(state.run, WorkflowRun.build_failure_attrs(reason))
 
     with {:ok, state} <- record(%{state | run: failed}, [failed]) do
       {:build_error, reason, state}
     end
   end
 
-  defp schedule(state, react) do
-    %{execution: execution, run: run, started_ms: started_ms} = state
-
+  defp start_execution(%{execution: execution, run: run} = state, dag, started_ms) do
     task =
       Task.Supervisor.async(Zaq.TaskSupervisor, fn ->
-        run_cycle(execution, run, started_ms, react)
+        WorkflowRunAgent.execute_dag(dag, run, execution, started_ms)
       end)
 
     %{state | task: task}
-  end
-
-  defp run_cycle(execution, run, started_ms, react) do
-    Invocation.check_deadline!(execution.invocation)
-    dag = react.()
-
-    if Dag.is_runnable?(dag) do
-      {:continue, dag}
-    else
-      {:done, WorkflowRunAgent.finish(execution, run, started_ms, fn _, _ -> :ok end)}
-    end
-  catch
-    :throw, :execution_deadline_exceeded -> :execution_deadline_exceeded
   end
 
   defp expire_invocation(%{run: %{status: status}} = state)
@@ -372,16 +342,19 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     if state.run.status == "waiting", do: {:noreply, state}, else: {:stop, :normal, state}
   end
 
-  defp suspend(state, status) do
+  defp suspend(state, kind) do
     state = stop_attempt(state)
     now = DateTime.utc_now(:second)
 
     attrs =
-      if status == "cancelled", do: %{status: status, finished_at: now}, else: %{status: status}
+      case kind do
+        :pause -> %{status: "paused"}
+        :cancel -> %{status: "cancelled", finished_at: now}
+      end
 
     run = struct!(state.run, attrs)
 
-    state = mark_steps(state, status, now)
+    state = interrupt_steps(state, kind, now)
 
     approvals =
       Map.filter(state.approvals, fn {_id, approval} ->
@@ -396,8 +369,8 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     %{state | task: nil, attempt: nil, execution: nil}
   end
 
-  defp finish_suspension(state, status) do
-    suspended = suspend(state, status)
+  defp finish_suspension(state, kind) do
+    suspended = suspend(state, kind)
     changes = [suspended.run | changed_steps(suspended, state)]
 
     case record(suspended, changes) do
@@ -405,9 +378,9 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
         outcome = {:ok, state.run}
         state = reply_waiter(state, outcome)
 
-        case status do
-          "cancelled" -> {:stop, :normal, outcome, state}
-          "paused" -> {:reply, outcome, state}
+        case kind do
+          :cancel -> {:stop, :normal, outcome, state}
+          :pause -> {:reply, outcome, state}
         end
 
       {error, state} ->
@@ -415,13 +388,13 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
     end
   end
 
-  defp mark_steps(state, status, now) do
-    affected = if status == "cancelled", do: ~w(running waiting paused), else: ["running"]
+  defp interrupt_steps(state, kind, now) do
+    {statuses, attrs} = StepRun.interruption(kind, now)
 
     steps =
       Map.new(state.steps, fn {id, step} ->
-        if step.status in affected,
-          do: {id, %{step | status: status, finished_at: now}},
+        if step.status in statuses,
+          do: {id, struct!(step, attrs)},
           else: {id, step}
       end)
 
@@ -461,7 +434,8 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp transition({:terminal_step, name}, state) do
-    {latest_step(state, &(&1.step_name == name and &1.status in @terminal)), state}
+    statuses = StepRun.replay_statuses()
+    {latest_step(state, &(&1.step_name == name and &1.status in statuses)), state}
   end
 
   defp transition({:start_step, attrs}, state) do
@@ -487,7 +461,7 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp transition(:fail_orphaned_steps, state) do
-    updated = mark_steps(state, "failed", DateTime.utc_now(:second))
+    updated = interrupt_steps(state, :orphan, DateTime.utc_now(:second))
     {:ok, updated, changed_steps(updated, state)}
   end
 
@@ -561,30 +535,12 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
 
   defp put_step(state, step), do: %{state | steps: Map.put(state.steps, step.id, step)}
 
-  defp finish_step(step, {:completed, results, logs}),
-    do: %{
-      step
-      | status: "completed",
-        results: results,
-        logs: logs,
-        finished_at: DateTime.utc_now(:second)
-    }
-
-  defp finish_step(step, {:failed, errors, logs, opts}) do
-    %{
-      step
-      | status: Keyword.get(opts, :status, "failed"),
-        errors: errors,
-        logs: logs,
-        results: Keyword.get(opts, :results, step.results),
-        finished_at: DateTime.utc_now(:second)
-    }
-  end
-
   defp finish_step(step, {:skipped, metadata}),
-    do: %{step | status: "skipped", results: metadata, finished_at: DateTime.utc_now(:second)}
+    do: finish_step(step, {:skipped, metadata, []})
 
-  defp finish_step(step, :waiting), do: %{step | status: "waiting"}
+  defp finish_step(step, :waiting), do: finish_step(step, {:waiting, []})
+
+  defp finish_step(step, outcome), do: struct!(step, StepRun.outcome_attrs(outcome))
 
   defp decide(%{task: nil} = state, id, decision, actor) do
     approval = Map.get(state.approvals, id)
@@ -610,7 +566,13 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp finish_review_step(step, {:completed, results}, state) do
-    results = Workflows.approved_step_results(steps(state), step, results)
+    prior_steps =
+      state.steps
+      |> Map.values()
+      |> Enum.filter(&(&1.step_index < step.step_index and &1.status == "completed"))
+      |> Enum.sort_by(&{&1.step_index, DateTime.to_unix(&1.inserted_at, :microsecond)}, :desc)
+
+    results = Workflows.approved_step_results(prior_steps, step, results)
     finish_step(step, {:completed, results, []})
   end
 

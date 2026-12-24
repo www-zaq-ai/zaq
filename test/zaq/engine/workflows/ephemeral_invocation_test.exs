@@ -1,7 +1,8 @@
 defmodule Zaq.Engine.Workflows.EphemeralInvocationTest do
-  use Zaq.DataCase, async: true
+  use Zaq.DataCase, async: true, group: :workflow_invocation_deadlines
 
   import Mox
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [replay_workflow: 1]
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Test.OkAction
@@ -25,6 +26,22 @@ defmodule Zaq.Engine.Workflows.EphemeralInvocationTest do
            ) == {:ok, %{"value" => "done"}}
 
     assert Workflows.list_runs(workflow.id) == []
+  end
+
+  test "successive Runic reactions use the same ephemeral worker", %{event: event} do
+    workflow = replay_workflow("pause")
+    {:ok, run} = Workflows.create_run(workflow, event, %{}, mode: :ephemeral)
+    caller = Task.async(fn -> Workflows.start_run(run, return: :output) end)
+
+    assert_receive {:tagged_step_started, "first", worker}, 3_000
+    worker_ref = Process.monitor(worker)
+    send(worker, :finish)
+
+    assert_receive {:tagged_step_started, "last", ^worker}, 3_000
+    send(worker, :finish)
+
+    assert {:ok, %{"done" => true}} = Task.await(caller)
+    assert_receive {:DOWN, ^worker_ref, :process, ^worker, :normal}
   end
 
   test "timeout stops an ephemeral Action and releases its owner before returning", %{

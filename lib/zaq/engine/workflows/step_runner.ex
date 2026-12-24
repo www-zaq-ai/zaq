@@ -1,22 +1,17 @@
 defmodule Zaq.Engine.Workflows.StepRunner do
   @moduledoc """
-  Jido.Action runner injected by DagBuilder when a `run_id` option is provided.
+  Runs workflow actions through Jido and records step outcomes in the execution
+  store. Persisted runs keep a database row per step execution; ephemeral runs
+  keep step state in memory.
 
-  It runs the real workflow step module and writes one `StepRun` row per
-  execution using the
-  write-before / update-after crash-safe cursor pattern:
-
-    1. `create_step_run` with `status: "running"` — written before the call.
-    2. Normalizes domain params and calls the action through `Jido.Exec`.
-    3. `complete_step_run` on `{:ok, result}` or `fail_step_run` on `{:error, _}`.
-
-  If the wrapped module raises, the row is marked `"failed"` and the exception is
-  re-raised — the StepRun is never left at `"running"`, and the caller receives the
-  real exception rather than a hidden error tuple.
+  The store records a running step before the action is called so execution can
+  distinguish unfinished work from a saved outcome. If the action raises, the
+  runner records the failure before re-raising.
 
   ## Log trail
 
-  `step_run.logs` always contains at minimum one timing entry as its first element:
+  When audit retains step logs, a completed or failed action starts its log with
+  a timing entry:
 
   - `%{event: "step_completed", at: DateTime, duration_ms: non_neg_integer}` on success.
   - `%{event: "step_failed", at: DateTime, duration_ms: non_neg_integer, reason: string}` on failure.
@@ -29,7 +24,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   its own domain params.
 
   The Action contract may attach diagnostic results to an execution failure.
-  Those opaque results are stored on the failed row, never injected into cascade
+  Those opaque results are stored on the failed step, never injected into cascade
   or included in the step failure log. The original error is returned unchanged.
 
   ## Context injection
@@ -41,18 +36,16 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   and BO manual runs), `false` otherwise. A missing actor never implies the
   bypass.
 
-  After the step row exists, context also receives `tool_call_id` rooted at
+  After the step is recorded, context also receives `tool_call_id` rooted at
   `workflow_step:<step_run_uuid>`, its `tool_invocation_path`, and an inherited
-  `on_tool_event` callback capturing only that row ID. The local callback records
-  nested Action evidence synchronously through Workflows with existing database
-  timeout/failure handling. It is runtime-only, never part of snapshots or results.
+  `on_tool_event` callback. The callback records nested Action evidence
+  synchronously according to the run's audit destination. It is runtime-only,
+  never part of snapshots or results.
 
   ## Resume idempotency
 
-  On resume after a pause, `run/2` checks for an existing `"completed"` `StepRun`
-  row for `(run_id, step_name)`. If found, the stored results are returned
-  immediately — no new row is created and the wrapped module is never called.
-  When the driver resumes a paused run, completed steps are replayed from the store.
+  On resume after a pause, the runner looks up the step's saved outcome. A
+  completed step returns its stored results without calling the action again.
   """
 
   require Logger
@@ -156,7 +149,6 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:error, :waiting_for_human}
 
       nil ->
-        context = Map.put(context || %{}, :workflow_execution, execution)
         execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy)
     end
   end
@@ -501,7 +493,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     run = ExecutionStore.get_run!(store)
     source_event = run.source_event
 
-    (context || %{})
+    context
     |> Map.merge(%{
       run_id: run.id,
       step_name: step_name,
