@@ -30,7 +30,7 @@ defmodule Zaq.Engine.Extension do
     ReplacementHello
   }
 
-  alias Zaq.Engine.Extension.UI.{CatalogCache, Exchange}
+  alias Zaq.Engine.Extension.UI.{CatalogCache, Exchange, Scopes}
 
   @handover_setup_ms 10_000
   @drain_ms 120_000
@@ -98,6 +98,13 @@ defmodule Zaq.Engine.Extension do
   @doc "The PubSub topic for catalog availability changes; notifications carry no catalog data."
   def ui_catalog_topic, do: @ui_catalog_topic
 
+  @doc "Updates ephemeral view state for the authorized Engine adapter."
+  def ui_scope(operation, opts \\ []) do
+    GenServer.call(runtime(opts), {:ui_scope, operation}, 1_000)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
   @doc """
   Exchanges a typed UI request for the authorized Engine caller.
 
@@ -155,6 +162,7 @@ defmodule Zaq.Engine.Extension do
       licensing_features: [],
       ui: %Exchange{},
       ui_catalog: CatalogCache.new(opts[:ui_catalog]),
+      ui_scopes: %{},
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
       probe_due: false,
@@ -251,6 +259,11 @@ defmodule Zaq.Engine.Extension do
   def handle_call(:ui_context, _from, state), do: {:reply, ui_context_for(state), state}
   def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
 
+  def handle_call({:ui_scope, operation}, {caller, _tag}, state) do
+    {result, scopes} = update_ui_scope(state, caller, operation)
+    {:reply, result, %{state | ui_scopes: scopes}}
+  end
+
   def handle_call({:ui_exchange, context, kind, message, deadline, scope}, from, state) do
     with {:ok, current} <- ui_context_for(state),
          :ok <- check_ui_admission(state, from, context, current),
@@ -333,6 +346,51 @@ defmodule Zaq.Engine.Extension do
       {:ok, context, catalog}
     end
   end
+
+  defp update_ui_scope(state, _caller, {:open, owner, scope, view}) do
+    case catalog_for(state) do
+      {:ok, context, _catalog} when context == scope.context ->
+        Scopes.open(state.ui_scopes, owner, scope, view)
+
+      _ ->
+        {{:error, :stale}, state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, caller, {:reserve, owner, instance, gesture, submission}) do
+    case catalog_for(state) do
+      {:ok, _context, _catalog} ->
+        Scopes.reserve(state.ui_scopes, owner, instance, gesture, submission, caller)
+
+      {:error, _} = error ->
+        {error, state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:complete, owner, instance, token, result}) do
+    case catalog_for(state) do
+      {:ok, _context, catalog} ->
+        Scopes.complete(state.ui_scopes, owner, instance, token, result, catalog)
+
+      {:error, _} ->
+        {Scopes.discard_effect(result), state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:close, owner, instance}),
+    do: {:ok, Scopes.close(state.ui_scopes, owner, instance)}
+
+  defp update_ui_scope(state, _caller, {:take_drawer, owner, parent, token}),
+    do: Scopes.take_drawer(state.ui_scopes, owner, parent, token)
+
+  defp update_ui_scope(state, _caller, {:cancel_confirmation, owner, instance, token}),
+    do: {:ok, Scopes.cancel_confirmation(state.ui_scopes, owner, instance, token)}
+
+  defp update_ui_scope(state, _caller, {:revoke, owner}),
+    do: {:ok, Scopes.revoke(state.ui_scopes, owner)}
+
+  defp update_ui_scope(state, _caller, _operation),
+    do: {{:error, :invalid_argument}, state.ui_scopes}
 
   defp notify_catalog_change(previous, next) do
     case {catalog_for(previous), catalog_for(next)} do
@@ -641,7 +699,11 @@ defmodule Zaq.Engine.Extension do
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, state),
     do:
       {:noreply,
-       pump_actions(%{state | ui: Exchange.caller_down(state.ui, ref)})}
+       pump_actions(%{
+         state
+         | ui: Exchange.caller_down(state.ui, ref),
+           ui_scopes: Scopes.caller_down(state.ui_scopes, ref)
+       })}
 
   defp stream_info(_message, state), do: {:noreply, state}
 
@@ -777,7 +839,8 @@ defmodule Zaq.Engine.Extension do
       |> Map.drop([:alternate, :rotation])
       |> Map.merge(%{
         role: :draining,
-        ui_catalog: CatalogCache.reset(state.ui_catalog)
+        ui_catalog: CatalogCache.reset(state.ui_catalog),
+        ui_scopes: Scopes.clear(state.ui_scopes)
       })
 
     next =
@@ -846,6 +909,7 @@ defmodule Zaq.Engine.Extension do
         licensing_features: [],
         ui: %Exchange{},
         ui_catalog: CatalogCache.reset(state.ui_catalog),
+        ui_scopes: %{},
         control: nil,
         probe_due: false,
         pending: nil,
@@ -1122,9 +1186,10 @@ defmodule Zaq.Engine.Extension do
       case Exchange.invalidate(ui, invalidation) do
         {:ok, next} ->
           cache = CatalogCache.invalidate(state.ui_catalog)
+          scopes = Scopes.clear(state.ui_scopes)
 
           {:reply, :continue,
-           pump_actions(%{state | ui: next, ui_catalog: cache})}
+           pump_actions(%{state | ui: next, ui_catalog: cache, ui_scopes: scopes})}
 
         {:error, reason} ->
           reject_frame(state, reason)
@@ -1242,6 +1307,7 @@ defmodule Zaq.Engine.Extension do
       licensing_features: [],
       ui: Exchange.disconnect(state.ui),
       ui_catalog: CatalogCache.reset(state.ui_catalog),
+      ui_scopes: Scopes.clear(state.ui_scopes),
       cleanup: cleanup,
       generation: nil,
       managed: nil,

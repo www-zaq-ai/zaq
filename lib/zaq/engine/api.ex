@@ -30,6 +30,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.EmailConnectorSettings
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Actions, as: ExtensionActions
+  alias Zaq.Engine.Extension.UI.Access, as: ExtensionUI
   alias Zaq.Engine.History.{CommunicationPolicy, Delivery}
   alias Zaq.Engine.HistoryIngress
   alias Zaq.Engine.IncomingMessageRouter
@@ -119,6 +120,11 @@ defmodule Zaq.Engine.Api do
         _ -> {:error, :unauthorized}
       end
 
+    %{event | request: nil, response: response}
+  end
+
+  def handle_event(%Event{} = event, :extension_ui, _context) do
+    response = ExtensionUI.request(event.actor, event.request, event.opts)
     %{event | request: nil, response: response}
   end
 

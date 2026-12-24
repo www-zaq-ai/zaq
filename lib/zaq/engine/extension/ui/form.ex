@@ -59,7 +59,8 @@ defmodule Zaq.Engine.Extension.UI.Form do
     end
   end
 
-  defp validate_form_values(%{fields: ordinary, protected_text: protected}, bindings) do
+  defp validate_form_values(%{fields: ordinary, protected_text: protected}, bindings)
+       when is_list(ordinary) and is_list(protected) do
     with {:ok, ids} <- unique_submission_ids(ordinary, protected),
          :ok <- validate_entries(ordinary, bindings, &validate_ordinary/2),
          :ok <- validate_entries(protected, bindings, &validate_protected/2),
@@ -74,17 +75,25 @@ defmodule Zaq.Engine.Extension.UI.Form do
     end
   end
 
+  defp validate_form_values(_values, _bindings), do: {:error, :invalid_payload}
+
   defp unique_submission_ids(ordinary, protected) do
     count =
       Enum.count_until(ordinary, @max_bindings + 1) +
         Enum.count_until(protected, @max_bindings + 1)
 
-    if count <= @max_bindings do
-      ids = MapSet.new(ordinary, & &1.id)
-      ids = Enum.reduce(protected, ids, &MapSet.put(&2, &1.binding_id))
-      check_unique_ids(ids, count)
-    else
-      {:error, :too_large}
+    cond do
+      count > @max_bindings ->
+        {:error, :too_large}
+
+      Enum.all?(ordinary, &is_struct(&1, UiArgument)) and
+          Enum.all?(protected, &is_struct(&1, UiPayload)) ->
+        ids = MapSet.new(ordinary, & &1.id)
+        ids = Enum.reduce(protected, ids, &MapSet.put(&2, &1.binding_id))
+        check_unique_ids(ids, count)
+
+      true ->
+        {:error, :invalid_payload}
     end
   end
 

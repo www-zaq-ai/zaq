@@ -14,6 +14,15 @@ admins may see or use contributions, including through direct links. Permission
 metadata does not grant access. ZAQ reauthorizes each interaction and does not
 send user IDs or role claims to the provider.
 
+The Engine accepts UI requests through confidential `:extension_ui` events.
+It checks the current super-admin account, the BO session nonce and the
+host-assigned view session. A catalog lookup does not confer access to a
+target. The host resolves declared routes and placements before rendering,
+then binds the validated controls to that operator and live view instance.
+An editable drawer needs a one-use opening gesture from an editable surface;
+a table or Dashboard gesture preserves the read-only ceiling. A mutation
+receipt is returned only after a fresh authorization check.
+
 The manifest uses typed declaration roles for contributions, pages, sidebar
 entries and System Configuration tabs. Each role limits the fields and
 same-provider references it accepts. The host resolves named targets and
@@ -47,7 +56,8 @@ once per active generation and coalesces invalidations during discovery. It
 clears the previous catalog immediately and installs only a validated manifest
 for the current context. An empty valid manifest remains available. Catalog
 change notifications carry no provider data and cannot grant access. Peer
-revisions and handles are opaque and cannot be ordered.
+revisions and handles are opaque and cannot be ordered. The host invalidates
+affected scopes on disconnect, handover or lost authorization.
 
 A stale read can be refreshed. If a dispatched mutation loses its outcome,
 the host reports uncertainty and reconciles by reading. It never submits

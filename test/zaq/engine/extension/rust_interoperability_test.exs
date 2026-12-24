@@ -1,8 +1,10 @@
 defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   use Zaq.DataCase, async: false
 
+  import Zaq.AccountsFixtures
 
   alias GRPC.Client.Connection
+  alias Zaq.Accounts
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
@@ -10,13 +12,19 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     GatewayEnvelope,
+    UiArgument,
     UiDiscover,
+    UiFormValues,
     UiManifestInvalidated,
+    UiTarget,
+    UiValue,
     UiVersionedKey
   }
 
+  alias Zaq.Event
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
+  alias Zaq.NodeRouter
   alias Zaq.System, as: SystemConfig
   alias Zaq.System.SecretConfig
 
@@ -366,6 +374,102 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
     assert [%{provider_id: "checkpoint.audit"}] = latest.providers
     refute reconnected == successor
     refute latest.revision == rotated.revision
+  end
+
+  @tag :ui_inventory_fixture
+  test "real inventory interactions stay bound to the BO session and the opened drawer" do
+    fixture = System.fetch_env!("GATEWAY_UI_INVENTORY_FIXTURE")
+    root = Path.join(System.tmp_dir!(), "zi-#{System.unique_integer([:positive])}")
+
+    gateway =
+      Rust.start!(root,
+        binary: fixture,
+        args: ["--ignored", "--exact", "zaq_ui_inventory_fixture", "--nocapture"]
+      )
+
+    on_exit(fn ->
+      Rust.stop(gateway)
+      File.rm_rf!(root)
+    end)
+
+    discover = %UiDiscover{
+      slots: [%UiVersionedKey{key: "addons.drawer", version: 1}],
+      renderer_offers:
+        for key <- ~w(zaq.group.stack zaq.display.heading zaq.display.icon zaq.link.named
+                      zaq.button.standard zaq.form.standard zaq.field.checkbox) do
+          %UiVersionedKey{key: key, version: 1}
+        end
+    }
+
+    placement = [sections: ["system"], icons: ["settings"], drawer_slots: ["addons.drawer"]]
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: [shared_root: root], ui_catalog: {discover, placement}}
+      )
+
+    await_state(runtime, &match?({:ok, _}, &1.ui_catalog.result))
+
+    user = super_admin_fixture(%{must_change_password: false})
+
+    actor = %{
+      user_id: user.id,
+      bo_session_nonce: user.bo_session_nonce,
+      ui_session: Ecto.UUID.generate()
+    }
+
+    other_session = %{actor | ui_session: Ecto.UUID.generate()}
+    operation = fn request, identity -> dispatch_inventory(runtime, request, identity) end
+
+    target = %UiTarget{
+      provider_id: "checkpoint.inventory-b",
+      destination: {:page_id, "inventory"}
+    }
+
+    request = %{operation: :render, surface: :page, target: target}
+    assert {:ok, %{instance: inventory}} = operation.(request, actor)
+
+    open = %{operation: :interact, instance: inventory, gesture: {:node, 5}}
+    assert {:error, :stale} = operation.(open, other_session)
+    assert {:error, :stale} = operation.(%{open | gesture: {:node, 4}}, actor)
+
+    assert {:ok, %{effect: {:drawer_open, %{parent: ^inventory, grant: grant}}}} =
+             operation.(open, actor)
+
+    drawer = %{operation: :render, surface: :drawer, parent: inventory, grant: grant}
+    assert {:error, :stale} = operation.(drawer, other_session)
+    assert {:ok, %{instance: editing}} = operation.(drawer, actor)
+    assert {:error, :stale} = operation.(drawer, actor)
+
+    values = %UiFormValues{
+      fields: [%UiArgument{id: "show-low-stock", value: %UiValue{value: {:boolean_value, false}}}]
+    }
+
+    save = %{
+      operation: :interact,
+      instance: editing,
+      gesture: {:node, 4},
+      submission: {:values, values}
+    }
+
+    assert {:ok, %{receipt: %{status: :MUTATION_STATUS_UNCHANGED}}} = operation.(save, actor)
+    assert {:error, :stale} = operation.(save, actor)
+
+    staff = user_fixture(%{must_change_password: false})
+    assert {:ok, downgraded} = Accounts.update_user(user, %{role_id: staff.role_id})
+    assert {:error, :unauthorized} = operation.(open, actor)
+    assert {:ok, _} = Accounts.update_user(downgraded, %{role_id: user.role_id})
+    assert {:error, :stale} = operation.(open, actor)
+  end
+
+  defp dispatch_inventory(runtime, request, actor) do
+    request
+    |> Event.new(:engine,
+      actor: actor,
+      opts: [action: :extension_ui, confidential: true, server: runtime]
+    )
+    |> NodeRouter.dispatch()
+    |> Map.fetch!(:response)
   end
 
   defp observe_invalidation(runtime) do

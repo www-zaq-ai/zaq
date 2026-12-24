@@ -32,14 +32,15 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
   }
 
   @enforce_keys [:revision, :renderers, :providers, :declarations, :icon_keys]
-  defstruct [:revision, :renderers, :providers, :declarations, :icon_keys]
+  defstruct [:revision, :renderers, :providers, :declarations, :icon_keys, placement: []]
 
   @type t :: %__MODULE__{
           revision: binary(),
           renderers: Registry.t(),
           providers: [UiProvider.t()],
           declarations: %{{String.t(), atom(), String.t()} => UiDeclaration.t()},
-          icon_keys: [String.t()]
+          icon_keys: [String.t()],
+          placement: keyword()
         }
 
   @doc "Validates the entire catalog using the offers and placement policy for this exchange."
@@ -57,7 +58,8 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
          renderers: renderers,
          providers: manifest.providers,
          declarations: declarations,
-         icon_keys: Keyword.get(placement, :icons, [])
+         icon_keys: Keyword.get(placement, :icons, []),
+         placement: Keyword.take(placement, [:editable_slots, :drawer_slots, :file_extensions])
        }}
     else
       false -> {:error, :invalid_manifest}
@@ -219,10 +221,10 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
 
   defp valid_reference?(_declaration, _declarations), do: true
 
-  defp valid_arguments?(arguments, parameters) do
+  defp valid_arguments?(arguments, parameters) when is_list(arguments) do
     count = Enum.count_until(arguments, @max_parameters + 1)
 
-    if count <= @max_parameters do
+    if count <= @max_parameters and Enum.all?(arguments, &is_struct(&1, UiArgument)) do
       by_id = Map.new(parameters, &{&1.id, &1})
       ids = MapSet.new(arguments, & &1.id)
 
@@ -232,6 +234,8 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
       false
     end
   end
+
+  defp valid_arguments?(_arguments, _parameters), do: false
 
   defp valid_argument?(%UiArgument{id: id, value: value}, parameters) do
     with {:ok, parameter} <- Map.fetch(parameters, id),
