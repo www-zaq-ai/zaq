@@ -1,11 +1,20 @@
 defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   use Zaq.DataCase, async: false
 
+
   alias GRPC.Client.Connection
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Client
   alias Zaq.Engine.Extension.HttpCredentials.{SaveCredential, SaveProvider}
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    GatewayEnvelope,
+    UiDiscover,
+    UiManifestInvalidated,
+    UiVersionedKey
+  }
+
   alias Zaq.ExtensionGateway.ControlledHttp
   alias Zaq.ExtensionGateway.Rust
   alias Zaq.System, as: SystemConfig
@@ -280,6 +289,106 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
       assert id == current.managed.stream_id
       assert {_actions, 0} = System.cmd(cli, ["actions", "list", "--socket", socket])
     end
+  end
+
+  @tag :ui_catalog_fixture
+  test "real Rust discovery refreshes the ZAQ catalog on invalidation, handover and reconnect" do
+    fixture = System.fetch_env!("GATEWAY_UI_CATALOG_FIXTURE")
+    root = Path.join(System.tmp_dir!(), "zu-#{System.unique_integer([:positive])}")
+
+    gateway =
+      Rust.start!(root,
+        binary: fixture,
+        args: ["--ignored", "--exact", "zaq_ui_catalog_fixture", "--nocapture"]
+      )
+
+    on_exit(fn ->
+      Rust.stop(gateway)
+      File.rm_rf!(root)
+    end)
+
+    discover = %UiDiscover{
+      renderer_offers: [%UiVersionedKey{key: "zaq.display.text", version: 1}]
+    }
+
+    placement = [sections: ["system"], icons: ["settings"]]
+    topic = Extension.ui_catalog_topic()
+    Phoenix.PubSub.subscribe(Zaq.PubSub, topic)
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: [shared_root: root], ui_catalog: {discover, placement}}
+      )
+
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert {:ok, {generation, 0}, initial} = Extension.ui_catalog(server: runtime)
+    assert [%{provider_id: "checkpoint.inventory"}] = initial.providers
+
+    assert Map.has_key?(
+             initial.declarations,
+             {"checkpoint.inventory", :DECLARATION_ROLE_PAGE, "home"}
+           )
+
+    assert Map.has_key?(
+             initial.declarations,
+             {"checkpoint.inventory", :DECLARATION_ROLE_MENU, "home"}
+           )
+
+    assert Map.has_key?(initial.renderers, "zaq.display.text")
+
+    observe_invalidation(runtime)
+    assert Rust.invalidate_catalog(gateway)
+    assert_receive {:catalog_invalidated, id, revision}, 5_000
+    assert {:ok, _} = Ecto.UUID.cast(id)
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert {:ok, {^generation, 1}, refreshed} = Extension.ui_catalog(server: runtime)
+    assert [%{provider_id: "checkpoint.audit"}] = refreshed.providers
+    assert refreshed.revision == revision
+    refute refreshed.revision == initial.revision
+
+    assert Rust.rotate(gateway)
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert {:ok, {successor, 0}, rotated} = Extension.ui_catalog(server: runtime)
+    assert [%{provider_id: "checkpoint.audit"}] = rotated.providers
+    refute successor == generation
+    refute rotated.revision == refreshed.revision
+
+    assert {:error, :stale} =
+             Extension.ui_exchange({generation, 1}, :discover, discover, server: runtime)
+
+    %{reader: reader} = await_state(runtime, &is_nil(&1.alternate))
+    Process.exit(reader.pid, :kill)
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 5_000
+    assert {:ok, {reconnected, 0}, latest} = Extension.ui_catalog(server: runtime)
+    assert [%{provider_id: "checkpoint.audit"}] = latest.providers
+    refute reconnected == successor
+    refute latest.revision == rotated.revision
+  end
+
+  defp observe_invalidation(runtime) do
+    hook = fn owner, event, _state ->
+      case event do
+        {:in,
+         {:"$gen_call", _from,
+          {:extension_frame, _generation,
+           %GatewayEnvelope{
+             request_id: id,
+             payload:
+               {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: revision}}
+           }, _received_at}}} ->
+          send(owner, {:catalog_invalidated, id, revision})
+
+        _ ->
+          :ok
+      end
+
+      owner
+    end
+
+    :ok = :sys.install(runtime, {make_ref(), hook, self()})
   end
 
   defp await_state(runtime, predicate, attempts \\ 250)

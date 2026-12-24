@@ -25,6 +25,9 @@ defmodule Zaq.Engine.Extension.Protocol do
   @licensing_fetch "licensing.fetch.v1"
   @licensing_envelope_floor 65_536
   @fetch_envelope_floor 98_304
+  @ui "ui.v2"
+  @ui_envelope_floor 65_536
+  @ui_envelope_ceiling 262_144
   @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover, @enrollment]
 
   @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
@@ -105,6 +108,16 @@ defmodule Zaq.Engine.Extension.Protocol do
 
   def licensing_features(_, _, _), do: []
 
+  @doc "Selects the exact UI capability and its own encoded envelope limit."
+  def ui_limit(%GatewayHello{capabilities: capabilities}, limit)
+      when limit >= @ui_envelope_floor do
+    if Enum.count(capabilities, &(&1 == @ui)) == 1, do: ui_frame_limit(limit)
+  end
+
+  def ui_limit(_, _), do: nil
+
+  def ui_frame_limit(limit), do: min(limit, @ui_envelope_ceiling)
+
   defp fetch_feature(caps, limit) when limit >= @fetch_envelope_floor,
     do: if(@licensing_fetch in caps, do: [:fetch], else: [])
 
@@ -115,7 +128,8 @@ defmodule Zaq.Engine.Extension.Protocol do
     enrollment = if limit >= @enrollment_envelope_floor, do: [@manual, @closure_auto], else: []
     licensing = if limit >= @licensing_envelope_floor, do: [@licensing], else: []
     fetch = if limit >= @fetch_envelope_floor, do: [@licensing_fetch], else: []
-    @capabilities ++ enrollment ++ licensing ++ fetch
+    ui = if limit >= @ui_envelope_floor, do: [@ui], else: []
+    @capabilities ++ enrollment ++ licensing ++ fetch ++ ui
   end
 
   @doc "Wraps a typed enrollment request on the current negotiated stream."
@@ -123,6 +137,9 @@ defmodule Zaq.Engine.Extension.Protocol do
 
   @doc "Wraps a typed licensing request on the current negotiated stream."
   def license_request(id, request), do: envelope(id, {:license_request, request})
+
+  @doc "Wraps a typed request for the negotiated UI exchange."
+  def ui_request(id, request), do: envelope(id, {:ui_request, request})
 
   @doc "Validates the managed identity from the negotiated authenticated stream."
   def managed(%GatewayHello{managed_tls: managed, capabilities: capabilities}, replacement) do

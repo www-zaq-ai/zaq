@@ -2,9 +2,9 @@
 
 The shared protobuf in [`priv/proto/gateway.proto`](../../priv/proto/gateway.proto)
 defines the frozen 24-message UI contract for the authenticated Gateway `Connect`
-stream. The capability is inactive. The runtime will negotiate `ui.v2`
-exactly, using the existing protocol 1 carriers; a renderer version
-does not select a wire contract. The existing license frames remain available.
+stream. The transport offers and selects `ui.v2` exactly, using the existing
+protocol 1 carriers; a renderer version does not select a wire contract.
+Back Office still uses the dedicated licensing path.
 
 ## What ZAQ and Gateway own
 
@@ -34,11 +34,20 @@ never evaluates provider-supplied code, HTML, CSS or arbitrary URLs.
    appear in UI replies, URLs or logs.
 
 Tags `42` and `43` in the envelope distinguish correlated UI exchange and
-Gateway-initiated manifest invalidation. Invalidation clears the affected views
-and triggers coalesced discovery for the active generation. A fresh manifest
-replaces the catalog atomically. Revisions and handles are opaque and cannot
-be ordered. On disconnect, handover or lost authorization the host invalidates
-the affected scopes.
+Gateway-initiated manifest invalidation. UI requires an encoded envelope capacity
+of at least 64 KiB and caps each complete UI envelope at the smaller of the
+negotiated limit and 256 KiB. The transport admits up to four exchanges per
+generation and at most one per caller. If the writer is occupied, it returns
+busy before sending. Discover gets five seconds; reads ten; mutations and
+uploads thirty; and Fetch thirty-five.
+
+The transport fences obsolete results when an invalidation arrives or the stream
+changes. With host renderer and placement offers configured, Extension discovers
+once per active generation and coalesces invalidations during discovery. It
+clears the previous catalog immediately and installs only a validated manifest
+for the current context. An empty valid manifest remains available. Catalog
+change notifications carry no provider data and cannot grant access. Peer
+revisions and handles are opaque and cannot be ordered.
 
 A stale read can be refreshed. If a dispatched mutation loses its outcome,
 the host reports uncertainty and reconciles by reading. It never submits

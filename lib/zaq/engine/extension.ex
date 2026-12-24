@@ -30,9 +30,12 @@ defmodule Zaq.Engine.Extension do
     ReplacementHello
   }
 
+  alias Zaq.Engine.Extension.UI.{CatalogCache, Exchange}
+
   @handover_setup_ms 10_000
   @drain_ms 120_000
   @enrollment_timeout_ms 30_000
+  @ui_catalog_topic "extension:ui_catalog"
 
   @doc "Starts the node-local stream runtime without waiting for the gateway."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -78,6 +81,47 @@ defmodule Zaq.Engine.Extension do
     :exit, _ -> Licensing.lost_result(operation)
   end
 
+  @doc "Returns the active UI generation and invalidation revision for the Engine adapter."
+  def ui_context(opts \\ []) do
+    GenServer.call(runtime(opts), :ui_context, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "Reads the validated catalog for the current Engine stream without starting discovery."
+  def ui_catalog(opts \\ []) do
+    GenServer.call(runtime(opts), :ui_catalog, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "The PubSub topic for catalog availability changes; notifications carry no catalog data."
+  def ui_catalog_topic, do: @ui_catalog_topic
+
+  @doc """
+  Exchanges a typed UI request for the authorized Engine caller.
+
+  Callers supply the context of their validated operation and recheck authorization
+  and context before publishing UI or a mutation receipt.
+  """
+  def ui_exchange(context, kind, message, opts \\ []) do
+    if timeout = Exchange.timeout_ms(kind, message) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+      scope = Keyword.get(opts, :reply_scope, [])
+
+      GenServer.call(
+        runtime(opts),
+        {:ui_exchange, context, kind, message, deadline, scope},
+        timeout + 1_000
+      )
+    else
+      {:error, :invalid_argument}
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> Exchange.lost_result(kind, :unavailable)
+  end
+
   defp runtime(opts) do
     Keyword.get_lazy(opts, :server, fn ->
       Zaq.Config.get(:zaq, :extension_runtime, __MODULE__, opts)
@@ -109,6 +153,8 @@ defmodule Zaq.Engine.Extension do
       enrollment_features: [],
       licensing: nil,
       licensing_features: [],
+      ui: %Exchange{},
+      ui_catalog: CatalogCache.new(opts[:ui_catalog]),
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
       probe_due: false,
@@ -202,6 +248,21 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
+  def handle_call(:ui_context, _from, state), do: {:reply, ui_context_for(state), state}
+  def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
+
+  def handle_call({:ui_exchange, context, kind, message, deadline, scope}, from, state) do
+    with {:ok, current} <- ui_context_for(state),
+         :ok <- check_ui_admission(state, from, context, current),
+         {:ok, frame, ui} <-
+           Exchange.dispatch(state.ui, state.generation, kind, message, deadline, from, scope) do
+      send(state.writer.pid, {:write, frame})
+      {:noreply, %{state | ui: ui, writing: true}}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
+    end
+  end
+
   def handle_call({:extension_frame, generation, frame, _received_at} = message, _from, state) do
     case stream_location(state, generation) do
       nil ->
@@ -212,7 +273,8 @@ defmodule Zaq.Engine.Extension do
           handle_handover(frame, location, state)
         else
           {:reply, reply, next} = stream_call(message, stream_with_usage(state, location))
-          {:reply, reply, state |> put_stream(location, next) |> advance_handover()}
+          next = state |> put_stream(location, next) |> advance_handover()
+          {:reply, reply, notify_catalog_change(state, next)}
         end
     end
   end
@@ -228,7 +290,7 @@ defmodule Zaq.Engine.Extension do
 
       location ->
         {:reply, reply, next} = stream_call(message, stream(state, location))
-        {:reply, reply, put_stream(state, location, next)}
+        {:reply, reply, notify_catalog_change(state, put_stream(state, location, next))}
     end
   end
 
@@ -257,6 +319,45 @@ defmodule Zaq.Engine.Extension do
       queued_replies:
         Enum.count(stream.actions.replies, fn {_sequence, reply} -> reply.frame != nil end)
     }
+  end
+
+  defp ui_context_for(%{phase: :ready, role: :active, generation: generation, ui: ui}) do
+    if ui.limit, do: {:ok, {generation, ui.revision}}, else: {:error, :unsupported}
+  end
+
+  defp ui_context_for(_state), do: {:error, :unavailable}
+
+  defp catalog_for(state) do
+    with {:ok, context} <- ui_context_for(state),
+         {:ok, catalog} <- state.ui_catalog.result do
+      {:ok, context, catalog}
+    end
+  end
+
+  defp notify_catalog_change(previous, next) do
+    case {catalog_for(previous), catalog_for(next)} do
+      {same, same} -> :ok
+      {{:ok, _, _}, _} -> broadcast_catalog_change()
+      {_, {:ok, _, _}} -> broadcast_catalog_change()
+      _ -> :ok
+    end
+
+    next
+  end
+
+  defp broadcast_catalog_change do
+    Phoenix.PubSub.broadcast(
+      Zaq.PubSub,
+      @ui_catalog_topic,
+      {:extension_ui_catalog_changed, self()}
+    )
+  end
+
+  defp check_ui_admission(_state, _from, context, current) when context != current,
+    do: {:error, :stale}
+
+  defp check_ui_admission(state, from, _context, _current) do
+    if state.writing or Exchange.busy?(state.ui, from), do: {:error, :busy}, else: :ok
   end
 
   defp enrollment_allowed?(request, state) do
@@ -332,7 +433,8 @@ defmodule Zaq.Engine.Extension do
            managed: managed,
            enrollment_supported: Protocol.enrollment?(hello),
            enrollment_features: enrollment_features,
-           licensing_features: Protocol.licensing_features(hello, action_limits, limit)
+           licensing_features: Protocol.licensing_features(hello, action_limits, limit),
+           ui: %Exchange{limit: Protocol.ui_limit(hello, limit)}
        }}
     else
       {:error, reason} ->
@@ -369,7 +471,19 @@ defmodule Zaq.Engine.Extension do
   end
 
   def handle_info({:handover_deadline, token}, %{rotation: %{token: token}} = state) do
-    {:noreply, deadline_handover(state)}
+    {:noreply, notify_catalog_change(state, deadline_handover(state))}
+  end
+
+  def handle_info({{:ui_catalog_result, context}, result}, state) do
+    current =
+      case ui_context_for(state) do
+        {:ok, active} -> active
+        {:error, _} -> nil
+      end
+
+    cache = CatalogCache.install(state.ui_catalog, context, current, result)
+    next = pump_actions(%{state | ui_catalog: cache})
+    {:noreply, notify_catalog_change(state, next)}
   end
 
   def handle_info(message, state) do
@@ -385,7 +499,8 @@ defmodule Zaq.Engine.Extension do
           end
 
         {:noreply, next} = stream_info(event, stream(state, location))
-        {:noreply, state |> put_stream(location, next) |> advance_handover()}
+        next = state |> put_stream(location, next) |> advance_handover()
+        {:noreply, notify_catalog_change(state, next)}
     end
   end
 
@@ -479,6 +594,9 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
+  defp stream_info({:ui_deadline, _generation, id}, state),
+    do: {:noreply, pump_actions(%{state | ui: Exchange.expire(state.ui, id, :timeout)})}
+
   defp stream_info(
          {:action_receipt_deadline, generation, sequence},
          %{generation: generation} = state
@@ -520,10 +638,16 @@ defmodule Zaq.Engine.Extension do
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, state),
+    do:
+      {:noreply,
+       pump_actions(%{state | ui: Exchange.caller_down(state.ui, ref)})}
+
   defp stream_info(_message, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
+    if match?({:ok, _, _}, catalog_for(state)), do: broadcast_catalog_change()
     if state.alternate, do: stop_stream(state.alternate)
     stop_stream(state)
   end
@@ -562,7 +686,8 @@ defmodule Zaq.Engine.Extension do
               :extension_stream,
               :action_deadline,
               :action_receipt_deadline,
-              :control_deadline
+              :control_deadline,
+              :ui_deadline
             ],
        do: stream_location(state, generation)
 
@@ -591,7 +716,8 @@ defmodule Zaq.Engine.Extension do
             [alternate.reader, alternate.writer, alternate.cleanup],
             &match?(%Task{ref: ^ref}, &1)
           ) or
-            Map.has_key?(alternate.actions.workers, ref)) do
+            Map.has_key?(alternate.actions.workers, ref) or
+            Exchange.monitors?(alternate.ui, ref)) do
       :alternate
     else
       :active
@@ -607,11 +733,11 @@ defmodule Zaq.Engine.Extension do
     with :ok <- Protocol.validate(frame),
          true <- IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= 512,
          {:ok, next} <- handover_control(frame.payload, location, state) do
-      {:reply, :continue, advance_handover(next)}
+      {:reply, :continue, notify_catalog_change(state, advance_handover(next))}
     else
       _ ->
         {:reply, reply, next} = reject_frame(stream(state, location), :invalid_envelope)
-        {:reply, reply, put_stream(state, location, next)}
+        {:reply, reply, notify_catalog_change(state, put_stream(state, location, next))}
     end
   end
 
@@ -646,7 +772,13 @@ defmodule Zaq.Engine.Extension do
          %{rotation: %{stage: :await_commit, pair: pair}, alternate: %{phase: :ready} = candidate} =
            state
        ) do
-    old = state |> Map.drop([:alternate, :rotation]) |> Map.put(:role, :draining)
+    old =
+      state
+      |> Map.drop([:alternate, :rotation])
+      |> Map.merge(%{
+        role: :draining,
+        ui_catalog: CatalogCache.reset(state.ui_catalog)
+      })
 
     next =
       candidate
@@ -712,6 +844,8 @@ defmodule Zaq.Engine.Extension do
         enrollment_features: [],
         licensing: nil,
         licensing_features: [],
+        ui: %Exchange{},
+        ui_catalog: CatalogCache.reset(state.ui_catalog),
         control: nil,
         probe_due: false,
         pending: nil,
@@ -820,8 +954,10 @@ defmodule Zaq.Engine.Extension do
          control: nil,
          enrollment: nil,
          licensing: nil,
+         ui: %{pending: pending},
          actions: actions
-       }),
+       })
+       when map_size(pending) == 0,
        do: ActionSession.settled?(actions)
 
   defp settled?(_), do: false
@@ -966,6 +1102,38 @@ defmodule Zaq.Engine.Extension do
        ),
        do: {:reply, :continue, state}
 
+  defp receive_frame(
+         %GatewayEnvelope{request_id: id, payload: {:ui_reply, reply}},
+         received_at,
+         %{ui: %{limit: limit} = ui} = state
+       )
+       when not is_nil(limit) do
+    ui = Exchange.receive_reply(ui, id, reply, received_at, state.role == :active)
+    {:reply, :continue, pump_actions(%{state | ui: ui})}
+  end
+
+  defp receive_frame(
+         %GatewayEnvelope{payload: {:ui_manifest_invalidated, invalidation}},
+         _received_at,
+         %{ui: %{limit: limit} = ui} = state
+       )
+       when not is_nil(limit) do
+    if state.role == :active do
+      case Exchange.invalidate(ui, invalidation) do
+        {:ok, next} ->
+          cache = CatalogCache.invalidate(state.ui_catalog)
+
+          {:reply, :continue,
+           pump_actions(%{state | ui: next, ui_catalog: cache})}
+
+        {:error, reason} ->
+          reject_frame(state, reason)
+      end
+    else
+      {:reply, :continue, state}
+    end
+  end
+
   defp receive_frame(%GatewayEnvelope{payload: {:error, _}}, _received_at, state),
     do: reject_frame(state, :rpc_error)
 
@@ -984,7 +1152,7 @@ defmodule Zaq.Engine.Extension do
   defp pump_actions(%{phase: :ready, writing: false} = state) do
     case ActionSession.take_next(state.actions) do
       {nil, _actions} ->
-        state
+        pump_catalog(state)
 
       {{_sequence, frame}, actions} ->
         send(state.writer.pid, {:write, frame})
@@ -993,6 +1161,29 @@ defmodule Zaq.Engine.Extension do
   end
 
   defp pump_actions(state), do: state
+
+  defp pump_catalog(%{ui_catalog: %{refresh?: true, pending: nil} = cache} = state) do
+    with {:ok, {generation, _revision} = context} <- ui_context_for(state),
+         # Deliver the result through the same exchange without calling our own GenServer.
+         from = {self(), {:ui_catalog_result, context}},
+         false <- Exchange.busy?(state.ui, from) do
+      deadline = System.monotonic_time(:millisecond) + Exchange.timeout_ms(:discover, cache.offer)
+      cache = %{cache | refresh?: false, pending: context}
+
+      case Exchange.dispatch(state.ui, generation, :discover, cache.offer, deadline, from, []) do
+        {:ok, frame, ui} ->
+          send(state.writer.pid, {:write, frame})
+          %{state | ui: ui, ui_catalog: cache, writing: true}
+
+        {:error, _} = error ->
+          %{state | ui_catalog: CatalogCache.install(cache, context, context, error)}
+      end
+    else
+      _ -> state
+    end
+  end
+
+  defp pump_catalog(state), do: state
 
   defp start_probe(state) do
     pending = %{
@@ -1049,6 +1240,8 @@ defmodule Zaq.Engine.Extension do
       enrollment_supported: false,
       enrollment_features: [],
       licensing_features: [],
+      ui: Exchange.disconnect(state.ui),
+      ui_catalog: CatalogCache.reset(state.ui_catalog),
       cleanup: cleanup,
       generation: nil,
       managed: nil,

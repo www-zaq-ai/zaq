@@ -10,6 +10,8 @@ ExUnit.start(
     :real_browser,
     :commercial_gateway,
     :handover_fixture,
+    :ui_catalog_fixture,
+    :ui_inventory_fixture,
     :protobuf
   ],
   capture_log: true

@@ -31,7 +31,8 @@ defmodule Zaq.ExtensionGateway.Rust do
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-  def rotate(owner), do: GenServer.call(owner, :rotate)
+  def rotate(owner), do: GenServer.call(owner, {:command, "rotate\n"})
+  def invalidate_catalog(owner), do: GenServer.call(owner, {:command, "invalidate\n"})
 
   def stop(owner) do
     GenServer.stop(owner)
@@ -62,8 +63,8 @@ defmodule Zaq.ExtensionGateway.Rust do
   end
 
   @impl true
-  def handle_call(:rotate, _from, state),
-    do: {:reply, Port.command(state.port, "rotate\n"), state}
+  def handle_call({:command, command}, _from, state),
+    do: {:reply, Port.command(state.port, command), state}
 
   @impl true
   def handle_info({_port, {:exit_status, status}}, state) do

@@ -51,12 +51,24 @@ defmodule Zaq.Engine.Extension.Reader do
     received_at = System.monotonic_time(:millisecond)
     frame = GatewayEnvelope.decode(bytes)
 
-    case GenServer.call(owner, {:extension_frame, generation, frame, received_at}, :infinity) do
+    message =
+      if ui_frame?(frame) and byte_size(bytes) > Protocol.ui_frame_limit(limit) do
+        {:oversized_extension_frame, generation}
+      else
+        {:extension_frame, generation, frame, received_at}
+      end
+
+    case GenServer.call(owner, message, :infinity) do
       :continue -> {:cont, {:reading, limit}}
       {:continue, selected_limit} -> {:cont, {:reading, selected_limit}}
       {:reject, reason} -> reject(stream, frame.request_id, reason)
     end
   end
+
+  defp ui_frame?(%GatewayEnvelope{payload: {kind, _}}),
+    do: kind in [:ui_reply, :ui_manifest_invalidated]
+
+  defp ui_frame?(_), do: false
 
   defp reject(stream, id, reason) do
     stream
