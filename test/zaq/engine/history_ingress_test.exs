@@ -14,7 +14,7 @@ defmodule Zaq.Engine.HistoryIngressTest do
   alias Zaq.Engine.ChannelHistoryAdmin
   alias Zaq.Engine.{Conversations, HistoryDeliveryWorker, HistoryIngress, IncomingMessageRouter}
   alias Zaq.Engine.Conversations.{Message, Transcript, TranscriptMessage}
-  alias Zaq.Engine.History.CommunicationPolicy
+  alias Zaq.Engine.History.{CommunicationPolicy, Facts}
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.Event
@@ -538,7 +538,8 @@ defmodule Zaq.Engine.HistoryIngressTest do
           "chat" => %{"id" => room, "type" => type},
           "from" => %{"id" => 456},
           "text" => "Telegram history",
-          "message_thread_id" => topic
+          "message_thread_id" => topic,
+          "is_topic_message" => not is_nil(topic)
         }
       }
 
@@ -564,6 +565,26 @@ defmodule Zaq.Engine.HistoryIngressTest do
       assert transcript.external_channel_id == to_string(room)
       assert transcript.external_thread_id == if(topic, do: to_string(topic), else: nil)
 
+      stored = Repo.get!(Message, captured.message_id)
+      assert stored.external_message_id == "42"
+
+      reply_payload = %{
+        "message" => %{
+          "message_id" => 43,
+          "chat" => payload["message"]["chat"],
+          "from" => %{"id" => 456},
+          "message_thread_id" => topic,
+          "is_topic_message" => not is_nil(topic),
+          "voice" => %{"file_id" => "voice-reply", "mime_type" => "audio/ogg", "duration" => 3},
+          "reply_to_message" => payload["message"]
+        }
+      }
+
+      assert {:ok, reply_transport} = TelegramAdapter.transform_incoming(reply_payload)
+      reply = JidoChatBridge.to_internal(reply_transport, config)
+      assert reply.message_id == "43"
+      assert reply.reply_to_message_id == stored.external_message_id
+
       if type == "private" do
         assert {:ok, rows} = ChannelHistoryAdmin.dispatch(%{op: :list})
         row = Enum.find(rows, &(&1.id == captured.transcript_id))
@@ -583,6 +604,150 @@ defmodule Zaq.Engine.HistoryIngressTest do
 
     assert Repo.aggregate(Message, :count) == 3
     assert Repo.aggregate(TranscriptMessage, :count) == 3
+  end
+
+  describe "Telegram captionless replies in history" do
+    for {scenario, type, room_id, topic_fields, reply_fields, expected_topic} <- [
+          {"basic group", "group", -123, %{}, %{}, nil},
+          {"ordinary supergroup", "supergroup", -100_123, %{}, %{"message_thread_id" => 40}, nil},
+          {"ordinary supergroup with a false topic flag", "supergroup", -100_123, %{},
+           %{"message_thread_id" => 40, "is_topic_message" => false}, nil},
+          {"General", "supergroup", -100_123, %{}, %{}, nil},
+          {"explicit topic", "supergroup", -100_123,
+           %{"message_thread_id" => 9, "is_topic_message" => true}, %{}, "9"}
+        ] do
+      test "#{scenario} preserves placement, attachments and immediate reply targets on replay" do
+        config = connector("telegram")
+        person = author("Telegram author", "telegram", "456", config.id)
+        room_id = unquote(room_id)
+        topic = unquote(expected_topic)
+
+        chat = %{
+          "id" => room_id,
+          "type" => unquote(type),
+          "is_forum" => unquote(scenario in ["General", "explicit topic"])
+        }
+
+        original =
+          Map.merge(unquote(Macro.escape(topic_fields)), %{
+            "message_id" => 40,
+            "chat" => chat,
+            "from" => %{"id" => 789, "is_bot" => true},
+            "text" => "Bot response"
+          })
+
+        transcript_id = seed_telegram_bot_message(config, person, original)
+        transcript = Repo.get!(Transcript, transcript_id)
+        assert transcript.external_thread_id == topic
+
+        voice = %{"file_id" => "voice-41", "mime_type" => "audio/ogg", "duration" => 3}
+
+        standalone =
+          original
+          |> Map.delete("text")
+          |> Map.merge(%{"message_id" => 41, "from" => %{"id" => 456}, "voice" => voice})
+
+        reply =
+          standalone
+          |> Map.merge(unquote(Macro.escape(reply_fields)))
+          |> Map.merge(%{"message_id" => 42, "reply_to_message" => original})
+          |> put_in(["voice", "file_id"], "voice-42")
+
+        nested =
+          reply
+          |> Map.merge(%{
+            "message_id" => 43,
+            "reply_to_message" => Map.delete(reply, "reply_to_message")
+          })
+          |> put_in(["voice", "file_id"], "voice-43")
+
+        for {message, expected_reply} <- [{standalone, nil}, {reply, "40"}, {nested, "42"}] do
+          id = to_string(message["message_id"])
+
+          incoming = telegram_incoming(config, message)
+          assert incoming.thread_id == topic
+          assert incoming.reply_to_message_id == expected_reply
+
+          for _ <- 1..2 do
+            event =
+              incoming
+              |> CommunicationBridge.put_conversation_identity()
+              |> Event.new(:engine,
+                opts: [action: :route_incoming_message, node_router: NoopRouter]
+              )
+              |> IncomingMessageRouter.route()
+
+            refute match?({:error, _}, event.response)
+            assert event.next_hop == nil
+          end
+
+          stored = Repo.get_by!(Message, external_message_id: id)
+          assert stored.external_reply_to_message_id == expected_reply
+          assert stored.content == ""
+          assert stored.author_id == "456"
+
+          assert [%{"attributes" => %{"materialization_source" => %{"locator" => locator}}}] =
+                   stored.attachments
+
+          assert locator["reference"] == "telegram://file/voice-#{id}"
+          assert to_string(locator["source_message_id"]) == id
+          assert locator["source_author_id"] == "456"
+
+          assert Repo.get_by!(TranscriptMessage, message_id: stored.id).transcript_id ==
+                   transcript_id
+        end
+
+        assert Repo.aggregate(Transcript, :count) == 1 + length(List.wrap(topic))
+        assert Repo.aggregate(Message, :count) == 4
+        assert Repo.aggregate(TranscriptMessage, :count) == 4
+
+        {:ok, unrelated} = People.create_person(%{full_name: "Unrelated person"})
+
+        assert {:error, :unauthorized} =
+                 Conversations.list_canonical_messages(unrelated, transcript_id,
+                   external_message_id: "40"
+                 )
+
+        assert {:ok, [%{external_reply_to_message_id: original_id}]} =
+                 Conversations.list_canonical_messages(person, transcript_id,
+                   external_message_id: "42"
+                 )
+
+        assert {:ok, [%{content: "Bot response"}]} =
+                 Conversations.list_canonical_messages(person, transcript_id,
+                   external_message_id: original_id
+                 )
+      end
+    end
+  end
+
+  defp telegram_incoming(config, message) do
+    {:ok, transport} = TelegramAdapter.transform_incoming(%{"message" => message})
+    JidoChatBridge.to_internal(transport, config)
+  end
+
+  defp seed_telegram_bot_message(config, person, original) do
+    incoming = telegram_incoming(config, original)
+    {:ok, facts} = Facts.for_capture(incoming, person.id, :channel)
+
+    {:ok, %{transcript_id: transcript_id}} =
+      Conversations.capture_canonical_message(
+        facts,
+        %{
+          role: "assistant",
+          content: incoming.content,
+          external_message_id: incoming.message_id,
+          author_id: incoming.author_id
+        },
+        %{
+          provider: "telegram",
+          channel_config_id: config.id,
+          provenance: "provider_confirmed",
+          source_scope: incoming.routing_context.source_scope
+        }
+      )
+
+    transcript_id
   end
 
   defp connector(provider) do

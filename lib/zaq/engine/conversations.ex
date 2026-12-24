@@ -1309,6 +1309,7 @@ defmodule Zaq.Engine.Conversations do
       role: "user",
       content: msg.content || "",
       author_id: msg.author_id,
+      external_reply_to_message_id: msg.reply_to_message_id,
       metadata: metadata
     }
 

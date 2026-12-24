@@ -96,6 +96,7 @@ defmodule Zaq.Engine.HistoryIngress do
             role: "external",
             content: incoming.content,
             external_message_id: incoming.message_id,
+            external_reply_to_message_id: incoming.reply_to_message_id,
             author_id: incoming.author_id,
             author_name: incoming.author_name,
             history_context: history_context(incoming, person_id),

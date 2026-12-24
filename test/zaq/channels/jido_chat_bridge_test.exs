@@ -723,6 +723,24 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert msg.provider == :slack
     end
 
+    test "maps reply IDs independently of provider, thread and current message IDs" do
+      incoming = %ChatIncoming{
+        text: "reply",
+        external_room_id: "room1",
+        external_thread_id: "thread1",
+        external_message_id: "msg1",
+        external_reply_to_id: 42
+      }
+
+      for provider <- [:telegram, :mattermost, :discord] do
+        assert %Incoming{message_id: "msg1", thread_id: "thread1", reply_to_message_id: "42"} =
+                 JidoChatBridge.to_internal(incoming, provider)
+
+        assert %Incoming{message_id: "msg1", thread_id: "thread1", reply_to_message_id: nil} =
+                 JidoChatBridge.to_internal(%{incoming | external_reply_to_id: nil}, provider)
+      end
+    end
+
     test "maps nil author to nil author fields" do
       incoming = %ChatIncoming{
         text: "hi",
@@ -836,6 +854,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       assert document.id == "file-2"
       assert is_binary(document.materialization_handle)
+
+      assert_current_voice_record()
+      assert_reply_to_voice_note()
     end
 
     test "uses empty attachments for non-list media" do
@@ -4110,7 +4131,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         |> put_in([:settings, "jido_chat", "bot_name"], "helper_bot")
         |> Map.put(:id, 10_202)
 
-      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      reply = telegram_topic_reply_update(17, %{"text" => "yes"})
       process_telegram_webhook(bot_b, reply)
       refute_received {:telegram_reply_routed, _}
 
@@ -4186,6 +4207,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         update =
           telegram_reply_update(%{
             "message_thread_id" => topic,
+            "is_topic_message" => not is_nil(topic),
             "message_id" => message_id,
             "text" => "@zaq help"
           })
@@ -4218,7 +4240,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       allow(Zaq.NodeRouterMock, self(), pid)
       assert :ok = State.subscribe_thread(pid, :telegram, "-1001", "17")
-      update = telegram_reply_update(%{"message_thread_id" => 17})
+      update = telegram_topic_reply_update(17)
 
       assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
       assert_received {:reply_received, %{root_id: "17"}}
@@ -4292,8 +4314,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           {config, pid}
         end
 
-      update =
-        telegram_reply_update(%{"message_thread_id" => 17, "text" => "@zaq follow-up question"})
+      update = telegram_topic_reply_update(17, %{"text" => "@zaq follow-up question"})
 
       for {config, pid} <- states do
         assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
@@ -4309,8 +4330,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         refute_received {:reply_received, _}
       end
 
-      unmentioned_update =
-        telegram_reply_update(%{"message_thread_id" => 17, "message_id" => 1002})
+      unmentioned_update = telegram_topic_reply_update(17, %{"message_id" => 1002})
 
       for {config, pid} <- states do
         assert {:ok, _} =
@@ -4526,11 +4546,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "a real forum mention processes an exact reply without using its target as the topic" do
-      update =
-        telegram_reply_update(%{
-          "message_thread_id" => 17,
-          "text" => "@zaq follow-up question"
-        })
+      update = telegram_topic_reply_update(17, %{"text" => "@zaq follow-up question"})
 
       process_telegram_webhook(telegram_reply_config(101), update)
 
@@ -4546,7 +4562,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           "deploy"
         ])
 
-      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      reply = telegram_topic_reply_update(17, %{"text" => "yes"})
       process_telegram_webhook(config, reply)
 
       assert_received {:telegram_reply_routed,
@@ -4555,11 +4571,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:telegram_reply_routed, _}
 
       topic_post =
-        telegram_reply_update(%{
-          "message_thread_id" => 17,
-          "message_id" => 1002,
-          "text" => "deploy tomorrow"
-        })
+        telegram_topic_reply_update(17, %{"message_id" => 1002, "text" => "deploy tomorrow"})
 
       process_telegram_webhook(
         config,
@@ -4619,7 +4631,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       end)
 
       config = telegram_reply_config("101")
-      process_telegram_webhook(config, telegram_reply_update(%{"message_thread_id" => 43}))
+      process_telegram_webhook(config, telegram_topic_reply_update(43))
       assert_received {:telegram_reply_routed, event}
 
       outgoing = Outgoing.from_pipeline_result(event.request, %{answer: "Topic answer"})
@@ -4630,7 +4642,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     property "real forum normalization keeps topic and target IDs independent" do
       check all(topic_id <- positive_integer(), distance <- positive_integer()) do
         target_id = topic_id + distance
-        update = telegram_reply_update(%{"message_thread_id" => topic_id})
+        update = telegram_topic_reply_update(topic_id)
         update = put_in(update, ["message", "reply_to_message", "message_id"], target_id)
 
         assert {:ok, incoming} = TelegramAdapter.transform_incoming(update)
@@ -7192,6 +7204,78 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     }
   end
 
+  @voice %{"file_id" => "voice-2014", "mime_type" => "audio/ogg", "duration" => 4}
+  @voice_url "telegram://file/voice-2014"
+
+  defp assert_reply_to_voice_note do
+    incoming = telegram_reply(%{"text" => "What about 2018?"}, %{"voice" => @voice})
+
+    assert incoming.text == "What about 2018?"
+    assert incoming.media == []
+    assert incoming.external_reply_to_id == 20
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{
+             message_id: "22",
+             reply_to_message_id: "20",
+             content: "What about 2018?",
+             attachments: []
+           } = message
+  end
+
+  defp assert_current_voice_record do
+    incoming = telegram_reply(%{"voice" => @voice}, %{"text" => "Which tournament?"})
+
+    assert [%{kind: :audio, audio_role: :voice_note, url: @voice_url}] = incoming.media
+    assert incoming.external_reply_to_id == 20
+    assert %{external_message_id: 20, text: "Which tournament?"} = incoming.reply_context
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{message_id: "22", reply_to_message_id: "20", attachments: [record]} = message
+    assert_voice_record(record, "22", "11")
+  end
+
+  defp assert_voice_record(record, message_id, author_id) do
+    assert %Record{
+             kind: :file,
+             id: @voice_url,
+             mime_type: "audio/ogg",
+             attributes: %{
+               "media_kind" => "audio",
+               "source_message_id" => ^message_id,
+               "source_author_id" => ^author_id
+             },
+             materialization_handle: handle
+           } = record
+
+    assert {:ok, %{locator: locator}} = Handle.verify(handle)
+    assert locator["reference"] == @voice_url
+    assert to_string(locator["source_message_id"]) == message_id
+    assert to_string(locator["source_author_id"]) == author_id
+  end
+
+  defp telegram_reply(reply, original) do
+    chat = %{"id" => 123, "type" => "private"}
+    sender = %{"id" => 11, "first_name" => "Sam"}
+    quoted_author = %{"id" => 33, "first_name" => "Alex"}
+    quoted = Map.merge(original, %{"message_id" => 20, "chat" => chat, "from" => quoted_author})
+
+    message =
+      Map.merge(reply, %{
+        "message_id" => 22,
+        "chat" => chat,
+        "from" => sender,
+        "reply_to_message" => quoted
+      })
+
+    assert {:ok, incoming} =
+             Chat.Adapter.transform_incoming(TelegramAdapter, %{"message" => message})
+
+    incoming
+  end
+
   defp telegram_reply do
     %ChatIncoming{
       text: "follow-up question",
@@ -7252,6 +7336,15 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     assert {:ok, %Chat{}, _incoming, _response} = result
     result
+  end
+
+  defp telegram_topic_reply_update(topic_id, overrides \\ %{}) do
+    telegram_reply_update(
+      Map.merge(overrides, %{
+        "message_thread_id" => topic_id,
+        "is_topic_message" => true
+      })
+    )
   end
 
   defp telegram_reply_update(message_overrides \\ %{}) do
