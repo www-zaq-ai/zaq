@@ -12,10 +12,9 @@ window.storybook = {
 
 // Storybook dark mode bridge: maps PhoenixStorybook color mode to app token attributes.
 ;(() => {
+  const systemTheme = window.matchMedia("(prefers-color-scheme: dark)")
   const applyPsbTheme = (mode) => {
-    const dark =
-      (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches) ||
-      mode === "dark"
+    const dark = mode === "dark" || (mode === "system" && systemTheme.matches)
     if (dark) {
       document.documentElement.setAttribute("data-theme", "dark")
       document.documentElement.setAttribute("data-zaq-theme", "dark")
@@ -24,7 +23,10 @@ window.storybook = {
       document.documentElement.removeAttribute("data-zaq-theme")
     }
   }
-  const stored = localStorage.getItem("psb_selected_color_mode")
-  if (stored) applyPsbTheme(stored)
+  const applySelectedTheme = () =>
+    applyPsbTheme(localStorage.getItem("psb_selected_color_mode") || "system")
+
+  applySelectedTheme()
+  systemTheme.addEventListener("change", applySelectedTheme)
   window.addEventListener("psb:set-color-mode", (e) => applyPsbTheme(e.detail?.mode || "system"))
 })()
