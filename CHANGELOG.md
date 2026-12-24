@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.2](https://github.com/www-zaq-ai/zaq/compare/v0.20.1...v0.20.2) (2026-12-24)
+
+
+### Bug Fixes
+
+* **channels:** correct Telegram threads attribution and store reply message IDs in transcripts ([#1047](https://github.com/www-zaq-ai/zaq/issues/1047)) ([db34a17](https://github.com/www-zaq-ai/zaq/commit/db34a170c142835693989ef72e8ffd56b074e6e9))
+
 ## [0.20.1](https://github.com/www-zaq-ai/zaq/compare/v0.20.0...v0.20.1) (2026-12-22)
 
 
