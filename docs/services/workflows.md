@@ -37,6 +37,18 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 
 ---
 
+## Workflow locking
+
+Trusted Engine callers use `Workflows.lock_workflow/1` and
+`Workflows.unlock_workflow/1`. Both return `{:ok, workflow}` and are idempotent.
+A locked definition rejects edits, status changes, archiving, and deletion
+with `{:error, :workflow_locked}`. The Engine checks the current database row,
+so a workflow loaded before locking cannot bypass the restriction.
+
+Locking does not change run permissions, execution modes, or trigger
+management. The lock is not part of a workflow export, and imported workflows
+start unlocked.
+
 ## Execution Flow
 
 Saved workflows use persisted execution and database audit by default. To run

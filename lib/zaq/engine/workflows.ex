@@ -629,23 +629,50 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  @doc "Updates a workflow."
+  @doc "Updates an unlocked workflow using its current database state."
   @spec update_workflow(Workflow.t(), map(), keyword()) ::
-          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, Workflow.t()} | {:error, term()}
   def update_workflow(%Workflow{} = workflow, attrs, _opts \\ []) do
-    workflow
-    |> Workflow.changeset(attrs)
-    |> validate_composition()
-    |> Repo.update()
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(workflow.id, :unlocked) do
+        current |> Workflow.changeset(attrs) |> validate_composition() |> Repo.update()
+      end
+    end)
   end
 
   @doc "Archives a workflow (soft-delete). Does not delete run history."
   @spec archive_workflow(Workflow.t(), keyword()) ::
-          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, Workflow.t()} | {:error, term()}
   def archive_workflow(%Workflow{} = workflow, _opts \\ []) do
-    workflow
-    |> Workflow.changeset(%{status: "archived"})
-    |> Repo.update()
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(workflow.id, :unlocked) do
+        current |> Workflow.changeset(%{status: "archived"}) |> Repo.update()
+      end
+    end)
+  end
+
+  @doc "Locks a saved definition. Only trusted application code may call this operation."
+  @spec lock_workflow(Workflow.t()) :: {:ok, Workflow.t()} | {:error, term()}
+  def lock_workflow(%Workflow{id: id}), do: set_workflow_lock(id, true)
+
+  @doc "Unlocks a saved definition. Only trusted application code may call this operation."
+  @spec unlock_workflow(Workflow.t()) :: {:ok, Workflow.t()} | {:error, term()}
+  def unlock_workflow(%Workflow{id: id}), do: set_workflow_lock(id, false)
+
+  defp set_workflow_lock(id, locked?) do
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(id, :any) do
+        current |> Ecto.Changeset.change(locked: locked?) |> Repo.update()
+      end
+    end)
+  end
+
+  defp fetch_workflow_for_write(id, policy) do
+    case Repo.one(from workflow in Workflow, where: workflow.id == ^id, lock: "FOR UPDATE") do
+      nil -> {:error, :workflow_not_found}
+      %Workflow{locked: true} when policy == :unlocked -> {:error, :workflow_locked}
+      %Workflow{} = workflow -> {:ok, workflow}
+    end
   end
 
   @doc """
@@ -661,24 +688,19 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec delete_workflow(Workflow.t(), keyword()) :: {:ok, Workflow.t()} | {:error, term()}
   def delete_workflow(%Workflow{} = workflow, _opts \\ []) do
-    # Snapshot triggers that would be orphaned before the delete cascades their
-    # join rows away — a trigger linked only to this workflow should go with it.
-    orphaned_triggers = list_triggers_only_linked_to(workflow.id)
-
-    result =
-      Repo.transaction(fn ->
-        from(r in WorkflowRun, where: r.workflow_id == ^workflow.id)
-        |> Repo.delete_all()
-
-        case Repo.delete(workflow) do
-          {:ok, deleted} -> deleted
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      end)
-
-    with {:ok, deleted} <- result do
+    with {:ok, {deleted, orphaned_triggers}} <-
+           Repo.transact(fn -> delete_unlocked_workflow(workflow.id) end) do
       Enum.each(orphaned_triggers, &delete_trigger/1)
       {:ok, deleted}
+    end
+  end
+
+  defp delete_unlocked_workflow(id) do
+    with {:ok, current} <- fetch_workflow_for_write(id, :unlocked) do
+      orphaned_triggers = list_triggers_only_linked_to(id)
+      Repo.delete_all(from run in WorkflowRun, where: run.workflow_id == ^id)
+
+      with {:ok, deleted} <- Repo.delete(current), do: {:ok, {deleted, orphaned_triggers}}
     end
   end
 
