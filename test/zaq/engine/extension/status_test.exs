@@ -44,6 +44,7 @@ defmodule Zaq.Engine.Extension.StatusTest do
       health: %Health{status: :healthy, reason: payload, software_version: payload},
       actions: queued_reply(payload),
       enrollment: %{request: payload},
+      licensing: nil,
       opts: [secret: payload]
     }
   end
