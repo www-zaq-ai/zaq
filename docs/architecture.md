@@ -254,6 +254,15 @@ the dynamic child reloads enabled bridge configs on every startup.
 
 Engine is the largest service. It owns several internal subsystems:
 
+### Back Office UI Extension boundary
+
+The [staged UI Extension contract](services/extension-ui.md) uses the existing
+Engine-owned authenticated Gateway stream. BO owns routes, authorization,
+placement and native rendering; a Gateway provider supplies declarative
+content and handles domain operations. BO crosses the Engine boundary through
+`NodeRouter` using confidential events. The staged schema does not yet enable
+the capability.
+
 ### Connect mutation delivery (`lib/zaq/engine/connect/`)
 
 OAuth callback/provider requests use the existing NodeRouter path with trusted

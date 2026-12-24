@@ -1,0 +1,111 @@
+# Back Office UI Extension wire contract
+
+The shared protobuf in [`priv/proto/gateway.proto`](../../priv/proto/gateway.proto)
+defines the frozen 24-message UI contract for the authenticated Gateway `Connect`
+stream. The capability is inactive. The runtime will negotiate `ui.v2`
+exactly, using the existing protocol 1 carriers; a renderer version
+does not select a wire contract. The existing license frames remain available.
+
+## What ZAQ and Gateway own
+
+Gateway registers providers and composes their views. ZAQ owns supported
+components, native routes, placement and authorization. Only super
+admins may see or use contributions, including through direct links. Permission
+metadata does not grant access. ZAQ reauthorizes each interaction and does not
+send user IDs or role claims to the provider.
+
+The manifest uses typed declaration roles for contributions, pages, sidebar
+entries and System Configuration tabs. Each role limits the fields and
+same-provider references it accepts. The host resolves named targets and
+never evaluates provider-supplied code, HTML, CSS or arbitrary URLs.
+
+## Exchange
+
+1. **Discover** returns a bounded manifest for the active stream generation.
+   The manifest contains shared metadata, not operator data. Render replies
+   cannot register navigation.
+2. **Render** requests a registered target with declared public parameters,
+   an opaque operator scope and a locale. It returns a complete typed view
+   with its revision and declared control handles. Rendering is read-only.
+3. **Interact** forwards an explicit gesture with the current scope,
+   manifest and view revisions, and control handle. A submission carries only
+   declared typed values and separate protected UTF-8 bytes, or the exact
+   bytes for one declared file field. Secret values and file bytes must not
+   appear in UI replies, URLs or logs.
+
+Tags `42` and `43` in the envelope distinguish correlated UI exchange and
+Gateway-initiated manifest invalidation. Invalidation clears the affected views
+and triggers coalesced discovery for the active generation. A fresh manifest
+replaces the catalog atomically. Revisions and handles are opaque and cannot
+be ordered. On disconnect, handover or lost authorization the host invalidates
+the affected scopes.
+
+A stale read can be refreshed. If a dispatched mutation loses its outcome,
+the host reports uncertainty and reconciles by reading. It never submits
+again automatically or switches to the old protocol after an error.
+License activation and scheduling remain Gateway responsibilities and do
+not depend on a BO view.
+
+## Composable views
+
+A view is a flat list of `UiNode` records with one root. A node carries its
+renderer key and the typed data it needs: content, a binding, a control,
+a named target, or a grid column count. Named `UiRegion` records hold ordered child IDs. For
+example, a table can compose a header, rows and a paging footer from existing
+nodes, and a switch and checkbox can use the same input data.
+
+Discover offers exact renderer key and version pairs. The manifest selects
+at most one offered version per key. A host registry profile defines which
+records, regions and children that renderer accepts. Nested nodes stay
+subject to the restrictions of their enclosing view and regions. Adding a
+renderer that reuses the existing records requires registry and renderer
+support, with no change to the protobuf. Renderer selection grants no access.
+The [joint contract decision][profiles] records the initial profiles and
+validation rules; `zaq-lcn.22` tracks the host validator.
+
+Discover and Manifest each allow 64 renderer entries. The host validates a
+view within the negotiated envelope limit, with at most 256 nodes, eight
+levels, four regions per node, 256 total regions and 255 child references.
+Each non-root node must have one parent. Gateway pages large histories and
+license details within those bounds. If an item cannot fit, Gateway reports
+`TOO_LARGE` instead of silently omitting data.
+
+Forms scope inputs and submit controls across their named regions. An omitted
+optional value differs from explicit `false`, zero or an empty selection.
+Public parameters, value inputs and file inputs use explicit binding roles.
+The host enforces mandatory password protection independently of the
+provider. Stronger protection for text and textarea requires the exact `@2`
+profile. Protected text cannot travel as an ordinary value or have an
+initial value. Submitted file bytes are opaque, nonempty, and bounded by the
+declared limit and the 32,768-byte host ceiling. A
+named link has a page target and cannot carry a control. Drawers opened by a
+table read or from the Dashboard inherit the read-only restriction, including
+on replacement.
+
+Confirmation uses a dedicated scoped accept handle. The host owns the
+dialog and Cancel sends nothing. Accept requires a fresh authorized user
+gesture with no submission, including an empty one. A reply can carry one
+effect and an independent mutation receipt. An acknowledgment, validation
+result or drawer close requires an explicit `true` marker. Validation details
+are keyed by binding; mutation item outcomes are keyed by ordinal. If
+invalidation crosses a sent mutation, ZAQ drops obsolete UI effects while
+retaining known correlated results for a still-authorized operator.
+
+## Wire verification
+
+Mirror the jointly reviewed Gateway schema byte-for-byte, then use the
+[pinned protobuf generator](engine.md#wire-contract-and-generated-bindings) for Elixir.
+`test/support/extension_gateway/ui-wire-24.json` contains the current Gateway
+vectors. `ui-zaq-wire-24.json` contains the matching reciprocal vectors.
+ZAQ still tests the draft-1 carrier and malformed frames in `ui-v1-wire.json`.
+The [pinned Gateway handoff](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/work_items/3#note_238928)
+preserves the earlier staging corpora with their original schemas.
+Retired tags cannot supply a required field in the current contract. Codecs can
+differ in their handling of unknown fields, so cross-peer checks compare the
+recognized data in those cases.
+
+Wire checks cover operation tags, typed value presence, correlation and exact
+file bytes. Invalid trees and inputs can still decode successfully. Runtime
+validation belongs after decoding and before rendering or dispatch.
+
+[profiles]: https://gl.eweev.com/eweev/zaq/commercial_gateway/-/work_items/3#note_238924

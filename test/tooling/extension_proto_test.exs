@@ -3,6 +3,7 @@ Code.require_file("../../scripts/lib/extension_proto.exs", __DIR__)
 defmodule Zaq.Scripts.ExtensionProtoTest do
   use ExUnit.Case, async: true
 
+  alias Google.Protobuf.FileDescriptorSet
   alias Zaq.Scripts.ExtensionProto
 
   @moduletag :protobuf
@@ -28,7 +29,7 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
   } do
     assert :ok = ExtensionProto.run(opts)
     original = contents(output)
-    assert map_size(original) == 45
+    assert map_size(original) == 101
     assert :ok = ExtensionProto.run(Keyword.put(opts, :check, true))
     assert :ok = ExtensionProto.run(opts)
     assert contents(output) == original
@@ -52,6 +53,61 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
     assert contents(output) == original
     assert :ok = ExtensionProto.run(opts)
     refute File.exists?(Path.join(output, "obsolete.pb.ex"))
+  end
+
+  test "consolidated UI fields use fresh tags and preserve submission and reply presence", %{
+    root: root,
+    schema: schema
+  } do
+    path = Path.join(root, "gateway.descriptor.pb")
+
+    {output, status} =
+      System.cmd(
+        "protoc",
+        ["-I", schema, "--descriptor_set_out=#{path}", Path.join(schema, "gateway.proto")],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+    assert %FileDescriptorSet{file: [file]} = path |> File.read!() |> FileDescriptorSet.decode()
+    messages = Map.new(file.message_type, &{&1.name, &1})
+
+    assert_reserved(messages, "UiProvider", [
+      {2, "contributions"},
+      {3, "pages"},
+      {4, "menu_entries"},
+      {5, "config_tabs"}
+    ])
+
+    assert_reserved(messages, "UiNode", [{6, "input"}, {9, "layout"}, {15, nil}])
+    assert_reserved(messages, "UiInteract", [{11, "file"}])
+    assert_reserved(messages, "UiConfirmation", [{2, "confirm"}, {3, "accept"}])
+    assert_reserved(messages, "UiReply", [{1, "mutation"}, {12, "result"}, {13, "error"}])
+
+    node = Map.new(messages["UiNode"].field, &{&1.number, &1})
+    assert %{name: "binding", type_name: ".gateway.v1.UiBinding"} = node[18]
+    assert %{name: "grid_columns", proto3_optional: true} = node[19]
+
+    submission = Map.new(messages["UiInteract"].field, &{&1.number, &1})
+    assert %{name: "values", oneof_index: arm} = submission[10]
+
+    assert %{name: "file_payload", type_name: ".gateway.v1.UiPayload", oneof_index: ^arm} =
+             submission[12]
+
+    assert Enum.at(messages["UiInteract"].oneof_decl, arm).name == "submission"
+
+    reply = Map.new(messages["UiReply"].field, &{&1.number, &1})
+    assert %{name: "manifest", oneof_index: outcome} = reply[10]
+    assert Enum.at(messages["UiReply"].oneof_decl, outcome).name == "outcome"
+
+    for {number, name} <- [{16, "validation_present"}, {19, "ack"}, {21, "close_drawer"}] do
+      assert %{name: ^name, type: :TYPE_BOOL, oneof_index: ^outcome} = reply[number]
+    end
+
+    assert %{name: "mutation_status", proto3_optional: true, oneof_index: receipt} = reply[2]
+    refute receipt == outcome
+    assert %{name: "item_outcomes", label: :LABEL_REPEATED, oneof_index: nil} = reply[3]
+    assert %{name: "field_outcomes", label: :LABEL_REPEATED, oneof_index: nil} = reply[22]
   end
 
   test "new RPCs, messages, nested types and imported types regenerate without a file allowlist",
@@ -136,5 +192,18 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
     |> Path.join("**/*.pb.ex")
     |> Path.wildcard()
     |> Map.new(fn path -> {Path.relative_to(path, directory), File.read!(path)} end)
+  end
+
+  defp assert_reserved(messages, name, fields) do
+    message = Map.fetch!(messages, name)
+
+    for {number, field} <- fields do
+      assert Enum.any?(message.reserved_range, &(&1.start <= number and number < &1.end)),
+             "#{name} must reserve tag #{number}"
+
+      if field do
+        assert field in message.reserved_name, "#{name} must reserve #{field}"
+      end
+    end
   end
 end

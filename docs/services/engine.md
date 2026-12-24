@@ -276,6 +276,12 @@ from ordinary tests. With the pinned compiler installed, run them explicitly:
 mix test test/tooling/extension_proto_test.exs --include protobuf
 ```
 
+#### Back Office UI Extension
+
+The [UI Extension wire contract](extension-ui.md) stages a declarative
+UI capability on `Connect`. The staged protobuf and fixtures do not
+enable it or replace the current licensing exchange.
+
 #### Back Office Gateway licensing
 
 The **Gateway licenses** section under **Settings → Add-ons** is available to

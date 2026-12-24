@@ -29,6 +29,7 @@ message ZaqEnvelope {
     HandoverPair handover_close_ack = 33;
     EnrollmentRequest enrollment_request = 40;
     LicenseRequest license_request = 41;
+    UiRequest ui_request = 42;
   }
 }
 
@@ -47,6 +48,8 @@ message GatewayEnvelope {
     HandoverPair handover_close = 33;
     EnrollmentReply enrollment_reply = 40;
     LicenseReply license_reply = 41;
+    UiReply ui_reply = 42;
+    UiManifestInvalidated ui_manifest_invalidated = 43;
   }
 }
 
@@ -64,6 +67,313 @@ message GatewayHello {
   uint32 max_envelope_bytes = 3;
   ActionLimits action_limits = 4;
   ManagedTlsHello managed_tls = 5;
+}
+
+// Inactive 24-message candidate. Require a distinct negotiated dialect (ui.v2)
+// before use. Renderer versions are independent of the wire dialect.
+message UiRequest {
+  uint32 timeout_ms = 1;
+  oneof operation {
+    UiDiscover discover = 10;
+    UiRender render = 11;
+    UiInteract interact = 12;
+  }
+}
+
+message UiReply {
+  reserved 1, 12, 13;
+  reserved "mutation", "result", "error";
+  enum MutationStatus {
+    MUTATION_STATUS_UNSPECIFIED = 0;
+    MUTATION_STATUS_NOT_EXECUTED = 1;
+    MUTATION_STATUS_APPLIED = 2;
+    MUTATION_STATUS_UNCHANGED = 3;
+    MUTATION_STATUS_PARTIAL = 4;
+    MUTATION_STATUS_OUTCOME_UNKNOWN = 5;
+  }
+  enum ErrorCode {
+    ERROR_CODE_UNSPECIFIED = 0;
+    ERROR_CODE_INVALID = 1;
+    ERROR_CODE_UNSUPPORTED = 2;
+    ERROR_CODE_STALE = 3;
+    ERROR_CODE_BUSY = 4;
+    ERROR_CODE_UNAVAILABLE = 5;
+    ERROR_CODE_TOO_LARGE = 6;
+    ERROR_CODE_DENIED = 7;
+    ERROR_CODE_OUTCOME_UNKNOWN = 8;
+  }
+  // Correlated mutation receipt independent of potentially stale UI effects.
+  optional MutationStatus mutation_status = 2;
+  repeated UiOutcome item_outcomes = 3;
+  oneof outcome {
+    UiManifest manifest = 10;
+    UiView view = 11;
+    ErrorCode error_code = 14;
+    UiView replacement = 15;
+    bool validation_present = 16; // Selected markers must be true.
+    UiConfirmation confirmation = 17;
+    UiTarget navigate = 18;
+    bool ack = 19;
+    UiTarget drawer_open = 20;
+    bool close_drawer = 21;
+  }
+  repeated UiOutcome field_outcomes = 22; // Nonempty iff validation_present.
+  UiContent notice_content = 23; // Text and optional tone with replacement or ack.
+}
+
+// Unsolicited; the envelope ID is fresh and does not correlate a request.
+message UiManifestInvalidated {
+  bytes manifest_revision = 1;
+}
+
+message UiDiscover {
+  reserved 2;
+  reserved "primitives";
+  repeated UiVersionedKey slots = 1;
+  repeated UiVersionedKey renderer_offers = 3; // Exact supported key/version pairs.
+}
+
+// The containing field distinguishes the host slot and renderer namespaces.
+message UiVersionedKey {
+  string key = 1;
+  uint32 version = 2;
+}
+
+message UiManifest {
+  reserved 3;
+  reserved "selected_primitives";
+  bytes manifest_revision = 1;
+  repeated UiProvider providers = 2;
+  repeated UiVersionedKey selected_renderers = 4; // At most one offered version per key.
+}
+
+message UiProvider {
+  reserved 2 to 5;
+  reserved "contributions", "pages", "menu_entries", "config_tabs";
+  string provider_id = 1;
+  repeated string permission_keys = 6; // Informational only.
+  repeated UiDeclaration declarations = 7;
+}
+
+message UiDeclaration {
+  enum Role {
+    DECLARATION_ROLE_UNSPECIFIED = 0;
+    DECLARATION_ROLE_CONTRIBUTION = 1;
+    DECLARATION_ROLE_PAGE = 2;
+    DECLARATION_ROLE_MENU = 3;
+    DECLARATION_ROLE_CONFIG_TAB = 4;
+  }
+  string id = 1; // Unique per provider and role.
+  Role role = 2;
+  UiVersionedKey slot = 3;
+  optional string title = 4;
+  repeated UiBinding parameters = 5;
+  optional string label = 6;
+  optional string page_id = 7; // Menu: same provider, no required parameters.
+  optional string contribution_id = 8; // Tab: same provider, config-tab slot.
+  optional string section_key = 9;
+  optional string icon_key = 10;
+}
+
+enum UiValueKind {
+  UI_VALUE_KIND_UNSPECIFIED = 0;
+  UI_VALUE_KIND_BOOLEAN = 1;
+  UI_VALUE_KIND_INTEGER = 2;
+  UI_VALUE_KIND_NUMBER = 3;
+  UI_VALUE_KIND_STRING = 4;
+  UI_VALUE_KIND_UTC_SECONDS = 5;
+  UI_VALUE_KIND_DATE = 6;
+  UI_VALUE_KIND_SELECTION = 7; // Choice inputs only, not public parameters.
+}
+
+message UiValue {
+  oneof value {
+    bool boolean_value = 1;
+    sint64 integer_value = 2;
+    double number_value = 3;
+    string string_value = 4;
+    sint64 utc_seconds = 5;
+    string date_iso = 6; // Gregorian YYYY-MM-DD, year 0001–9999.
+    UiSelection selection = 7; // Only for a choice input, never a public argument.
+  }
+}
+
+message UiArgument {
+  string id = 1;
+  UiValue value = 2;
+}
+
+message UiTarget {
+  string provider_id = 1;
+  oneof destination {
+    string contribution_id = 2;
+    string page_id = 3;
+  }
+  repeated UiArgument parameters = 4; // Declared public values only; unique IDs.
+}
+
+message UiRender {
+  bytes manifest_revision = 1;
+  bytes operator_scope = 2; // Host-generated opaque scope, never an identity or grant.
+  UiTarget target = 3;
+  string locale = 4;
+}
+
+message UiView {
+  bytes manifest_revision = 1;
+  bytes view_handle = 2;
+  bytes view_revision = 3;
+  uint32 root_node_id = 4;
+  repeated UiNode nodes = 5;
+}
+
+message UiNode {
+  reserved 2, 6, 9, 10 to 17; // Includes historical unknown-node conformance tag 15.
+  reserved "children", "input", "layout", "group", "display", "form", "field", "button", "table", "link";
+  uint32 node_id = 1;
+  string renderer_key = 3; // Required; version comes only from the scoped manifest.
+  UiContent content = 4;
+  repeated UiRegion regions = 5;
+  UiControl control = 7;
+  UiTarget target = 8; // Only the named link profile.
+  UiBinding binding = 18;
+  optional uint32 grid_columns = 19; // Grid only: 2–4, absent uses host default.
+}
+
+message UiRegion {
+  string name = 1;
+  repeated uint32 child_ids = 2; // Ordered IDs in this view.
+}
+
+message UiContent {
+  enum Tone {
+    TONE_UNSPECIFIED = 0;
+    NEUTRAL = 1;
+    INFO = 2;
+    SUCCESS = 3;
+    WARNING = 4;
+    ERROR = 5;
+  }
+  optional string label = 1;
+  optional string text = 2;
+  optional string hint = 3;
+  UiValue value = 4;
+  optional string icon_key = 5;
+  optional Tone tone = 6;
+}
+
+message UiBinding {
+  enum Role {
+    BINDING_ROLE_UNSPECIFIED = 0;
+    BINDING_ROLE_PARAMETER = 1;
+    BINDING_ROLE_VALUE_INPUT = 2;
+    BINDING_ROLE_FILE_INPUT = 3;
+  }
+  string id = 1;
+  Role role = 2;
+  optional UiValueKind value_kind = 3;
+  optional bool confidential = 4; // Cannot lower host protection.
+  UiValue initial = 5;
+  repeated UiArgument options = 7; // Stable ID and nonempty string label only.
+  optional string extension = 8; // File only, host-approved suffix.
+  optional bool required = 9;
+  optional uint32 min_utf8_bytes = 10;
+  optional uint32 max_utf8_bytes = 11;
+  UiValue minimum = 12;
+  UiValue maximum = 13;
+  optional uint32 min_selected = 14;
+  optional uint32 max_selected = 15;
+  optional uint32 max_bytes = 16;
+}
+
+message UiSelection {
+  repeated string option_ids = 1;
+}
+
+message UiControl {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    READ = 1;
+    MUTATE = 2;
+  }
+  enum Submit {
+    SUBMIT_UNSPECIFIED = 0;
+    NO_SUBMISSION = 1;
+    FORM_VALUES = 2;
+    FORM_FILE = 3;
+  }
+  bytes control_handle = 1;
+  Action action = 2;
+  Submit submit = 3;
+}
+
+message UiInteract {
+  reserved 11;
+  reserved "file";
+  bytes manifest_revision = 1;
+  bytes operator_scope = 2;
+  bytes view_handle = 3;
+  bytes view_revision = 4;
+  bytes control_handle = 5;
+  oneof submission {
+    UiFormValues values = 10;
+    UiPayload file_payload = 12;
+  }
+}
+
+message UiFormValues {
+  repeated UiArgument fields = 1;
+  repeated UiPayload protected_text = 2; // Disjoint IDs across both lists.
+}
+
+message UiPayload {
+  enum Kind {
+    PAYLOAD_KIND_UNSPECIFIED = 0;
+    PAYLOAD_KIND_PROTECTED_TEXT = 1;
+    PAYLOAD_KIND_BINARY_FILE = 2;
+  }
+  string binding_id = 1;
+  Kind kind = 2;
+  optional bytes data = 3; // Required: strict UTF-8 or nonempty opaque bytes.
+}
+
+message UiConfirmation {
+  reserved 2, 3;
+  reserved "confirm", "accept";
+  string prompt = 1;
+  bytes accept_handle = 4; // Fresh single-use handle; no submission.
+  optional string accept_label = 5;
+  optional bool accept_destructive = 6;
+}
+
+message UiOutcome {
+  enum Domain {
+    OUTCOME_DOMAIN_UNSPECIFIED = 0;
+    OUTCOME_DOMAIN_FIELD = 1;
+    OUTCOME_DOMAIN_ITEM = 2;
+  }
+  enum FieldCode {
+    FIELD_CODE_UNSPECIFIED = 0;
+    FIELD_CODE_REQUIRED = 1;
+    FIELD_CODE_INVALID = 2;
+    FIELD_CODE_TOO_LARGE = 3;
+  }
+  enum ItemStatus {
+    ITEM_STATUS_UNSPECIFIED = 0;
+    ITEM_STATUS_APPLIED = 1;
+    ITEM_STATUS_STAGED = 2;
+    ITEM_STATUS_UNCHANGED = 3;
+    ITEM_STATUS_INVALID = 4;
+    ITEM_STATUS_CONFLICT = 5;
+    ITEM_STATUS_BLOCKED = 6;
+    ITEM_STATUS_UNAVAILABLE = 7;
+    ITEM_STATUS_OUTCOME_UNKNOWN = 8;
+  }
+  Domain domain = 1;
+  optional string binding_id = 2;
+  optional FieldCode field_code = 3;
+  optional uint32 ordinal = 4; // One-based within this reply, not an identifier.
+  optional ItemStatus item_status = 5;
 }
 
 // licensing.v1 on the active stream; Fetch also needs licensing.fetch.v1.

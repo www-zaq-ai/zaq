@@ -60,4 +60,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ZaqEnvelope do
     json_name: "licenseRequest",
     oneof: 0
   )
+
+  field(:ui_request, 42,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiRequest,
+    json_name: "uiRequest",
+    oneof: 0
+  )
 end

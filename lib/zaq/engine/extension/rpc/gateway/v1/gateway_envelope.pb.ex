@@ -66,4 +66,16 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
     json_name: "licenseReply",
     oneof: 0
   )
+
+  field(:ui_reply, 42,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiReply,
+    json_name: "uiReply",
+    oneof: 0
+  )
+
+  field(:ui_manifest_invalidated, 43,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiManifestInvalidated,
+    json_name: "uiManifestInvalidated",
+    oneof: 0
+  )
 end
