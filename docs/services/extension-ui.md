@@ -19,6 +19,7 @@ It checks the current super-admin account, the BO session nonce and the
 host-assigned view session. A catalog lookup does not confer access to a
 target. The host resolves declared routes and placements before rendering,
 then binds the validated controls to that operator and live view instance.
+Native hosts release their view scopes when the owning LiveView disconnects.
 An editable drawer needs a one-use opening gesture from an editable surface;
 a table or Dashboard gesture preserves the read-only ceiling. A mutation
 receipt is returned only after a fresh authorization check.
@@ -84,6 +85,14 @@ validation rules. `Zaq.Engine.Extension.UI.Registry` holds the host profiles.
 The catalog validator checks declarations against the host offers, and the view
 validator checks the bounded graph, native composition, bindings and inherited
 scope before returning controls. These checks do not authorize an operator.
+
+`ZaqWeb.Components.ExtensionUI.Renderer.offers/0` lists the exact profiles
+implemented in native BO. A table's `header` and `body` regions become native
+table rows. Each row's `cells` region determines the cell order, and the table's
+`footer` region renders paging controls below the table. The entire graph comes
+from one render request. To add a wrapper that needs only existing node fields
+and named regions, add its profile rules and a native binding, then verify both
+negotiated support and rejection when the offer is absent.
 
 Discover and Manifest each allow 64 renderer entries. The host validates a
 view within the negotiated envelope limit, with at most 256 nodes, eight

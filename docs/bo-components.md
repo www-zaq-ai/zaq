@@ -100,6 +100,14 @@ Drawer **shell** for slide-over create/edit flows (e.g. Agents). Parent owns `is
 
 Attributes: `placement` (`:left` \| `:right` \| `:top` \| `:bottom`), `size` (`:one_third` \| `:two_thirds`), `padding` (`:default` \| `:flush`), `on_close` (event string or `%JS{}`), optional `return_focus_id`. Uses `DialogOverlay` hook for focus trap and scroll lock.
 
+### `ZaqWeb.Components.ExtensionUI.Host` — native Gateway views
+
+Mount the host inside `bo_layout` with a stable component ID, the trusted
+`current_user` and a host-selected page or slot request. The containing LiveView
+can call `Host.watch_catalog/2` with its host IDs to refresh them on catalog
+changes. The host owns focus, drawers and per-view controls. Provider views use
+the local components listed in the [UI Extension contract](services/extension-ui.md).
+
 ### `ZaqWeb.Components.BOTelemetryComponents` — chart-heavy telemetry pages
 
 | Component | When to use |

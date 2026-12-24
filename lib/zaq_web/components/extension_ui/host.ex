@@ -1,0 +1,571 @@
+defmodule ZaqWeb.Components.ExtensionUI.Host do
+  @moduledoc """
+  Mounts one named extension target in a Back Office page or slot. The host
+  owns the view revision, local overlays and gesture state; the Engine owns
+  authorization, the negotiated catalog and all Gateway exchanges.
+  """
+
+  use ZaqWeb, :live_component
+
+  import ZaqWeb.Components.DesignSystem.FeedbackBanner, only: [feedback_banner: 1]
+
+  alias Zaq.Engine.Extension
+  alias ZaqWeb.Components.{BOModal, Drawer}
+  alias ZaqWeb.Components.DesignSystem.Button
+  alias ZaqWeb.Components.ExtensionUI.{Client, Renderer, Submission}
+
+  @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
+  def watch_catalog(socket, component_ids) do
+    if connected?(socket), do: Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
+
+    attach_hook(socket, :extension_ui_catalog, :handle_info, fn
+      {:extension_ui_catalog_changed, server}, socket ->
+        for id <- component_ids do
+          send_update(__MODULE__, id: id, catalog_changed: server)
+        end
+
+        {:halt, socket}
+
+      _message, socket ->
+        {:cont, socket}
+    end)
+  end
+
+  @impl true
+  def mount(socket) do
+    {:ok,
+     assign(socket,
+       ui_session: Ecto.UUID.generate(),
+       server: nil,
+       timezone: nil,
+       actor: nil,
+       mount_request: nil,
+       page_request: nil,
+       main: nil,
+       drawer: nil,
+       confirmation: nil,
+       pending: nil,
+       feedback: nil,
+       receipt: nil
+     )}
+  end
+
+  @impl true
+  def update(%{catalog_changed: server}, socket) do
+    if socket.assigns.server in [nil, server] && socket.assigns.actor do
+      {:ok, reload(socket, socket.assigns.page_request)}
+    else
+      {:ok, socket}
+    end
+  end
+
+  def update(%{request: request, current_user: user} = assigns, socket) do
+    actor = actor(user, socket.assigns.ui_session)
+    server = Map.get(assigns, :server)
+
+    changed? =
+      {request, actor, server} !=
+        {socket.assigns.mount_request, socket.assigns.actor, socket.assigns.server}
+
+    socket =
+      if changed? do
+        socket
+        |> clear_views()
+        |> assign(
+          mount_request: request,
+          actor: actor,
+          server: server,
+          receipt: nil,
+          page_request: request
+        )
+        |> load(request, :main)
+      else
+        socket
+      end
+
+    {:ok, assign(socket, id: assigns.id, timezone: Map.get(assigns, :timezone))}
+  end
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <div id={@id} tabindex="-1" aria-busy={@pending != nil}>
+      <div :if={@main || @pending || @feedback || @receipt} class="zaq-layout-stack-tight">
+        <p class="zaq-text-caption">{gettext("Provided by ZAQ Gateway")}</p>
+        <p :if={@pending && !@main} role="status" class="zaq-text-body-sm">
+          {gettext("Loading extension…")}
+        </p>
+        <.host_feedback :if={!@drawer} id={@id} feedback={@feedback} receipt={@receipt} />
+        <Renderer.graph
+          :if={@main}
+          id={surface_id(@id, :main)}
+          view={@main.view}
+          token={@main.token}
+          target={@myself}
+          blocked={@pending != nil || @drawer != nil || @confirmation != nil}
+          spent={@main.spent}
+          timezone={@timezone}
+        />
+      </div>
+      <Drawer.drawer
+        :if={@drawer}
+        id={"#{@id}-drawer"}
+        is_open
+        on_close={drawer_close(@drawer, @confirmation, @myself)}
+        return_focus_id={@drawer.return_focus}
+      >
+        <:header>
+          <h2 id={"#{@id}-drawer-title"} class="zaq-text-h2">{gettext("Gateway details")}</h2>
+        </:header>
+        <.host_feedback id={"#{@id}-drawer"} feedback={@feedback} receipt={@receipt} />
+        <Renderer.graph
+          id={surface_id(@id, :drawer)}
+          view={@drawer.view}
+          token={@drawer.token}
+          target={@myself}
+          blocked={@pending != nil || @confirmation != nil}
+          spent={@drawer.spent}
+          timezone={@timezone}
+        />
+      </Drawer.drawer>
+      <.confirmation_dialog
+        :if={@confirmation}
+        id={@id}
+        confirmation={@confirmation}
+        target={@myself}
+      />
+    </div>
+    """
+  end
+
+  defp drawer_close(_drawer, %{token: token}, target),
+    do: JS.push("extension-cancel", target: target, value: %{confirmation: token})
+
+  defp drawer_close(drawer, nil, target),
+    do: JS.push("extension-close", target: target, value: %{view: drawer.token})
+
+  defp host_feedback(assigns) do
+    ~H"""
+    <.feedback_banner
+      :if={@feedback}
+      id={"#{@id}-feedback"}
+      kind={elem(@feedback, 0)}
+      message={elem(@feedback, 1)}
+      auto_dismiss={false}
+      dismissible={false}
+    />
+    <.feedback_banner
+      :if={@receipt}
+      id={"#{@id}-receipt"}
+      kind={elem(@receipt, 0)}
+      message={elem(@receipt, 1)}
+      auto_dismiss={false}
+      dismissible={false}
+    />
+    """
+  end
+
+  defp confirmation_dialog(assigns) do
+    confirmation = assigns.confirmation
+    value = %{confirmation: confirmation.token}
+    cancel = JS.push("extension-cancel", target: assigns.target, value: value)
+    accept = JS.push("extension-confirm", target: assigns.target, value: value)
+
+    return_focus =
+      if confirmation.surface == :drawer,
+        do: "##{assigns.id}-drawer [data-drawer-panel]",
+        else: "##{assigns.id}"
+
+    assigns = assign(assigns, cancel: cancel, accept: accept, return_focus: return_focus)
+
+    ~H"""
+    <BOModal.modal_shell
+      id={"#{@id}-confirmation"}
+      cancel_event={@cancel}
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby={"#{@id}-confirmation-prompt"}
+      phx-mounted={JS.focus(to: "##{@id}-confirmation-cancel")}
+      phx-remove={JS.focus(to: @return_focus)}
+    >
+      <div class="zaq-modal-body">
+        <p id={"#{@id}-confirmation-prompt"} class="zaq-text-body">{@confirmation.prompt}</p>
+      </div>
+      <div class="zaq-modal-confirm-actions">
+        <Button.button id={"#{@id}-confirmation-cancel"} variant={:secondary} phx-click={@cancel}>
+          {gettext("Cancel")}
+        </Button.button>
+        <Button.button variant={:primary} danger={@confirmation.destructive?} phx-click={@accept}>
+          {@confirmation.label}
+        </Button.button>
+      </div>
+    </BOModal.modal_shell>
+    """
+  end
+
+  @impl true
+  def handle_event("extension-control", params, socket) do
+    with {:ok, surface, entry, id} <- gesture(socket, params),
+         {:ok, %{control: %{submit: :NO_SUBMISSION} = control}} <- control(entry, id) do
+      {:noreply,
+       interact(socket, surface, entry, id, {:node, id}, nil, control.action == :MUTATE)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("extension-link", params, socket) do
+    with {:ok, _surface, entry, id} <- gesture(socket, params),
+         %{node: %{target: target}, profile: %{kind: :link}} <-
+           Map.get(entry.view.graph.nodes, id) do
+      {:noreply, reload(socket, %{surface: :page, target: target})}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event("extension-submit", %{"control" => submitter} = params, socket) do
+    with {:ok, surface, entry, form_id} <- gesture(socket, params),
+         {:ok, id} <- parse_node_id(submitter),
+         {:ok, %{form_id: ^form_id, control: %{submit: :FORM_VALUES}}} <- control(entry, id),
+         {:ok, values} <- Submission.values(entry.view, form_id, Map.get(params, "fields", %{})) do
+      {:noreply, interact(socket, surface, entry, id, {:node, id}, {:values, values}, true)}
+    else
+      _ -> {:noreply, put_error(socket, :invalid_argument)}
+    end
+  end
+
+  def handle_event(
+        "extension-close",
+        %{"view" => token},
+        %{assigns: %{drawer: %{token: token}}} = socket
+      ) do
+    {:noreply, close_drawer(socket)}
+  end
+
+  def handle_event("extension-cancel", %{"confirmation" => token}, socket) do
+    case socket.assigns.confirmation do
+      %{token: ^token, instance: instance, handle: handle} ->
+        request = %{operation: :cancel_confirmation, instance: instance, token: handle}
+        {:noreply, socket |> assign(:confirmation, nil) |> cleanup(request)}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("extension-confirm", %{"confirmation" => token}, socket) do
+    with %{token: ^token, view: view, surface: surface, handle: handle} <-
+           socket.assigns.confirmation,
+         nil <- socket.assigns.pending,
+         %{token: ^view} = entry <- socket.assigns[surface] do
+      socket = assign(socket, :confirmation, nil)
+      {:noreply, interact(socket, surface, entry, nil, {:confirm, handle}, nil, true)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
+  def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_async({:extension_cleanup, _ref}, _result, socket), do: {:noreply, socket}
+
+  def handle_async({:extension_ui, ref}, result, socket) do
+    case socket.assigns.pending do
+      %{ref: ^ref} = pending ->
+        {:noreply, apply_result(assign(socket, :pending, nil), pending, result)}
+
+      _ ->
+        {:noreply, discard_result(socket, result)}
+    end
+  end
+
+  defp actor(%{id: id, bo_session_nonce: nonce}, ui_session) when is_integer(id),
+    do: %{user_id: id, bo_session_nonce: nonce, ui_session: ui_session}
+
+  defp actor(_user, _ui_session), do: nil
+
+  defp reload(socket, request) do
+    socket
+    |> clear_views()
+    |> assign(:page_request, request)
+    |> load(request, :main)
+  end
+
+  defp clear_views(socket) do
+    socket
+    |> release_view(socket.assigns.main)
+    |> release_view(socket.assigns.drawer)
+    |> assign(main: nil, drawer: nil, confirmation: nil, pending: nil, feedback: nil)
+  end
+
+  defp close_drawer(socket) do
+    pending = socket.assigns.pending
+    pending = if match?(%{surface: :drawer}, pending), do: nil, else: pending
+
+    socket
+    |> release_view(socket.assigns.drawer)
+    |> assign(drawer: nil, confirmation: nil, pending: pending)
+  end
+
+  defp load(socket, request, surface, origin \\ nil) do
+    if connected?(socket) && socket.assigns.actor do
+      dispatch(socket, Map.put(request, :operation, :render), %{
+        operation: :render,
+        surface: surface,
+        origin: origin
+      })
+    else
+      socket
+    end
+  end
+
+  defp interact(socket, surface, entry, id, gesture, submission, mutation?) do
+    request = %{
+      operation: :interact,
+      instance: entry.instance,
+      gesture: gesture,
+      submission: submission
+    }
+
+    dispatch(socket, request, %{
+      operation: :interact,
+      surface: surface,
+      origin: id && Renderer.node_id(surface_id(socket.assigns.id, surface), id),
+      node_id: id,
+      mutation?: mutation?
+    })
+  end
+
+  defp dispatch(socket, request, pending) do
+    ref = make_ref()
+    actor = socket.assigns.actor
+    server = socket.assigns.server
+    view_pid = self()
+
+    socket
+    |> assign(pending: Map.put(pending, :ref, ref), feedback: nil)
+    |> start_async({:extension_ui, ref}, fn ->
+      {actor, server, Client.request(request, actor, server, view_pid)}
+    end)
+  end
+
+  defp cleanup(socket, request) do
+    cleanup(socket, request, socket.assigns.actor, socket.assigns.server)
+  end
+
+  defp cleanup(socket, request, actor, server) do
+    start_async(socket, {:extension_cleanup, make_ref()}, fn ->
+      Client.request(request, actor, server)
+    end)
+  end
+
+  defp apply_result(socket, pending, {:ok, {_actor, _server, {:ok, result}}}) do
+    case pending.operation do
+      :render -> install(socket, pending.surface, result, pending.origin)
+      :interact -> apply_reply(socket, pending, result)
+    end
+  end
+
+  defp apply_result(socket, pending, {:ok, {_actor, _server, {:error, :outcome_unknown}}}),
+    do: socket |> spend_control(pending) |> put_error(:outcome_unknown)
+
+  defp apply_result(socket, _pending, {:ok, {_actor, _server, {:error, reason}}}),
+    do: put_error(socket, reason)
+
+  defp apply_result(socket, %{mutation?: true} = pending, {:exit, _reason}),
+    do: socket |> spend_control(pending) |> put_error(:outcome_unknown)
+
+  defp apply_result(socket, _pending, _result), do: put_error(socket, :unavailable)
+
+  defp install(socket, surface, %{view: view} = entry, origin) do
+    if Renderer.supported?(view) do
+      entry =
+        Map.merge(entry, %{token: Ecto.UUID.generate(), return_focus: origin, spent: MapSet.new()})
+
+      assign(socket, surface, entry)
+    else
+      socket
+      |> release_view(entry)
+      |> assign(surface, nil)
+      |> put_error(:ERROR_CODE_UNSUPPORTED)
+    end
+  end
+
+  defp apply_reply(socket, pending, reply) do
+    socket
+    |> record_receipt(reply.receipt)
+    |> maybe_spend_control(pending, reply.receipt)
+    |> apply_effect(pending, reply.effect)
+    |> put_notice(reply.notice)
+  end
+
+  defp apply_effect(socket, %{surface: surface}, {:replacement, entry}) do
+    install(socket, surface, entry, socket.assigns[surface].return_focus)
+  end
+
+  defp apply_effect(socket, %{surface: surface, origin: origin}, {:drawer_open, grant}) do
+    return_focus = if surface == :drawer, do: socket.assigns.drawer.return_focus, else: origin
+    socket |> close_drawer() |> load(Map.put(grant, :surface, :drawer), :drawer, return_focus)
+  end
+
+  defp apply_effect(socket, _pending, {:close_drawer, true}), do: close_drawer(socket)
+
+  defp apply_effect(socket, _pending, {:navigate, target}),
+    do: reload(socket, %{surface: :page, target: target})
+
+  defp apply_effect(socket, %{surface: surface}, {:confirmation, confirmation}) do
+    entry = socket.assigns[surface]
+
+    assign(socket, :confirmation, %{
+      surface: surface,
+      instance: entry.instance,
+      view: entry.token,
+      token: Ecto.UUID.generate(),
+      handle: confirmation.accept_handle,
+      prompt: confirmation.prompt,
+      label: confirmation.accept_label || gettext("Confirm"),
+      destructive?: confirmation.accept_destructive == true
+    })
+  end
+
+  defp apply_effect(socket, _pending, {:error_code, reason}), do: put_error(socket, reason)
+  defp apply_effect(socket, _pending, {:error, reason}), do: put_error(socket, reason)
+
+  defp apply_effect(socket, _pending, {:validation_present, true}),
+    do: put_error(socket, :invalid_argument)
+
+  defp apply_effect(socket, _pending, _effect), do: socket
+
+  defp discard_result(socket, {:ok, {actor, server, {:ok, result}}}) do
+    socket =
+      case result do
+        %{instance: instance} ->
+          cleanup(socket, %{operation: :close, instance: instance}, actor, server)
+
+        %{effect: {:replacement, %{instance: instance}}} ->
+          cleanup(socket, %{operation: :close, instance: instance}, actor, server)
+
+        _ ->
+          socket
+      end
+
+    if {actor, server} == {socket.assigns.actor, socket.assigns.server} do
+      record_receipt(socket, Map.get(result, :receipt))
+    else
+      socket
+    end
+  end
+
+  defp discard_result(socket, {:ok, {actor, server, {:error, :outcome_unknown}}}) do
+    if {actor, server} == {socket.assigns.actor, socket.assigns.server} do
+      assign(socket, :receipt, {:warning, outcome_unknown()})
+    else
+      socket
+    end
+  end
+
+  defp discard_result(socket, _result), do: socket
+
+  defp release_view(socket, nil), do: socket
+
+  defp release_view(socket, entry),
+    do: cleanup(socket, %{operation: :close, instance: entry.instance})
+
+  defp maybe_spend_control(socket, _pending, nil), do: socket
+  defp maybe_spend_control(socket, pending, _receipt), do: spend_control(socket, pending)
+
+  defp spend_control(socket, %{surface: surface, node_id: id}) when not is_nil(id) do
+    update(socket, surface, fn entry -> %{entry | spent: MapSet.put(entry.spent, id)} end)
+  end
+
+  defp spend_control(socket, _pending), do: socket
+
+  defp gesture(%{assigns: %{pending: nil, confirmation: nil} = assigns}, %{
+         "view" => token,
+         "node" => value
+       }) do
+    surface = if assigns.drawer, do: :drawer, else: :main
+
+    with %{token: ^token} = entry <- assigns[surface],
+         {:ok, id} <- parse_node_id(value),
+         false <- MapSet.member?(entry.spent, id) do
+      {:ok, surface, entry, id}
+    else
+      _ -> :error
+    end
+  end
+
+  defp gesture(_socket, _params), do: :error
+
+  defp parse_node_id(id) when is_integer(id) and id in 1..4_294_967_295, do: {:ok, id}
+
+  defp parse_node_id(id) when is_binary(id) and byte_size(id) in 1..10 do
+    case Integer.parse(id) do
+      {integer, ""} -> parse_node_id(integer)
+      _ -> :error
+    end
+  end
+
+  defp parse_node_id(_id), do: :error
+
+  defp control(entry, id) do
+    with %{node: %{control: %{control_handle: handle}}} <- Map.get(entry.view.graph.nodes, id) do
+      Map.fetch(entry.view.controls, handle)
+    end
+  end
+
+  defp record_receipt(socket, nil), do: socket
+
+  defp record_receipt(socket, %{status: status}) do
+    receipt =
+      case status do
+        :MUTATION_STATUS_APPLIED -> {:info, gettext("Changes applied.")}
+        :MUTATION_STATUS_UNCHANGED -> {:info, gettext("No changes were applied.")}
+        :MUTATION_STATUS_NOT_EXECUTED -> {:warning, gettext("The change was not submitted.")}
+        :MUTATION_STATUS_PARTIAL -> {:warning, gettext("Only some changes were applied.")}
+        :MUTATION_STATUS_OUTCOME_UNKNOWN -> {:warning, outcome_unknown()}
+      end
+
+    assign(socket, :receipt, receipt)
+  end
+
+  defp put_notice(socket, nil), do: socket
+
+  defp put_notice(socket, %{text: text, tone: :ERROR}),
+    do: assign(socket, :feedback, {:error, text})
+
+  defp put_notice(socket, %{text: text, tone: :WARNING}),
+    do: assign(socket, :feedback, {:warning, text})
+
+  defp put_notice(socket, %{text: text}), do: assign(socket, :feedback, {:info, text})
+
+  defp put_error(socket, reason) when reason in [:unauthorized, :ERROR_CODE_DENIED] do
+    assign(socket, main: nil, drawer: nil, confirmation: nil, feedback: nil, receipt: nil)
+  end
+
+  defp put_error(socket, reason) when reason in [:stale, :ERROR_CODE_STALE] do
+    socket
+    |> clear_views()
+    |> assign(:feedback, {:warning, gettext("This view changed. Reopen it to continue.")})
+  end
+
+  defp put_error(socket, reason) do
+    message =
+      case reason do
+        :ERROR_CODE_UNSUPPORTED -> gettext("This view needs an unsupported component.")
+        :invalid_argument -> gettext("Some values could not be submitted.")
+        :outcome_unknown -> outcome_unknown()
+        :ERROR_CODE_OUTCOME_UNKNOWN -> outcome_unknown()
+        _ -> gettext("Gateway content is temporarily unavailable.")
+      end
+
+    assign(socket, :feedback, {:warning, message})
+  end
+
+  defp outcome_unknown,
+    do: gettext("Gateway could not confirm the outcome. Refresh the view before trying again.")
+
+  defp surface_id(id, surface), do: "#{id}-#{surface}"
+end
