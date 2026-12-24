@@ -65,6 +65,36 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
   end
 
   describe "mount" do
+    test "shows the padlock and keeps Run and Export available", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, _locked} = Workflows.lock_workflow(workflow)
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      assert has_element?(view, "[data-testid='workflow-lock']", "Locked workflow")
+      assert has_element?(view, "button[phx-click='run_workflow']")
+      assert has_element?(view, "button[phx-click='export']")
+      refute has_element?(view, "button[phx-click='open_edit']")
+      refute has_element?(view, "button[phx-click='open_delete']")
+      refute has_element?(view, "button[phx-click='toggle_status']")
+      refute has_element?(view, "[phx-click='unlock_workflow']")
+    end
+
+    test "a save from an editor opened before locking is rejected and refreshes the header", %{
+      conn: conn
+    } do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "open_edit", %{})
+      {:ok, _locked} = Workflows.lock_workflow(workflow)
+
+      html = render_submit(view, "save_edit", %{"name" => "Blocked rename", "description" => ""})
+
+      assert html =~ "This workflow is locked and cannot be edited."
+      assert has_element?(view, "[data-testid='workflow-lock']")
+      refute has_element?(view, "[phx-submit='save_edit']")
+      assert Workflows.get_workflow!(workflow.id).name == workflow.name
+    end
+
     test "renders workflow name and status badge", %{conn: conn} do
       workflow = workflow_fixture(%{name: "My Special Workflow", status: "draft"})
       {:ok, _view, html} = live(conn, ~p"/bo/workflows/#{workflow.id}")

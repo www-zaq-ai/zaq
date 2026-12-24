@@ -889,6 +889,39 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLiveTest do
   end
 
   describe "select / deselect / delete events" do
+    test "locked rows show the padlock and are skipped by bulk selection", %{conn: conn} do
+      locked = workflow_fixture(%{name: "Locked row"})
+      unlocked = workflow_fixture(%{name: "Unlocked row"})
+      {:ok, _locked} = Workflows.lock_workflow(locked)
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows")
+
+      assert has_element?(view, "#workflow-row-#{locked.id} [data-testid='workflow-lock']")
+      refute has_element?(view, "#workflow-row-#{locked.id} input[type='checkbox']")
+      assert has_element?(view, "#workflow-row-#{locked.id} [phx-click='run_workflow']")
+
+      render_click(view, "toggle_select", %{"id" => locked.id})
+      render_click(view, "select_all", %{})
+      assert render_click(view, "delete_selected", %{}) =~ "1 workflow deleted"
+      assert Workflows.get_workflow!(locked.id).locked
+      refute has_element?(view, "#workflow-row-#{unlocked.id}")
+    end
+
+    test "bulk deletion reports actual results if a selected workflow has been locked", %{
+      conn: conn
+    } do
+      locked_later = workflow_fixture(%{name: "Selected before lock"})
+      unlocked = workflow_fixture(%{name: "Selected and deletable"})
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows")
+      render_click(view, "select_all", %{})
+      {:ok, _locked} = Workflows.lock_workflow(locked_later)
+
+      html = render_click(view, "delete_selected", %{})
+      assert html =~ "1 workflow deleted"
+      assert html =~ "1 locked workflow skipped"
+      assert has_element?(view, "#workflow-row-#{locked_later.id} [data-testid='workflow-lock']")
+      refute has_element?(view, "#workflow-row-#{unlocked.id}")
+    end
+
     test "toggle_select selects a workflow row", %{conn: conn} do
       workflow = workflow_fixture(%{name: "Selectable"})
       {:ok, view, _html} = live(conn, ~p"/bo/workflows")

@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
   """
   use ZaqWeb, :live_view
 
+  import ZaqWeb.Live.BO.AI.WorkflowComponents, only: [workflow_lock_indicator: 1]
   import ZaqWeb.Live.BO.AI.WorkflowRunHelpers, only: [manual_source_event: 1]
 
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
@@ -77,21 +78,20 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
   end
 
   def handle_event("toggle_select", %{"id" => id}, socket) do
-    selected =
-      if MapSet.member?(socket.assigns.selected_ids, id),
-        do: MapSet.delete(socket.assigns.selected_ids, id),
-        else: MapSet.put(socket.assigns.selected_ids, id)
+    selected = socket.assigns.selected_ids
 
-    {:noreply, assign(socket, selected_ids: selected)}
+    updated =
+      cond do
+        MapSet.member?(selected, id) -> MapSet.delete(selected, id)
+        MapSet.member?(selectable_ids(socket.assigns.workflows), id) -> MapSet.put(selected, id)
+        true -> selected
+      end
+
+    {:noreply, assign(socket, selected_ids: updated)}
   end
 
   def handle_event("select_all", _params, socket) do
-    ids =
-      socket.assigns.workflows
-      |> Enum.map(fn {w, _, _, _} -> w.id end)
-      |> MapSet.new()
-
-    {:noreply, assign(socket, selected_ids: ids)}
+    {:noreply, assign(socket, selected_ids: selectable_ids(socket.assigns.workflows))}
   end
 
   def handle_event("deselect_all", _params, socket) do
@@ -107,39 +107,17 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
   end
 
   def handle_event("delete_selected", _params, socket) do
-    ids = socket.assigns.selected_ids
-
-    Enum.each(ids, fn id ->
-      get_event =
-        Event.new(%{module: Zaq.Engine.Workflows, function: :get_workflow!, args: [id]}, :engine)
-
-      case node_router().dispatch(get_event).response do
-        %Zaq.Engine.Workflows.Workflow{} = wf ->
-          del_event =
-            Event.new(
-              %{module: Zaq.Engine.Workflows, function: :delete_workflow, args: [wf]},
-              :engine
-            )
-
-          node_router().dispatch(del_event)
-
-        _ ->
-          :skip
-      end
-    end)
-
-    all = load_workflows(socket)
-    count = MapSet.size(ids)
+    results = Enum.frequencies_by(socket.assigns.selected_ids, &delete_workflow/1)
 
     {:noreply,
      socket
      |> assign(
-       all_workflows: all,
+       all_workflows: load_workflows(socket),
        selected_ids: MapSet.new(),
        delete_confirm: false
      )
      |> apply_filters()
-     |> put_flash(:info, "#{count} workflow#{if count == 1, do: "", else: "s"} deleted.")}
+     |> show_delete_results(results)}
   end
 
   def handle_event("open_import", _params, socket) do
@@ -303,6 +281,14 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
 
   @impl true
   def render(assigns) do
+    selectable_ids = selectable_ids(assigns.workflows)
+
+    assigns =
+      assign(assigns,
+        selectable?: MapSet.size(selectable_ids) > 0,
+        all_selected?: MapSet.subset?(selectable_ids, assigns.selected_ids)
+      )
+
     ~H"""
     <BOLayout.bo_layout
       current_user={@current_user}
@@ -389,15 +375,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
             <.table_head_row>
               <.table_cell element={:th} width="w-10">
                 <.table_checkbox
-                  checked={
-                    MapSet.size(@selected_ids) > 0 and
-                      MapSet.size(@selected_ids) == length(@workflows)
-                  }
-                  phx-click={
-                    if MapSet.size(@selected_ids) == length(@workflows),
-                      do: "deselect_all",
-                      else: "select_all"
-                  }
+                  :if={@selectable?}
+                  checked={@all_selected?}
+                  phx-click={if @all_selected?, do: "deselect_all", else: "select_all"}
                 />
               </.table_cell>
               <.table_cell element={:th}>
@@ -429,6 +409,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
             >
               <.table_cell width="w-10">
                 <.table_checkbox
+                  :if={!workflow.locked}
                   checked={MapSet.member?(@selected_ids, workflow.id)}
                   phx-click="toggle_select"
                   phx-value-id={workflow.id}
@@ -436,7 +417,10 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
               </.table_cell>
               <.table_cell>
                 <div class="min-w-0">
-                  <.table_text label={workflow.name} />
+                  <div class="zaq-layout-inline-compact">
+                    <.table_text label={workflow.name} />
+                    <.workflow_lock_indicator :if={workflow.locked} />
+                  </div>
                   <.table_text
                     :if={workflow.description}
                     label={workflow.description}
@@ -548,6 +532,55 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
   end
 
   # ── Helpers ─────────────────────────────────────────────────────
+
+  defp selectable_ids(rows) do
+    MapSet.new(for {workflow, _, _, _} <- rows, !workflow.locked, do: workflow.id)
+  end
+
+  defp delete_workflow(id) do
+    get_event =
+      Event.new(%{module: Zaq.Engine.Workflows, function: :get_workflow!, args: [id]}, :engine)
+
+    case node_router().dispatch(get_event).response do
+      %Zaq.Engine.Workflows.Workflow{} = workflow -> delete_loaded_workflow(workflow)
+      _error -> :skipped
+    end
+  end
+
+  defp delete_loaded_workflow(workflow) do
+    event =
+      Event.new(
+        %{module: Zaq.Engine.Workflows, function: :delete_workflow, args: [workflow]},
+        :engine
+      )
+
+    case node_router().dispatch(event).response do
+      {:ok, _workflow} -> :deleted
+      {:error, :workflow_locked} -> :locked
+      _error -> :skipped
+    end
+  end
+
+  defp show_delete_results(socket, results) do
+    deleted = Map.get(results, :deleted, 0)
+    locked = Map.get(results, :locked, 0)
+    skipped = Map.get(results, :skipped, 0)
+
+    message =
+      [
+        "#{workflow_count(deleted)} deleted.",
+        locked > 0 && "#{workflow_count(locked, "locked workflow")} skipped.",
+        skipped > 0 && "#{workflow_count(skipped)} could not be deleted."
+      ]
+      |> Enum.filter(& &1)
+      |> Enum.join(" ")
+
+    put_flash(socket, if(locked + skipped > 0, do: :error, else: :info), message)
+  end
+
+  defp workflow_count(count, label \\ "workflow") do
+    "#{count} #{label}#{if count == 1, do: "", else: "s"}"
+  end
 
   defp load_workflows(_socket) do
     event =

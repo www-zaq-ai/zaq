@@ -49,6 +49,11 @@ Locking does not change run permissions, execution modes, or trigger
 management. The lock is not part of a workflow export, and imported workflows
 start unlocked.
 
+The Back Office shows a padlock next to locked workflows in the list and on
+the detail page. Locked workflows are not selectable for bulk deletion. The
+detail page still offers Run and Export. The Back Office has no lock or unlock
+control.
+
 ## Execution Flow
 
 Saved workflows use persisted execution and database audit by default. To run
