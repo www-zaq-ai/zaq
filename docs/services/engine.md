@@ -435,8 +435,11 @@ there). Source namespaces are opaque, preserved exactly, and limited to 255 byte
 the encoded provider/connector/namespace account key is stored as text so that the
 envelope and JSON escaping cannot truncate a valid namespace. Existing encoded key
 bytes and uniqueness semantics remain stable. The absence of a provider ID does not
-imply deduplication. A
-`Transcript` stores strategy, provider/connector scope, optional parent and the
+imply deduplication. For inbound messages, `Message.external_reply_to_message_id`
+stores the immediate reply target's provider ID when known. Resolve it only
+within authorized transcript history and the same provider, connector and chat.
+
+A `Transcript` stores strategy, provider/connector scope, optional parent and the
 permission-resource coordinate. Direct and Shared transcripts use explicit
 participant history grants; only Replicated transcripts require a Person owner.
 `TranscriptMessage` associates one message with one or more transcripts at a

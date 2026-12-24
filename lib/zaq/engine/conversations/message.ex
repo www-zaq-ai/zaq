@@ -37,6 +37,7 @@ defmodule Zaq.Engine.Conversations.Message do
     field :source_provider, :string
     field :source_account_key, :string
     field :external_message_id, :string
+    field :external_reply_to_message_id, :string
     field :author_id, :string
     field :author_name, :string
     field :provider_sent_at, :utc_datetime_usec
@@ -96,7 +97,13 @@ defmodule Zaq.Engine.Conversations.Message do
 
     message
     |> changeset(attrs)
-    |> cast(%{provider_sent_at: sent_at}, [:provider_sent_at])
+    |> cast(
+      %{
+        provider_sent_at: sent_at,
+        external_reply_to_message_id: attrs[:external_reply_to_message_id]
+      },
+      [:provider_sent_at, :external_reply_to_message_id]
+    )
     |> put_change(:history_context, history_context)
   end
 
@@ -109,6 +116,7 @@ defmodule Zaq.Engine.Conversations.Message do
       :source_provider,
       :source_account_key,
       :external_message_id,
+      :external_reply_to_message_id,
       :author_id,
       :author_name,
       :provider_sent_at,
@@ -120,6 +128,7 @@ defmodule Zaq.Engine.Conversations.Message do
     |> validate_content_or_attachments(@valid_roles ++ ["external"])
     |> validate_source_identity()
     |> validate_immutable_source_identity()
+    |> preserve_reply_identity()
     |> check_constraint(:external_message_id, name: :messages_source_identity_check)
     |> unique_constraint(:external_message_id, name: :messages_canonical_source_index)
   end
@@ -153,6 +162,18 @@ defmodule Zaq.Engine.Conversations.Message do
     case fetch_change(changeset, field) do
       {:ok, _value} -> add_error(changeset, field, "cannot change a persisted source identity")
       :error -> changeset
+    end
+  end
+
+  defp preserve_reply_identity(%{data: %{external_reply_to_message_id: nil}} = changeset),
+    do: changeset
+
+  defp preserve_reply_identity(changeset) do
+    field = :external_reply_to_message_id
+
+    case fetch_change(changeset, field) do
+      {:ok, nil} -> delete_change(changeset, field)
+      _ -> reject_source_change(changeset, field)
     end
   end
 
