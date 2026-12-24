@@ -662,41 +662,68 @@ defmodule Zaq.Engine.Workflows do
   and approvals), then deletes the workflow itself (which cascades to
   independent audit entries and trigger links).
 
-  Any trigger whose **only** linked workflow was this one is deleted too (via
-  `delete_trigger/1`, so its cron schedule is cleaned up). Triggers still shared
-  with other workflows are left intact.
+  Deletes previously linked triggers that have no remaining workflow links in
+  the same transaction. Refreshes the event registry and removes their cron
+  schedules after commit.
   """
   @spec delete_workflow(Workflow.t(), keyword()) :: {:ok, Workflow.t()} | {:error, term()}
   def delete_workflow(%Workflow{} = workflow, _opts \\ []) do
-    with {:ok, {deleted, orphaned_triggers}} <-
+    with {:ok, {deleted, deleted_triggers}} <-
            Repo.transact(fn -> delete_unlocked_workflow(workflow.id) end) do
-      Enum.each(orphaned_triggers, &delete_trigger/1)
+      Enum.each(deleted_triggers, &sync_deleted_trigger/1)
       {:ok, deleted}
     end
   end
 
   defp delete_unlocked_workflow(id) do
     with {:ok, current} <- fetch_workflow_for_write(id, :unlocked) do
-      orphaned_triggers = list_triggers_only_linked_to(id)
+      trigger_ids = lock_workflow_triggers(id)
       Repo.delete_all(from run in WorkflowRun, where: run.workflow_id == ^id)
 
-      with {:ok, deleted} <- Repo.delete(current), do: {:ok, {deleted, orphaned_triggers}}
+      with {:ok, deleted} <- Repo.delete(current),
+           {:ok, deleted_triggers} <- delete_orphaned_triggers(trigger_ids) do
+        {:ok, {deleted, deleted_triggers}}
+      end
     end
   end
 
-  # Triggers linked to `workflow_id` whose only linked workflow is that one, so
-  # deleting the workflow would leave them dangling with no workflows.
-  defp list_triggers_only_linked_to(workflow_id) do
-    workflow_id
-    |> list_triggers_for_workflow()
-    |> Enum.filter(&(count_workflows_for_trigger(&1.id) == 1))
+  # Trigger row locks block foreign-key checks for new links until cleanup commits.
+  defp lock_workflow_triggers(workflow_id) do
+    Repo.all(
+      from trigger in Trigger,
+        as: :trigger,
+        where:
+          exists(
+            from link in "trigger_workflows",
+              where:
+                link.trigger_id == parent_as(:trigger).id and
+                  type(link.workflow_id, :binary_id) == ^workflow_id,
+              select: 1
+          ),
+        order_by: [asc: trigger.id],
+        lock: "FOR UPDATE",
+        select: trigger.id
+    )
   end
 
-  defp count_workflows_for_trigger(trigger_id) do
-    Repo.aggregate(
-      from(tw in "trigger_workflows", where: type(tw.trigger_id, :binary_id) == ^trigger_id),
-      :count
+  defp delete_orphaned_triggers(trigger_ids) do
+    from(trigger in Trigger,
+      as: :trigger,
+      where: trigger.id in ^trigger_ids,
+      where:
+        not exists(
+          from link in "trigger_workflows",
+            where: link.trigger_id == parent_as(:trigger).id,
+            select: 1
+        )
     )
+    |> Repo.all()
+    |> Enum.reduce_while({:ok, []}, fn trigger, {:ok, deleted} ->
+      case Repo.delete(trigger) do
+        {:ok, trigger} -> {:cont, {:ok, [trigger | deleted]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc """
@@ -1867,10 +1894,14 @@ defmodule Zaq.Engine.Workflows do
   @spec delete_trigger(Trigger.t(), keyword()) :: {:ok, Trigger.t()} | {:error, term()}
   def delete_trigger(%Trigger{} = trigger, _opts \\ []) do
     with {:ok, deleted} <- Repo.delete(trigger) do
-      sync_registry(deleted.event_name)
-      sync_cron_schedule_delete(deleted)
+      sync_deleted_trigger(deleted)
       {:ok, deleted}
     end
+  end
+
+  defp sync_deleted_trigger(trigger) do
+    sync_registry(trigger.event_name)
+    sync_cron_schedule_delete(trigger)
   end
 
   @doc """

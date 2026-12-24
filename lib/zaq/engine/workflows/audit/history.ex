@@ -63,11 +63,16 @@ defmodule Zaq.Engine.Workflows.Audit.History do
   end
 
   defp insert(entry, attempts_left) do
-    Repo.insert_all(__MODULE__, [entry],
-      on_conflict: :nothing,
-      conflict_target: [:run_id, :sequence],
-      log: false,
-      mode: :savepoint
+    opts = if Repo.in_transaction?(), do: [mode: :savepoint], else: []
+
+    Repo.insert_all(
+      __MODULE__,
+      [entry],
+      [
+        on_conflict: :nothing,
+        conflict_target: [:run_id, :sequence],
+        log: false
+      ] ++ opts
     )
 
     :ok

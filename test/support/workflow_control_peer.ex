@@ -11,7 +11,7 @@ defmodule Zaq.TestSupport.WorkflowControlPeer do
   alias Zaq.Permissions
   alias Zaq.Repo
 
-  def start_full_engine(repo_config) do
+  def start_full_engine(repo_config, opts \\ []) do
     start_dependencies([:oban])
     System.delete_env("ROLES")
     Application.put_env(:zaq, :roles, [:engine])
@@ -31,7 +31,7 @@ defmodule Zaq.TestSupport.WorkflowControlPeer do
       )
 
     Process.unlink(supervisor)
-    Sandbox.start_owner!(Repo, shared: true)
+    if Keyword.get(opts, :sandbox, true), do: Sandbox.start_owner!(Repo, shared: true)
     {:ok, _engine} = Supervisor.start_child(supervisor, Zaq.Engine.Supervisor)
     :ok
   end
