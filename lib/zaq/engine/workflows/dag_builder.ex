@@ -238,7 +238,8 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
     end
   end
 
-  defp noop_start_edge?(edge) do
+  @doc "Returns whether a serialized Start edge has neither a mapping nor a condition."
+  def noop_start_edge?(edge) do
     Map.get(edge, "from") == @start_sentinel and
       is_nil(Map.get(edge, "condition")) and
       map_size(Map.get(edge, "mapping") || %{}) == 0

@@ -1131,6 +1131,26 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
       assert html =~ "fetch"
     end
 
+    test "running edge guards do not replace the selected step", %{conn: conn} do
+      workflow = workflow_fixture(%{nodes: [@valid_node]})
+      run = run_fixture(workflow)
+
+      edge =
+        step_run_fixture(run, %{
+          step_name: "fetch__to__next__edge",
+          step_index: 0,
+          status: "running"
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+      refute has_element?(view, ~s(button[aria-current="true"]))
+
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+      send(view.pid, {:step_updated, %{edge | id: Ecto.UUID.generate()}})
+
+      assert has_element?(view, ~s(button[aria-label="Inspect fetch"][aria-current="true"]))
+    end
+
     test "broadcasting {:step_updated, step_run} updates an existing step on the page", %{
       conn: conn
     } do

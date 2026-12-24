@@ -29,7 +29,8 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunHelpers do
     %{event | assigns: %{trigger_type: :manual, input: %{}, skip_permissions: true}}
   end
 
-  defp current_user_actor(current_user) do
+  @doc "Builds the workflow actor from the authenticated Back Office user."
+  def current_user_actor(current_user) do
     actor = %{
       user_id: user_attr(current_user, :id),
       person_id: user_attr(current_user, :person_id),

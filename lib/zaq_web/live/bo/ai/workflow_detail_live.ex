@@ -8,9 +8,14 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   import ZaqWeb.Live.BO.AI.WorkflowComponents
 
   alias Oban.Cron.Expression, as: CronExpression
-  import ZaqWeb.Live.BO.AI.WorkflowRunHelpers, only: [manual_source_event: 1]
 
+  import ZaqWeb.Live.BO.AI.WorkflowRunHelpers,
+    only: [current_user_actor: 1, manual_source_event: 1]
+
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Workflow
   alias Zaq.Event
+  alias ZaqWeb.Live.BO.AI.WorkflowStepEditor
 
   alias ZaqWeb.Components.{BOLayout, BOModal}
   alias ZaqWeb.Components.DesignSystem.Breadcrumb, as: DSBreadcrumb
@@ -49,6 +54,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
          assign(socket,
            current_path: "/bo/workflows/#{id}",
            workflow: workflow,
+           step_editor: nil,
            triggers: triggers,
            runs: runs,
            page: 1,
@@ -58,6 +64,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
            agents_by_id: agents_by_id,
            delete_modal_open: false,
            edit_modal_open: false,
+           edit_revision: Workflow.revision(workflow),
            edit_name: workflow.name,
            edit_description: workflow.description || ""
          )}
@@ -240,6 +247,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
     {:noreply,
      assign(socket,
        edit_modal_open: true,
+       edit_revision: Workflow.revision(workflow),
        edit_name: workflow.name,
        edit_description: workflow.description || ""
      )}
@@ -249,34 +257,137 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
     {:noreply, assign(socket, edit_modal_open: false)}
   end
 
+  def handle_event("select_step", %{"step_name" => name}, socket) do
+    definition = Workflows.workflow_definition(socket.assigns.workflow)
+    {:noreply, assign(socket, step_editor: WorkflowStepEditor.new(definition, name))}
+  end
+
+  def handle_event("cancel_step_edit", _params, socket) do
+    {:noreply, assign(socket, step_editor: nil)}
+  end
+
+  def handle_event("save_step_edit", params, socket) do
+    with true <- can_edit?(socket.assigns.current_user),
+         %{revision: revision} = editor <- socket.assigns.step_editor,
+         :ok <- validate_step_form(params),
+         {:ok, updates} <- WorkflowStepEditor.updates(editor, params) do
+      socket = assign(socket, step_editor: %{editor | submitted: params})
+
+      case dispatch_workflow_update(socket, revision, updates) do
+        {:ok, updated} ->
+          {:noreply,
+           socket
+           |> assign(step_editor: nil)
+           |> finish_workflow_update(updated, "Workflow step updated.")}
+
+        {:error, reason} ->
+          {:noreply,
+           assign(socket, step_editor: %{editor | submitted: params, error: update_error(reason)})}
+      end
+    else
+      false ->
+        {:noreply,
+         put_flash(socket, :error, "Administrator access is required to update workflows.")}
+
+      nil ->
+        {:noreply, socket}
+
+      :invalid_form ->
+        {:noreply, put_flash(socket, :error, "The submitted step form was invalid.")}
+
+      {:error, message} ->
+        editor = %{socket.assigns.step_editor | submitted: params, error: message}
+        {:noreply, assign(socket, step_editor: editor)}
+    end
+  end
+
   def handle_event("save_edit", %{"name" => name, "description" => description}, socket) do
     name = String.trim(name)
 
-    if name == "" do
-      {:noreply, put_flash(socket, :error, "Name cannot be blank.")}
-    else
-      event =
-        Event.new(
-          %{
-            module: Zaq.Engine.Workflows,
-            function: :update_workflow,
-            args: [socket.assigns.workflow, %{name: name, description: description}]
-          },
-          :engine
-        )
+    cond do
+      not can_edit?(socket.assigns.current_user) ->
+        {:noreply,
+         put_flash(socket, :error, "Administrator access is required to update workflows.")}
 
-      case node_router().dispatch(event).response do
-        {:ok, updated_workflow} ->
-          {:noreply,
-           socket
-           |> assign(workflow: updated_workflow, edit_modal_open: false)
-           |> put_flash(:info, "Workflow updated.")}
+      name == "" ->
+        {:noreply, put_flash(socket, :error, "Name cannot be blank.")}
 
-        _ ->
-          {:noreply, put_flash(socket, :error, "Failed to update workflow.")}
-      end
+      true ->
+        socket = assign(socket, edit_name: name, edit_description: description)
+        revision = socket.assigns.edit_revision
+        updates = %{"name" => name, "description" => description}
+
+        case dispatch_workflow_update(socket, revision, updates) do
+          {:ok, updated_workflow} ->
+            {:noreply,
+             socket
+             |> assign(edit_modal_open: false)
+             |> finish_workflow_update(updated_workflow, "Workflow updated.")}
+
+          {:error, reason} ->
+            {:noreply, put_flash(socket, :error, update_error(reason))}
+        end
     end
   end
+
+  defp validate_step_form(params) do
+    if WorkflowStepEditor.valid_submission?(params), do: :ok, else: :invalid_form
+  end
+
+  defp can_edit?(%{role: %{name: role}}), do: role in ["admin", "super_admin"]
+  defp can_edit?(_), do: false
+
+  defp dispatch_workflow_update(socket, revision, updates) do
+    id = socket.assigns.workflow.id
+
+    event =
+      Event.new(
+        %{action: "update", workflow_id: id, expected_revision: revision, updates: updates},
+        :engine,
+        actor: current_user_actor(socket.assigns.current_user),
+        opts: [action: :workflow, confidential: true]
+      )
+
+    case node_router().dispatch(event).response do
+      {:ok, %{workflow: _definition}} ->
+        case fetch_workflow(id, socket) do
+          {:ok, updated} -> {:ok, updated}
+          :error -> {:ok, :reload}
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+
+      _ ->
+        {:error, :unknown}
+    end
+  end
+
+  defp finish_workflow_update(socket, :reload, _message) do
+    socket
+    |> put_flash(:info, "Workflow saved. Reloading to show the saved changes.")
+    |> push_navigate(to: socket.assigns.current_path)
+  end
+
+  defp finish_workflow_update(socket, %Workflow{} = workflow, message) do
+    socket
+    |> assign(workflow: workflow)
+    |> put_flash(:info, message)
+  end
+
+  defp update_error(%{details: %{code: :conflict}}),
+    do: "Another edit changed this workflow. Reload the page before trying again."
+
+  defp update_error(%{details: %{code: :unauthorized}}),
+    do: "You no longer have permission to update this workflow."
+
+  defp update_error(%{details: %{code: :not_found}}),
+    do: "This workflow no longer exists. Return to the workflows list."
+
+  defp update_error(%{details: %{code: :validation, fields: fields}}),
+    do: WorkflowStepEditor.validation_message(fields)
+
+  defp update_error(_), do: "Failed to update workflow."
 
   # ── Render ──────────────────────────────────────────────────────
 
@@ -296,14 +407,18 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       <:page_tag>
         <.workflow_status_badge status={@workflow.status} />
       </:page_tag>
-      <div id="workflow-detail" phx-hook="WorkflowExport">
+      <div
+        id="workflow-detail"
+        phx-hook="WorkflowExport"
+        class="[&_.zaq-breadcrumb-row]:flex-wrap [&_.zaq-breadcrumb-trail]:min-w-0 [&_.zaq-breadcrumb-current]:[overflow-wrap:anywhere]"
+      >
         <DSBreadcrumb.page_breadcrumb items={[
           %{label: "Workflows", to: ~p"/bo/workflows"},
           %{label: @workflow.name, current: true}
         ]} />
 
         <%!-- Page actions --%>
-        <div class="flex items-center justify-end gap-2 mb-6">
+        <div class="flex flex-wrap items-center justify-end gap-2 mb-6">
           <DSButton.button
             variant={:primary}
             icon="hero-play"
@@ -320,6 +435,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
             {toggle_status_label(@workflow.status)}
           </DSButton.button>
           <DSButton.button
+            :if={can_edit?(@current_user)}
             variant={:secondary}
             icon="hero-pencil-square"
             icon_only
@@ -339,9 +455,12 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
         </div>
 
         <%!-- Metadata + DAG side by side --%>
-        <div class="flex gap-5 mb-6 items-start">
+        <div class={[
+          "grid grid-cols-1 gap-5 mb-6 items-start",
+          if(@step_editor, do: "md:grid-cols-2", else: "lg:grid-cols-[16rem_minmax(0,1fr)]")
+        ]}>
           <%!-- Details column --%>
-          <div class="w-64 flex-shrink-0">
+          <div class={["min-w-0", @step_editor && "md:col-span-2"]}>
             <div class="bg-white rounded-xl border border-black/[0.08] overflow-hidden divide-y divide-black/[0.06]">
               <%!-- Stats --%>
               <div class="grid grid-cols-2 divide-x divide-black/[0.06]">
@@ -417,7 +536,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
           </div>
 
           <%!-- DAG column --%>
-          <div class="flex-1 min-w-0">
+          <div class="w-full flex-1 min-w-0">
             <p class="font-mono text-[0.7rem] font-semibold text-black/50 uppercase tracking-wider mb-3">
               Flow
             </p>
@@ -429,18 +548,26 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
                 nodes={@workflow.nodes}
                 edges={@workflow.edges}
                 agents_by_id={@agents_by_id}
+                on_node_click={true}
+                select_start={false}
+                selected_step={@step_editor && @step_editor.name}
               />
             </div>
           </div>
+          <WorkflowStepEditor.panel
+            :if={@step_editor}
+            editor={@step_editor}
+            editable={can_edit?(@current_user)}
+          />
         </div>
 
         <%!-- Runs table --%>
         <div>
-          <div class="flex items-center justify-between mb-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <p class="font-mono text-[0.7rem] font-semibold text-black/50 uppercase tracking-wider">
               Runs ({@runs_total})
             </p>
-            <div class="flex items-center gap-1">
+            <div class="flex flex-wrap items-center gap-1">
               <span class="font-mono text-[0.68rem] text-black/35 mr-1">Show</span>
               <button
                 :for={n <- @per_page_options}
@@ -459,7 +586,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
             </div>
           </div>
 
-          <DSTable.table id="workflow-runs-table">
+          <DSTable.table id="workflow-runs-table" wrapper_class="min-w-0 overflow-x-auto">
             <:head>
               <.table_head_row>
                 <.table_cell element={:th}>

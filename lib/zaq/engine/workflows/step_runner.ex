@@ -65,11 +65,14 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
+  alias Zaq.Engine.Workflows.Actions.UpdateWorkflow
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Conditions.WaitingForApproval
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
+  alias Zaq.Engine.Workflows.UpdateAuthorization
   alias Zaq.Engine.Workflows.WorkflowRun
+  alias Zaq.MapUtils
   alias Zaq.Types.WorkflowEvent
 
   @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
@@ -241,6 +244,18 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     end
   end
 
+  defp execute_authorized_action(mod, params, context, timeout_ms, strategy) do
+    with :ok <- authorize_action(mod, params, context) do
+      call_with_strategy(mod, params, context, timeout_ms, strategy)
+    end
+  end
+
+  defp authorize_action(UpdateWorkflow, params, context) do
+    UpdateAuthorization.authorize(context[:actor], MapUtils.fetch(params, :workflow_id))
+  end
+
+  defp authorize_action(_mod, _params, _context), do: :ok
+
   # Map retries are workflow policy. Jido's own retries are disabled.
   defp call_with_strategy(HumanInTheLoop, params, context, timeout, _strategy) do
     call_action(HumanInTheLoop, params, context, timeout)
@@ -288,6 +303,10 @@ defmodule Zaq.Engine.Workflows.StepRunner do
        when is_map(results),
        do: [status: status, results: results]
 
+  defp failure_options(%InvalidInputError{details: %{code: :validation, fields: fields}}, status)
+       when is_map(fields),
+       do: [status: status, results: %{code: :validation, fields: fields}]
+
   defp failure_options(_reason, status), do: [status: status]
 
   defp execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy) do
@@ -321,7 +340,13 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     try do
       result =
         with {:ok, normalized_params} <- ActionContract.normalize(mod, action_params) do
-          call_with_strategy(mod, normalized_params, enriched_context, timeout_ms, strategy)
+          execute_authorized_action(
+            mod,
+            normalized_params,
+            enriched_context,
+            timeout_ms,
+            strategy
+          )
         end
 
       case workflow_result(result) do

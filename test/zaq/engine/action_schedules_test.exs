@@ -354,6 +354,11 @@ defmodule Zaq.Engine.ActionSchedulesTest do
 
       assert {:error, {:unknown_action, 123}} = ActionSchedules.authorize_action(123, nil)
     end
+
+    test "does not expose workflow updates through generic scheduling" do
+      assert {:error, {:unknown_action, "workflow.update"}} =
+               ActionSchedules.authorize_action("workflow.update", nil)
+    end
   end
 
   describe "validate_action_params/2" do

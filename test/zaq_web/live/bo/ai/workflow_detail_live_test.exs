@@ -6,17 +6,20 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
   import Zaq.AccountsFixtures
 
   alias Zaq.Accounts
-  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.{Api, Workflows}
 
   setup :verify_on_exit!
 
   setup %{conn: conn} do
-    user = user_fixture(%{username: "wf-detail-test-#{System.unique_integer([:positive])}"})
+    user = admin_fixture(%{username: "wf-detail-test-#{System.unique_integer([:positive])}"})
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :services@localhost end)
 
     stub(Zaq.NodeRouterMock, :dispatch, fn event ->
       case event.request do
+        %{action: "update"} ->
+          Api.handle_event(event, Keyword.fetch!(event.opts, :action), %{})
+
         %{module: mod, function: fun, args: args} when is_atom(mod) and is_atom(fun) ->
           %{event | response: apply(mod, fun, args)}
 
@@ -539,6 +542,381 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
     end
   end
 
+  describe "step editor" do
+    test "links a missing condition operand to the value field and names the edge", %{conn: conn} do
+      {view, workflow} = open_edge_editor(conn)
+
+      fields = %{
+        "mapping" => %{"0" => %{"key" => "items", "value" => "fetch.rows"}},
+        "condition" => %{"op" => "in", "field" => "fetch.rows", "type" => "", "value" => ""}
+      }
+
+      html = submit_edge(view, fields)
+
+      assert html =~ "fetch → target: value must be a list when op is in."
+
+      assert has_element?(
+               view,
+               ~s(input[name="edges[0][condition][value]"][aria-invalid="true"][aria-describedby="workflow-step-field-error"])
+             )
+
+      assert has_element?(
+               view,
+               ~s(select[name="edges[0][condition][op]"] option[value="in"][selected])
+             )
+
+      assert [%{condition: nil}] = Workflows.get_workflow!(workflow.id).edges
+
+      assert submit_edge(view, put_in(fields, ["condition", "value"], ~s(["a"]))) =~
+               "Workflow step updated."
+
+      assert [%{condition: %{"op" => "in", "value" => ["a"]}}] =
+               Workflows.get_workflow!(workflow.id).edges
+    end
+
+    test "keeps the draft and saved Start edge when its last mapping or condition is removed", %{
+      conn: conn
+    } do
+      for {mapping, condition} <- [
+            {%{"label" => "payload"}, nil},
+            {%{}, %{"op" => "not_empty", "field" => "payload"}}
+          ] do
+        edge = %{from: "start", to: "fetch", mapping: mapping, condition: condition}
+        workflow = workflow_fixture(%{edges: [edge]})
+
+        {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+        render_click(view, "select_step", %{"step_name" => "fetch"})
+
+        fields = %{
+          "mapping" => %{"0" => %{"key" => "", "value" => ""}},
+          "condition" => %{"op" => ""}
+        }
+
+        submit_edge(view, fields)
+
+        assert has_element?(
+                 view,
+                 "#workflow-step-form [role=alert]",
+                 ~s(Start edge to "fetch" must have a mapping or condition.)
+               )
+
+        assert has_element?(
+                 view,
+                 ~s(select[name="edges[0][condition][op]"] option[value=""]),
+                 "Always"
+               )
+
+        refute has_element?(view, ~s(select[name="edges[0][condition][op]"] option[selected]))
+
+        refute has_element?(view, ~s(input[name="edges[0][mapping][0][key]"][value="label"]))
+
+        assert [%{mapping: ^mapping, condition: ^condition}] =
+                 Workflows.get_workflow!(workflow.id).edges
+
+        fields = put_in(fields, ["mapping", "0"], %{"key" => "label", "value" => "payload.text"})
+        assert submit_edge(view, fields) =~ "Workflow step updated."
+
+        assert [%{mapping: %{"label" => "payload.text"}, condition: nil}] =
+                 Workflows.get_workflow!(workflow.id).edges
+      end
+    end
+
+    test "marks the blank mapping source and preserves the saved mapping", %{conn: conn} do
+      {view, workflow} = open_edge_editor(conn)
+
+      assert submit_edge(view, %{
+               "mapping" => %{"0" => %{"key" => "items", "value" => ""}},
+               "condition" => %{"op" => ""}
+             }) =~ "Enter a source path for items."
+
+      assert has_element?(
+               view,
+               ~s(input[name="edges[0][mapping][0][value]"][aria-invalid="true"][aria-describedby="workflow-step-field-error"])
+             )
+
+      assert [%{mapping: %{"items" => "fetch.rows"}}] = Workflows.get_workflow!(workflow.id).edges
+    end
+
+    test "marks the second key when a mapping key is duplicated", %{conn: conn} do
+      {view, workflow} = open_edge_editor(conn)
+
+      assert submit_edge(view, %{
+               "mapping" => %{
+                 "0" => %{"key" => "items", "value" => "fetch.rows"},
+                 "1" => %{"key" => "items", "value" => "fetch.other"}
+               },
+               "condition" => %{"op" => ""}
+             }) =~ "items is listed more than once."
+
+      assert has_element?(
+               view,
+               ~s(input[name="edges[0][mapping][1][key]"][aria-invalid="true"][aria-describedby="workflow-step-field-error"])
+             )
+
+      assert [%{mapping: %{"items" => "fetch.rows"}}] = Workflows.get_workflow!(workflow.id).edges
+    end
+
+    test "renders native step buttons and identifies the selected node", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      refute has_element?(view, ~s(button[aria-label="Inspect start"]))
+
+      assert view
+             |> element(~s(button[type="button"][aria-label="Inspect fetch"]))
+             |> render_click() =~ "Step inputs"
+
+      assert has_element?(view, ~s(button[aria-label="Inspect fetch"][aria-current="true"]))
+    end
+
+    test "selects, cancels and saves a step without changing workflow identity", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      assert render_click(view, "select_step", %{"step_name" => "fetch"}) =~ "Step inputs"
+      refute render_click(view, "cancel_step_edit", %{}) =~ "workflow-step-editor"
+
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("changed")}}
+             }) =~ "Workflow step updated."
+
+      assert [%{params: %{"label" => "changed"}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "edits a batch, a nested action, and its incoming mapping and condition", %{conn: conn} do
+      child = %{
+        "name" => "join",
+        "type" => "action",
+        "module" => "Zaq.Agent.Tools.Workflow.Concat",
+        "params" => %{"separator" => "-"}
+      }
+
+      batch = %{
+        name: "batch",
+        type: "action",
+        module: "Zaq.Agent.Tools.Workflow.Batch",
+        index: 1,
+        params: %{"batch_size" => 3, "process" => [child]}
+      }
+
+      workflow =
+        workflow_fixture(%{
+          nodes: [@valid_node, batch],
+          edges: [%{from: "fetch", to: "batch", mapping: %{"items" => "fetch.rows"}}]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      html = render_click(view, "select_step", %{"step_name" => "batch"})
+      assert html =~ "Batch configuration"
+      assert html =~ "Batch steps"
+      assert html =~ "fetch.rows"
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "batch_size", "value" => "5"}},
+               "children" => %{
+                 "process" => %{
+                   "0" => %{"0" => %{"key" => "separator", "value" => Jason.encode!(",")}}
+                 }
+               },
+               "edges" => %{
+                 "0" => %{
+                   "mapping" => %{"0" => %{"key" => "items", "value" => "fetch.records"}},
+                   "condition" => %{
+                     "op" => "not_empty",
+                     "field" => "fetch.records",
+                     "value" => ""
+                   }
+                 }
+               }
+             }) =~ "Workflow step updated."
+
+      updated = Workflows.get_workflow!(workflow.id)
+      assert [_, %{params: %{"batch_size" => 5, "process" => [nested]}}] = updated.nodes
+      assert nested == put_in(child, ["params", "separator"], ",")
+      assert [%{mapping: %{"items" => "fetch.records"}, condition: condition}] = updated.edges
+      assert condition == %{"op" => "not_empty", "field" => "fetch.records"}
+    end
+
+    test "edits nested mappings independently in process and post-processing steps", %{conn: conn} do
+      child = %{
+        "name" => "join",
+        "type" => "action",
+        "module" => "Zaq.Agent.Tools.Workflow.Concat",
+        "params" => %{"separator" => "-"},
+        "mapping" => %{"parts" => "chunk"}
+      }
+
+      sibling = %{child | "name" => "sibling", "mapping" => %{"parts" => "join.list"}}
+      post_process = %{child | "name" => "format", "mapping" => %{"parts" => "sibling.list"}}
+
+      batch = %{
+        name: "batch",
+        type: "action",
+        module: "Zaq.Agent.Tools.Workflow.Batch",
+        index: 1,
+        params: %{
+          "batch_size" => 3,
+          "process" => [child, sibling],
+          "post_process" => [post_process]
+        }
+      }
+
+      workflow =
+        workflow_fixture(%{
+          nodes: [@valid_node, batch],
+          edges: [%{from: "fetch", to: "batch", mapping: %{"items" => "fetch.rows"}}]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "batch"})
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[process][0][0][value]"][value="chunk"])
+             )
+
+      mappings = %{
+        "process" => %{"0" => %{"0" => %{"key" => "parts", "value" => "chunk.items"}}},
+        "post_process" => %{"0" => %{"0" => %{"key" => "parts", "value" => "join.list"}}}
+      }
+
+      assert view
+             |> form("#workflow-step-form", %{"child_mappings" => mappings})
+             |> render_submit() =~ "Workflow step updated."
+
+      updated = Workflows.get_workflow!(workflow.id)
+      assert updated.edges == workflow.edges
+
+      assert [
+               _,
+               %{
+                 params: %{
+                   "process" => [updated_child, ^sibling],
+                   "post_process" => [updated_post]
+                 }
+               }
+             ] =
+               updated.nodes
+
+      assert updated_child == put_in(child, ["mapping", "parts"], "chunk.items")
+      assert updated_post == put_in(post_process, ["mapping", "parts"], "join.list")
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "batch"})
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[process][0][0][value]"][value="chunk.items"])
+             )
+
+      assert has_element?(
+               view,
+               ~s(input[name="child_mappings[post_process][0][0][value]"][value="join.list"])
+             )
+    end
+
+    test "preserves invalid input and shows an actionable error", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => "invalid-json"}}
+             }) =~ "label must be a valid JSON value"
+
+      assert has_element?(view, "#workflow-step-field-error[role=alert]")
+      assert has_element?(view, ~s(a[href="#workflow-step-field-error"]), "Review invalid field")
+
+      assert has_element?(
+               view,
+               "input[value=invalid-json][aria-invalid=true][aria-describedby=workflow-step-field-error]"
+             )
+
+      assert [%{params: %{}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "reports a saved step when its follow-up read fails", %{conn: conn} do
+      workflow = workflow_fixture()
+      path = ~p"/bo/workflows/#{workflow.id}"
+      {:ok, view, _html} = live(conn, path)
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        case event.request do
+          %{action: "update"} -> Api.handle_event(event, :workflow, %{})
+          %{function: :get_workflow!} -> %{event | response: {:error, :unavailable}}
+          _ -> event
+        end
+      end)
+
+      assert {:error, {:live_redirect, %{to: ^path}}} =
+               render_submit(view, "save_step_edit", %{
+                 "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("saved")}}
+               })
+
+      assert %{"info" => "Workflow saved. Reloading to show the saved changes."} =
+               assert_redirect(view, path)
+
+      assert [%{params: %{"label" => "saved"}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "shows concurrent edits without discarding the submitted draft", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert {:ok, _} = Workflows.update_workflow(workflow, %{name: "Concurrent rename"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("draft")}}
+             }) =~ "Another edit changed this workflow."
+
+      assert has_element?(view, "#workflow-step-form input[value=label]")
+
+      assert %{name: "Concurrent rename", nodes: [%{params: %{}}]} =
+               Workflows.get_workflow!(workflow.id)
+    end
+
+    test "rejects forged save events without dispatching an update", %{conn: conn} do
+      workflow = workflow_fixture()
+      user = user_fixture()
+      {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
+      conn = init_test_session(conn, %{user_id: user.id})
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        flunk("Unauthorized event was dispatched: #{inspect(event.request)}")
+      end)
+
+      assert render_submit(view, "save_step_edit", %{}) =~ "Administrator access is required"
+
+      assert render_submit(view, "save_edit", %{"name" => "Otherwise valid", "description" => ""}) =~
+               "Administrator access is required"
+    end
+  end
+
+  defp open_edge_editor(conn) do
+    workflow =
+      workflow_fixture(%{
+        nodes: [@valid_node, %{@valid_node | name: "target", index: 1}],
+        edges: [%{from: "fetch", to: "target", mapping: %{"items" => "fetch.rows"}}]
+      })
+
+    {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+    render_click(view, "select_step", %{"step_name" => "target"})
+    {view, workflow}
+  end
+
+  defp submit_edge(view, fields) do
+    render_submit(view, "save_step_edit", %{
+      "inputs" => %{"0" => %{"key" => "", "value" => ""}},
+      "edges" => %{"0" => fields}
+    })
+  end
+
   describe "helper fallbacks" do
     test "redirects when fetch_workflow returns non-workflow response", %{conn: conn} do
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
@@ -805,7 +1183,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :update_workflow, args: [_w, %{name: _, description: _}]} ->
+          %{action: "update", updates: %{"name" => _, "description" => _}} ->
             %{event | response: :error}
 
           %{module: mod, function: fun, args: args} ->
