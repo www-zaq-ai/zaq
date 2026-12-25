@@ -37,6 +37,53 @@ defmodule Zaq.Permissions do
 
   @type resource :: struct() | {String.t(), String.t() | integer()}
 
+  @doc "Queries type-wide read grants for existing non-Everyone teams."
+  def team_type_grants do
+    from grant in ResourcePermission,
+      join: team in Team,
+      on: team.id == grant.team_id,
+      where: grant.scope == :resource_type,
+      where: is_nil(team.system_key) or team.system_key != "everyone"
+  end
+
+  @doc "Grants a Team type-wide read access once, returning whether it changed."
+  def grant_team_type(resource_type, team_id) do
+    Repo.transact(fn ->
+      eligible_team =
+        from team in Team,
+          where: team.id == ^team_id,
+          where: is_nil(team.system_key) or team.system_key != "everyone",
+          select: team.id,
+          lock: "FOR SHARE"
+
+      with id when not is_nil(id) <- Repo.one(eligible_team),
+           {:ok, grant} <-
+             resource_type
+             |> ResourcePermission.team_type_changeset(team_id)
+             |> Repo.insert(
+               on_conflict: :nothing,
+               conflict_target:
+                 {:unsafe_fragment, "(resource_type, team_id) WHERE scope = 'resource_type'"}
+             ) do
+        {:ok, not is_nil(grant.id)}
+      else
+        nil -> {:error, :unknown_team}
+        {:error, _reason} = error -> error
+      end
+    end)
+  end
+
+  @doc "Revokes only the type-wide grant that the administrator saw."
+  def revoke_team_type(resource_type, team_id, grant_id) do
+    {count, _} =
+      team_type_grants()
+      |> where([grant], grant.resource_type == ^resource_type and grant.team_id == ^team_id)
+      |> where([grant], grant.id == ^grant_id)
+      |> Repo.delete_all()
+
+    {:ok, count == 1}
+  end
+
   @doc """
   Grants access rights to a person or team for the given resource.
 

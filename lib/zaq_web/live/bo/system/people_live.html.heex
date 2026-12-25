@@ -156,6 +156,71 @@
                 </DSTable.table_row>
               </:body>
             </DSTable.table>
+            <section
+              :if={@resource_access_matrix != :hidden}
+              class="mt-6"
+              aria-labelledby="team-resource-access-label"
+            >
+              <h2 id="team-resource-access-label" class="zaq-text-h3">
+                Resource access
+              </h2>
+              <p class="zaq-text-body mb-3">
+                Allow team members to query all current and future records of a resource type.
+              </p>
+              <%= case @resource_access_matrix do %>
+                <% :unavailable -> %>
+                  <p class="zaq-text-body">Resource access could not be loaded.</p>
+                  <DSButton.button
+                    id="reload-team-resource-access"
+                    variant={:secondary}
+                    phx-click="reload_permissions"
+                  >
+                    Reload permissions
+                  </DSButton.button>
+                <% %{teams: []} -> %>
+                  <p class="zaq-text-body">Create a team to grant resource access.</p>
+                <% %{teams: teams, rows: rows} -> %>
+                  <DSTable.table
+                    id="team-resource-access-table"
+                    min_width="640px"
+                    wrapper_class="relative overflow-x-auto max-w-full"
+                  >
+                    <:head>
+                      <DSTable.table_head_row>
+                        <DSTable.table_cell element={:th} nowrap>Permission</DSTable.table_cell>
+                        <DSTable.table_cell :for={team <- teams} element={:th}>
+                          <span class="block min-w-32 max-w-64 break-words">{team.name}</span>
+                        </DSTable.table_cell>
+                      </DSTable.table_head_row>
+                    </:head>
+                    <:body>
+                      <DSTable.table_row :for={row <- rows}>
+                        <DSTable.table_cell element={:th} nowrap>{row.label}</DSTable.table_cell>
+                        <DSTable.table_cell :for={team <- teams}>
+                          <% grant_id = Map.get(row.grants, team.id) %>
+                          <DSSwitch.switch
+                            id={"team-resource-access-#{team.id}-#{row.key}"}
+                            label={"#{row.label} — #{team.name}"}
+                            class="zaq-permission-switch relative [&_.zaq-switch-text]:sr-only"
+                            checked={not is_nil(grant_id)}
+                            form_hidden={false}
+                            phx-click={
+                              JS.push("set_team_resource_access",
+                                value: %{
+                                  team_id: team.id,
+                                  resource_type: row.key,
+                                  enabled: is_nil(grant_id),
+                                  grant_id: grant_id
+                                }
+                              )
+                            }
+                          />
+                        </DSTable.table_cell>
+                      </DSTable.table_row>
+                    </:body>
+                  </DSTable.table>
+              <% end %>
+            </section>
           </div>
         <% else %>
           <p class="zaq-text-body">Permissions need to be reloaded before making changes.</p>

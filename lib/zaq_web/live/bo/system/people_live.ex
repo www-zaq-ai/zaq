@@ -32,6 +32,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
       |> assign(:teams, [])
       |> assign(:active_tab, :people)
       |> assign(:permissions_matrix, nil)
+      |> assign(:resource_access_matrix, :hidden)
       |> assign(:permissions_generation, 0)
       |> assign(:loading, false)
       |> assign(:error, nil)
@@ -146,6 +147,48 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
 
   def handle_event("reload_permissions", _params, socket),
     do: {:noreply, refresh_permissions(socket)}
+
+  def handle_event(
+        "set_team_resource_access",
+        %{"team_id" => team_id, "resource_type" => resource_type, "enabled" => enabled} = params,
+        %{assigns: %{active_tab: :permissions}} = socket
+      )
+      when is_integer(team_id) and is_binary(resource_type) and is_boolean(enabled) do
+    request =
+      if enabled do
+        %{op: :grant, team_id: team_id, resource_type: resource_type}
+      else
+        %{
+          op: :revoke,
+          team_id: team_id,
+          resource_type: resource_type,
+          grant_id: params["grant_id"]
+        }
+      end
+
+    result = resource_access_command(socket, request)
+    socket = refresh_permissions(socket)
+
+    case result do
+      {:ok, _changed?} ->
+        {:noreply, socket}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Resource access could not be changed. Try again.")}
+    end
+  end
+
+  def handle_event(
+        "set_team_resource_access",
+        _params,
+        %{assigns: %{active_tab: :permissions}} = socket
+      ),
+      do:
+        {:noreply,
+         socket |> refresh_permissions() |> put_flash(:error, "Invalid resource access change.")}
+
+  def handle_event("set_team_resource_access", _params, socket),
+    do: {:noreply, socket}
 
   # ── Merge ────────────────────────────────────────────────────────────────
 
@@ -1029,7 +1072,17 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   defp refresh_permissions(socket) do
     # Native checkboxes mutate before the event. Reconcile their DOM even when
     # the authoritative matrix equals the previous assign (failed/no-op writes).
-    socket = update(socket, :permissions_generation, &(&1 + 1))
+    resource_access =
+      case resource_access_command(socket, %{op: :list}) do
+        {:ok, matrix} -> matrix
+        {:error, :unauthorized} -> :hidden
+        _ -> :unavailable
+      end
+
+    socket =
+      socket
+      |> update(:permissions_generation, &(&1 + 1))
+      |> assign(:resource_access_matrix, resource_access)
 
     case people_command(:permissions_matrix, %{}) do
       {:ok, matrix} ->
@@ -1040,6 +1093,13 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
         |> assign(:permissions_matrix, nil)
         |> put_flash(:error, "Permissions could not be loaded. Reload before making changes.")
     end
+  end
+
+  defp resource_access_command(socket, request) do
+    EngineDispatch.dispatch(:team_resource_access, request,
+      actor: %{user_id: socket.assigns.current_user.id},
+      confidential: true
+    )
   end
 
   defp permission_scope_key(:everyone), do: "everyone"

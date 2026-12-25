@@ -44,6 +44,7 @@ defmodule Zaq.Permissions.ResourcePermission do
   @type t :: %__MODULE__{}
 
   schema "resource_permissions" do
+    field :scope, Ecto.Enum, values: [:resource, :resource_type], default: :resource
     field :resource_type, :string
     field :resource_id, :string
     belongs_to :person, Person
@@ -52,6 +53,17 @@ defmodule Zaq.Permissions.ResourcePermission do
     field :source_key, :string, default: "manual"
 
     timestamps(type: :utc_datetime)
+  end
+
+  @doc "Builds a manual, type-wide read grant for a Team."
+  def team_type_changeset(resource_type, team_id) do
+    %__MODULE__{scope: :resource_type, resource_type: resource_type, team_id: team_id}
+    |> change()
+    |> validate_required([:resource_type, :team_id])
+    |> foreign_key_constraint(:team_id, name: :document_permissions_team_id_fkey)
+    |> foreign_key_constraint(:team_id)
+    |> check_constraint(:scope, name: :resource_permissions_scope_check)
+    |> unique_constraint([:resource_type, :team_id], name: :uix_resource_perm_team_type)
   end
 
   def changeset(permission, attrs) do

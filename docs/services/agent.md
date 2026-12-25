@@ -640,6 +640,7 @@ without safe permission mutation support return `:unsupported`.
 ### Resource Query Tool (`Zaq.Agent.Tools.Resources.QueryResources`, key `resources.query`)
 - `Zaq.Engine.Resources.Fields` supplies the output, filter, search and sort field lists for the tool definition and validation. Agent dispatches both `describe` and `query` to Engine, which owns schema bindings, authorization and database access.
 - Omit `fields` to return all allowlisted output fields for resources the caller can read. Invalid output fields, filter keys and sort fields return a validation error with the corresponding allowlist and a correction hint.
+- Super administrators can grant **Resource access** in **People → Permissions**. A grant lets current team members query all records of that type. It applies to People, BO users, AI providers, channel configurations, and incoming routing rules. Revoking it preserves grants on individual records. It does not grant notification access or change which fields the query can return.
 
 ### BO User Notification Tool (`Zaq.Agent.Tools.Accounts.NotifyUsers`, key `accounts.notify_users`)
 - Sends one subject/body to BO users selected with `resources.query` by dispatching a `:notify_users` event to the Engine node.

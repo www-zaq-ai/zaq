@@ -21,18 +21,35 @@ defmodule Zaq.Engine.Resources.Registry do
     "agent" => %{module: Zaq.Agent.ConfiguredAgent, public?: true, default_sort: :name},
     "mcp" => %{module: Zaq.Agent.MCP.Endpoint, public?: true, default_sort: :name},
     "skill" => %{module: Zaq.Agent.Skill, public?: true, default_sort: :name},
-    "user" => %{module: Zaq.Accounts.User, public?: false, default_sort: :username},
-    "person" => %{module: Zaq.Accounts.Person, public?: false, default_sort: :full_name},
+    "user" => %{
+      module: Zaq.Accounts.User,
+      public?: false,
+      default_sort: :username,
+      team_read_label: "Read all Back Office users"
+    },
+    "person" => %{
+      module: Zaq.Accounts.Person,
+      public?: false,
+      default_sort: :full_name,
+      team_read_label: "Read all people"
+    },
     "ai_provider" => %{
       module: Zaq.System.AIProviderCredential,
       public?: false,
-      default_sort: :name
+      default_sort: :name,
+      team_read_label: "Read all AI providers"
     },
-    "channel_config" => %{module: Zaq.Engine.ChannelConfig, public?: false, default_sort: :name},
+    "channel_config" => %{
+      module: Zaq.Engine.ChannelConfig,
+      public?: false,
+      default_sort: :name,
+      team_read_label: "Read all channel configurations"
+    },
     "incoming_message_routing_rule" => %{
       module: Zaq.Engine.IncomingMessageRoutingRule,
       public?: false,
-      default_sort: :id
+      default_sort: :id,
+      team_read_label: "Read all incoming routing rules"
     }
   }
 
@@ -41,6 +58,17 @@ defmodule Zaq.Engine.Resources.Registry do
 
   @spec keys() :: [String.t()]
   def keys, do: Enum.map(Fields.all(), & &1.key)
+
+  @doc "Returns descriptors eligible for type-wide Team read grants."
+  def team_read_types, do: Enum.filter(all(), &Map.has_key?(&1, :team_read_label))
+
+  @doc "Returns the canonical permission type for a resource descriptor."
+  def permission_type(%{module: module}) do
+    module
+    |> Module.split()
+    |> List.last()
+    |> Macro.underscore()
+  end
 
   @spec get(String.t()) :: {:ok, descriptor()} | {:error, {:unknown_resource_type, String.t()}}
   def get(key) do

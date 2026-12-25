@@ -184,6 +184,22 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
 
   # ── Mount ─────────────────────────────────────────────────────────────────
 
+  test "super admin toggles type-wide read through the Resource access matrix", %{conn: conn} do
+    {:ok, user} = Accounts.change_password(super_admin_fixture(), %{password: "StrongPass1!"})
+    team = team_fixture()
+    conn = init_test_session(conn, %{user_id: user.id})
+    {:ok, view, _} = live(conn, ~p"/bo/people")
+    render_click(view, "switch_tab", %{"tab" => "permissions"})
+
+    selector = "#team-resource-access-#{team.id}-person"
+    assert has_element?(view, selector <> "[aria-checked=false]")
+    view |> element(selector) |> render_click()
+    assert has_element?(view, selector <> "[aria-checked=true]")
+    view |> element(selector) |> render_click()
+    assert has_element?(view, selector <> "[aria-checked=false]")
+    assert has_element?(view, "#people-permissions-table")
+  end
+
   test "permissions tab writes independent desired states and reloads explicit grants", %{
     conn: conn
   } do

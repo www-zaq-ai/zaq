@@ -10,6 +10,7 @@ defmodule Zaq.Engine.Resources.Query do
   import Ecto.Query
 
   alias Zaq.Accounts.People
+  alias Zaq.Accounts.Person
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.Resources.Fields
@@ -62,8 +63,8 @@ defmodule Zaq.Engine.Resources.Query do
   end
 
   @doc """
-  Returns the descriptor's base Ecto query with the same private-resource
-  authorization enforced by `resources.query`.
+  Returns a base query using exact-record read grants. Consumers such as
+  notifications do not use the type-wide grants available to resource queries.
   """
   @spec authorized_query(map(), map()) :: {:ok, Ecto.Query.t()} | {:error, term()}
   def authorized_query(%{public?: true, module: module}, _context),
@@ -79,13 +80,13 @@ defmodule Zaq.Engine.Resources.Query do
 
   defp private_authorized_query(%{module: module} = descriptor, context) do
     {person_id, team_ids} = authorization_subject(context)
-    resource_type = resource_type(descriptor.module)
+    resource_type = Registry.permission_type(descriptor)
     subject_condition = permission_subject_condition(person_id, team_ids)
 
     permission_condition =
       dynamic(
         [perm],
-        perm.resource_type == ^resource_type and
+        perm.scope == :resource and perm.resource_type == ^resource_type and
           fragment("? = ANY(?)", "read", perm.access_rights) and ^subject_condition
       )
 
@@ -102,6 +103,36 @@ defmodule Zaq.Engine.Resources.Query do
 
     from(row in subquery(authorized_resources))
   end
+
+  defp resource_query(%{team_read_label: _, module: module} = descriptor, context) do
+    with false <- skip_permissions?(context),
+         person_id when person_id in 1..9_223_372_036_854_775_807 <-
+           ActorNormalizer.person_id(validated_actor(context)) do
+      resource_type = Registry.permission_type(descriptor)
+      exact_ids = from row in private_authorized_query(descriptor, context), select: row.id
+
+      team_access =
+        Permissions.team_type_grants()
+        |> join(:inner, [grant, _team], person in Person,
+          on:
+            person.id == ^person_id and person.status == "active" and
+              fragment("? = ANY(?)", grant.team_id, person.team_ids)
+        )
+        |> where([grant], grant.resource_type == ^resource_type)
+        |> select([grant], grant.id)
+
+      authorized_resources =
+        from row in module,
+          where: row.id in subquery(exact_ids) or exists(subquery(team_access))
+
+      # Keep resource reads distinct from actor lookups in query telemetry.
+      {:ok, from(row in subquery(authorized_resources))}
+    else
+      _ -> authorized_query(descriptor, context)
+    end
+  end
+
+  defp resource_query(descriptor, context), do: authorized_query(descriptor, context)
 
   defp permission_subject_condition(nil, team_ids), do: dynamic([perm], perm.team_id in ^team_ids)
 
@@ -155,7 +186,7 @@ defmodule Zaq.Engine.Resources.Query do
     do: Repo.get(module, id)
 
   defp get_authorized_resource(%{module: _module} = descriptor, id, context) do
-    with {:ok, query} <- authorized_query(descriptor, context) do
+    with {:ok, query} <- resource_query(descriptor, context) do
       query
       |> where([row], row.id == ^id)
       |> Repo.one()
@@ -163,7 +194,7 @@ defmodule Zaq.Engine.Resources.Query do
   end
 
   defp list_resources(descriptor, params, context) do
-    with {:ok, query} <- authorized_query(descriptor, context) do
+    with {:ok, query} <- resource_query(descriptor, context) do
       page_limit = page_limit(params, descriptor)
       page_offset = page_offset(params)
       fields = requested_fields(descriptor, params)
@@ -463,17 +494,19 @@ defmodule Zaq.Engine.Resources.Query do
   defp clamp_integer(_value, default, _min, _max), do: default
 
   defp authorization_subject(context) do
-    declared_actor = Map.get(context, :actor) || Map.get(context, "actor")
-
-    actor =
-      case ExecutionActor.validate(declared_actor) do
-        {:ok, actor} -> actor
-        {:error, _reason} -> nil
-      end
-
+    actor = validated_actor(context)
     person_id = ActorNormalizer.person_id(actor)
     team_ids = actor_team_ids(actor, person_id)
     {person_id, Permissions.with_everyone_team_ids(team_ids)}
+  end
+
+  defp validated_actor(context) do
+    declared_actor = Map.get(context, :actor) || Map.get(context, "actor")
+
+    case ExecutionActor.validate(declared_actor) do
+      {:ok, actor} -> actor
+      {:error, _reason} -> nil
+    end
   end
 
   defp actor_team_ids(_actor, nil), do: []
@@ -490,13 +523,6 @@ defmodule Zaq.Engine.Resources.Query do
 
   defp skip_permissions?(context) do
     Map.get(context, :skip_permissions) == true or Map.get(context, "skip_permissions") == true
-  end
-
-  defp resource_type(module) do
-    module
-    |> Module.split()
-    |> List.last()
-    |> Macro.underscore()
   end
 
   defp present?(value), do: value not in [nil, ""]
