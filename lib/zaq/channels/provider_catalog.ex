@@ -30,6 +30,7 @@ defmodule Zaq.Channels.ProviderCatalog do
     :sheet_create,
     :sheet_add_tab,
     :sheet_update_values,
+    :sheet_format_range,
     :sheet_append_values,
     :sheet_clear_values,
     :sheet_delete_tab
@@ -186,6 +187,7 @@ defmodule Zaq.Channels.ProviderCatalog do
     do: ["values.update", "values.batch_update"]
 
   def capability_action_suffixes(:sheet_append_values), do: ["values.append"]
+  def capability_action_suffixes(:sheet_format_range), do: ["google.sheets.range.format"]
   def capability_action_suffixes(:sheet_clear_values), do: ["values.clear", "values.batch_clear"]
   def capability_action_suffixes(:sheet_delete_tab), do: ["sheet.delete"]
   def capability_action_suffixes(_capability), do: []
