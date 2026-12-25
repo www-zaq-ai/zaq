@@ -58,6 +58,7 @@ const liveSocket = new LiveSocket("/live", Socket, {
       liveViewHooks["ZaqWeb.Components.DesignSystem.ModelModalities.ModalityTooltips"],
     "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange":
       liveViewHooks["ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange"],
+    DialogOverlay: liveViewHooks.DialogOverlay,
     PeopleBulkDeleteDialog: liveViewHooks.DialogOverlay,
     PeoplePermissions,
     PeopleAuthForm,

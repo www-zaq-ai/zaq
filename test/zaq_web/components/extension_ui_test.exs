@@ -37,10 +37,12 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   alias Zaq.System, as: SystemSettings
   alias Zaq.System.Actions.WriteSetting
   alias Zaq.System.Config, as: SystemConfig
+  alias Zaq.TestSupport.HistoryBrowser
   alias ZaqWeb.Components.ExtensionUI.{Host, Renderer}
 
   @inventory "checkpoint.inventory-b"
   @licensing "gateway.licensing"
+  @browser_runner "test/e2e/support/extension-ui-browser.cjs"
 
   defmodule Surface do
     use ZaqWeb, :live_view
@@ -1213,6 +1215,175 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert encrypted_licensing_rows() == persisted
   end
 
+  for engine <- ~w(chromium firefox webkit) do
+    @tag :real_browser
+    @tag browser_engine: engine
+    @tag timeout: 240_000
+    test "#{engine}: native licensing and Inventory across navigation, role loss and reconnect" do
+      enable_licensing_rehearsal()
+      {_server, gateway, root} = start_named_peer(:combined)
+      admin = browser_admin()
+      staff = staff_fixture()
+
+      HistoryBrowser.run!(
+        %{
+          runner: @browser_runner,
+          engine: unquote(engine),
+          flow: :combined,
+          username: admin.username,
+          initial: Path.join(root, "initial.zaqlic"),
+          renewal: Path.join(root, "renewal.zaqlic")
+        },
+        fn
+          "disconnect", state ->
+            assert map_size(encrypted_licensing_rows()) == 3
+            persisted = encrypted_licensing_rows()
+            Rust.stop(gateway)
+            {%{}, Map.put(state, :persisted, persisted)}
+
+          "reconnect", state ->
+            :ok = stop_supervised(root)
+            start_peer(Renderer.offers(), :combined, Extension, seed?: false)
+            {%{}, state}
+
+          "authorization", state ->
+            assert encrypted_licensing_rows() == state.persisted
+            assert {:ok, _} = Accounts.update_user(admin, %{role_id: staff.role_id})
+            {%{}, state}
+        end
+      )
+    end
+
+    @tag :real_browser
+    @tag browser_engine: engine
+    @tag timeout: 180_000
+    test "#{engine}: signed Fetch repeats through fresh controls with ordered results" do
+      enable_licensing_rehearsal()
+      suspend_default_extension()
+      start_peer(Renderer.offers(), :licensing_fetch, Extension, portal_mode: "valid")
+      admin = browser_admin()
+
+      HistoryBrowser.run!(
+        %{
+          runner: @browser_runner,
+          engine: unquote(engine),
+          flow: :fetch,
+          username: admin.username
+        },
+        fn
+          "fetched", state ->
+            assert map_size(encrypted_license_selection()) == 3
+            {%{}, Map.put(state, :persisted, encrypted_license_selection())}
+
+          "fetched-again", state ->
+            assert encrypted_license_selection() == state.persisted
+            {%{}, state}
+        end
+      )
+    end
+  end
+
+  for engine <- ~w(chromium firefox webkit) do
+    @tag :real_browser
+    @tag browser_engine: engine
+    @tag timeout: 180_000
+    test "#{engine}: a configuration tab retains ordinary edits and clears rejected protected input" do
+      suspend_default_extension()
+      {_server, gateway} = start_validation_peer(:configuration)
+      admin = browser_admin()
+
+      HistoryBrowser.run!(
+        %{
+          runner: @browser_runner,
+          engine: unquote(engine),
+          flow: :validation,
+          username: admin.username
+        },
+        fn
+          "configuration-opened", state ->
+            assert_receive {:gateway_ui_request, ^gateway, request_id,
+                            %{operation: {:render, _}}},
+                           2_000
+
+            push_peer_reply(gateway, request_id, %UiReply{outcome: {:view, validation_view()}})
+            {%{}, state}
+
+          "configuration-rejected", state ->
+            request_id = assert_browser_submission(gateway, 0)
+
+            push_peer_reply(gateway, request_id, %UiReply{
+              mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+              outcome: {:validation_present, true},
+              field_outcomes: [
+                %UiOutcome{
+                  domain: :OUTCOME_DOMAIN_FIELD,
+                  binding_id: "secret",
+                  field_code: :FIELD_CODE_INVALID
+                }
+              ]
+            })
+
+            {%{}, state}
+
+          "configuration-saved", state ->
+            request_id = assert_browser_submission(gateway, 1)
+
+            push_peer_reply(gateway, request_id, %UiReply{
+              mutation_status: :MUTATION_STATUS_APPLIED,
+              outcome: {:ack, true}
+            })
+
+            {%{}, state}
+        end
+      )
+    end
+  end
+
+  defp assert_browser_submission(gateway, count) do
+    assert_receive {:gateway_ui_request, ^gateway, id,
+                    %{operation: {:interact, %{submission: {:values, values}}}}},
+                   2_000
+
+    assert [%{id: "count", value: %{value: {:integer_value, ^count}}}] = values.fields
+    assert [%{binding_id: "secret", data: "synthetic-browser-value"}] = values.protected_text
+    id
+  end
+
+  for engine <- ~w(chromium firefox webkit) do
+    @tag :real_browser
+    @tag browser_engine: engine
+    @tag timeout: 240_000
+    test "#{engine}: inactive history pages and stale recovery require an explicit selection" do
+      enable_licensing_rehearsal()
+      {_server, _gateway, root} = start_named_peer(:licensing_history)
+      admin = browser_admin()
+
+      HistoryBrowser.run!(
+        %{
+          runner: @browser_runner,
+          engine: unquote(engine),
+          flow: :history,
+          username: admin.username,
+          renewal: Path.join(root, "renewal.zaqlic")
+        },
+        fn
+          "renewal-installed", state ->
+            {%{}, Map.put(state, :persisted, encrypted_licensing_rows())}
+
+          "stale-recovered", state ->
+            assert encrypted_licensing_rows() == state.persisted
+            {%{}, state}
+        end
+      )
+    end
+  end
+
+  defp browser_admin do
+    admin = super_admin_fixture(%{must_change_password: false})
+    {:ok, admin} = Accounts.change_password(admin, %{password: "StrongPass1!"})
+    admin
+  end
+
   defp encrypted_licensing_rows do
     Repo.all(
       from config in SystemConfig,
@@ -1249,20 +1420,44 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     )
   end
 
-  defp start_validation_peer do
+  defp start_validation_peer(mode \\ :page) do
     renderers =
       for key <- ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard),
           do: %UiVersionedKey{key: key, version: 1}
 
-    declaration = %UiDeclaration{id: "form", title: "Validation", role: :DECLARATION_ROLE_PAGE}
+    {declarations, slots, placement, name} = validation_placement(mode)
 
     manifest = %UiManifest{
       manifest_revision: "validation",
       selected_renderers: renderers,
-      providers: [%UiProvider{provider_id: "validation", declarations: [declaration]}]
+      providers: [%UiProvider{provider_id: "validation", declarations: declarations}]
     }
 
-    start_controlled_peer(%UiDiscover{renderer_offers: renderers}, [], manifest, nil)
+    start_controlled_peer(
+      %UiDiscover{slots: slots, renderer_offers: renderers},
+      placement,
+      manifest,
+      name
+    )
+  end
+
+  defp validation_placement(:page) do
+    declaration = %UiDeclaration{id: "form", title: "Validation", role: :DECLARATION_ROLE_PAGE}
+    {[declaration], [], [], nil}
+  end
+
+  defp validation_placement(:configuration) do
+    slot = %UiVersionedKey{key: "system-config.tabs", version: 1}
+    contribution = %UiDeclaration{id: "form", role: :DECLARATION_ROLE_CONTRIBUTION, slot: slot}
+
+    tab = %UiDeclaration{
+      id: "settings",
+      role: :DECLARATION_ROLE_CONFIG_TAB,
+      label: "Validation settings",
+      contribution_id: "form"
+    }
+
+    {[contribution, tab], [slot], [editable_slots: [slot.key]], Extension}
   end
 
   defp start_controlled_licensing_peer do
@@ -1498,7 +1693,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   defp editable_slots(:combined), do: ~w(addons.intro.actions addons.content system-config.tabs)
 
-  defp editable_slots(mode) when mode in [:licensing, :licensing_fetch],
+  defp editable_slots(mode) when mode in [:licensing, :licensing_fetch, :licensing_history],
     do: ~w(addons.intro.actions addons.content)
 
   defp editable_slots(_checkpoint), do: ["system-config.tabs"]
@@ -1517,6 +1712,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   defp fixture(:licensing_fetch) do
     {"GATEWAY_UI_LICENSING_FETCH_FIXTURE",
      "enrollment_tests::licensing_ui::zaq_ui_licensing_fetch_fixture"}
+  end
+
+  defp fixture(:licensing_history) do
+    {"GATEWAY_UI_LICENSING_HISTORY_FIXTURE",
+     "enrollment_tests::licensing_ui::zaq_ui_licensing_history_fixture"}
   end
 
   defp fixture(:combined) do
@@ -1553,19 +1753,32 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert {:ok, ["POST"]} = SystemSettings.replace_http_allowed_methods(["POST"])
   end
 
-  defp seed_peer(checkpoint, root) when checkpoint in [:licensing, :licensing_fetch, :combined] do
-    assert {:ok, %{}} =
-             WriteSetting.run(
-               %{
-                 key: "portal_enrollment_v1",
-                 encrypted: true,
-                 value: File.read!(Path.join(root, "enrollment.json"))
-               },
-               %{settings_prefix: "system.extension.gateway_state."}
-             )
+  defp seed_peer(checkpoint, root)
+       when checkpoint in [:licensing, :licensing_fetch, :licensing_history, :combined] do
+    write_gateway_setting("portal_enrollment_v1", File.read!(Path.join(root, "enrollment.json")))
+
+    if checkpoint == :licensing_history do
+      settings = root |> Path.join("history-settings.json") |> File.read!() |> Jason.decode!()
+      {head, blobs} = Map.pop!(settings, "license_v1.head")
+      assert map_size(blobs) == 21
+
+      Enum.each(blobs, fn {"license_v1.blob." <> _ = key, value} ->
+        write_gateway_setting(key, value)
+      end)
+
+      write_gateway_setting("license_v1.head", head)
+    end
   end
 
   defp seed_peer(_checkpoint, _root), do: :ok
+
+  defp write_gateway_setting(key, value) do
+    assert {:ok, %{}} =
+             WriteSetting.run(
+               %{key: key, encrypted: true, value: value},
+               %{settings_prefix: "system.extension.gateway_state."}
+             )
+  end
 
   defp wait_for_catalog(_server, 0, _ready?), do: flunk("Gateway did not install its catalog")
 

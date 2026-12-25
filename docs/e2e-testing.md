@@ -214,6 +214,25 @@ artifacts retain the HTML report, JSON results and failure traces. See
 [PR validation and rollout](workflows.md#pr-validation-and-rollout) before
 enabling selection on PRs.
 
+### Extension UI and licensing (isolated, no reset)
+
+The extension browser matrix uses the real BO Endpoint and authenticated
+Gateway fixtures inside SQL Sandbox. Install the three Playwright engines,
+build local assets, and point `GATEWAY_UI_COMBINED_FIXTURE`,
+`GATEWAY_UI_LICENSING_FETCH_FIXTURE`, and `GATEWAY_UI_LICENSING_HISTORY_FIXTURE`
+at the current executable pins from Gateway's `docs/ui-licensing-checkpoint.md`.
+
+```sh
+mix test test/zaq_web/components/extension_ui_test.exs --only real_browser
+```
+
+Use `--only browser_engine:chromium` on the same file to run a single engine.
+The suite covers Inventory navigation and focus return, protected settings
+validation, effective and inactive licensing views, repeat Upload and signed
+Fetch, snapshot recovery, and authorization loss or reconnect. It uses
+synthetic licenses and a loopback Portal for Fetch. It does not reset a shared
+E2E database or expose test-only HTTP routes.
+
 ### Channel history execution journey (isolated, no reset)
 
 After explicit PR B behavior approval, the consolidated history browser journeys

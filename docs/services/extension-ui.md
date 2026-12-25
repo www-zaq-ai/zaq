@@ -205,6 +205,9 @@ The check sends confidential BO client requests from a separate Erlang node.
 The Engine uses its real managed Gateway stream, rejects a gesture from a
 different BO session, and drops view scopes when the originating node stops.
 
+The [isolated browser matrix](../e2e-testing.md#extension-ui-and-licensing-isolated-no-reset)
+exercises these scopes through the native BO routes with synthetic Gateway fixtures.
+
 Set `GATEWAY_UI_COMBINED_FIXTURE` to the combined launcher documented in
 Gateway's `docs/ui-licensing-checkpoint.md`, then run:
 
