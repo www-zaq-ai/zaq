@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.21.0](https://github.com/www-zaq-ai/zaq/compare/v0.20.2...v0.21.0) (2026-12-25)
+
+
+### Features
+
+* **workflows:** add ephemeral execution mode ([#1046](https://github.com/www-zaq-ai/zaq/issues/1046)) ([0c18db3](https://github.com/www-zaq-ai/zaq/commit/0c18db3e1c1dd5ec9a9e63021a943cbdffac9b47))
+* **workflows:** support nested conditions and clean up chat ingress ([#1051](https://github.com/www-zaq-ai/zaq/issues/1051)) ([6bd9952](https://github.com/www-zaq-ai/zaq/commit/6bd99526b6f0e93c6b683f218de127fc38933c95))
+
 ## [0.20.2](https://github.com/www-zaq-ai/zaq/compare/v0.20.1...v0.20.2) (2026-12-24)
 
 
