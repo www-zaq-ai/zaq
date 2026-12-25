@@ -49,6 +49,7 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
         token: token,
         handle: control.control_handle,
         operation: operation,
+        submit: control.submit,
         monitor: Process.monitor(caller),
         read_only?: control.read_only?
       }
@@ -181,11 +182,20 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
          scopes,
          id,
          entry,
-         _pending,
+         pending,
          {:ok, %Reply{effect: {:replacement, replacement}} = reply},
          catalog
        ) do
-    case View.validate(replacement, catalog, entry.provider, entry.mode, entry.view_options) do
+    options =
+      case pending do
+        %{operation: :interact_mutation, submit: submit} ->
+          [receipt: reply.receipt, submit: submit] ++ entry.view_options
+
+        _read ->
+          entry.view_options
+      end
+
+    case View.validate(replacement, catalog, entry.provider, entry.mode, options) do
       {:ok, view} ->
         scope =
           Map.take(entry, [

@@ -69,11 +69,13 @@ defmodule Zaq.Engine.Extension.UI.Binding do
 
   defp validate_profile(
          %UiBinding{role: :BINDING_ROLE_FILE_INPUT} = binding,
-         %{binding: :file},
+         %{binding: profile},
          allowed_extensions
-       ) do
+       )
+       when profile in [:file, :file_picker] do
     if Fields.only?(binding, @file_fields) and binding.extension in allowed_extensions and
-         is_integer(binding.max_bytes) and binding.max_bytes in 1..@max_file_bytes do
+         is_integer(binding.max_bytes) and binding.max_bytes in 1..@max_file_bytes and
+         (profile == :file or binding.required == true) do
       :ok
     else
       {:error, :invalid_binding}

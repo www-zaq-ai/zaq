@@ -63,7 +63,65 @@ defmodule Zaq.Engine.Extension.UI.Registry do
     "zaq.button.standard" => @button,
     "zaq.button.primary" => @button,
     "zaq.button.secondary" => @button,
-    "zaq.button.destructive" => Map.put(@button, :mutate_only, true)
+    "zaq.button.destructive" => Map.put(@button, :mutate_only, true),
+    "zaq.group.master-detail" => %{
+      kind: :master_detail,
+      regions: %{
+        "master" => {:required, 1, 1},
+        "detail" => {:optional, 1, 1},
+        "detail-first" => {:optional, 1, 1}
+      }
+    },
+    "zaq.group.card-muted" => %{
+      kind: :muted_card,
+      regions: %{
+        "header" => {:optional, 1, 2},
+        "body" => {:required, 1, :many},
+        "footer" => {:optional, 1, 1}
+      }
+    },
+    "zaq.group.key-value-stacked" => %{
+      kind: :stacked_values,
+      regions: %{"body" => {:optional, 1, :many}, "code" => {:optional, 1, :many}}
+    },
+    "zaq.display.heading-secondary" => %{kind: :display, content: :plain_text},
+    "zaq.display.heading-minor" => %{kind: :display, content: :plain_text},
+    "zaq.display.datetime-seconds" => %{kind: :display, content: :datetime_seconds},
+    "zaq.table.compact" => %{
+      kind: :compact_table,
+      regions: %{
+        "header" => {:required, 1, 1},
+        "body" => {:required, 0, :many},
+        "footer" => {:optional, 1, 1},
+        "empty" => {:optional, 1, 1}
+      }
+    },
+    "zaq.button.ghost" => %{kind: :button, content: :plain_label, read_only: true},
+    "zaq.button.read-select" => %{kind: :row_button, content: :accessible_label},
+    "zaq.button.read-selected" => %{kind: :row_button, content: :accessible_label},
+    "zaq.button.disabled" => %{kind: :inert_button, content: :plain_label},
+    "zaq.field.file-picker" => %{kind: :file_picker, content: :plain_field, binding: :file_picker},
+    "zaq.form.inline-file" => %{
+      kind: :form,
+      content: :optional_plain_label,
+      regions: %{"body" => {:required, 2, 2}}
+    },
+    "zaq.display.metric-value" => %{kind: :metric, content: :metric},
+    "zaq.group.summary-card" => %{
+      kind: :summary,
+      content: :plain_label,
+      regions: %{"identifier" => {:required, 1, 1}, "metrics" => {:required, 1, 4}}
+    },
+    "zaq.group.upsell-card" => %{
+      kind: :upsell,
+      content: :plain_label,
+      regions: %{"body" => {:required, 1, 1}}
+    },
+    "zaq.group.receipted" => %{
+      kind: :receipted,
+      regions: %{"body" => {:required, 1, 1}, "results" => {:required, 1, 16}}
+    },
+    "zaq.display.result-ref" => %{kind: :result_ref, content: :result_ref}
   }
 
   @protected_text_profiles ~w(zaq.field.text zaq.field.textarea)
@@ -74,6 +132,7 @@ defmodule Zaq.Engine.Extension.UI.Registry do
           required(:version) => pos_integer(),
           optional(:content) => atom(),
           optional(:binding) => atom(),
+          optional(:read_only) => boolean(),
           optional(:protection) => :required | :requested,
           optional(:mutate_only) => true,
           optional(:regions) => %{String.t() => region_rule()}

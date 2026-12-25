@@ -54,7 +54,8 @@ defmodule Zaq.Engine.Extension.UI.Access do
         surface: surface,
         operator_scope: render.operator_scope,
         view_pid: opts[:view_pid],
-        view_options: Keyword.take(catalog.placement, [:file_extensions])
+        view_options:
+          [overlay: surface == :drawer] ++ Keyword.take(catalog.placement, [:file_extensions])
       }
 
       result = Extension.ui_exchange(context, :render, render, opts)

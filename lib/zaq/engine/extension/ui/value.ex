@@ -66,6 +66,10 @@ defmodule Zaq.Engine.Extension.UI.Value do
   @spec label?(term()) :: boolean()
   def label?(value), do: text?(value) and String.trim(value) != ""
 
+  @doc "Checks a native profile's plain text, excluding control characters and markup delimiters."
+  @spec plain?(term()) :: boolean()
+  def plain?(value), do: label?(value) and not Regex.match?(~r/[\p{Cc}<>]/u, value)
+
   @doc "Checks a bounded, nonempty identifier without interpreting or normalizing it."
   @spec identifier?(term()) :: boolean()
   def identifier?(id) when is_binary(id) and byte_size(id) in 1..@max_identifier_bytes,

@@ -10,6 +10,7 @@ defmodule Zaq.Engine.Extension.UI.View do
     Content,
     Fields,
     Form,
+    Registry,
     Value,
     ViewGraph
   }
@@ -17,13 +18,20 @@ defmodule Zaq.Engine.Extension.UI.View do
   @node_fields [:node_id, :renderer_key, :regions]
   @node_capabilities %{
     field: [:binding],
+    file_picker: [:binding],
     button: [:control],
+    row_button: [:control],
     link: [:target],
     grid: [:grid_columns]
   }
+  @decorated_statuses [
+    :MUTATION_STATUS_APPLIED,
+    :MUTATION_STATUS_UNCHANGED,
+    :MUTATION_STATUS_PARTIAL
+  ]
 
   @enforce_keys [:wire, :graph, :controls, :forms]
-  defstruct [:wire, :graph, :controls, :forms]
+  defstruct [:wire, :graph, :controls, :forms, result_labels: %{}]
 
   @type control_entry :: %{
           node_id: pos_integer(),
@@ -35,7 +43,8 @@ defmodule Zaq.Engine.Extension.UI.View do
           wire: UiView.t(),
           graph: ViewGraph.t(),
           controls: %{binary() => control_entry()},
-          forms: %{pos_integer() => Form.t()}
+          forms: %{pos_integer() => Form.t()},
+          result_labels: %{pos_integer() => String.t()}
         }
 
   @doc """
@@ -50,11 +59,65 @@ defmodule Zaq.Engine.Extension.UI.View do
          {:ok, graph} <- ViewGraph.build(view, catalog.renderers),
          {:ok, scopes} <- validate_scopes(graph, catalog, provider_id, mode, opts),
          {:ok, forms} <- build_forms(scopes.forms),
-         true <- Enum.all?(scopes.controls, &matching_submit_mode?(&1, forms)) do
-      {:ok, %__MODULE__{wire: view, graph: graph, controls: scopes.controls, forms: forms}}
+         true <- Enum.all?(scopes.controls, &matching_submit_mode?(&1, forms)),
+         {:ok, result_labels} <- result_labels(graph, catalog, opts) do
+      {:ok,
+       %__MODULE__{
+         wire: view,
+         graph: graph,
+         controls: scopes.controls,
+         forms: forms,
+         result_labels: result_labels
+       }}
     else
       false -> {:error, :invalid_form}
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp result_labels(graph, catalog, opts) do
+    case graph.nodes[graph.root_id] do
+      %{node: node, profile: %{kind: :receipted}} ->
+        with %{status: status, items: [_ | _] = items} when status in @decorated_statuses <-
+               opts[:receipt],
+             {:ok, _text_profile} <- Registry.fetch(catalog.renderers, "zaq.display.text"),
+             true <- valid_receipt_body?(node, graph, opts[:submit], items),
+             {:ok, labels} <- correlate_result_labels(node, graph, items) do
+          {:ok, labels}
+        else
+          _invalid_decoration -> {:error, :invalid_composition}
+        end
+
+      _ordinary_view ->
+        {:ok, %{}}
+    end
+  end
+
+  defp valid_receipt_body?(root, graph, :FORM_FILE, [%{ordinal: 1}]) do
+    %{child_ids: [body]} = Enum.find(root.regions, &(&1.name == "body"))
+    graph.nodes[body].node.renderer_key == "zaq.form.inline-file"
+  end
+
+  defp valid_receipt_body?(_root, _graph, mode, _items),
+    do: mode in [:NO_SUBMISSION, :FORM_VALUES]
+
+  defp correlate_result_labels(root, graph, items) do
+    %{child_ids: results} = Enum.find(root.regions, &(&1.name == "results"))
+
+    refs =
+      for id <- results do
+        %{value: %{value: {:integer_value, ordinal}}, label: label} = graph.nodes[id].node.content
+        {ordinal, label}
+      end
+
+    ordinals = Enum.map(refs, &elem(&1, 0))
+    labels = refs |> Enum.reject(fn {_ordinal, label} -> is_nil(label) end) |> Map.new()
+
+    if ordinals == Enum.map(items, & &1.ordinal) and ordinals == Enum.sort(Enum.uniq(ordinals)) and
+         map_size(labels) > 0 do
+      {:ok, labels}
+    else
+      {:error, :invalid_composition}
     end
   end
 
@@ -69,7 +132,12 @@ defmodule Zaq.Engine.Extension.UI.View do
   end
 
   defp validate_scopes(graph, catalog, provider_id, mode, opts) do
-    context = %{region: :general, form_id: nil, read_only?: mode == :read_only}
+    context = %{
+      region: :general,
+      form_id: nil,
+      read_only?: mode == :read_only,
+      overlay?: opts[:overlay] == true
+    }
 
     environment = %{
       graph: graph,
@@ -106,7 +174,8 @@ defmodule Zaq.Engine.Extension.UI.View do
   defp valid_grid?(_node, _profile), do: true
 
   defp bind_node(%{profile: %{kind: :form}, node: node}, context, scopes, _environment) do
-    if is_nil(context.form_id) do
+    if is_nil(context.form_id) and
+         not (node.renderer_key == "zaq.form.inline-file" and context.overlay?) do
       forms = Map.put(scopes.forms, node.node_id, [])
       {:ok, %{context | form_id: node.node_id}, %{scopes | forms: forms}}
     else
@@ -114,7 +183,8 @@ defmodule Zaq.Engine.Extension.UI.View do
     end
   end
 
-  defp bind_node(%{profile: %{kind: :field} = profile, node: node}, context, scopes, environment) do
+  defp bind_node(%{profile: %{kind: kind} = profile, node: node}, context, scopes, environment)
+       when kind in [:field, :file_picker] do
     with {:ok, bindings} <- Map.fetch(scopes.forms, context.form_id),
          {:ok, binding} <- Binding.validate(node.binding, profile, environment.file_extensions) do
       forms = Map.put(scopes.forms, context.form_id, [binding | bindings])
@@ -126,11 +196,12 @@ defmodule Zaq.Engine.Extension.UI.View do
   end
 
   defp bind_node(
-         %{profile: %{kind: :button} = profile, node: node},
+         %{profile: %{kind: kind} = profile, node: node},
          context,
          scopes,
          _environment
-       ) do
+       )
+       when kind in [:button, :row_button] do
     with %UiControl{control_handle: handle} = control <- node.control,
          true <- Value.opaque_id?(handle) and valid_control?(control, profile),
          false <- Map.has_key?(scopes.controls, handle) do
@@ -161,6 +232,9 @@ defmodule Zaq.Engine.Extension.UI.View do
   defp valid_control?(%{action: :READ, submit: :NO_SUBMISSION}, profile),
     do: not Map.get(profile, :mutate_only, false)
 
+  defp valid_control?(%{action: :MUTATE}, %{kind: :row_button}), do: false
+  defp valid_control?(%{action: :MUTATE}, %{read_only: true}), do: false
+
   defp valid_control?(%{action: :MUTATE, submit: mode}, _profile),
     do: mode in [:NO_SUBMISSION, :FORM_VALUES, :FORM_FILE]
 
@@ -168,18 +242,19 @@ defmodule Zaq.Engine.Extension.UI.View do
 
   defp validate_regions(entry, context, scopes, environment) do
     Enum.reduce_while(entry.node.regions, {:ok, scopes}, fn region, {:ok, scopes} ->
-      child_context = Composition.child_context(entry, region.name, context)
-
-      case validate_children(region.child_ids, child_context, scopes, environment) do
+      case validate_children(entry, region, context, scopes, environment) do
         {:ok, updated} -> {:cont, {:ok, updated}}
         {:error, _reason} = error -> {:halt, error}
       end
     end)
   end
 
-  defp validate_children(ids, context, scopes, environment) do
-    Enum.reduce_while(ids, {:ok, scopes}, fn id, {:ok, scopes} ->
-      case validate_node(id, context, scopes, environment) do
+  defp validate_children(entry, region, context, scopes, environment) do
+    Enum.reduce_while(Enum.with_index(region.child_ids), {:ok, scopes}, fn {id, index},
+                                                                           {:ok, scopes} ->
+      child_context = Composition.child_context(entry, region.name, index, context)
+
+      case validate_node(id, child_context, scopes, environment) do
         {:ok, updated} -> {:cont, {:ok, updated}}
         {:error, _reason} = error -> {:halt, error}
       end

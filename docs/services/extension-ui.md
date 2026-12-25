@@ -121,6 +121,13 @@ from one render request. To add a wrapper that needs only existing node fields
 and named regions, add its profile rules and a native binding, then verify both
 negotiated support and rejection when the offer is absent.
 
+Validation support alone does not advertise a renderer. The native parity
+profiles add stricter region rules for inline detail, compact tables and file
+forms without changing existing keys. An inert button has no control handle.
+An optional result label decorates the matching ordinal of a validated
+mutation receipt; it cannot change the status or survive rejection of the
+replacement effect.
+
 Discover and Manifest each allow 64 renderer entries. The host validates a
 view within the negotiated envelope limit, with at most 256 nodes, eight
 levels, four regions per node, 256 total regions and 255 child references.
