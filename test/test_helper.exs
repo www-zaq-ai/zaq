@@ -13,6 +13,8 @@ ExUnit.start(
     :ui_catalog_fixture,
     :ui_inventory_fixture,
     :ui_interactions_fixture,
+    :ui_licensing_fixture,
+    :ui_licensing_parallel_fixture,
     :protobuf
   ],
   capture_log: true

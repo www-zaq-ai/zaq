@@ -12,8 +12,10 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias ZaqWeb.Components.DesignSystem.{AddonUpsellCard, CardShell}
+  alias ZaqWeb.Components.ExtensionUI.Host
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.ExtensionHealthPolling
+  alias ZaqWeb.Live.BO.ExtensionLicensing
 
   @kpi_range "30d"
   @license_summary_lookup_ms 5_000
@@ -40,7 +42,11 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
         metric_cards: telemetry_metrics
       )
 
-    {:ok, socket |> ExtensionHealthPolling.attach() |> load_addon_summary()}
+    {:ok,
+     socket
+     |> ExtensionHealthPolling.attach()
+     |> ExtensionLicensing.attach([{"dashboard-extension-addons", "dashboard.addons"}])
+     |> load_addon_summary()}
   end
 
   # -- Node event handlers --
@@ -49,6 +55,12 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
   def handle_info({event, _node}, socket) when event in [:node_up, :node_down] do
     {:noreply, assign(socket, :services, refresh_services())}
   end
+
+  def handle_info({:extension_ui_catalog_changed, server}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, server)}
+
+  def handle_info({:bo_authorization_changed, _scope}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, nil)}
 
   @impl true
   def handle_async(:dashboard_addon_summary, {:ok, {:ok, summary}}, socket),
@@ -61,6 +73,9 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
     do: {:noreply, assign(socket, :addon_summary, :unavailable)}
 
   # -- Private --
+
+  defp load_addon_summary(%{assigns: %{declarative_licensing?: true}} = socket),
+    do: assign(socket, :addon_summary, :unavailable)
 
   defp load_addon_summary(socket) do
     user = socket.assigns.current_user
@@ -144,6 +159,12 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
 
   defp addon_card_copy(:unavailable, _health),
     do: {"License status unavailable", "Check Gateway license status in Add-ons."}
+
+  defp extension_addon_message(:restricted, _health),
+    do: gettext("License details are available to super admins.")
+
+  defp extension_addon_message(_access, health),
+    do: elem(addon_card_copy(:unavailable, health), 1)
 
   defp days_left(expires_at), do: max(0, div(expires_at - System.os_time(:second), 86_400))
 

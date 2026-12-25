@@ -40,6 +40,20 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
     |> Enum.uniq_by(& &1.href)
   end
 
+  @doc "Finds the single contribution for a host's provider and slot."
+  def contribution(catalog, provider, slot) do
+    targets =
+      for {{^provider, :DECLARATION_ROLE_CONTRIBUTION, id}, %{slot: %{key: ^slot}}} <-
+            catalog.declarations do
+        %UiTarget{provider_id: provider, destination: {:contribution_id, id}}
+      end
+
+    case targets do
+      [target] -> {:ok, %{surface: {:slot, slot}, target: target}}
+      _missing_or_ambiguous -> :error
+    end
+  end
+
   @doc "Lists unambiguous configuration tabs and their same-provider contributions."
   def configuration_tabs(catalog) do
     catalog.declarations

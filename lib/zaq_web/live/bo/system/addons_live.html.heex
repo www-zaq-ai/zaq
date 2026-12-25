@@ -7,14 +7,40 @@
   <div class="space-y-8">
     <.live_component
       :let={license_upload}
-      :if={@manage_licenses?}
+      :if={@manage_licenses? and not @declarative_licensing?}
       module={LicenseComponent}
       id="gateway-licenses"
       operator_id={@current_user.id}
     >
       <.addons_intro>{license_upload}</.addons_intro>
     </.live_component>
-    <.addons_intro :if={not @manage_licenses?} />
+    <.addons_intro
+      :if={not @manage_licenses? or @declarative_licensing?}
+      show_actions={not is_nil(@licensing_requests["addons-extension-intro"])}
+    >
+      <.live_component
+        :if={@declarative_licensing?}
+        module={Host}
+        id="addons-extension-intro"
+        request={@licensing_requests["addons-extension-intro"]}
+        current_user={@current_user}
+        notify_mutation?
+      />
+    </.addons_intro>
+    <div :if={@declarative_licensing?} hidden={@licensing_access == :restricted}>
+      <CardShell.card_shell id="addons-gateway-card">
+        <.live_component
+          module={Host}
+          id="addons-extension-content"
+          request={@licensing_requests["addons-extension-content"]}
+          current_user={@current_user}
+          notify_mutation?
+        />
+        <p :if={is_nil(@licensing_requests["addons-extension-content"])} class="zaq-text-body-sm">
+          {gettext("Gateway licensing is unavailable.")}
+        </p>
+      </CardShell.card_shell>
+    </div>
 
     <section aria-labelledby="addons-available-heading" class="space-y-3">
       <h2 id="addons-available-heading" class="zaq-text-h2">Available with Add-ons</h2>

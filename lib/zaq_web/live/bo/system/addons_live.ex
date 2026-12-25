@@ -3,7 +3,9 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   use ZaqWeb, :live_view
 
   alias ZaqWeb.Components.DesignSystem.{Button, CardShell}
+  alias ZaqWeb.Components.ExtensionUI.Host
   alias ZaqWeb.Live.BO.AI.BOActor
+  alias ZaqWeb.Live.BO.ExtensionLicensing
   alias ZaqWeb.Live.BO.System.LicenseComponent
 
   @addon_examples [
@@ -40,13 +42,31 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   @impl true
   def mount(_params, _session, socket) do
     {:ok,
-     assign(socket,
+     socket
+     |> assign(
        current_path: ~p"/bo/addons",
        addon_examples: @addon_examples,
        manage_licenses?: BOActor.super_admin?(socket.assigns.current_user)
-     )}
+     )
+     |> ExtensionLicensing.attach([
+       {"addons-extension-intro", "addons.intro.actions"},
+       {"addons-extension-content", "addons.content"}
+     ])}
   end
 
+  @impl true
+  def handle_info({:extension_ui_catalog_changed, server}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, server)}
+
+  def handle_info({:bo_authorization_changed, _scope}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, nil)}
+
+  def handle_info(:extension_ui_refresh_after_mutation, socket) do
+    send_update(Host, id: "addons-extension-content", catalog_changed: nil)
+    {:noreply, socket}
+  end
+
+  attr :show_actions, :boolean, default: true
   slot :inner_block
 
   defp addons_intro(assigns) do
@@ -80,6 +100,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
       </Button.button>
       <div
         :if={@inner_block != []}
+        hidden={not @show_actions}
         class="mt-6 border-t pt-6"
         style="border-color: var(--zaq-border-color-default);"
       >

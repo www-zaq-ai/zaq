@@ -52,6 +52,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        mount_ref: nil,
        page_request: nil,
        navigation: :inline,
+       notify_mutation?: false,
        main: nil,
        drawer: nil,
        confirmation: nil,
@@ -104,7 +105,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
      assign(socket,
        id: assigns.id,
        timezone: Map.get(assigns, :timezone),
-       navigation: navigation
+       navigation: navigation,
+       notify_mutation?: Map.get(assigns, :notify_mutation?, false)
      )}
   end
 
@@ -698,6 +700,14 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp record_receipt(socket, nil), do: socket
 
   defp record_receipt(socket, %{status: status, items: items}) do
+    if status in [
+         :MUTATION_STATUS_APPLIED,
+         :MUTATION_STATUS_PARTIAL,
+         :MUTATION_STATUS_OUTCOME_UNKNOWN
+       ] do
+      notify_mutation(socket)
+    end
+
     {kind, message} =
       case status do
         :MUTATION_STATUS_APPLIED -> {:info, gettext("Changes applied.")}
@@ -712,6 +722,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       message: message,
       items: Enum.sort_by(items, & &1.ordinal)
     })
+  end
+
+  defp notify_mutation(socket) do
+    if socket.assigns.notify_mutation?, do: send(self(), :extension_ui_refresh_after_mutation)
   end
 
   defp item_status(:ITEM_STATUS_APPLIED), do: gettext("Applied")

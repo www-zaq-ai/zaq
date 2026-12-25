@@ -29,9 +29,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   alias Zaq.ExtensionGateway
   alias Zaq.ExtensionGateway.Rust
+  alias Zaq.System.Actions.WriteSetting
   alias ZaqWeb.Components.ExtensionUI.{Host, Renderer}
 
   @inventory "checkpoint.inventory-b"
+  @licensing "gateway.licensing"
 
   defmodule Surface do
     use ZaqWeb, :live_view
@@ -533,6 +535,233 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#checkpoint button", "pending")
   end
 
+  @tag :ui_licensing_fixture
+  test "pairs real Gateway licensing Upload, effective summaries and scheduled history inspection",
+       %{
+         conn: conn
+       } do
+    {server, _gateway, root} = start_peer(Renderer.offers(), :licensing)
+    user = super_admin_fixture(%{must_change_password: false})
+    intro = [%{id: "intro", request: slot("addons.intro.actions", "intro", @licensing)}]
+    content = [%{id: "licenses", request: slot("addons.content", "content", @licensing)}]
+    dashboard = [%{id: "dashboard", request: slot("dashboard.addons", "dashboard", @licensing)}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, dashboard)
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#dashboard", "No effective license"),
+           surface_text(view, "#dashboard")
+
+    refute has_element?(view, "#dashboard form, #dashboard button, #dashboard table")
+
+    {:ok, view, _html} = render_surface(conn, server, user, intro)
+    render_async(view, 2_000)
+    upload_license(view, root, "initial.zaqlic")
+    assert has_element?(view, "#intro [role=status]", "Changes applied.")
+
+    {:ok, view, _html} = render_surface(conn, server, user, dashboard)
+    render_async(view, 2_000)
+    assert has_element?(view, "#dashboard", "Effective license: offline operation permitted")
+    refute has_element?(view, "#dashboard form, #dashboard button, #dashboard table")
+
+    {:ok, view, _html} = render_surface(conn, server, user, content)
+    render_async(view, 2_000)
+    assert has_element?(view, "#licenses", "gateway.offline v1 (optional) — Supported")
+
+    assert has_element?(
+             view,
+             "#licenses",
+             "unknown.addon v2 (required) — Unavailable: unknown key"
+           )
+
+    assert has_element?(view, "#licenses table", "Current")
+    refute has_element?(view, "#licenses button", "Fetch licenses")
+
+    {:ok, view, _html} = render_surface(conn, server, user, intro)
+    render_async(view, 2_000)
+    upload_license(view, root, "initial.zaqlic")
+    assert has_element?(view, "#intro [role=status]", "No changes were applied.")
+
+    {:ok, view, _html} = render_surface(conn, server, user, intro)
+    render_async(view, 2_000)
+    upload_license(view, root, "renewal.zaqlic")
+    assert has_element?(view, "#intro ol li", "Item 1: Staged")
+
+    {:ok, view, _html} = render_surface(conn, server, user, content)
+    render_async(view, 2_000)
+    refute has_element?(view, "#licenses [role=dialog]")
+    assert has_element?(view, "#licenses table", "Scheduled")
+    view |> element("#licenses table button", "Inspect") |> render_click()
+    render_async(view, 2_000)
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#licenses [role=dialog]", "Scheduled"),
+           surface_text(view, "#licenses")
+
+    assert has_element?(view, "#licenses [role=dialog]", "Unavailable: unsupported version")
+    refute has_element?(view, "#licenses [role=dialog] form")
+  end
+
+  @tag :ui_licensing_parallel_fixture
+  test "licensing surfaces render concurrently with peer-side admission", %{conn: conn} do
+    {server, _gateway, _root} = start_peer(Renderer.offers(), :licensing)
+    user = super_admin_fixture(%{must_change_password: false})
+
+    mounts = [
+      %{id: "intro", request: slot("addons.intro.actions", "intro", @licensing)},
+      %{id: "licenses", request: slot("addons.content", "content", @licensing)},
+      %{id: "dashboard", request: slot("dashboard.addons", "dashboard", @licensing)}
+    ]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#intro input[type=file]"), surface_text(view, "#intro")
+    assert has_element?(view, "#licenses table"), surface_text(view, "#licenses")
+
+    assert has_element?(view, "#dashboard", "No effective license"),
+           surface_text(view, "#dashboard")
+  end
+
+  @tag :ui_licensing_parallel_fixture
+  test "staged Add-ons and Dashboard use the same Gateway provider and retain native content", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    {_server, _gateway, root} = start_named_peer(:licensing)
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+    render_async(addons, 2_000)
+
+    assert has_element?(addons, "#request-addons[href^='mailto:']")
+    assert has_element?(addons, "#addons-contact-sales[href^='mailto:']")
+    assert has_element?(addons, "#addon-example-ontology")
+    assert has_element?(addons, "#addons-extension-content", "No effective license")
+    refute has_element?(addons, "#gateway-licenses")
+
+    selector = "#addons-extension-intro form"
+    filename = "initial.zaqlic"
+
+    upload =
+      file_input(addons, selector, upload_input_name(addons, selector), [
+        %{name: filename, content: File.read!(Path.join(root, filename))}
+      ])
+
+    assert render_upload(upload, filename) =~ filename
+
+    addons
+    |> form(selector)
+    |> put_submitter("#{selector} button[type=submit]")
+    |> render_submit()
+
+    render_async(addons, 2_000)
+    render_async(addons, 2_000)
+
+    assert has_element?(addons, "#addons-extension-intro [role=status]", "Changes applied.")
+
+    assert has_element?(
+             addons,
+             "#addons-extension-content",
+             "gateway.offline v1 (optional) — Supported"
+           )
+
+    refute has_element?(addons, "#addons-extension-content [role=dialog]")
+
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    render_async(dashboard, 2_000)
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-extension-addons",
+             "Effective license: offline operation permitted"
+           )
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-extension-addons span.zaq-text-body",
+             "Entitlements: 2"
+           )
+
+    refute has_element?(
+             dashboard,
+             "#dashboard-extension-addons form, #dashboard-extension-addons button"
+           )
+
+    assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']", "View Add-ons")
+
+    staff = staff_fixture()
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
+    render_async(addons, 2_000)
+    render_async(dashboard, 2_000)
+
+    refute has_element?(addons, "#addons-extension-intro form")
+    refute has_element?(addons, "#addons-extension-content table")
+    refute has_element?(dashboard, "#dashboard-extension-addons", "Entitlements:")
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-addons-card",
+             "License details are available to super admins."
+           )
+
+    assert has_element?(addons, "#request-addons")
+  end
+
+  @tag :ui_inventory_fixture
+  test "staged licensing does not mount a different provider or fall back to legacy", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    start_named_inventory()
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-gateway-card", "Gateway licensing is unavailable.")
+    refute has_element?(addons, "#addons-extension-intro form")
+    refute has_element?(addons, "#addons-extension-content table")
+    refute has_element?(addons, "#gateway-licenses")
+
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    render_async(dashboard, 2_000)
+    refute has_element?(dashboard, "#dashboard-extension-addons", "Inventory at a glance")
+    assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']")
+
+    Application.put_env(:zaq, :gateway_ui_licensing, false)
+    {:ok, legacy, _html} = live(conn, "/bo/addons")
+    render_async(legacy, 2_000)
+    assert has_element?(legacy, "#gateway-licenses")
+    refute has_element?(legacy, "#addons-extension-content")
+    refute has_element?(addons, "#gateway-licenses")
+  end
+
+  defp enable_licensing_rehearsal do
+    previous = Application.fetch_env!(:zaq, :gateway_ui_licensing)
+    Application.put_env(:zaq, :gateway_ui_licensing, true)
+    on_exit(fn -> Application.put_env(:zaq, :gateway_ui_licensing, previous) end)
+  end
+
+  defp upload_license(view, root, filename) do
+    selector = "#intro form"
+    assert has_element?(view, selector), surface_text(view, "#intro")
+
+    upload =
+      file_input(view, selector, upload_input_name(view, selector), [
+        %{name: filename, content: File.read!(Path.join(root, filename))}
+      ])
+
+    assert render_upload(upload, filename) =~ filename
+    view |> form(selector) |> put_submitter("#{selector} button[type=submit]") |> render_submit()
+    render_async(view, 2_000)
+  end
+
+  defp surface_text(view, selector) do
+    view |> render() |> LazyHTML.from_fragment() |> LazyHTML.query(selector) |> LazyHTML.text()
+  end
+
   defp render_surface(conn, server, user, mounts) do
     live_isolated(conn, Surface,
       session: %{"assigns" => %{server: server, current_user: user, mounts: mounts}}
@@ -653,14 +882,16 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     server
   end
 
-  defp start_named_inventory do
+  defp start_named_inventory, do: start_named_peer(:inventory)
+
+  defp start_named_peer(checkpoint) do
     :ok = Supervisor.terminate_child(Zaq.Engine.Supervisor, Extension)
 
     on_exit(fn ->
       assert {:ok, _} = Supervisor.restart_child(Zaq.Engine.Supervisor, Extension)
     end)
 
-    start_peer(Renderer.offers(), :inventory, Extension)
+    start_peer(Renderer.offers(), checkpoint, Extension)
   end
 
   defp start_peer(offers, checkpoint, name \\ nil) do
@@ -679,6 +910,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       File.rm_rf!(root)
     end)
 
+    seed_peer(checkpoint, root)
+
     slots =
       ~w(addons.intro.actions addons.content addons.drawer dashboard.addons system-config.tabs)
 
@@ -687,11 +920,16 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       renderer_offers: offers
     }
 
+    editable_slots =
+      if checkpoint == :licensing,
+        do: ~w(addons.intro.actions addons.content),
+        else: ["system-config.tabs"]
+
     placement = [
       sections: ["system"],
       icons: ["settings"],
       drawer_slots: ["addons.drawer"],
-      editable_slots: ["system-config.tabs"],
+      editable_slots: editable_slots,
       file_extensions: [".zaqlic"]
     ]
 
@@ -711,6 +949,24 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {"GATEWAY_UI_INTERACTIONS_FIXTURE",
      "ui_tests::scoped_tests::checkpoint::zaq_ui_interactions_fixture"}
   end
+
+  defp fixture(:licensing) do
+    {"GATEWAY_UI_LICENSING_FIXTURE", "enrollment_tests::licensing_ui::zaq_ui_licensing_fixture"}
+  end
+
+  defp seed_peer(:licensing, root) do
+    assert {:ok, %{}} =
+             WriteSetting.run(
+               %{
+                 key: "portal_enrollment_v1",
+                 encrypted: true,
+                 value: File.read!(Path.join(root, "enrollment.json"))
+               },
+               %{settings_prefix: "system.extension.gateway_state."}
+             )
+  end
+
+  defp seed_peer(_checkpoint, _root), do: :ok
 
   defp wait_for_catalog(_server, 0, _ready?), do: flunk("Gateway did not install its catalog")
 
@@ -739,10 +995,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     %{surface: :page, target: %UiTarget{provider_id: provider, destination: {:page_id, page_id}}}
   end
 
-  defp slot(key, contribution) do
+  defp slot(key, contribution, provider \\ @inventory) do
     %{
       surface: {:slot, key},
-      target: %UiTarget{provider_id: @inventory, destination: {:contribution_id, contribution}}
+      target: %UiTarget{provider_id: provider, destination: {:contribution_id, contribution}}
     }
   end
 end
