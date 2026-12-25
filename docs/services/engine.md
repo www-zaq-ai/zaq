@@ -435,8 +435,11 @@ there). Source namespaces are opaque, preserved exactly, and limited to 255 byte
 the encoded provider/connector/namespace account key is stored as text so that the
 envelope and JSON escaping cannot truncate a valid namespace. Existing encoded key
 bytes and uniqueness semantics remain stable. The absence of a provider ID does not
-imply deduplication. A
-`Transcript` stores strategy, provider/connector scope, optional parent and the
+imply deduplication. For inbound messages, `Message.external_reply_to_message_id`
+stores the immediate reply target's provider ID when known. Resolve it only
+within authorized transcript history and the same provider, connector and chat.
+
+A `Transcript` stores strategy, provider/connector scope, optional parent and the
 permission-resource coordinate. Direct and Shared transcripts use explicit
 participant history grants; only Replicated transcripts require a Person owner.
 `TranscriptMessage` associates one message with one or more transcripts at a
@@ -1996,7 +1999,7 @@ the [Person email normalization runbook](../operations/person-email-normalizatio
 
 - Canonical struct for all inbound messages crossing the adapter boundary.
 - Enforce keys: `:content`, `:channel_id`, `:provider`.
-- Optional: `:author_id`, `:author_name`, `:thread_id`, `:message_id`, `:person`, `:attachments`, `:metadata`, `:routing_context`, `:is_dm`, `:content_filter`.
+- Optional: `:author_id`, `:author_name`, `:thread_id`, `:message_id`, `:reply_to_message_id`, `:person`, `:attachments`, `:metadata`, `:routing_context`, `:is_dm`, `:content_filter`.
 - All channel adapters must map their transport payload to this struct before passing to any
   ZAQ component.
 - When crossing nodes, this payload is carried in `%Zaq.Event.request`.

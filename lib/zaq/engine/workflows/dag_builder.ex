@@ -84,8 +84,10 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
   alias Jido.Runic.ActionNode
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.EdgeCondition
+  alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.MapNodeBuilder
   alias Zaq.Engine.Workflows.StepRunner
+  alias Zaq.Engine.Workflows.WorkflowRun
 
   @type steps :: map()
   @type build_result :: {:ok, Runic.Workflow.t()} | {:error, term()}
@@ -97,6 +99,12 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
 
   def start_sentinel, do: @start_sentinel
 
+  @doc "Builds an instrumented graph from a run snapshot and its execution context."
+  @spec build_run(WorkflowRun.t(), module() | nil, Execution.t()) :: build_result()
+  def build_run(%WorkflowRun{} = run, config, %Execution{} = execution) do
+    build(run.steps_snapshot, run_id: run.id, config: config, workflow_execution: execution)
+  end
+
   @spec build(steps(), keyword()) :: build_result()
   def build(steps, opts \\ [])
 
@@ -107,6 +115,12 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
       case Keyword.fetch(opts, :config) do
         {:ok, config} when not is_nil(config) -> %{config: config}
         _ -> %{}
+      end
+
+    context =
+      case Keyword.fetch(opts, :workflow_execution) do
+        {:ok, execution} -> Map.put(context, :workflow_execution, execution)
+        :error -> context
       end
 
     nodes_list = Map.get(steps, "nodes", [])
@@ -181,7 +195,8 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
 
   @doc """
   Wraps an action module in a Runic `ActionNode`. With a binary `run_id` the node is
-  wrapped in `StepRunner` (writes a `StepRun` row per execution); otherwise the bare
+  wrapped in `StepRunner`, which records step state in the run's execution store
+  (database rows for persisted runs, memory for ephemeral runs); otherwise the bare
   module is used. Public so `MapNodeBuilder` builds the map's aggregate `MapCollect`
   node the same way as a regular node.
   """

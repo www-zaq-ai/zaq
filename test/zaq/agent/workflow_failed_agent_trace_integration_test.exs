@@ -6,7 +6,7 @@ defmodule Zaq.Agent.WorkflowFailedAgentTraceIntegrationTest do
   alias Zaq.Contracts.ToolStep
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
-  alias Zaq.Engine.Workflows.StepRunner
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 1]
   alias Zaq.TestSupport.{IntegrationAgent, MultiAgentOpenAIStub, NestedActionProbe, OpenAIStub}
   alias ZaqWeb.Live.BO.AI.WorkflowResultHelpers
 
@@ -69,17 +69,14 @@ defmodule Zaq.Agent.WorkflowFailedAgentTraceIntegrationTest do
     assert {:ok, _} = Jido.AI.register_tool(server, NestedActionProbe)
 
     result =
-      StepRunner.run(
-        %{
-          wrapped_module: RunAgent,
-          run_id: run.id,
-          step_name: "configured_agent",
-          step_index: 0,
-          agent_id: configured.id,
-          input: "Use the nested probe then report"
-        },
-        %{}
-      )
+      run_step(%{
+        wrapped_module: RunAgent,
+        run_id: run.id,
+        step_name: "configured_agent",
+        step_index: 0,
+        agent_id: configured.id,
+        input: "Use the nested probe then report"
+      })
 
     assert_received :provider_terminal_response_observed
     [step] = Workflows.list_step_runs(run.id)

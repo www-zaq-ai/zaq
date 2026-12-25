@@ -41,6 +41,8 @@ defmodule Zaq.Engine.Supervisor do
   def init(_opts) do
     children = [
       {Registry, keys: :unique, name: Zaq.Engine.Workflows.RunRegistry},
+      {DynamicSupervisor,
+       strategy: :one_for_one, name: Zaq.Engine.Workflows.EphemeralRun.Supervisor},
       Zaq.Engine.Telemetry.Supervisor,
       Zaq.Engine.ResourceLifecycle.Supervisor,
       Zaq.People.AuthRateLimiter,

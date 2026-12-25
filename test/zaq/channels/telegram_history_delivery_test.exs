@@ -148,6 +148,22 @@ defmodule Zaq.Channels.TelegramHistoryDeliveryTest do
     assert_placement(ctx)
   end
 
+  test "history retains the inbound reply through admission, finalization and replay", ctx do
+    incoming = %{ctx.incoming | reply_to_message_id: "38"}
+    execution = prepare_execution(%{ctx | incoming: incoming})
+
+    assert execution.outgoing.in_reply_to == "42"
+    assert {:ok, %{history_capture: :stored}} = deliver(execution.outgoing)
+    assert {:ok, %{history_capture: :stored}} = deliver(execution.outgoing)
+    assert_placement(execution)
+
+    assert {:ok, [%{external_reply_to_message_id: "38"}, assistant]} =
+             Conversations.list_canonical_messages(ctx.person, execution.captured.transcript_id)
+
+    assert assistant.message_id == execution.persisted.assistant_message_id
+    refute Map.has_key?(assistant, :external_reply_to_message_id)
+  end
+
   test "a final edit identical to the confirmed stream still attaches history exactly once",
        ctx do
     ctx = prepare_execution(ctx)

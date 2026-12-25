@@ -534,6 +534,7 @@ defstruct [
   :author_name,   # String | nil
   :thread_id,     # String | nil
   :message_id,    # String | integer | nil
+  :reply_to_message_id, # Provider ID of the message being replied to, if any
   :provider,      # atom | String — e.g. :mattermost, :web
   :person,        # %{id: integer, full_name: string | nil, team_ids: [integer]} | nil
   attachments: [],
@@ -609,7 +610,10 @@ contract does not own People authentication or post-login redirection.
 ### Communication media attachments
 
 Communication bridges map inbound media to lazy `Zaq.Contracts.Record` values in
-`Incoming.attachments`. `Record.attachment_metadata/1` persists bounded display
+`Incoming.attachments`. The Jido Chat bridge passes the immediate reply target's
+provider ID, when supplied, in `Incoming.reply_to_message_id`. For Telegram,
+`Incoming.thread_id` identifies an explicit topic. Attachments belong to the
+current message. `Record.attachment_metadata/1` persists bounded display
 fields and `attributes["materialization_source"]`, a versioned Channels-owned
 source payload. Its locator retains exact provider/config/reference and original
 author/channel/message provenance, including IMAP coordinates where applicable.

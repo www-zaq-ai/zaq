@@ -1,12 +1,13 @@
 defmodule Zaq.Channels.ChatEligibilityParityTest do
   use Zaq.DataCase, async: false
 
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 1]
+
   alias Jido.Chat
   alias Jido.Chat.{Author, ChannelMeta, Incoming, Mention, ReplyContext}
   alias Zaq.Agent.Tools.Workflow.Condition
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.StepRunner
 
   defmodule RootAdapter do
     def fetch_message("room", "root", _opts), do: {:ok, %{"user_id" => "bot"}}
@@ -95,7 +96,7 @@ defmodule Zaq.Channels.ChatEligibilityParityTest do
           input: facts
         })
 
-      assert {:ok, %{passed: ^expected}} = StepRunner.run(params, %{}), label
+      assert {:ok, %{passed: ^expected}} = run_step(params), label
       assert [%{results: %{"passed" => ^expected}}] = Workflows.list_step_runs(run.id), label
     end
   end

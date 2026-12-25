@@ -1,6 +1,6 @@
 # Workflows Service
 
-DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows are defined as a graph of steps (nodes + edges) stored as JSONB, validated at save time, snapshotted at run creation, and executed synchronously by `WorkflowRunAgent` from a pre-built DAG. Iteration is an internal engine `map` primitive (Runic `FanOut`/`FanIn`) reached through the `Batch` action — never an authorable node type; workflows may also reference other workflows inline via composition.
+DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows are defined as a graph of steps (nodes + edges) stored as JSONB, validated at save time, and snapshotted at run creation. Both execution modes use `WorkflowRunAgent` to drive the prepared DAG. Iteration is an internal engine `map` primitive (Runic `FanOut`/`FanIn`) reached through the `Batch` action — never an authorable node type; workflows may also reference other workflows inline via composition.
 
 ---
 
@@ -8,15 +8,18 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 
 | Module | Responsibility |
 |---|---|
-| `Zaq.Engine.Workflows` | Public context API — all DB access, run lifecycle, step run tracking, DAG preparation (`ensure_prepared_dag/1`, `map_over_limit/1`) |
+| `Zaq.Engine.Workflows` | Public context API for workflow definitions, triggers, and run operations |
 | `Zaq.Engine.Workflows.Workflow` | Schema: workflow definition (steps JSONB, status, settings). `changeset/2` runs full save-time validation of nodes, edges, conditions, triggers |
 | `Zaq.Engine.Workflows.WorkflowRun` | Schema: single run instance (snapshots, status, source_event). Virtual field `prepared_dag` carries the executable DAG in-memory (dropped on DB reload) |
-| `Zaq.Engine.Workflows.Step.Run` | Schema: per-step execution record (crash-safe cursor); DB table `workflow_action_results`; statuses: `running`, `paused`, `waiting`, `completed`, `failed`, `failed_fatal`, `skipped` |
+| `Zaq.Engine.Workflows.Step.Run` | Shared per-step execution record and lifecycle rules. Persisted runs store these records in `workflow_action_results`; ephemeral runs keep them in memory. |
 | `Zaq.Engine.Workflows.Step.Node` | Embedded schema for DAG nodes (file `steps/node.ex`); validates JSONB at changeset time and enforces the module contract — action/agent modules must resolve and satisfy the `Action` contract; translator modules exporting `enrich/2` (e.g. `Batch`) are exempt |
 | `Zaq.Engine.Workflows.Step.Edge` | Embedded schema for DAG edges (file `steps/edge.ex`); validates condition op against `EdgeCondition.ops()` |
 | `Zaq.Engine.Workflows.Trigger` | Schema (file `triggers/trigger.ex`): trigger config — `event_name` (string) + `enabled` (boolean); purely event-name-driven |
-| `Zaq.Engine.Workflows.WorkflowRunAgent` | Execution-only engine (file `workflow_run_agent.ex`) — runs the pre-built DAG carried on `run.prepared_dag`; never builds one. Returns `{:error, :missing_prepared_dag}` if a run arrives without one |
-| `Zaq.Engine.Workflows.StepRunner` | Jido.Action runner — writes `Step.Run` rows around every action call |
+| `Zaq.Engine.Workflows.WorkflowRunAgent` | Drives a prepared DAG and finalizes the outcome through the active execution store. |
+| `Zaq.Engine.Workflows.ExecutionDriver` | Selects the execution lifetime. `PersistedDriver` runs inline or in the existing supervised task; `EphemeralDriver` addresses a temporary run owner. |
+| `Zaq.Engine.Workflows.ExecutionStore` | Reads and changes run and step state. `DatabaseState` uses the existing rows; an ephemeral run owns its state in memory. |
+| `Zaq.Engine.Workflows.AuditDestination` | Controls diagnostic logs and nested Action evidence independently of replay state. |
+| `Zaq.Engine.Workflows.StepRunner` | Runs Jido Actions through the invocation's execution store, including validation, retries, timeouts, and trace callbacks. |
 | `Zaq.Engine.Workflows.DagBuilder` | Builds the `Runic.Workflow` struct from the steps JSONB map; resolves modules, lowers translator nodes (e.g. `Batch`) onto `map` nodes, wires `FanOut`/`FanIn` for `map` nodes, injects `EdgeStep` and `MapCollect`. No longer re-validates persisted workflows beyond resolution/drift safety |
 | `Zaq.Engine.Workflows.Node` | Behaviour for type-specific node modules; optional `enrich/2` (build-time enrichment, e.g. lowering a translator onto another node type) and `validate/1` (save-time validation) callbacks |
 | `Zaq.Engine.Workflows.Composition` | Workflow-in-workflow composition: splices `"workflow"`-type nodes inline at run creation (`expand/2`), validates single entry/exit, namespacing, and acyclicity (`validate/2`) |
@@ -34,36 +37,130 @@ DAG-based workflow engine built on [Runic](https://hexdocs.pm/runic). Workflows 
 
 ---
 
+## Workflow locking
+
+Trusted Engine callers use `Workflows.lock_workflow/1` and
+`Workflows.unlock_workflow/1`. Both return `{:ok, workflow}` and are idempotent.
+A locked definition rejects edits, status changes, archiving, and deletion
+with `{:error, :workflow_locked}`. The Engine checks the current database row,
+so a workflow loaded before locking cannot bypass the restriction.
+
+Locking does not change run permissions, execution modes, or trigger
+management. The lock is not part of a workflow export, and imported workflows
+start unlocked.
+
+The Back Office shows a padlock next to locked workflows in the list and on
+the detail page. Locked workflows are not selectable for bulk deletion. The
+detail page still offers Run and Export. The Back Office has no lock or unlock
+control.
+
 ## Execution Flow
 
-DAG preparation is owned by the run module (`Workflows`), not the agent. `ensure_prepared_dag/1` builds the DAG before the agent ever runs; a build failure marks the run `failed` and dispatches `run.failed` **before** the run starts (so a build failure never emits `run.started`). The agent only *runs* a pre-built DAG.
+Saved workflows use persisted execution and database audit by default. To run
+one without writing workflow run, step, or approval rows:
+
+```elixir
+Workflows.create_and_start_run(workflow, source_event, %{}, mode: :ephemeral)
+```
+
+In a split invocation, pass `mode: :ephemeral` to `create_run/4`, before any
+rows could be created. Start and resume keep the selected mode. Pausing an
+ephemeral run stops its active work and retains the run in its owner process.
+A waiting review also retains the owner. Owner or node loss expires that run;
+retained execution results are not available after the owner exits. Actions
+still perform their usual business writes and external effects.
+
+### Invocation output and deadlines
+
+Both modes support independent `return: :output` and `timeout_ms` options:
+
+```elixir
+Workflows.create_and_start_run(workflow, source_event, %{},
+  mode: :ephemeral,
+  return: :output,
+  timeout_ms: 500
+)
+```
+
+By default a synchronous invocation returns the updated run and has no
+execution-wide deadline. With `return: :output`, success is `{:ok, output}`
+from the last completed leaf in authored DAG order. Output uses string map
+keys, preserves native Records, and omits the executor's cascade and map
+bookkeeping. A pause or human review returns `{:suspended, run}`. Failed,
+incomplete and cancelled runs return `{:error, {status, run}}` with an atom
+status. Specific execution errors retain their reason.
+
+A positive `timeout_ms` is one elapsed-time budget from invocation entry,
+including workflow preparation, steps and retries. A shorter step timeout
+still applies. On expiry the executor stops its work and settles the failed
+attempt with reason `execution_timeout`. It returns `{:error, :timeout}` only
+after settlement and required audit delivery; cleanup may extend the caller's
+wait. A committed outcome takes precedence. Expiry before claim preserves an
+existing pending or paused run. External effects already performed cannot be
+undone by the deadline.
+
+For split invocations, pass these options to `start_run/2`, not `create_run/4`.
+Suspension ends the active budget; `resume_run/2` accepts a fresh one.
+`start_run_async/2` and `resume_run_async/2` accept a timeout but cannot return
+output. An opt-in synchronous invocation stops active work if its caller
+exits. Background launches and suspended runs have independent lifetimes.
+
+### Execution ownership
+
+The ephemeral owner is a temporary child of the Engine supervisor tree. Its
+execution tasks stop with the owner. Persisted runs keep a database attempt
+claim; a stopped or older attempt cannot write to a resumed run. For pause
+and cancellation, Engine locates the active attempt through the node-local
+run registries and routes the operation to the matching Engine node. The
+database stores no node address.
+
+A driver monitor or graceful shutdown can interrupt the attempt it observed.
+The startup sweep recovers unclaimed runs only. After an abrupt node loss
+without a surviving monitor, a claim stays in place until the failed driver
+is confirmed stopped and the run is explicitly interrupted. A missing peer
+does not prove its driver stopped. A driver must register its watcher before
+claiming a run.
+
+Persisted runs can choose `audit_destination: :none` at creation to omit step
+logs and nested Action evidence. Inputs and completed results are still stored
+for execution and replay.
+
+Ephemeral runs default to `:none`. Explicit `audit_destination: :database`
+writes ordered lifecycle, step and nested Action evidence to
+`workflow_audit_entries`. The records contain no workflow checkpoints, source
+payload, approval tokens or ownership information. They survive owner loss and
+are readable through the confidential Engine `:workflow` event
+`%{action: "run.audit", run_id: id}` by a caller with permission to run that
+workflow. Permanent workflow deletion removes this evidence. It does not appear
+in persisted run lists or recovery scans.
+
+The ephemeral owner writes required evidence before it accepts further work.
+Transient database errors retry the same entry identity. If delivery still
+fails, the owner stops and returns `{:error, :audit_delivery_failed}` to the
+synchronous caller. Already completed Actions are not repeated. The last
+written entry may be the only indication of progress if the owner expires
+before a terminal entry is stored. Nested Action evidence is diagnostic;
+failure to write it does not change the Action outcome.
+
+Deploy the audit entries migration before using independent Database audit.
+Rolling the migration back removes those inspection records.
+
+DAG preparation uses the same snapshot builder in both modes. A build failure
+records a failed run with a preparation summary before any step starts.
+Persisted execution can reuse a matching prepared graph and claims the run
+before executing it. The ephemeral owner starts one supervised worker for the
+prepared graph and remains available to handle pause, cancel, and deadline
+settlement.
 
 ```
-Trigger fires → Workflows.create_run/4   # snapshot steps + settings → WorkflowRun (pending)
-                                          # Composition.expand/2 splices "workflow" nodes inline
-                                          # prepared_dag populated in-memory (best-effort)
-  └─> Workflows.start_run/2
-        ├─ ensure_prepared_dag/1
-        │    ├─ reuse run.prepared_dag if present, else DagBuilder.build(steps_snapshot, run_id: run.id)
-        │    └─ [build failure] → update_run "failed" + dispatch "run.failed" → {:error, reason}  (no run.started)
-        ├─ dispatch_async {:run_started, run}
-        └─> WorkflowRunAgent.execute/2          # requires run.prepared_dag, else {:error, :missing_prepared_dag}
-              ├─ update_run status: "running"
-              ├─ dispatch "run.started"
-              ├─ Runic.Workflow.react_until_satisfied(prepared_dag, input, checkpoint: ...)
-              │    └─ StepRunner.run/2 (per step; map forks each write their own Step.Run)
-              │         ├─ checkpoint re-reads run; if status == "paused" → throw(:pause_requested)
-              │         ├─ if terminal Step.Run exists → return stored result
-              │         ├─ insert Step.Run  status: "running"
-              │         ├─ normalize Action params and execute via Jido.Exec
-              │         └─ update Step.Run  status: "completed" | "failed"
-              ├─ catch :pause_requested → return paused run (no dispatch)
-              └─ finalize/2
-                   ├─ any Step.Run "waiting"  → run = "waiting" + dispatch "run.waiting"
-                   ├─ any Step.Run "failed" or "running" → run = "failed" + dispatch "run.failed"
-                   ├─ no leaf (terminal) node completed → run = "incomplete" + dispatch "run.incomplete"
-                   └─ a leaf node completed → run = "completed" + dispatch "run.completed"
+Create run → snapshot steps and settings
+  └─ Start run → prepare graph for the active attempt
+       └─ WorkflowRunAgent → Runic traversal with pause and deadline checkpoints
+            ├─ StepRunner → replay or record a step through the execution store
+            └─ Finalize → waiting, failed, incomplete, or completed
 ```
+
+Persisted runs also publish lifecycle events after their transitions commit.
 
 ---
 
@@ -93,7 +190,7 @@ The `steps` column on `Workflow` (and `steps_snapshot` on `WorkflowRun`) must fo
 
 Iteration is **not** an authorable node type. Authors express it through the `Batch` **action** (`type: "action"`, `module: "Zaq.Agent.Tools.Workflow.Batch"`). A Batch node carries a flat inline `process` pipeline (+ optional `post_process`) and a `delivery` param: `"item"` (one fan-out unit per item) or `"list"` (per chunk of `batch_size`, the default). `Zaq.Agent.Tools.Workflow.Iterate` is a separate action for sequential execution in input order. It finishes each item’s process and post-process before starting the next. Batch owns delivery modes and chunk sizes; Iterate has no chunking parameters. Both reuse StepRunner and the internal map machinery, including persistence, error strategies, and cascade mappings. `Batch.enrich/2` lowers it onto the internal `"map"` node at build time; `Batch.validate/1` validates the inline pipeline + delivery at save. The same rule holds for any future orchestration primitive — it ships as an `action` tool that enriches onto an internal node type, so the authoring surface stays `action`/`agent`/`workflow`.
 
-**Internal `"map"` node** (produced only by a translator's `enrich/2`, never authored): the iteration primitive (Runic `FanOut`/`FanIn`). Runs an inline `params["body"]` pipeline once per item of the upstream collection named by `params["over"]`. Each item writes its own per-fork `Step.Run`; the trailing `MapCollect` writes the single aggregate `Step.Run`. A fan-out cap applies: `params["max_items"]` or the global default `Application.get_env(:zaq, Zaq.Engine.Workflows)[:map_max_items]` (defaults to `10_000`). Exceeding it surfaces `{:error, {:map_over_limit, …}}` (read back via `Workflows.map_over_limit/1`). `DagBuilder` still accepts `"map"` in a run's `steps_snapshot` because that is where lowering writes it.
+**Internal `"map"` node** (produced only by a translator's `enrich/2`, never authored): the iteration primitive (Runic `FanOut`/`FanIn`). Runs an inline `params["body"]` pipeline once per item of the upstream collection named by `params["over"]`. Each item records its own step outcome; `MapCollect` records the aggregate. A fan-out cap applies: `params["max_items"]` or the global `:map_max_items` (default `10_000`). Exceeding it returns `{:error, {:map_over_limit, …}}`. `DagBuilder` accepts `"map"` in a run's `steps_snapshot` because that is where lowering writes it.
 
 **Batch body mappings:** A `process` or `post_process` node may carry an incoming
 `"mapping"` beside `"params"`, using the same target/source pairs and lookup rules
@@ -310,15 +407,22 @@ pending → running → completed
                                → paused
 ```
 
-- `waiting` means a `HumanInTheLoop` step has suspended execution pending approval. Call `Engine.Api.handle_event(event, :workflow, ctx)` with `action: "run.approve"` or `action: "run.reject"` to proceed.
+- `waiting` means a `HumanInTheLoop` step has suspended execution pending approval. Submit a workflow review control to proceed.
 - `incomplete` means execution reached quiescence without any terminal (leaf) node of the authored DAG completing — a branch was pruned by a false edge condition (`EdgeStep` leaves the downstream subgraph rowless) or otherwise starved. No step errored, so it is not `failed`; but the run stopped short of its end, so it is not `completed` either. `finalize/2` records the unreached leaves in `log_summary.unreached_leaves`. Note: a guarded "nothing to do" terminal step (e.g. `notify` behind `count > 0` when `count == 0`) also yields `incomplete` — give such workflows an explicit else-branch to a real leaf if a `completed` outcome is desired.
-- A run can also reach `cancelled` (via `Workflows.cancel_run/2`) or `interrupted`. On engine boot, `Zaq.Engine.Workflows.StartupRecovery` finds runs stuck in `"running"`/`"pending"` (node restarted mid-flight) and enqueues one `RunRecoveryWorker` Oban job per run, which marks each run `"interrupted"` via `Workflows.interrupt_run/1`.
+- A run can also reach `cancelled` (via `Workflows.cancel_run/2`) or `interrupted`. On Engine boot, `StartupRecovery` queues unclaimed `"running"` and `"pending"` runs for interruption. Active claims follow the driver monitoring and shutdown rules above.
 
 ---
 
 ## Workflow Events
 
-All workflow lifecycle changes are broadcast as a single `:workflow` `NodeRouter` event. The operation is encoded in `event.request.action`.
+Workflow control requests and lifecycle notifications share the `:workflow`
+event. `run.pause`, `run.resume`, `run.cancel`, `run.approve`, and `run.reject`
+use the same confidential `NodeRouter` hop for both modes. Send a trusted actor
+with a durable `run_id` or the server-issued `execution_reference`. Every decision
+requires the `approval_id` shown to the reviewer so a delayed request cannot
+act on a later review. The Engine routes node-local controls to the exact
+owner. An unreachable owner returns `:execution_unavailable`; a missing local
+ephemeral owner returns `:execution_expired`.
 
 | Action | Source module | Payload fields |
 |---|---|---|
@@ -326,7 +430,7 @@ All workflow lifecycle changes are broadcast as a single `:workflow` `NodeRouter
 | `"run.started"` | `Zaq.Engine.Workflows.WorkflowRunAgent` | `run_id`, `workflow_id` |
 | `"run.completed"` | `Zaq.Engine.Workflows.WorkflowRunAgent` | `run_id`, `workflow_id` |
 | `"run.incomplete"` | `Zaq.Engine.Workflows.WorkflowRunAgent` | `run_id`, `workflow_id` |
-| `"run.failed"` | `Zaq.Engine.Workflows.WorkflowRunAgent` (runtime) / `Zaq.Engine.Workflows.ensure_prepared_dag/1` (build failure, before `run.started`) | `run_id`, `workflow_id` |
+| `"run.failed"` | `WorkflowRunAgent` during execution, or `Workflows` when DAG preparation fails before `run.started` | `run_id`, `workflow_id` |
 | `"run.waiting"` | `Zaq.Engine.Workflows.WorkflowRunAgent` | `run_id`, `workflow_id` |
 
 `"run.waiting"` is dispatched by `finalize/2` when a `HumanInTheLoop` step has suspended the run. See [Human-in-the-Loop](#human-in-the-loop).
@@ -374,11 +478,31 @@ ORDER BY step_index ASC;
 
 ## Trigger Model
 
-Triggers are purely event-name-driven. A `Trigger` record has two fields:
-- `event_name` (string, required) — the event name to match
-- `enabled` (boolean, default `true`) — disabled triggers are ignored at runtime without deletion
+Event and cron triggers use the same event-name matching. For each enabled
+matching trigger, Engine starts a run for each active linked workflow, using
+that trigger's settings. A cron job broadcasts its configured event name;
+other enabled triggers sharing that name still match independently.
 
-When `NodeRouter.dispatch/1` broadcasts a `%Zaq.Event{}`, `Engine.EventRegistry` matches the event's `name` against all enabled triggers. For each match, `Engine.TriggerNode` creates and starts runs for every active workflow linked to that trigger via the `trigger_workflows` join table. There are no type-based trigger implementations — matching and dispatch are purely by event name.
+Set **Execution mode** and **Audit retention** in Back Office when creating
+or editing either trigger type. Existing triggers default to persisted runs.
+Inherited audit retention is `:database` for persisted runs and `:none` for
+ephemeral runs. Either execution mode can explicitly use `:database` or `:none`.
+Workflow exports include the trigger's `execution_mode` and `audit_destination`.
+A JSON `null` audit destination restores inheritance when imported.
+
+Trusted application callers can override either setting for a single event:
+
+```elixir
+Zaq.Event.new(payload, :engine,
+  name: "order.placed",
+  opts: [workflow_execution: [mode: :ephemeral, audit_destination: :none]]
+)
+```
+
+Engine combines the supplied overrides with each matching trigger's settings
+and validates the result before creating that run. Overriding only the mode
+keeps explicit trigger audit settings. Keep overrides in server-built event
+options; workflow input payloads do not control execution settings.
 
 ### Run identity and permission context
 
@@ -526,7 +650,7 @@ A → B → C  condition {gender == "male"}   mapping {person_name ← name}  �
 
 **2. Steps snapshot is immutable for in-progress runs.**
 
-The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snapshot`, and `WorkflowRunAgent` reads exclusively from `run.prepared_dag`, `run.steps_snapshot`, and `run.settings_snapshot`. Editing a workflow after a run starts has zero effect on that run. Never pass the live `Workflow` row into `WorkflowRunAgent`.
+The persisted driver prepares the DAG from `run.steps_snapshot` and reuses it when starting the same pending run with matching configuration. On resume it prepares a new DAG with a fresh attempt, still using the saved snapshot. Editing the workflow definition does not change an existing run.
 
 **3. `StepRunner` wrapper keys must be stripped before delegating.**
 
@@ -559,8 +683,8 @@ The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snap
 - **Do not introduce type-based trigger dispatch** — triggers are event-name-driven only. New trigger sources should dispatch a `%Zaq.Event{}` with the appropriate `name` via `NodeRouter.dispatch/1`; the existing `EventRegistry` + `TriggerNode` path handles the rest.
 - **Do not check permissions inside `Zaq.Engine.Workflows` functions** — the module doc explicitly states permission checks are the caller's responsibility.
 - **Do not set `"waiting"` status directly** on a `Step.Run` or `WorkflowRun`. Let `HumanInTheLoop` create the approval before `StepRunner` calls `wait_step_run/1`. Direct status writes bypass approval creation and leave the run in an unresumable state.
-- **Do not call `approve_step/5` or `reject_step/5` outside `Engine.Api`** — these functions perform state transitions that require the permission boundary enforced by `Engine.Api.handle_event/3`.
-- **Do not build a DAG inside `WorkflowRunAgent`** — DAG preparation is owned by the run module (`ensure_prepared_dag/1`). The agent only runs a pre-built `run.prepared_dag`.
+- **Send review decisions through workflow control events** — `Engine.WorkflowEvents` enforces authorization before the workflow changes state.
+- **Do not build a DAG inside `WorkflowRunAgent`** — it runs a prepared DAG.
 
 ---
 
@@ -568,53 +692,11 @@ The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snap
 
 Include `Steps.HumanInTheLoop` as a step to suspend a workflow at that point and wait for human approval before continuing.
 
-**Suspend flow:**
+The step creates a pending approval in the execution store and suspends the
+run in `waiting`. `Engine.WorkflowEvents` authorizes `run.approve` and
+`run.reject` before `Workflows` applies the decision. The store accepts an
+approval or rejection only while the matching review is pending.
 
-```
-WorkflowRunAgent.execute
-  └─> StepRunner wraps HumanInTheLoop
-        └─> HumanInTheLoop.run/2
-              ├─ generates approval_token (UUID)
-              ├─ Workflows.create_approval/1 → StepApproval{status: "pending"}
-              └─ returns {:error, %WaitingForApproval{}}
-        └─> StepRunner matches {:error, %WaitingForApproval{}}
-              ├─ Workflows.wait_step_run(step_run) → StepRun{status: "waiting"}
-              └─ returns {:error, :waiting_for_human}
-  └─> finalize/2 detects StepRun with status "waiting"
-        └─> Workflows.update_run(run, %{status: "waiting"}) + dispatch "run.waiting"
-```
-
-**Approve flow:**
-
-```
-Engine.Api.handle_event(event, :workflow, ctx)   # event.request.action == "run.approve"
-  └─> Workflows.approve_step(run, approval, decision, approved_by)
-        ├─ guard: run.status must be "waiting"   (else {:error, :not_waiting})
-        ├─ guard: approval.status must be "pending"   (else {:error, :already_decided})
-        ├─ transaction:
-        │    ├─ StepApproval → status: "approved", decision, approved_by, approved_at
-        │    ├─ StepRun{step_name} → status: "completed", results: %{approved: true, decision: ..., approved_by: ...}
-        │    └─ WorkflowRun → status: "paused"
-        └─> Workflows.resume_run(run)
-              └─> ensure_prepared_dag/1 (rebuilds DAG — virtual prepared_dag dropped on reload)
-              └─> WorkflowRunAgent.execute
-                    └─> StepRunner finds completed StepRun for HumanInTheLoop step
-                          └─ returns cached approval data — downstream steps receive it as params
-```
-
-**Reject flow:**
-
-```
-Engine.Api.handle_event(event, :workflow, ctx)   # event.request.action == "run.reject"
-  └─> Workflows.reject_step(run, approval, reason, approved_by)
-        ├─ same guards
-        ├─ transaction:
-        │    ├─ StepApproval → status: "rejected", approved_by, approved_at
-        │    ├─ StepRun{step_name} → status: "failed"
-        │    └─ WorkflowRun → status: "failed", finished_at, log_summary
-        └─> {:ok, failed_run}   # no resume
-```
-
-**Permission model (temporary):** the permission boundary is enforced in `Engine.Api.handle_event/3` for the `"run.approve"` / `"run.reject"` actions (see `lib/zaq/engine/api.ex:356`). Approval is per-step (`StepApproval`), keyed by `step_name` + `approval_token`.
-
-**Idempotency:** `StepRunner` checks for an existing terminal `StepRun` before executing any step. Once `approve_step/5` promotes the HITL `StepRun` to `"completed"`, any subsequent resume skips it and passes the stored `%{approved: true, ...}` map to downstream steps automatically.
+Approval completes the waiting step and resumes the run. `StepRunner`
+replays the stored approval result to downstream steps without requesting
+another review. Rejection fails the run without resuming it.

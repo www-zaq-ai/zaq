@@ -8,8 +8,8 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorker do
   makes the work tracked and retryable — a failure to recover one run no longer
   silently swallows the error or blocks the others.
 
-  Jobs are unique on `run_id` so a duplicate enqueue (e.g. overlapping boots) is
-  a no-op while a recovery is still pending or executing.
+  The boot sweep recovers unclaimed runs. For an active claim, only a driver
+  monitor or a confirmed shutdown can prove that the attempt stopped.
 
   A run reaching this worker means the application's prep_stop callback never
   got to interrupt it before the node went down — a genuine unplanned death
@@ -39,7 +39,8 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorker do
   def enqueue_all(opts \\ []) do
     insert_fun = Keyword.get(opts, :insert_fun, &Oban.insert/1)
 
-    workflows_mod().list_stale_runs()
+    Workflows.list_stale_runs()
+    |> Enum.filter(&is_nil(&1.execution_attempt))
     |> Enum.reduce(0, fn run, acc ->
       case %{run_id: run.id} |> new() |> insert_fun.() do
         {:ok, %Oban.Job{conflict?: true}} -> acc
@@ -56,15 +57,16 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorker do
         Logger.info("[RunRecovery] run #{run_id} no longer exists — nothing to recover")
         :ok
 
-      %WorkflowRun{} = run ->
+      %WorkflowRun{execution_attempt: nil} = run ->
         opts = [
+          recovery: true,
           reason: "unplanned_termination",
           message:
             "No clean shutdown was recorded for this run before the node went down — " <>
               "the process likely crashed or was killed."
         ]
 
-        case workflows_mod().interrupt_run(run, opts) do
+        case Workflows.interrupt_run(run, opts) do
           {:ok, _interrupted} ->
             Logger.info("[RunRecovery] interrupted run #{run_id} (was #{run.status})")
             :ok
@@ -73,9 +75,9 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorker do
             Logger.error("[RunRecovery] failed to interrupt run #{run_id}: #{inspect(reason)}")
             error
         end
+
+      %WorkflowRun{} ->
+        :ok
     end
   end
-
-  defp workflows_mod,
-    do: Application.get_env(:zaq, :startup_recovery_workflows_mod, Workflows)
 end

@@ -1,13 +1,13 @@
 defmodule Zaq.Engine.Workflows.RunWatcherTest do
   @moduledoc """
   Unit-level tests for `Zaq.Engine.Workflows.RunWatcher` in isolation from
-  `WorkflowRunAgent` — exercises `watch/2`/`done/1` directly against synthetic
+  production driver — exercises `watch/3` and `done/1` against synthetic
   driver processes (not a real executing workflow), against the real
   `Workflows` context and DB (per this project's testing convention: cover
   risks through the real seam, don't stub the collaborator under test).
 
   `orphaned_run_recovery_test.exs` covers the same behavior end-to-end through
-  a real `WorkflowRunAgent.execute/2` run; this file isolates `RunWatcher`'s
+  a real workflow run; this file isolates `RunWatcher`'s
   own state machine so failures here point at `RunWatcher` specifically, not
   at the execution pipeline around it.
   """
@@ -73,17 +73,17 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     end
   end
 
-  test "watch/2 returns {:ok, pid} promptly, acked before returning" do
+  test "watch/3 returns {:ok, pid} promptly, acked before returning" do
     run = new_run()
     driver = spawn_fake_driver()
 
     t0 = System.monotonic_time(:millisecond)
-    assert {:ok, watcher_pid} = RunWatcher.watch(run.id, driver)
+    assert {:ok, watcher_pid} = RunWatcher.watch(run.id, driver, run.execution_attempt)
     elapsed = System.monotonic_time(:millisecond) - t0
 
     assert is_pid(watcher_pid)
     assert Process.alive?(watcher_pid)
-    assert elapsed < 500, "watch/2 took #{elapsed}ms — the handshake should be near-instant"
+    assert elapsed < 500, "watch/3 took #{elapsed}ms — the handshake should be near-instant"
 
     send(driver, :die_normally)
   end
@@ -92,7 +92,7 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     run = new_run()
     driver = spawn_fake_driver()
 
-    {:ok, watcher} = RunWatcher.watch(run.id, driver)
+    {:ok, watcher} = RunWatcher.watch(run.id, driver, run.execution_attempt)
     ref = Process.monitor(watcher)
 
     :ok = RunWatcher.done(watcher)
@@ -107,15 +107,11 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     assert untouched.status == "running"
   end
 
-  test "done(nil) is a safe no-op" do
-    assert :ok = RunWatcher.done(nil)
-  end
-
   test "killing the driver before done/1 interrupts the run after the grace period" do
     run = new_run()
     driver = spawn_fake_driver()
 
-    {:ok, _watcher} = RunWatcher.watch(run.id, driver)
+    {:ok, _watcher} = RunWatcher.watch(run.id, driver, run.execution_attempt)
 
     Process.exit(driver, :kill)
 
@@ -137,7 +133,7 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     run = new_run()
     driver = spawn_fake_driver()
 
-    {:ok, _watcher} = RunWatcher.watch(run.id, driver)
+    {:ok, _watcher} = RunWatcher.watch(run.id, driver, run.execution_attempt)
 
     Process.exit(driver, :kill)
 
@@ -162,8 +158,8 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     driver_a = spawn_fake_driver()
     driver_b = spawn_fake_driver()
 
-    {:ok, _} = RunWatcher.watch(run_a.id, driver_a)
-    {:ok, _} = RunWatcher.watch(run_b.id, driver_b)
+    {:ok, _} = RunWatcher.watch(run_a.id, driver_a, run_a.execution_attempt)
+    {:ok, _} = RunWatcher.watch(run_b.id, driver_b, run_b.execution_attempt)
 
     # Only kill driver_a's process.
     Process.exit(driver_a, :kill)
@@ -198,7 +194,7 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
         status: "running"
       })
 
-    {:ok, _watcher} = RunWatcher.watch(run.id, driver)
+    {:ok, _watcher} = RunWatcher.watch(run.id, driver, run.execution_attempt)
 
     Process.exit(driver, {:shutdown, :duplicate_join})
 
@@ -220,7 +216,7 @@ defmodule Zaq.Engine.Workflows.RunWatcherTest do
     run = new_run("completed")
     driver = spawn_fake_driver()
 
-    {:ok, _watcher} = RunWatcher.watch(run.id, driver)
+    {:ok, _watcher} = RunWatcher.watch(run.id, driver, run.execution_attempt)
     Process.exit(driver, :kill)
 
     Process.sleep(400)

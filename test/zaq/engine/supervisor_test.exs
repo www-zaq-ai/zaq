@@ -11,6 +11,7 @@ defmodule Zaq.Engine.SupervisorTest do
 
     assert Enum.map(children, & &1.id) == [
              Zaq.Engine.Workflows.RunRegistry,
+             Zaq.Engine.Workflows.EphemeralRun.Supervisor,
              Zaq.Engine.Telemetry.Supervisor,
              Zaq.Engine.ResourceLifecycle.Supervisor,
              Zaq.People.AuthRateLimiter,

@@ -4,6 +4,28 @@ defmodule Zaq.RegistryLookupProbe do
 
   alias Zaq.Engine.Workflows
 
+  def register_workflow_driver(run_id, attempt) do
+    {:ok, registry} = Registry.start_link(keys: :unique, name: Workflows.RunRegistry)
+    Process.unlink(registry)
+    caller = self()
+
+    driver =
+      spawn(fn ->
+        {:ok, _partition} = Registry.register(Workflows.RunRegistry, run_id, attempt)
+        send(caller, {:registered, self()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    receive do
+      {:registered, ^driver} -> driver
+    after
+      5_000 -> raise "workflow driver did not register"
+    end
+  end
+
   def run do
     {:ok, {Registry, [abstract_code: {:raw_abstract_v1, forms}]}} =
       :beam_lib.chunks(:code.which(Registry), [:abstract_code])

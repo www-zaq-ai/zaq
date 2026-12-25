@@ -53,12 +53,12 @@ defmodule Zaq.Engine.TriggerNodeTest do
   end
 
   describe "fire/2 — workflow execution" do
-    test "calls list_workflows_for_trigger with the event_name" do
+    test "calls list_trigger_workflows with the event_name" do
       trigger = create_trigger("email_received")
       workflow = create_active_workflow("EmailWorkflow")
       Workflows.assign_workflow_to_trigger(trigger, workflow)
 
-      # fire/2 internally calls list_workflows_for_trigger("engine:email_received")
+      # fire/2 internally calls list_trigger_workflows("engine:email_received")
       # We verify by checking a run was created for the workflow
       assert :ok = TriggerNode.fire("engine:email_received", build_event(:email_received))
 
@@ -229,7 +229,7 @@ defmodule Zaq.Engine.TriggerNodeTest do
 
       # Save-time validation rejects unknown action modules. This bypasses the
       # changeset to simulate code drift after a workflow has already been saved:
-      # list_workflows_for_trigger still returns it, but DagBuilder fails to
+      # The trigger query still returns it, but DagBuilder fails to
       # resolve the module when the run starts.
       nodes = [
         %{
@@ -375,19 +375,21 @@ defmodule Zaq.Engine.TriggerNodeTest do
     end
   end
 
-  describe "list_workflows_for_trigger/1 (context function)" do
+  describe "list_trigger_workflows/1" do
     test "returns active workflows linked to a trigger by event_name string" do
       trigger = create_trigger("context_test_event")
       w = create_active_workflow("ContextWorkflow")
       Workflows.assign_workflow_to_trigger(trigger, w)
 
-      results = Workflows.list_workflows_for_trigger("engine:context_test_event")
-      ids = Enum.map(results, & &1.id)
-      assert w.id in ids
+      results = Workflows.list_trigger_workflows("engine:context_test_event")
+
+      assert Enum.any?(results, fn {matched_trigger, workflow} ->
+               matched_trigger.id == trigger.id and workflow.id == w.id
+             end)
     end
 
     test "returns empty list for unknown event_name" do
-      results = Workflows.list_workflows_for_trigger("engine:nonexistent_event_xyz")
+      results = Workflows.list_trigger_workflows("engine:nonexistent_event_xyz")
       assert results == []
     end
 
@@ -404,8 +406,8 @@ defmodule Zaq.Engine.TriggerNodeTest do
 
       Workflows.assign_workflow_to_trigger(trigger, draft_w)
 
-      results = Workflows.list_workflows_for_trigger("engine:status_filter_event")
-      ids = Enum.map(results, & &1.id)
+      results = Workflows.list_trigger_workflows("engine:status_filter_event")
+      ids = Enum.map(results, fn {_trigger, workflow} -> workflow.id end)
       refute draft_w.id in ids
     end
   end

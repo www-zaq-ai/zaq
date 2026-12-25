@@ -4,7 +4,7 @@ defmodule Zaq.MixProject do
   def project do
     [
       app: :zaq,
-      version: "0.20.1",
+      version: "0.20.2",
       source_url: "https://github.com/www-zaq-ai/zaq",
       homepage_url: "https://www-zaq-ai.github.io/zaq/",
       licenses: ["AGPL-3.0-only"],
@@ -149,7 +149,7 @@ defmodule Zaq.MixProject do
       {:jido_chat_mattermost, github: "www-zaq-ai/jido_chat_mattermost", branch: "main"},
       # {:nostrum, "~> 0.10", only: [:dev, :prod]}
       {:jido_chat_telegram,
-       github: "jat10/jido_chat_telegram", branch: "fix/telegram-replies-bug"},
+       github: "agentjido/jido_chat_telegram", ref: "8e456bb3e737563d4c745cf03638a80a457297d1"},
       {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
       {:zoi, "~> 0.20.0", override: true},

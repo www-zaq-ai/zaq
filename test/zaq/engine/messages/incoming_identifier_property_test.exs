@@ -8,6 +8,7 @@ defmodule Zaq.Engine.Messages.IncomingIdentifierPropertyTest do
     check all(
             room <- integer(),
             topic <- integer(),
+            reply_to <- integer(),
             provider <- member_of([:mattermost, :telegram, :discord])
           ) do
       attrs = %{
@@ -15,6 +16,7 @@ defmodule Zaq.Engine.Messages.IncomingIdentifierPropertyTest do
         channel_id: room,
         thread_id: topic,
         message_id: topic,
+        reply_to_message_id: reply_to,
         provider: provider
       }
 
@@ -25,13 +27,15 @@ defmodule Zaq.Engine.Messages.IncomingIdentifierPropertyTest do
           attrs
           | channel_id: to_string(room),
             thread_id: to_string(topic),
-            message_id: to_string(topic)
+            message_id: to_string(topic),
+            reply_to_message_id: to_string(reply_to)
         })
 
       assert numeric == text
       assert numeric.channel_id == to_string(room)
       assert numeric.thread_id == to_string(topic)
       assert numeric.message_id == to_string(topic)
+      assert numeric.reply_to_message_id == to_string(reply_to)
     end
   end
 end

@@ -1,10 +1,11 @@
 defmodule Zaq.TestSupport.NestedActionProbe do
   @moduledoc "A real composed Action for nested invocation integration fixtures."
 
-  use Jido.Action,
+  use Zaq.Engine.Workflows.Action,
     name: "nested_action_probe",
     description: "Executes a bounded chain of nested probe Actions",
-    schema: [depth: [type: :non_neg_integer, default: 0]]
+    schema: [depth: [type: :non_neg_integer, default: 0]],
+    output_schema: [value: [type: :integer, required: true]]
 
   alias Zaq.Agent.Tools.ActionContract
 

@@ -9,7 +9,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.DateOperand
-  alias Zaq.Engine.Workflows.StepRunner
+  import Zaq.TestSupport.WorkflowExecutionFixtures
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.TestSupport.NestedActionProbe
 
@@ -60,13 +60,13 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       params = Map.put(wp(run, EncodeBase64, "encode", 0), "data", "f")
-      assert {:ok, %{encoded: "Zg=="}} = StepRunner.run(params, %{})
+      assert {:ok, %{encoded: "Zg=="}} = run_step(params)
 
       fork_params =
         wp(run, EncodeBase64, "encode_fork", 1)
         |> Map.merge(%{"data" => "f", "padding" => false, __map_index__: 0, timeout_ms: 2_000})
 
-      assert {:ok, %{encoded: "Zg"}} = StepRunner.run(fork_params, %{})
+      assert {:ok, %{encoded: "Zg"}} = run_step(fork_params)
     end
 
     test "records missing and invalid required inputs as step failures" do
@@ -74,8 +74,8 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       missing = wp(run, EncodeBase64, "missing_data", 0)
       invalid = Map.put(wp(run, EncodeBase64, "invalid_data", 1), :data, 42)
 
-      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(missing, %{})
-      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(invalid, %{})
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = run_step(missing)
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = run_step(invalid)
 
       assert [missing_step, invalid_step] = Workflows.list_step_runs(run.id)
       assert missing_step.status == "failed"
@@ -97,7 +97,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
       params = wp(run, InvalidOutputAction, "invalid_output", 0)
 
-      assert {:error, %Jido.Action.Error.InvalidInputError{}} = StepRunner.run(params, %{})
+      assert {:error, %Jido.Action.Error.InvalidInputError{}} = run_step(params)
       assert [step] = Workflows.list_step_runs(run.id)
       assert step.status == "failed"
       assert [%{"event" => "step_failed"}] = step.logs
@@ -112,7 +112,10 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
                 step_name: "review",
                 approval_token: nil
               }} =
-               Jido.Exec.run(HumanInTheLoop, %{}, %{run_id: run.id, step_name: "review"},
+               Jido.Exec.run(
+                 HumanInTheLoop,
+                 %{},
+                 execution_context(run.id, %{run_id: run.id, step_name: "review"}),
                  timeout: 0,
                  max_retries: 2,
                  backoff: 0
@@ -131,7 +134,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
           "conditions" => [%{"key" => "status", "value" => "open"}]
         })
 
-      assert {:ok, %{passed: true, input: %{"status" => "open"}}} = StepRunner.run(params, %{})
+      assert {:ok, %{passed: true, input: %{"status" => "open"}}} = run_step(params)
     end
 
     test "Condition persists a resolution failure instead of emitting a routing result" do
@@ -144,7 +147,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
           "__cascade__" => %{"start" => %{"count" => 2}}
         })
 
-      assert {:error, _} = StepRunner.run(params, %{})
+      assert {:error, _} = run_step(params)
 
       assert [%{status: "failed", errors: %{"reason" => reason}}] =
                Workflows.list_step_runs(run.id)
@@ -162,7 +165,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
         })
 
       assert {:ok, %{datetime: "2026-07-15T12:15:00Z"}} =
-               StepRunner.run(params, %{now: ~U[2026-07-15 12:00:00Z]})
+               run_step(params, %{now: ~U[2026-07-15 12:00:00Z]})
     end
   end
 
@@ -185,7 +188,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   test "nested Actions record against the persisted step root and terminal replay emits nothing" do
     run = create_run()
     params = run |> wp(NestedActionProbe, "nested", 0) |> Map.put(:depth, 2)
-    assert {:ok, %{value: 42}} = StepRunner.run(params, %{test_pid: self()})
+    assert {:ok, %{value: 42}} = run_step(params, %{test_pid: self()})
     [step] = Workflows.list_step_runs(run.id)
     assert step.status == "completed"
     assert length(step.trace_events) == 4
@@ -200,7 +203,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     assert length(step.logs) == 1
     refute Jason.encode!(step.results) =~ "on_tool_event"
     for _ <- 1..3, do: assert_receive({:nested_probe, _, _, true})
-    assert {:ok, _} = StepRunner.run(params, %{test_pid: self()})
+    assert {:ok, _} = run_step(params, %{test_pid: self()})
     refute_received {:nested_probe, _, _, _}
     assert [reloaded] = Workflows.list_step_runs(run.id)
     assert reloaded.id == step.id
@@ -215,7 +218,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       |> wp(NestedActionProbe, "nested_task", 0)
       |> Map.merge(%{depth: 1, timeout_ms: 2_000})
 
-    assert {:ok, %{value: 42}} = StepRunner.run(params, %{})
+    assert {:ok, %{value: 42}} = run_step(params)
     [step] = Workflows.list_step_runs(run.id)
     assert length(step.trace_events) == 2
     assert List.last(step.trace_events)["data"]["outcome"] == "succeeded"
@@ -224,7 +227,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   test "step timeout retains synchronously recorded child start without fabricating completion" do
     run = create_run()
     params = run |> wp(BlockingParent, "interrupted_child", 0) |> Map.put(:timeout_ms, 100)
-    assert {:error, :timeout} = StepRunner.run(params, %{})
+    assert {:error, :timeout} = run_step(params)
     [step] = Workflows.list_step_runs(run.id)
     assert step.status == "failed"
     assert [%{"kind" => "tool_started"}] = step.trace_events
@@ -237,7 +240,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       params =
         run |> wp(NestedActionProbe, "fork", 0) |> Map.merge(%{depth: 1, __map_index__: index})
 
-      assert {:ok, _} = StepRunner.run(params, %{})
+      assert {:ok, _} = run_step(params)
     end
 
     steps = Workflows.list_step_runs(run.id)
@@ -257,7 +260,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     test "calls wrapped module and writes completed ActionResult" do
       run = create_run()
 
-      assert {:ok, _} = StepRunner.run(wp(run, OkAction, "fetch", 0), %{})
+      assert {:ok, _} = run_step(wp(run, OkAction, "fetch", 0))
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.step_name == "fetch"
@@ -273,7 +276,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     test "result includes action output and updated cascade" do
       run = create_run()
 
-      assert {:ok, result} = StepRunner.run(wp(run, OkAction, "step", 1), %{})
+      assert {:ok, result} = run_step(wp(run, OkAction, "step", 1))
       assert result[:value] == "done"
       assert result[:__cascade__] == %{"step" => %{value: "done"}}
     end
@@ -282,14 +285,14 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
       params = wp(run, OkAction, "step", 0) |> Map.put(:extra, "value")
 
-      assert {:ok, _} = StepRunner.run(params, %{})
+      assert {:ok, _} = run_step(params)
     end
 
     test "calls wrapped module returning 3-tuple with logs and writes completed StepRun" do
       run = create_run()
 
       assert {:ok, result} =
-               StepRunner.run(wp(run, OkWithLogsAction, "fetch_logs", 0), %{})
+               run_step(wp(run, OkWithLogsAction, "fetch_logs", 0))
 
       assert result[:value] == "with_logs"
 
@@ -319,7 +322,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     params = run |> wp(OkAction, "read", 0) |> Map.put(:attachments, [record])
 
-    assert {:ok, _} = StepRunner.run(params, %{})
+    assert {:ok, _} = run_step(params)
 
     assert [%{input: %{"attachments" => [attachment]}}] = Workflows.list_step_runs(run.id)
     assert attachment == record |> Jason.encode!() |> Jason.decode!()
@@ -352,7 +355,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
           tuple_payload: {:ok, :queued}
         })
 
-      assert {:ok, _} = StepRunner.run(params, %{})
+      assert {:ok, _} = run_step(params)
 
       [ar] = Workflows.list_step_runs(run.id)
       serialized = ar.input["metadata"]["total"]["last_message_date"]
@@ -374,7 +377,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     test "calls wrapped module and writes failed ActionResult" do
       run = create_run()
 
-      assert {:error, :test_failure} = StepRunner.run(wp(run, ErrorAction, "draft", 1), %{})
+      assert {:error, :test_failure} = run_step(wp(run, ErrorAction, "draft", 1))
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "failed"
@@ -389,14 +392,14 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     test "error from wrapped module passes through unchanged" do
       run = create_run()
 
-      assert {:error, :test_failure} = StepRunner.run(wp(run, ErrorAction, "step", 0), %{})
+      assert {:error, :test_failure} = run_step(wp(run, ErrorAction, "step", 0))
     end
   end
 
   describe "run/2 — wrapper fields are stripped from ActionResult results" do
     test "wrapper keys do not appear in completed results" do
       run = create_run()
-      StepRunner.run(wp(run, OkAction, "fetch", 0), %{})
+      run_step(wp(run, OkAction, "fetch", 0))
 
       [ar] = Workflows.list_step_runs(run.id)
       refute Map.has_key?(ar.results || %{}, "wrapped_module")
@@ -415,7 +418,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       assert_raise RuntimeError, "boom", fn ->
-        StepRunner.run(wp(run, RaisingAction, "step", 0), %{})
+        run_step(wp(run, RaisingAction, "step", 0))
       end
 
       [ar] = Workflows.list_step_runs(run.id)
@@ -448,7 +451,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       :persistent_term.put(:aw_counter, call_count)
 
-      result = StepRunner.run(wp(run, CountingAction, "fetch", 0), %{})
+      result = run_step(wp(run, CountingAction, "fetch", 0))
       assert {:ok, %{"cached" => true}} = result
       assert :counters.get(call_count, 1) == 0, "wrapped module must not be called on resume"
     end
@@ -461,7 +464,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       {:ok, _} = Workflows.complete_step_run(sr, %{value: "original"})
 
-      StepRunner.run(wp(run, OkAction, "fetch", 0), %{})
+      run_step(wp(run, OkAction, "fetch", 0))
 
       rows = Workflows.list_step_runs(run.id)
       assert length(rows) == 1, "must not create a duplicate StepRun on resume"
@@ -475,12 +478,12 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       Workflows.complete_step_run(sr, nil)
 
-      assert {:ok, %{}} = StepRunner.run(wp(run, OkAction, "fetch", 0), %{})
+      assert {:ok, %{}} = run_step(wp(run, OkAction, "fetch", 0))
     end
 
     test "runs normally when no completed StepRun exists" do
       run = create_run()
-      assert {:ok, %{value: "done"}} = StepRunner.run(wp(run, OkAction, "fetch", 0), %{})
+      assert {:ok, %{value: "done"}} = run_step(wp(run, OkAction, "fetch", 0))
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "completed"
@@ -491,7 +494,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     test "first step: no prior cascade → result contains cascade with this step only" do
       run = create_run()
 
-      assert {:ok, result} = StepRunner.run(wp(run, OkAction, "step_a", 0), %{})
+      assert {:ok, result} = run_step(wp(run, OkAction, "step_a", 0))
       assert result[:__cascade__] == %{"step_a" => %{value: "done"}}
     end
 
@@ -500,7 +503,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       prior_cascade = %{"step_a" => %{value: "from_a"}}
       params = wp(run, OkAction, "step_b", 1) |> Map.put(:__cascade__, prior_cascade)
 
-      assert {:ok, result} = StepRunner.run(params, %{})
+      assert {:ok, result} = run_step(params)
 
       assert result[:__cascade__] == %{
                "step_a" => %{value: "from_a"},
@@ -513,7 +516,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       prior_cascade = %{"step_a" => %{"value" => "from_a"}}
       params = wp(run, OkAction, "step_b", 1) |> Map.put("__cascade__", prior_cascade)
 
-      assert {:ok, result} = StepRunner.run(params, %{})
+      assert {:ok, result} = run_step(params)
       assert result[:__cascade__]["step_a"] == %{"value" => "from_a"}
       assert result[:__cascade__]["step_b"] == %{value: "done"}
     end
@@ -523,7 +526,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       prior_cascade = %{"step_a" => %{value: "from_a"}}
       params = wp(run, ErrorAction, "step_b", 1) |> Map.put(:__cascade__, prior_cascade)
 
-      assert {:error, :test_failure} = StepRunner.run(params, %{})
+      assert {:error, :test_failure} = run_step(params)
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "failed"
@@ -535,7 +538,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       prior_cascade = %{"step_a" => %{value: "from_a"}}
       params = wp(run, OkAction, "step_b", 1) |> Map.put(:__cascade__, prior_cascade)
 
-      StepRunner.run(params, %{})
+      run_step(params)
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.results["__cascade__"]["step_a"] == %{"value" => "from_a"}
@@ -561,7 +564,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
         |> Map.put(:__cascade__, %{"previous" => %{value: "done"}})
         |> Map.put(:__map_index__, 7)
 
-      assert {:ok, "scalar-result"} = StepRunner.run(params, %{})
+      assert {:ok, "scalar-result"} = run_step(params)
     end
 
     test "wrapped module never sees __cascade__ in its params" do
@@ -588,7 +591,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
       params = wp(run, CascadeProbe, "probe", 0) |> Map.put(:__cascade__, %{"x" => %{v: 1}})
 
-      assert {:ok, result} = StepRunner.run(params, %{})
+      assert {:ok, result} = run_step(params)
       assert result[:saw_cascade] == false
     end
   end
@@ -612,7 +615,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       assert_raise ConditionNotMet, fn ->
-        StepRunner.run(wp(run, ConditionRaisingAction, "cond_step", 0), %{})
+        run_step(wp(run, ConditionRaisingAction, "cond_step", 0))
       end
 
       [ar] = Workflows.list_step_runs(run.id)
@@ -628,7 +631,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       assert {:error, :waiting_for_human} =
-               StepRunner.run(wp(run, HumanInTheLoop, "hitl_step", 0), %{})
+               run_step(wp(run, HumanInTheLoop, "hitl_step", 0))
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "waiting"
@@ -637,7 +640,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     test "does not mark StepRun as failed when step returns waiting_for_human" do
       run = create_run()
-      StepRunner.run(wp(run, HumanInTheLoop, "review", 0), %{})
+      run_step(wp(run, HumanInTheLoop, "review", 0))
 
       [ar] = Workflows.list_step_runs(run.id)
       refute ar.status == "failed"
@@ -654,7 +657,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       {:ok, _} = Workflows.fail_step_run(sr, %{reason: "first attempt"})
 
-      assert {:error, _} = StepRunner.run(wp(run, OkAction, "draft", 1), %{})
+      assert {:error, _} = run_step(wp(run, OkAction, "draft", 1))
 
       rows = Workflows.list_step_runs(run.id)
       assert length(rows) == 1, "must not create a duplicate StepRun on retry"
@@ -682,7 +685,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       :persistent_term.put(:never_called_aw_counter, call_count)
 
-      StepRunner.run(wp(run, NeverCalledAction, "draft", 1), %{})
+      run_step(wp(run, NeverCalledAction, "draft", 1))
       assert :counters.get(call_count, 1) == 0, "wrapped module must not be called on retry"
     end
 
@@ -695,7 +698,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       {:ok, _} =
         Workflows.skip_step_run(sr, %{field: "count", op: "gt", actual: 0, expected: 5})
 
-      assert {:error, :condition_not_met} = StepRunner.run(wp(run, OkAction, "edge", 0), %{})
+      assert {:error, :condition_not_met} = run_step(wp(run, OkAction, "edge", 0))
 
       rows = Workflows.list_step_runs(run.id)
       assert length(rows) == 1, "must not create a duplicate StepRun"
@@ -709,7 +712,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       {:ok, _} = Workflows.wait_step_run(sr)
 
-      assert {:error, :waiting_for_human} = StepRunner.run(wp(run, OkAction, "hitl", 1), %{})
+      assert {:error, :waiting_for_human} = run_step(wp(run, OkAction, "hitl", 1))
 
       rows = Workflows.list_step_runs(run.id)
       assert length(rows) == 1, "must not create a duplicate StepRun"
@@ -735,7 +738,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
       params = timed_params(run, 0, 200)
 
-      assert {:ok, result} = StepRunner.run(params, %{})
+      assert {:ok, result} = run_step(params)
       assert is_list(result[:drafts])
 
       [ar] = Workflows.list_step_runs(run.id)
@@ -746,14 +749,14 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
       params = timed_params(run, 250, 200)
 
-      assert {:error, :timeout} = StepRunner.run(params, %{})
+      assert {:error, :timeout} = run_step(params)
     end
 
     test "slow path: StepRun is marked failed with reason 'timeout'" do
       run = create_run()
       params = timed_params(run, 250, 200)
 
-      StepRunner.run(params, %{})
+      run_step(params)
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "failed"
@@ -769,7 +772,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       log =
         capture_log(fn ->
-          StepRunner.run(params, %{})
+          run_step(params)
         end)
 
       assert log =~ "[workflow] step timed out"
@@ -783,7 +786,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
         |> Map.put(:emails, [@hardcoded_email])
         |> Map.put(:delay_ms, 0)
 
-      assert {:ok, _} = StepRunner.run(params, %{})
+      assert {:ok, _} = run_step(params)
 
       [ar] = Workflows.list_step_runs(run.id)
       assert ar.status == "completed"
@@ -809,7 +812,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       {:ok, run} = Workflows.create_run(workflow, @valid_source_event)
 
       assert {:ok, _} =
-               StepRunner.run(wp(run, ContextCaptureAction, "search", 0), %{
+               run_step(wp(run, ContextCaptureAction, "search", 0), %{
                  context_window: %{max_context_tokens: 1_000, reserved: 100},
                  extra: "preserved"
                })
@@ -832,7 +835,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       {:ok, run} = Workflows.create_run(workflow, @valid_source_event)
 
       assert {:ok, _} =
-               StepRunner.run(wp(run, ContextCaptureAction, "search", 0), %{context_window: []})
+               run_step(wp(run, ContextCaptureAction, "search", 0), %{context_window: []})
 
       assert ContextProbe.get_context().context_window == %{max_context_tokens: 32_000}
       assert [step] = Workflows.list_step_runs(run.id)
@@ -845,12 +848,12 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       window = %{max_context_tokens: 8_000}
 
       assert {:ok, _} =
-               StepRunner.run(wp(run, ContextCaptureAction, "with_budget", 0), %{
+               run_step(wp(run, ContextCaptureAction, "with_budget", 0), %{
                  context_window: window
                })
 
       assert ContextProbe.get_context().context_window == window
-      assert {:ok, _} = StepRunner.run(wp(run, ContextCaptureAction, "without_budget", 1), %{})
+      assert {:ok, _} = run_step(wp(run, ContextCaptureAction, "without_budget", 1))
       refute Map.has_key?(ContextProbe.get_context(), :context_window)
     end
 
@@ -876,7 +879,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
         })
 
       {:ok, run} = Workflows.create_run(workflow, @valid_source_event)
-      assert {:ok, _} = StepRunner.run(wp(run, ContextCaptureAction, "initial", 0), %{})
+      assert {:ok, _} = run_step(wp(run, ContextCaptureAction, "initial", 0))
       assert ContextProbe.get_context().context_window.max_context_tokens == 32_000
 
       {:ok, _} =
@@ -900,7 +903,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     test "injects run_id and step_name into context before calling mod.run/2" do
       run = create_run()
-      StepRunner.run(wp(run, ContextCaptureAction, "ctx_step", 2), %{})
+      run_step(wp(run, ContextCaptureAction, "ctx_step", 2))
 
       ctx = ContextProbe.get_context()
       assert ctx.run_id == run.id
@@ -909,7 +912,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     test "merges with existing context keys" do
       run = create_run()
-      StepRunner.run(wp(run, ContextCaptureAction, "ctx_step", 0), %{extra: "val"})
+      run_step(wp(run, ContextCaptureAction, "ctx_step", 0), %{extra: "val"})
 
       ctx = ContextProbe.get_context()
       assert ctx.run_id == run.id
@@ -924,7 +927,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       }
 
       run = create_run_with_source_event(source_event)
-      StepRunner.run(wp(run, ContextCaptureAction, "ctx_step", 0), %{})
+      run_step(wp(run, ContextCaptureAction, "ctx_step", 0))
 
       ctx = ContextProbe.get_context()
       assert ctx.source_request["person"]["id"] == 42
@@ -939,7 +942,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       }
 
       run = create_run_with_source_event(source_event)
-      StepRunner.run(wp(run, ContextCaptureAction, "ctx_step", 0), %{})
+      run_step(wp(run, ContextCaptureAction, "ctx_step", 0))
 
       ctx = ContextProbe.get_context()
       assert ctx.skip_permissions == true
@@ -947,7 +950,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
     test "skip_permissions defaults to false for an unflagged, actorless run" do
       run = create_run()
-      StepRunner.run(wp(run, ContextCaptureAction, "ctx_step", 0), %{})
+      run_step(wp(run, ContextCaptureAction, "ctx_step", 0))
 
       ctx = ContextProbe.get_context()
       assert ctx.skip_permissions == false
@@ -990,10 +993,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run_with_source_event(source_event)
 
       assert {:ok, result} =
-               StepRunner.run(
-                 wp(run, History, "history", 0) |> Map.put(:person_id, person.id),
-                 %{}
-               )
+               run_step(Map.put(wp(run, History, "history", 0), :person_id, person.id))
 
       assert [%{id: conv_id}] = result.conversations
       assert conv_id == conv.id
@@ -1014,7 +1014,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
 
       run = create_run_with_source_event(source_event)
 
-      assert {:ok, result} = StepRunner.run(wp(run, History, "history", 0), %{})
+      assert {:ok, result} = run_step(wp(run, History, "history", 0))
       assert [%{id: conv_id}] = result.conversations
       assert conv_id == conv.id
     end
@@ -1024,10 +1024,7 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
       run = create_run()
 
       assert {:error, _} =
-               StepRunner.run(
-                 wp(run, History, "history", 0) |> Map.put(:person_id, person.id),
-                 %{}
-               )
+               run_step(Map.put(wp(run, History, "history", 0), :person_id, person.id))
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.status == "failed"

@@ -6,10 +6,10 @@ defmodule Zaq.Engine.Workflows.Steps.MapNodeTest do
   """
   use Zaq.DataCase, async: true
 
+  import Zaq.TestSupport.WorkflowIterationFixtures
+
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.DagBuilder
-  alias Zaq.Engine.Workflows.Step
-  alias Zaq.Engine.Workflows.Workflow
   alias Zaq.Engine.Workflows.WorkflowRun
 
   @source_event %{
@@ -21,32 +21,6 @@ defmodule Zaq.Engine.Workflows.Steps.MapNodeTest do
   setup do
     stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event -> event end)
     :ok
-  end
-
-  # `map` is an internal lowering target — it is no longer an authorable node type
-  # (`Step.Node` rejects it; authors reach it via the `Batch` action). These tests
-  # exercise the primitive directly, including capabilities `Batch` does not expose
-  # (`max_items`, explicit `delivery`/`field`), so they insert the workflow struct
-  # straight to the DB, bypassing the authoring changeset. The run path
-  # (`create_run` → `DagBuilder.build`) still accepts `map` as an internal type.
-  defp insert_workflow(name, nodes, edges) do
-    Zaq.Repo.insert!(%Workflow{
-      name: "#{name} #{System.unique_integer([:positive])}",
-      status: "active",
-      nodes: Enum.map(nodes, &struct(Step.Node, &1)),
-      edges: Enum.map(edges, &struct(Step.Edge, &1))
-    })
-  end
-
-  defp insert_map_workflow(name, emit_module, map_params) do
-    insert_workflow(
-      name,
-      [
-        %{name: "emit", type: "action", module: emit_module, params: %{}, index: 0},
-        %{name: "m", type: "map", params: map_params, index: 1}
-      ],
-      [%{from: "emit", to: "m"}]
-    )
   end
 
   defp map_workflow do
@@ -105,16 +79,6 @@ defmodule Zaq.Engine.Workflows.Steps.MapNodeTest do
   #
   # Source emits [%{n: 1}, %{n: 2}, %{n: 3}] (indices 0,1,2). `FailEvenN` fails on
   # the even item (n=2, index 1) and succeeds on the odds.
-
-  defp strategy_workflow(strategy, body_module \\ "Zaq.Engine.Workflows.Test.FailEvenN") do
-    insert_map_workflow("MapStrategy", "Zaq.Engine.Workflows.Test.EmitItems", %{
-      "over" => "items",
-      "strategy" => strategy,
-      "body" => [
-        %{"name" => "fail", "type" => "action", "module" => body_module, "params" => %{}}
-      ]
-    })
-  end
 
   test ":skip_and_continue — run completes, failing item isolated as non-fatal + collected" do
     {:ok, finished} =

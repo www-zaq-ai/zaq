@@ -21,7 +21,8 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollect do
 
   use Jido.Action, name: "workflow_map_collect", schema: []
 
-  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.ExecutionStore
 
   @impl true
   def run(params, context) do
@@ -31,7 +32,7 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollect do
         _ -> []
       end
 
-    errors = collect_errors(Map.get(context || %{}, :run_id), prefix(params))
+    errors = collect_errors(context || %{}, prefix(params))
 
     {:ok,
      %{"results" => results, "errors" => errors, "count" => length(results) + length(errors)}}
@@ -39,12 +40,12 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollect do
 
   defp prefix(params), do: Map.get(params, :__map_prefix__) || Map.get(params, "__map_prefix__")
 
-  defp collect_errors(nil, _prefix), do: []
-  defp collect_errors(_run_id, nil), do: []
+  defp collect_errors(%{run_id: run_id} = context, prefix)
+       when is_binary(run_id) and not is_nil(prefix) do
+    execution = Execution.from_context(context)
 
-  defp collect_errors(run_id, prefix) do
-    run_id
-    |> Workflows.list_step_runs()
+    execution.store
+    |> ExecutionStore.steps()
     |> Enum.filter(&(&1.status in ["failed", "failed_fatal"] and fork_of?(&1.step_name, prefix)))
     |> Enum.map(fn step_run ->
       %{
@@ -55,6 +56,8 @@ defmodule Zaq.Engine.Workflows.Steps.MapCollect do
     end)
     |> Enum.sort_by(& &1["index"])
   end
+
+  defp collect_errors(_context, _prefix), do: []
 
   # A body fork row is named "<prefix><step>[i]".
   defp fork_of?(name, prefix), do: String.starts_with?(name, prefix) and fork_index(name) != nil

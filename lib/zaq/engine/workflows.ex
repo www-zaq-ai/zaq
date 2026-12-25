@@ -22,17 +22,27 @@ defmodule Zaq.Engine.Workflows do
     Composition,
     CronTriggerWorker,
     DagBuilder,
+    DatabaseState,
+    EphemeralDriver,
+    Execution,
+    ExecutionDriver,
+    ExecutionStore,
+    Invocation,
+    PersistedDriver,
     ResultCheckpoint,
+    RunNotifications,
     StepApproval,
     Trigger,
     Workflow,
-    WorkflowRun,
-    WorkflowRunAgent
+    WorkflowRun
   }
 
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Oban.DynamicCron
   alias Zaq.Repo
+
+  @type invocation_reply ::
+          {:ok, WorkflowRun.t() | map()} | {:suspended, WorkflowRun.t()} | {:error, term()}
 
   @type run_trace :: %{
           run_id: binary(),
@@ -62,60 +72,112 @@ defmodule Zaq.Engine.Workflows do
   # --- Run execution ---
 
   @doc """
-  Starts a pending `WorkflowRun` by delegating execution to `WorkflowRunAgent`.
+  Drives a pending saved-workflow run until it finishes or suspends.
 
-  Guarantees the run carries an executable DAG (`ensure_prepared_dag/1`) before
-  handing it to the agent, which then only *runs* it. Drives each step
-  synchronously, writes `StepRun` rows per step, and updates
-  `WorkflowRun.status` to `"completed"` or `"failed"`.
+  A persisted driver claims the run before publishing `{:run_started, run}`.
+  An ephemeral owner holds execution state in memory and writes only the audit
+  selected at creation. Both use the run's snapshotted graph.
 
-  Emits the `{:run_started, run}` UI broadcast on `"workflow:<workflow_id>"`
-  (via the Channels role) — the counterpart to `create_run/4`'s `:run_created`.
-  Bare `create_run/4` never signals a start; only `start_run/2` does. A run whose
-  DAG cannot be prepared is failed (no `:run_started` is emitted) and the build
-  error is returned.
-
-  Returns `{:ok, updated_run}` on success, `{:error, reason}` on a build or
-  execution failure, or `{:error, {:invalid_run_status, status}}` when the run is
-  not pending.
+  Returns `{:ok, updated_run}` by default. `return: :output` returns
+  `{:ok, output}` for the last completed leaf in authored order, or
+  `{:suspended, run}` on pause or human review. See `create_and_start_run/4`
+  for the deadline and error contracts.
   """
-  @spec start_run(WorkflowRun.t(), keyword()) :: {:ok, WorkflowRun.t()} | {:error, term()}
-  def start_run(%WorkflowRun{status: "pending"} = run, opts) do
-    with {:ok, run} <- ensure_prepared_dag(run, Keyword.get(opts, :config)) do
-      dispatch_async("workflow:#{run.workflow_id}", {:run_started, run})
-      WorkflowRunAgent.execute(run, opts)
+  @spec start_run(Execution.run_reference(), keyword()) :: invocation_reply()
+  def start_run(reference, opts \\ []), do: start_execution(reference, opts, :sync)
+
+  @doc """
+  Launches a saved-workflow run without waiting for its outcome.
+
+  Returns `:ok` when the driver accepts the launch or `{:error, reason}` if it
+  cannot launch. A persisted launch schedules a supervised task; the task
+  claims the run and publishes progress through workflow notifications.
+
+  Accepts `timeout_ms` as an execution budget. Async calls cannot request
+  `return: :output`; the acknowledgement does not report the eventual outcome.
+  """
+  @spec start_run_async(Execution.run_reference(), keyword()) :: :ok | {:error, term()}
+  def start_run_async(reference, opts \\ []), do: start_execution(reference, opts, :async)
+
+  defp start_execution(reference, opts, launch) do
+    with {:ok, invocation} <- Invocation.new(opts, launch) do
+      invoke_existing(reference, opts, invocation, :start, launch)
     end
   end
 
-  def start_run(%WorkflowRun{status: status}, _opts) do
-    {:error, {:invalid_run_status, status}}
+  defp invoke_existing(reference, opts, invocation, operation, launch) do
+    with true <- Invocation.opt_in?(invocation),
+         {:ok, run_id} <- persisted_reference_id(reference) do
+      PersistedDriver.invoke(run_id, invocation, launch, false, fn watcher ->
+        drive_execution(reference, opts, invocation, operation, {:isolated, watcher})
+      end)
+    else
+      _default -> drive_execution(reference, opts, invocation, operation, launch)
+    end
   end
 
-  def start_run(%WorkflowRun{} = run), do: start_run(run, [])
+  defp persisted_reference_id(%WorkflowRun{execution_reference: nil, id: run_id}),
+    do: persisted_reference_id(run_id)
 
-  @doc """
-  Starts `run` in a supervised background task, decoupled from the calling
-  process. Returns `:ok` immediately — the run's progress is observable via
-  the existing `broadcast_run/1`/`broadcast_step/1` PubSub events, not this
-  call's return value.
+  defp persisted_reference_id(run_id) when is_binary(run_id), do: Ecto.UUID.cast(run_id)
+  defp persisted_reference_id(_reference), do: :error
 
-  This is **the** sanctioned way to kick off execution without blocking the
-  caller — do not spawn ad-hoc `Task`s around `start_run/2` elsewhere. Every
-  caller that wants non-blocking execution (event/cron triggers via
-  `Engine.TriggerNode`, manual "Run Now" via the BO `NodeRouter` dispatch)
-  goes through here, so there is exactly one place responsible for safe,
-  non-linking, supervised launch semantics — see
-  `Zaq.Engine.Workflows.RunWatcher` for the orphan-recovery guarantee this
-  gives every run regardless of how it was launched.
+  defp drive_execution(reference, opts, invocation, operation, launch) do
+    with {:ok, execution} <- Execution.resolve(reference),
+         :ok <- Execution.validate_options(execution.run, opts) do
+      driver_opts = Keyword.put(opts, :invocation, invocation)
+      drive(execution, driver_opts, operation, launch)
+    end
+  end
 
-  Returns `:ok` when the supervised task is spawned, or `{:error, reason}` if
-  `Zaq.TaskSupervisor` refuses the child (e.g. restart-intensity saturation).
-  Callers that discard the result still get the failure logged rather than a
-  silent `MatchError` in the dispatching process.
-  """
-  @spec start_run_async(WorkflowRun.t(), keyword()) :: :ok | {:error, term()}
-  def start_run_async(%WorkflowRun{} = run, opts \\ []) do
-    launch_async(fn -> start_run(run, opts) end, run.id)
+  defp drive(execution, opts, :start, launch),
+    do: ExecutionDriver.start(execution.driver, execution.run, opts, launch)
+
+  defp drive(execution, opts, :resume, launch),
+    do: ExecutionDriver.resume(execution.driver, execution.run, opts, launch)
+
+  @doc "Applies an authorized workflow control to the resolved execution."
+  def control_run(execution, %{action: "run.pause"}, _reviewer),
+    do: ExecutionDriver.pause(execution.driver, execution.run)
+
+  def control_run(execution, %{action: "run.cancel"}, _reviewer),
+    do: ExecutionDriver.cancel(execution.driver, execution.run)
+
+  def control_run(execution, %{action: "run.resume"} = request, _reviewer) do
+    with :ok <- Execution.check_transition(:resume, execution.run.status) do
+      launch = if Map.get(request, :async) == true, do: :async, else: :sync
+      ExecutionDriver.resume(execution.driver, execution.run, [], launch)
+    end
+  end
+
+  def control_run(execution, request, reviewer) do
+    with {:ok, decision} <- control_decision(request),
+         {:ok, approval_id} <- control_approval_id(request) do
+      decide_review(execution, approval_id, decision, reviewer)
+    end
+  end
+
+  defp control_approval_id(%{approval_id: id}) when is_binary(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, uuid} -> {:ok, uuid}
+      :error -> {:error, :invalid_approval_id}
+    end
+  end
+
+  defp control_approval_id(_request), do: {:error, :invalid_approval_id}
+
+  defp control_decision(%{action: "run.approve"} = request) do
+    case Map.get(request, :decision, %{}) do
+      decision when is_map(decision) -> {:ok, {:approve, decision}}
+      _invalid -> {:error, :invalid_decision}
+    end
+  end
+
+  defp control_decision(%{action: "run.reject"} = request) do
+    case Map.get(request, :reason, "rejected") do
+      reason when is_binary(reason) -> {:ok, {:reject, reason}}
+      _invalid -> {:error, :invalid_reason}
+    end
   end
 
   @doc """
@@ -124,39 +186,84 @@ defmodule Zaq.Engine.Workflows do
   Use this for synchronous trigger paths that do not need to inspect or persist
   the pending run before execution. Use `create_run/4` and `start_run/2`
   separately when callers need a durable pending run boundary.
+
+  `timeout_ms` is an optional positive integer measured from invocation entry,
+  including preparation, execution and retries. Expiry stops execution and
+  returns `{:error, :timeout}` once the outcome is settled. Cleanup and required
+  audit delivery can take longer. A paused or waiting run has no active budget.
+
+  `return: :output` returns the last completed leaf's output instead of the run.
+  It uses string map keys and keeps native Records. A failed, incomplete or
+  cancelled run returns `{:error, {status, run}}` with an atom status. Specific
+  execution errors retain their reason.
   """
-  @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, term()}
+  @spec create_and_start_run(Workflow.t(), map(), map(), keyword()) :: invocation_reply()
   def create_and_start_run(%Workflow{} = workflow, source_event, context \\ %{}, opts \\ []) do
-    with {:ok, run} <- create_run(workflow, source_event, context, opts) do
-      start_run(run, opts)
+    with {:ok, invocation} <- Invocation.new(opts, :sync) do
+      create_invocation(workflow, source_event, context, opts, invocation)
     end
+  end
+
+  defp create_invocation(workflow, source_event, context, opts, invocation) do
+    with :persisted <- Keyword.get(opts, :mode, :persisted),
+         true <- Invocation.opt_in?(invocation) do
+      create_and_invoke_persisted(workflow, source_event, opts, invocation)
+    else
+      _default -> create_and_drive(workflow, source_event, context, opts, invocation)
+    end
+  end
+
+  defp create_and_drive(workflow, source_event, context, opts, invocation) do
+    with {:ok, run} <- create_run(workflow, source_event, context, opts) do
+      delivery = if Invocation.opt_in?(invocation), do: {:created, :sync}, else: :sync
+      drive_execution(run, opts, invocation, :start, delivery)
+    end
+  end
+
+  defp create_and_invoke_persisted(workflow, source_event, opts, invocation) do
+    run_id = Ecto.UUID.generate()
+
+    PersistedDriver.invoke(run_id, invocation, :sync, true, fn watcher ->
+      with {:ok, run} <- insert_run(workflow, source_event, opts, run_id) do
+        drive_execution(run, opts, invocation, :start, {:isolated, watcher})
+      end
+    end)
   end
 
   @doc """
   Guarantees the run carries an executable `prepared_dag`, so the agent only has
   to *run* it (it never builds a DAG).
 
-  Reuses the in-memory DAG prepared for the requested configuration provider.
-  Start and resume rebuild from `steps_snapshot` when the requested provider
-  differs or when a reloaded run has no prepared DAG. Save-time validation
-  rejects unrunnable workflows, so build failures indicate code drift. A build
-  failure marks the run `failed`, dispatches `run.failed`, and returns `{:error, reason}`.
+  Reuses the in-memory DAG for a pending run with matching configuration and deadline.
+  Resume rebuilds the DAG with a fresh attempt, even if the caller still holds
+  the original prepared graph. A build failure marks the run `failed`,
+  dispatches `run.failed`, and returns `{:error, reason}`.
   """
-  @spec ensure_prepared_dag(WorkflowRun.t()) :: {:ok, WorkflowRun.t()} | {:error, term()}
-  def ensure_prepared_dag(%WorkflowRun{} = run), do: ensure_prepared_dag(run, nil)
+  @spec ensure_prepared_dag(WorkflowRun.t(), module() | nil, Invocation.t()) ::
+          {:ok, WorkflowRun.t()} | {:error, term()}
+  def ensure_prepared_dag(run, config, invocation \\ %Invocation{})
 
-  defp ensure_prepared_dag(
-         %WorkflowRun{prepared_dag: dag, prepared_dag_config: config} = run,
-         config
-       )
-       when not is_nil(dag),
-       do: {:ok, run}
+  def ensure_prepared_dag(
+        %WorkflowRun{
+          status: "pending",
+          prepared_dag: dag,
+          prepared_dag_config: config,
+          prepared_dag_attempt: attempt,
+          prepared_dag_deadline_ms: deadline_ms
+        } = run,
+        config,
+        %Invocation{deadline_ms: deadline_ms} = invocation
+      )
+      when not is_nil(dag) and not is_nil(attempt) and attempt != run.execution_attempt,
+      do: checked_prepared_dag(run, invocation)
 
-  defp ensure_prepared_dag(%WorkflowRun{} = run, config) do
-    case prepare_dag(run, config) do
+  def ensure_prepared_dag(%WorkflowRun{} = run, config, invocation) do
+    case prepare_dag(run, config, invocation) do
       {:ok, run} ->
         {:ok, run}
+
+      {:error, :execution_deadline_exceeded} = expiry ->
+        expiry
 
       {:error, reason} ->
         Logger.error("[workflow] run failed to start",
@@ -165,66 +272,85 @@ defmodule Zaq.Engine.Workflows do
           error: inspect(reason)
         )
 
-        update_run(run, %{
-          status: "failed",
-          finished_at: DateTime.utc_now(:second),
-          log_summary: %{
-            error: format_build_error(reason),
-            failed_step_count: 0,
-            failed_steps: [],
-            step_count: 0
-          }
-        })
+        attrs = WorkflowRun.build_failure_attrs(reason)
 
-        dispatch_workflow_event("run.failed", run)
-        {:error, reason}
+        case record_build_failure(run, attrs, invocation) do
+          {:ok, _failed} ->
+            RunNotifications.publish("run.failed", run)
+            {:error, reason}
+
+          {:error, :execution_deadline_exceeded} = expiry ->
+            expiry
+
+          _unchanged ->
+            {:error, reason}
+        end
+    end
+  end
+
+  defp checked_prepared_dag(run, invocation) do
+    if Invocation.remaining_ms(invocation) == 0,
+      do: {:error, :execution_deadline_exceeded},
+      else: {:ok, run}
+  end
+
+  defp record_build_failure(run, attrs, invocation) do
+    with {:ok, result} <- Repo.transaction(fn -> update_build_failure(run, attrs, invocation) end) do
+      RunNotifications.broadcast_run(result)
+    end
+  end
+
+  defp update_build_failure(run, attrs, invocation) do
+    case DatabaseState.lock_run(run.id) do
+      %{status: status, execution_attempt: attempt} = current
+      when status == run.status and attempt == run.execution_attempt and
+             status in ["pending", "paused"] ->
+        if Invocation.remaining_ms(invocation) == 0,
+          do: Repo.rollback(:execution_deadline_exceeded),
+          else: update_run(current, attrs, notify: false)
+
+      _stale ->
+        :unchanged
     end
   end
 
   @doc """
   Cancels a workflow run that is still in progress.
 
-  Accepts runs in `"pending"`, `"running"`, or `"waiting"` status. Marks the
+  Accepts runs in `"pending"`, `"running"`, `"paused"`, or `"waiting"` status. Marks the
   run as `"cancelled"` and marks any in-progress step runs accordingly.
   Returns `{:error, :already_finished}` if the run has already reached a
   terminal state.
   """
-  @spec cancel_run(WorkflowRun.t(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :already_finished | Ecto.Changeset.t()}
-  def cancel_run(%WorkflowRun{} = run, _opts \\ []) do
-    if run.status in ["pending", "running", "waiting", "paused"] do
-      # Hard-kill any executing WorkflowRunAgent process for this run
-      Registry.lookup(Zaq.Engine.Workflows.RunRegistry, run.id)
-      |> Enum.each(fn {pid, _} -> Process.exit(pid, :kill) end)
-
-      Repo.transaction(fn ->
-        {:ok, cancelled_run} =
-          update_run(run, %{status: "cancelled", finished_at: DateTime.utc_now(:second)})
-
-        from(sr in StepRun,
-          where:
-            sr.workflow_run_id == ^run.id and
-              sr.status in ["pending", "running", "waiting", "paused"]
-        )
-        |> Repo.update_all(set: [status: "cancelled", updated_at: DateTime.utc_now(:second)])
-
-        cancelled_run
-      end)
-      |> case do
-        {:ok, cancelled_run} -> {:ok, cancelled_run}
-        {:error, reason} -> {:error, reason}
-      end
-    else
-      {:error, :already_finished}
+  @spec cancel_run(Execution.run_reference(), keyword()) ::
+          {:ok, WorkflowRun.t()} | {:error, term()}
+  def cancel_run(reference, _opts \\ []) do
+    with {:ok, execution} <- Execution.resolve(reference) do
+      ExecutionDriver.cancel(execution.driver, execution.run)
     end
+  end
+
+  @doc "Records durable cancellation and fences the active attempt before the driver is stopped."
+  def record_cancellation(%WorkflowRun{} = run) do
+    Repo.transaction(fn ->
+      run = lock_control_run(run, :cancel)
+      now = DateTime.utc_now(:second)
+
+      {:ok, cancelled_run} =
+        update_run(run, %{status: "cancelled", finished_at: now}, notify: false)
+
+      interrupt_steps(run.id, :cancel, now)
+
+      cancelled_run
+    end)
+    |> RunNotifications.broadcast_run()
   end
 
   @doc """
   Pauses a running workflow run immediately.
 
-  Hard-kills the executing `WorkflowRunAgent` process so the current step stops
-  at once, then in a single transaction marks the run `"paused"` and any
-  in-flight `StepRun` rows `"paused"`.
+  Stops the active work and marks both the run and its in-flight steps `"paused"`.
+  A persisted pause fences the active attempt before stopping its driver.
 
   On resume, `StepRunner` sees the `"paused"` step_run as non-terminal
   (not in `completed/failed/skipped/waiting`) and re-executes it from the
@@ -232,97 +358,154 @@ defmodule Zaq.Engine.Workflows do
 
   Returns `{:error, :not_running}` if the run is not in `"running"` state.
   """
-  @spec pause_run(WorkflowRun.t(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :not_running | Ecto.Changeset.t()}
-  def pause_run(%WorkflowRun{} = run, _opts \\ []) do
-    case run.status do
-      "running" ->
-        # Kill the agent so the current step stops immediately
-        Registry.lookup(Zaq.Engine.Workflows.RunRegistry, run.id)
-        |> Enum.each(fn {pid, _} -> Process.exit(pid, :kill) end)
-
-        result =
-          Repo.transaction(fn ->
-            {:ok, paused_run} = update_run(run, %{status: "paused"})
-
-            now = DateTime.utc_now(:second)
-
-            from(sr in StepRun,
-              where: sr.workflow_run_id == ^run.id and sr.status == "running"
-            )
-            |> Repo.update_all(set: [status: "paused", finished_at: now, updated_at: now])
-
-            paused_run
-          end)
-
-        case result do
-          {:ok, paused_run} ->
-            # Broadcast each paused step_run so all subscribers update in real-time
-            Repo.all(
-              from sr in StepRun,
-                where: sr.workflow_run_id == ^run.id and sr.status == "paused"
-            )
-            |> Enum.each(&broadcast_step({:ok, &1}))
-
-            {:ok, paused_run}
-
-          {:error, reason} ->
-            {:error, reason}
-        end
-
-      _ ->
-        {:error, :not_running}
+  @spec pause_run(Execution.run_reference(), keyword()) ::
+          {:ok, WorkflowRun.t()} | {:error, term()}
+  def pause_run(reference, _opts \\ []) do
+    with {:ok, execution} <- Execution.resolve(reference) do
+      ExecutionDriver.pause(execution.driver, execution.run)
     end
+  end
+
+  @doc "Records a durable pause and fences the active attempt before the driver is stopped."
+  def record_pause(%WorkflowRun{} = run) do
+    result =
+      Repo.transaction(fn ->
+        run = lock_control_run(run, :pause)
+        {:ok, run} = run |> Ecto.Changeset.change(execution_attempt: nil) |> Repo.update()
+        {:ok, paused_run} = update_run(run, %{status: "paused"}, notify: false)
+        interrupt_steps(run.id, :pause, DateTime.utc_now(:second))
+
+        paused_run
+      end)
+
+    with {:ok, paused_run} <- RunNotifications.broadcast_run(result) do
+      Repo.all(from sr in StepRun, where: sr.workflow_run_id == ^run.id and sr.status == "paused")
+      |> Enum.each(&broadcast_step({:ok, &1}))
+
+      {:ok, paused_run}
+    end
+  end
+
+  defp lock_control_run(run, operation) do
+    case DatabaseState.lock_run(run.id) do
+      nil ->
+        Repo.rollback(:run_not_found)
+
+      %{status: status, execution_attempt: attempt} = current ->
+        with :ok <- Execution.check_transition(operation, status),
+             true <- attempt == run.execution_attempt do
+          current
+        else
+          {:error, reason} -> Repo.rollback(reason)
+          false -> Repo.rollback(:stale_workflow_attempt)
+        end
+    end
+  end
+
+  @doc """
+  Records expiry after the invocation's worker has stopped.
+
+  A claim must match the expired attempt. A pending unclaimed run is writable
+  only if this invocation created it. A committed outcome takes precedence.
+  """
+  def record_execution_timeout(run_id, attempt, created?) do
+    result =
+      Repo.transact(fn ->
+        run_id
+        |> DatabaseState.lock_run()
+        |> expire_locked_run(attempt, created?)
+      end)
+
+    case result do
+      {:ok, {:expired, run, steps}} ->
+        Enum.each(steps, &broadcast_step({:ok, &1}))
+        RunNotifications.broadcast_run({:ok, run})
+        RunNotifications.publish("run.failed", run)
+        {:ok, :expired}
+
+      other ->
+        other
+    end
+  end
+
+  defp expire_locked_run(
+         %{status: "running", execution_attempt: attempt} = run,
+         attempt,
+         _created?
+       )
+       when not is_nil(attempt),
+       do: fail_expired_run(run)
+
+  defp expire_locked_run(%{status: "pending", execution_attempt: nil} = run, _attempt, true),
+    do: fail_expired_run(run)
+
+  defp expire_locked_run(%{status: "paused"} = run, attempt, _created?)
+       when not is_nil(attempt),
+       do: {:ok, run}
+
+  defp expire_locked_run(%{status: status, execution_attempt: attempt} = run, attempt, _created?)
+       when status in ["completed", "failed", "incomplete", "waiting", "cancelled", "interrupted"] do
+    expiry_or_outcome(run)
+  end
+
+  defp expire_locked_run(%{status: status, execution_attempt: nil} = run, _attempt, true)
+       when status in ["failed", "cancelled"],
+       do: expiry_or_outcome(run)
+
+  defp expire_locked_run(_unchanged, _attempt, _created?), do: {:ok, :expired}
+
+  defp expiry_or_outcome(%{status: "failed", log_summary: %{"reason" => "execution_timeout"}}),
+    do: {:ok, :expired}
+
+  defp expiry_or_outcome(run), do: {:ok, run}
+
+  defp fail_expired_run(run) do
+    steps = list_step_runs(run.id)
+    {active, settled} = Enum.split_with(steps, &(&1.status in ["running", "waiting"]))
+
+    with {:ok, failed} <- fail_timed_out_steps(active),
+         steps = Enum.sort_by(settled ++ failed, & &1.step_index),
+         attrs = WorkflowRun.execution_timeout_attrs(steps, DateTime.utc_now(:second)),
+         {:ok, updated} <- update_run(run, attrs, notify: false) do
+      {:ok, {:expired, updated, failed}}
+    end
+  end
+
+  defp fail_timed_out_steps(steps) do
+    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, failed} ->
+      case fail_step_run(step, WorkflowRun.execution_timeout_error(), step.logs || [],
+             notify: false
+           ) do
+        {:ok, updated} -> {:cont, {:ok, [updated | failed]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc """
   Resumes a paused workflow run from where it stopped.
 
-  Delegates to `WorkflowRunAgent.execute/2`. `StepRunner` skips any step whose
+  Delegates execution to the run's driver. `StepRunner` skips any step whose
   `StepRun` is already `"completed"`, so the run continues from the first
   incomplete step. Returns `{:error, :not_paused}` if the run is not paused.
-  """
-  @spec resume_run(WorkflowRun.t(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :not_paused | term()}
-  def resume_run(%WorkflowRun{} = run, opts \\ []) do
-    case run.status do
-      "paused" ->
-        with {:ok, run} <- ensure_prepared_dag(run, Keyword.get(opts, :config)) do
-          WorkflowRunAgent.execute(run, opts)
-        end
 
-      _ ->
-        {:error, :not_paused}
-    end
-  end
+  Accepts the same options as `start_run/2`. A supplied timeout starts a fresh
+  budget for this invocation.
+  """
+  @spec resume_run(Execution.run_reference(), keyword()) :: invocation_reply()
+  def resume_run(reference, opts \\ []), do: resume_execution(reference, opts, :sync)
 
   @doc """
   Resumes `run` in a supervised background task, decoupled from the calling
   process. See `start_run_async/2` — same launch semantics, same return
   contract (`:ok` or `{:error, reason}`), same reason for existing.
   """
-  @spec resume_run_async(WorkflowRun.t(), keyword()) :: :ok | {:error, term()}
-  def resume_run_async(%WorkflowRun{} = run, opts \\ []) do
-    launch_async(fn -> resume_run(run, opts) end, run.id)
-  end
+  @spec resume_run_async(Execution.run_reference(), keyword()) :: :ok | {:error, term()}
+  def resume_run_async(reference, opts \\ []), do: resume_execution(reference, opts, :async)
 
-  # Shared supervised-launch helper for `start_run_async/2`/`resume_run_async/2`.
-  # A refused child (supervisor saturation, restart intensity) is logged and
-  # returned as `{:error, reason}` rather than crashing the caller with a
-  # `MatchError` on a strict `{:ok, _}` match — these launches are reliability
-  # backstops whose failure must be observable, not silent.
-  defp launch_async(fun, run_id) when is_function(fun, 0) do
-    case Task.Supervisor.start_child(Zaq.TaskSupervisor, fun) do
-      {:ok, _pid} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.error("[workflow] failed to launch supervised run task",
-          run_id: run_id,
-          reason: inspect(reason)
-        )
-
-        {:error, reason}
+  defp resume_execution(reference, opts, launch) do
+    with {:ok, invocation} <- Invocation.new(opts, launch) do
+      invoke_existing(reference, opts, invocation, :resume, launch)
     end
   end
 
@@ -334,10 +517,16 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec retry_run(WorkflowRun.t(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, :not_retryable | Ecto.Changeset.t()}
-  def retry_run(%WorkflowRun{} = run, _opts \\ []) do
+  def retry_run(run, opts \\ [])
+
+  def retry_run(%WorkflowRun{execution_reference: reference}, _opts)
+      when not is_nil(reference),
+      do: {:error, :not_retryable}
+
+  def retry_run(%WorkflowRun{} = run, opts) do
     if run.status in ["interrupted", "failed", "cancelled"] do
       workflow = get_workflow!(run.workflow_id)
-      create_run(workflow, run.source_event)
+      create_run(workflow, run.source_event, %{}, Keyword.take(opts, [:mode, :audit_destination]))
     else
       {:error, :not_retryable}
     end
@@ -420,72 +609,121 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  @doc "Updates a workflow."
+  @doc "Updates an unlocked workflow using its current database state."
   @spec update_workflow(Workflow.t(), map(), keyword()) ::
-          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, Workflow.t()} | {:error, term()}
   def update_workflow(%Workflow{} = workflow, attrs, _opts \\ []) do
-    workflow
-    |> Workflow.changeset(attrs)
-    |> validate_composition()
-    |> Repo.update()
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(workflow.id, :unlocked) do
+        current |> Workflow.changeset(attrs) |> validate_composition() |> Repo.update()
+      end
+    end)
   end
 
   @doc "Archives a workflow (soft-delete). Does not delete run history."
   @spec archive_workflow(Workflow.t(), keyword()) ::
-          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, Workflow.t()} | {:error, term()}
   def archive_workflow(%Workflow{} = workflow, _opts \\ []) do
-    workflow
-    |> Workflow.changeset(%{status: "archived"})
-    |> Repo.update()
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(workflow.id, :unlocked) do
+        current |> Workflow.changeset(%{status: "archived"}) |> Repo.update()
+      end
+    end)
+  end
+
+  @doc "Locks a saved definition. Only trusted application code may call this operation."
+  @spec lock_workflow(Workflow.t()) :: {:ok, Workflow.t()} | {:error, term()}
+  def lock_workflow(%Workflow{id: id}), do: set_workflow_lock(id, true)
+
+  @doc "Unlocks a saved definition. Only trusted application code may call this operation."
+  @spec unlock_workflow(Workflow.t()) :: {:ok, Workflow.t()} | {:error, term()}
+  def unlock_workflow(%Workflow{id: id}), do: set_workflow_lock(id, false)
+
+  defp set_workflow_lock(id, locked?) do
+    Repo.transact(fn ->
+      with {:ok, current} <- fetch_workflow_for_write(id, :any) do
+        current |> Ecto.Changeset.change(locked: locked?) |> Repo.update()
+      end
+    end)
+  end
+
+  defp fetch_workflow_for_write(id, policy) do
+    case Repo.one(from workflow in Workflow, where: workflow.id == ^id, lock: "FOR UPDATE") do
+      nil -> {:error, :workflow_not_found}
+      %Workflow{locked: true} when policy == :unlocked -> {:error, :workflow_locked}
+      %Workflow{} = workflow -> {:ok, workflow}
+    end
   end
 
   @doc """
   Permanently deletes a workflow and all associated run history.
 
   Deletes all `WorkflowRun` rows for the workflow (which cascades to step runs
-  and approvals via DB FK), then deletes the workflow itself (which cascades to
-  trigger_workflow join rows).
+  and approvals), then deletes the workflow itself (which cascades to
+  independent audit entries and trigger links).
 
-  Any trigger whose **only** linked workflow was this one is deleted too (via
-  `delete_trigger/1`, so its cron schedule is cleaned up). Triggers still shared
-  with other workflows are left intact.
+  Deletes previously linked triggers that have no remaining workflow links in
+  the same transaction. Refreshes the event registry and removes their cron
+  schedules after commit.
   """
   @spec delete_workflow(Workflow.t(), keyword()) :: {:ok, Workflow.t()} | {:error, term()}
   def delete_workflow(%Workflow{} = workflow, _opts \\ []) do
-    # Snapshot triggers that would be orphaned before the delete cascades their
-    # join rows away — a trigger linked only to this workflow should go with it.
-    orphaned_triggers = list_triggers_only_linked_to(workflow.id)
-
-    result =
-      Repo.transaction(fn ->
-        from(r in WorkflowRun, where: r.workflow_id == ^workflow.id)
-        |> Repo.delete_all()
-
-        case Repo.delete(workflow) do
-          {:ok, deleted} -> deleted
-          {:error, reason} -> Repo.rollback(reason)
-        end
-      end)
-
-    with {:ok, deleted} <- result do
-      Enum.each(orphaned_triggers, &delete_trigger/1)
+    with {:ok, {deleted, deleted_triggers}} <-
+           Repo.transact(fn -> delete_unlocked_workflow(workflow.id) end) do
+      Enum.each(deleted_triggers, &sync_deleted_trigger/1)
       {:ok, deleted}
     end
   end
 
-  # Triggers linked to `workflow_id` whose only linked workflow is that one, so
-  # deleting the workflow would leave them dangling with no workflows.
-  defp list_triggers_only_linked_to(workflow_id) do
-    workflow_id
-    |> list_triggers_for_workflow()
-    |> Enum.filter(&(count_workflows_for_trigger(&1.id) == 1))
+  defp delete_unlocked_workflow(id) do
+    with {:ok, current} <- fetch_workflow_for_write(id, :unlocked) do
+      trigger_ids = lock_workflow_triggers(id)
+      Repo.delete_all(from run in WorkflowRun, where: run.workflow_id == ^id)
+
+      with {:ok, deleted} <- Repo.delete(current),
+           {:ok, deleted_triggers} <- delete_orphaned_triggers(trigger_ids) do
+        {:ok, {deleted, deleted_triggers}}
+      end
+    end
   end
 
-  defp count_workflows_for_trigger(trigger_id) do
-    Repo.aggregate(
-      from(tw in "trigger_workflows", where: type(tw.trigger_id, :binary_id) == ^trigger_id),
-      :count
+  # Trigger row locks block foreign-key checks for new links until cleanup commits.
+  defp lock_workflow_triggers(workflow_id) do
+    Repo.all(
+      from trigger in Trigger,
+        as: :trigger,
+        where:
+          exists(
+            from link in "trigger_workflows",
+              where:
+                link.trigger_id == parent_as(:trigger).id and
+                  type(link.workflow_id, :binary_id) == ^workflow_id,
+              select: 1
+          ),
+        order_by: [asc: trigger.id],
+        lock: "FOR UPDATE",
+        select: trigger.id
     )
+  end
+
+  defp delete_orphaned_triggers(trigger_ids) do
+    from(trigger in Trigger,
+      as: :trigger,
+      where: trigger.id in ^trigger_ids,
+      where:
+        not exists(
+          from link in "trigger_workflows",
+            where: link.trigger_id == parent_as(:trigger).id,
+            select: 1
+        )
+    )
+    |> Repo.all()
+    |> Enum.reduce_while({:ok, []}, fn trigger, {:ok, deleted} ->
+      case Repo.delete(trigger) do
+        {:ok, trigger} -> {:cont, {:ok, [trigger | deleted]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   @doc """
@@ -519,7 +757,10 @@ defmodule Zaq.Engine.Workflows do
       "event_name" => trigger.event_name,
       "trigger_type" => trigger.trigger_type,
       "enabled" => trigger.enabled,
-      "cron_schedule" => trigger.cron_schedule
+      "cron_schedule" => trigger.cron_schedule,
+      "execution_mode" => Atom.to_string(trigger.execution_mode),
+      "audit_destination" =>
+        trigger.audit_destination && Atom.to_string(trigger.audit_destination)
     }
   end
 
@@ -536,7 +777,8 @@ defmodule Zaq.Engine.Workflows do
   exist.
 
   The `"trigger"` object accepts the same fields as `create_trigger/2`
-  (`event_name` (required), `trigger_type`, `enabled`, `cron_schedule`).
+  (`event_name` (required), `trigger_type`, `enabled`, `cron_schedule`,
+  `execution_mode`, and `audit_destination`).
   """
   @spec import_workflow(map()) :: {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
   def import_workflow(attrs) when is_map(attrs) do
@@ -594,20 +836,38 @@ defmodule Zaq.Engine.Workflows do
   `source_event` must be a map representation of `%Zaq.Event{}`.
   """
   @spec create_run(Workflow.t(), map(), map(), keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, WorkflowRun.t()} | {:error, term()}
   def create_run(%Workflow{} = workflow, source_event, _context \\ %{}, opts \\ []) do
-    result =
-      %WorkflowRun{}
-      |> WorkflowRun.changeset(%{
-        workflow_id: workflow.id,
-        steps_snapshot: build_run_snapshot(workflow),
-        settings_snapshot: workflow.settings,
-        source_event: source_event,
-        status: "pending"
-      })
-      |> Repo.insert()
+    insert_run(workflow, source_event, opts, nil)
+  end
 
-    case result do
+  defp insert_run(workflow, source_event, opts, reserved_id) do
+    mode = Keyword.get(opts, :mode, :persisted)
+
+    with {:ok, destination} <- Execution.audit_destination(mode, opts) do
+      changeset =
+        WorkflowRun.changeset(%WorkflowRun{audit_destination: destination}, %{
+          workflow_id: workflow.id,
+          steps_snapshot: build_run_snapshot(workflow),
+          settings_snapshot: workflow.settings,
+          source_event: source_event,
+          status: "pending"
+        })
+
+      create_run_with_mode(changeset, mode, opts, reserved_id)
+    end
+  end
+
+  defp create_run_with_mode(changeset, :persisted, _opts, reserved_id)
+       when is_binary(reserved_id) do
+    with {:ok, run} <- changeset |> Ecto.Changeset.put_change(:id, reserved_id) |> Repo.insert() do
+      RunNotifications.broadcast("workflow:#{run.workflow_id}", {:run_created, run})
+      {:ok, run}
+    end
+  end
+
+  defp create_run_with_mode(changeset, :persisted, opts, nil) do
+    case Repo.insert(changeset) do
       {:ok, run} ->
         run =
           case prepare_dag(run, Keyword.get(opts, :config)) do
@@ -615,11 +875,20 @@ defmodule Zaq.Engine.Workflows do
             {:error, _reason} -> run
           end
 
-        dispatch_async("workflow:#{run.workflow_id}", {:run_created, run})
+        RunNotifications.broadcast("workflow:#{run.workflow_id}", {:run_created, run})
         {:ok, run}
 
-      _ ->
-        result
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp create_run_with_mode(changeset, :ephemeral, opts, nil) do
+    with {:ok, run} <- Ecto.Changeset.apply_action(changeset, :insert) do
+      id = Ecto.UUID.generate()
+      reference = {node(), id, Ecto.UUID.generate()}
+      run = %{run | id: id, execution_reference: reference, prepared_dag_config: opts[:config]}
+      EphemeralDriver.create(run)
     end
   end
 
@@ -672,9 +941,21 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  defp prepare_dag(%WorkflowRun{} = run, config) do
-    with {:ok, dag} <- DagBuilder.build(run.steps_snapshot, run_id: run.id, config: config) do
-      {:ok, %{run | prepared_dag: dag, prepared_dag_config: config}}
+  defp prepare_dag(%WorkflowRun{} = run, config, invocation \\ %Invocation{}) do
+    attempt = Ecto.UUID.generate()
+    execution = Execution.persisted(run.id, run.audit_destination, attempt, invocation)
+
+    with {:ok, _run} <- checked_prepared_dag(run, invocation),
+         {:ok, dag} <- DagBuilder.build_run(run, config, execution) do
+      prepared = %{
+        run
+        | prepared_dag: dag,
+          prepared_dag_config: config,
+          prepared_dag_attempt: attempt,
+          prepared_dag_deadline_ms: invocation.deadline_ms
+      }
+
+      checked_prepared_dag(prepared, invocation)
     end
   end
 
@@ -710,11 +991,11 @@ defmodule Zaq.Engine.Workflows do
   @doc "Updates a workflow run."
   @spec update_run(WorkflowRun.t(), map(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, Ecto.Changeset.t()}
-  def update_run(%WorkflowRun{} = run, attrs, _opts \\ []) do
+  def update_run(%WorkflowRun{} = run, attrs, opts \\ []) do
     run
     |> WorkflowRun.changeset(attrs)
     |> Repo.update()
-    |> broadcast_run()
+    |> maybe_broadcast(opts, &RunNotifications.broadcast_run/1)
   end
 
   @doc """
@@ -732,25 +1013,8 @@ defmodule Zaq.Engine.Workflows do
       |> Enum.filter(&(&1.status == "failed"))
       |> Enum.map(& &1.step_name)
 
-    log_summary = %{
-      step_count: length(step_runs),
-      failed_step_count: length(failed_steps),
-      failed_steps: failed_steps,
-      timeline:
-        Enum.map(step_runs, fn sr ->
-          %{
-            step_name: sr.step_name,
-            step_index: sr.step_index,
-            status: sr.status,
-            started_at: sr.started_at,
-            finished_at: sr.finished_at,
-            logs: sr.logs || []
-          }
-        end)
-    }
-
     from(r in WorkflowRun, where: r.id == ^run_id)
-    |> Repo.update_all(set: [log_summary: log_summary])
+    |> Repo.update_all(set: [log_summary: WorkflowRun.summarize_steps(step_runs, failed_steps)])
 
     :ok
   end
@@ -785,8 +1049,7 @@ defmodule Zaq.Engine.Workflows do
   Returns all runs stuck in a non-terminal state that can never resume on their
   own — `"running"` and `"pending"`.
 
-  Used by `StartupRecovery` on engine boot to find runs orphaned by a previous
-  node shutdown.
+  Recovery callers must establish which candidates they can safely interrupt.
   """
   @spec list_stale_runs(keyword()) :: [WorkflowRun.t()]
   def list_stale_runs(_opts \\ []) do
@@ -818,54 +1081,54 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec interrupt_run(WorkflowRun.t(), keyword()) ::
           {:ok, WorkflowRun.t()} | {:error, Ecto.Changeset.t()}
-  def interrupt_run(%WorkflowRun{} = run, opts \\ []) do
-    if run.status in ["completed", "failed", "cancelled", "incomplete", "interrupted"] do
-      {:ok, run}
-    else
+  def interrupt_run(run, opts \\ [])
+
+  def interrupt_run(%WorkflowRun{status: status} = run, _opts)
+      when status in ["completed", "failed", "cancelled", "incomplete", "interrupted"],
+      do: {:ok, run}
+
+  def interrupt_run(%WorkflowRun{} = run, opts) do
+    case Repo.transaction(fn -> interrupt_current_run(run, opts) end) do
+      {:ok, {:unchanged, current}} ->
+        {:ok, current}
+
+      {:ok, {:interrupted, interrupted}} ->
+        RunNotifications.broadcast_run({:ok, interrupted})
+
+        RunNotifications.publish("run.interrupted", interrupted)
+        {:ok, interrupted}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp interrupt_current_run(run, opts) do
+    current = DatabaseState.lock_run(run.id)
+
+    if current && current.execution_attempt == run.execution_attempt &&
+         current.status == run.status &&
+         (!Keyword.get(opts, :recovery, false) or current.status in ["pending", "running"]) do
       now = DateTime.utc_now(:second)
-      reason = Keyword.get(opts, :reason, "node_shutdown")
-      message = Keyword.get(opts, :message, "Server restarted during execution")
 
-      result =
-        Repo.transaction(fn ->
-          {:ok, interrupted_run} =
-            update_run(run, %{status: "interrupted", finished_at: now})
+      errors = %{
+        reason: Keyword.get(opts, :reason, "node_shutdown"),
+        message: Keyword.get(opts, :message, "Server restarted during execution")
+      }
 
-          from(sr in StepRun,
-            where: sr.workflow_run_id == ^run.id and sr.status == "running"
-          )
-          |> Repo.update_all(
-            set: [
-              status: "failed",
-              errors: %{reason: reason, message: message},
-              finished_at: now,
-              updated_at: now
-            ]
-          )
+      current = %{current | source_event: run.source_event}
 
-          interrupted_run
-        end)
+      {:ok, interrupted} =
+        update_run(current, %{status: "interrupted", finished_at: now}, notify: false)
 
-      case result do
-        {:ok, interrupted_run} ->
-          node_router().dispatch(
-            Zaq.Event.new(
-              %{
-                action: "run.interrupted",
-                run_id: interrupted_run.id,
-                workflow_id: interrupted_run.workflow_id
-              },
-              :engine,
-              name: :workflow,
-              actor: interrupted_run.source_event && interrupted_run.source_event.actor
-            )
-          )
+      from(sr in StepRun, where: sr.workflow_run_id == ^run.id and sr.status == "running")
+      |> Repo.update_all(
+        set: [status: "failed", errors: errors, finished_at: now, updated_at: now]
+      )
 
-          {:ok, interrupted_run}
-
-        error ->
-          error
-      end
+      {:interrupted, interrupted}
+    else
+      {:unchanged, current || run}
     end
   end
 
@@ -881,20 +1144,12 @@ defmodule Zaq.Engine.Workflows do
   interrupting every stale run globally would wrongly kill runs still executing
   on peer nodes and fail their step rows out from under a live driver. So we
   intersect the global stale set with the runs whose driver lives on *this*
-  node; peer-node and undriven runs are left untouched (they are the boot-sweep
-  or the owning node's responsibility).
-
-  No separate "clean shutdown" marker is needed: if this runs to completion,
-  the next boot's `StartupRecovery` sweep legitimately has nothing of ours left
-  to recover. Anything it still finds either means this never ran at all (a
-  genuine unplanned crash — `kill -9`, OOM, host loss) or didn't finish before
-  the process died anyway — both cases where the boot-sweep's own honest label
-  is accurate by construction, not by inspecting a flag.
+  node. A durable claim must also match the locally registered attempt.
 
   When the run registry is already gone (the root supervisor exited first, so
   `prep_stop/1` runs after the engine tree and `Repo` have stopped), local
   ownership cannot be determined: nothing is read from or written to the
-  database and `:ok` is returned, leaving those runs to that boot-sweep.
+  database and `:ok` is returned. A missing registry cannot prove a claim is orphaned.
 
   Options: `:reason`, `:message` (recorded on interrupted step rows) and
   `:registry` (the run registry to read; defaults to `RunRegistry`).
@@ -912,18 +1167,23 @@ defmodule Zaq.Engine.Workflows do
 
     # `:registry` names the node-local run registry (default `RunRegistry`).
     # When it is gone — an abnormal shutdown already tore the engine tree down —
-    # local ownership cannot be determined, so nothing is enumerated or
-    # interrupted: the next boot's `StartupRecovery` sweep owns those runs.
+    # local ownership cannot be determined, so nothing is interrupted.
     registry = Keyword.get(opts, :registry, Zaq.Engine.Workflows.RunRegistry)
 
-    with {:ok, local_run_ids} <- locally_driven_run_ids(registry) do
+    with {:ok, local_attempts} <- locally_driven_attempts(registry) do
       list_stale_runs()
-      |> Enum.filter(&MapSet.member?(local_run_ids, &1.id))
-      |> Enum.each(&interrupt_run(&1, reason: reason, message: message))
+      |> Enum.filter(&local_attempt?(&1, local_attempts))
+      |> Enum.each(&interrupt_run(&1, reason: reason, message: message, recovery: true))
     end
 
     :ok
   end
+
+  defp local_attempt?(%{id: id, execution_attempt: nil}, attempts),
+    do: Map.has_key?(attempts, id)
+
+  defp local_attempt?(%{id: id, execution_attempt: attempt}, attempts),
+    do: Map.get(attempts, id) == attempt
 
   # Run ids whose driving process is registered on *this* node. `RunRegistry` is
   # a node-local `:unique` Registry (see `Zaq.Engine.Supervisor`), so its keys
@@ -942,7 +1202,7 @@ defmodule Zaq.Engine.Workflows do
   # captured owner is dead, the registry (or that generation of it) is gone:
   # `:unavailable`. If every owner is alive the failure is a genuine fault and
   # is re-raised.
-  defp locally_driven_run_ids(registry) do
+  defp locally_driven_attempts(registry) do
     case Process.whereis(registry) do
       nil ->
         :unavailable
@@ -951,7 +1211,8 @@ defmodule Zaq.Engine.Workflows do
         owners = [pid | registry_table_owners(registry)]
 
         try do
-          {:ok, registry |> Registry.select([{{:"$1", :_, :_}, [], [:"$1"]}]) |> MapSet.new()}
+          entries = Registry.select(registry, [{{:"$1", :_, :"$2"}, [], [{{:"$1", :"$2"}}]}])
+          {:ok, Map.new(entries)}
         rescue
           error in ArgumentError ->
             if Enum.all?(owners, &Process.alive?/1),
@@ -1005,29 +1266,16 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec fail_orphaned_step_runs(String.t(), keyword()) :: :ok
   def fail_orphaned_step_runs(run_id, opts \\ []) do
-    reason = Keyword.get(opts, :reason, "orphaned_step")
-
-    message =
-      Keyword.get(
-        opts,
-        :message,
-        "This step never reported an outcome — it was left running by an earlier, " <>
-          "incomplete execution attempt."
-      )
-
-    now = DateTime.utc_now(:second)
-
-    from(sr in StepRun, where: sr.workflow_run_id == ^run_id and sr.status == "running")
-    |> Repo.update_all(
-      set: [
-        status: "failed",
-        errors: %{reason: reason, message: message},
-        finished_at: now,
-        updated_at: now
-      ]
-    )
-
+    interrupt_steps(run_id, :orphan, DateTime.utc_now(:second), opts)
     :ok
+  end
+
+  defp interrupt_steps(run_id, kind, now, opts \\ []) do
+    {statuses, attrs} = StepRun.interruption(kind, now, opts)
+    updates = attrs |> Map.put(:updated_at, now) |> Map.to_list()
+
+    from(sr in StepRun, where: sr.workflow_run_id == ^run_id and sr.status in ^statuses)
+    |> Repo.update_all(set: updates)
   end
 
   # --- Step runs ---
@@ -1042,42 +1290,59 @@ defmodule Zaq.Engine.Workflows do
   after commit and retain the existing step-snapshot contract. Presentation can
   merge diagnostic events by ID without taking ownership of persistence.
   """
-  @spec record_step_event(binary(), RuntimeEvent.t()) :: {:ok, StepRun.t()} | {:error, term()}
-  def record_step_event(step_id, %RuntimeEvent{} = event) when is_binary(step_id) do
+  @spec record_step_event(binary(), RuntimeEvent.t(), DatabaseState.t() | nil) ::
+          {:ok, StepRun.t()} | {:error, term()}
+  def record_step_event(step_id, event, store \\ nil)
+
+  def record_step_event(step_id, %RuntimeEvent{} = event, store) when is_binary(step_id) do
     if valid_step_event?(step_id, event) do
-      record_valid_step_event(step_id, event)
+      record_valid_step_event(step_id, event, store)
     else
       {:error, :invalid_trace_event}
     end
   end
 
-  def record_step_event(_step_id, _event), do: {:error, :invalid_trace_event}
+  def record_step_event(_step_id, _event, _store), do: {:error, :invalid_trace_event}
 
-  defp record_valid_step_event(step_id, event) do
-    result =
-      Repo.transaction(fn ->
-        step = Repo.one(from s in StepRun, where: s.id == ^step_id, lock: "FOR UPDATE")
-        if is_nil(step), do: Repo.rollback(:step_not_found)
-        if event.request_id != step.workflow_run_id, do: Repo.rollback(:invalid_trace_event)
+  @doc "Validates and projects a nested Action event without writing it."
+  def step_event(step_id, run_id, %RuntimeEvent{request_id: run_id} = event) do
+    if valid_step_event?(step_id, event),
+      do: {:ok, step_event_evidence(event)},
+      else: {:error, :invalid_trace_event}
+  end
 
-        if Enum.any?(step.trace_events, &(&1["id"] == event.id)) do
-          {:duplicate, step}
-        else
-          evidence = step_event_evidence(event)
+  def step_event(_step_id, _run_id, _event), do: {:error, :invalid_trace_event}
 
-          updated =
-            step
-            |> StepRun.changeset(%{trace_events: step.trace_events ++ [evidence]})
-            |> Repo.update!()
-
-          {:inserted, updated}
-        end
-      end)
-
-    case result do
-      {:ok, {:inserted, step}} -> broadcast_step({:ok, step})
-      {:ok, {:duplicate, step}} -> {:ok, step}
+  defp record_valid_step_event(step_id, event, store) do
+    case write_step_event(store, fn -> append_step_event(step_id, event) end) do
+      {:inserted, step} -> broadcast_step({:ok, step})
+      {:duplicate, step} -> {:ok, step}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp write_step_event(nil, append) do
+    with {:ok, result} <- Repo.transaction(append), do: result
+  end
+
+  defp write_step_event(store, append), do: DatabaseState.guard(store, append)
+
+  defp append_step_event(step_id, event) do
+    step = Repo.one(from s in StepRun, where: s.id == ^step_id, lock: "FOR UPDATE")
+    if is_nil(step), do: Repo.rollback(:step_not_found)
+    if event.request_id != step.workflow_run_id, do: Repo.rollback(:invalid_trace_event)
+
+    if Enum.any?(step.trace_events, &(&1["id"] == event.id)) do
+      {:duplicate, step}
+    else
+      evidence = step_event_evidence(event)
+
+      updated =
+        step
+        |> StepRun.changeset(%{trace_events: step.trace_events ++ [evidence]})
+        |> Repo.update!()
+
+      {:inserted, updated}
     end
   end
 
@@ -1144,7 +1409,7 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec create_step_run(WorkflowRun.t(), map(), keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
-  def create_step_run(%WorkflowRun{} = run, attrs, _opts \\ []) do
+  def create_step_run(%WorkflowRun{} = run, attrs, opts \\ []) do
     attrs =
       attrs
       |> Map.put(:workflow_run_id, run.id)
@@ -1153,7 +1418,7 @@ defmodule Zaq.Engine.Workflows do
     %StepRun{}
     |> StepRun.changeset(attrs)
     |> Repo.insert()
-    |> broadcast_step()
+    |> maybe_broadcast(opts, &broadcast_step/1)
   end
 
   @doc """
@@ -1164,17 +1429,12 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec complete_step_run(StepRun.t(), map(), [map()], keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
-  def complete_step_run(%StepRun{} = step_run, results, logs \\ [], _opts \\ []) do
+  def complete_step_run(%StepRun{} = step_run, results, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{
-      status: "completed",
-      results: results,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    })
+    |> StepRun.changeset(StepRun.outcome_attrs({:completed, results, logs}))
     |> Ecto.Changeset.put_change(:result_checkpoint, ResultCheckpoint.metadata(results))
     |> Repo.update()
-    |> broadcast_step()
+    |> maybe_broadcast(opts, &broadcast_step/1)
   end
 
   @doc """
@@ -1187,48 +1447,30 @@ defmodule Zaq.Engine.Workflows do
   @spec fail_step_run(StepRun.t(), map(), [map()], keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
   def fail_step_run(%StepRun{} = step_run, errors, logs \\ [], opts \\ []) do
-    attrs = %{
-      status: Keyword.get(opts, :status, "failed"),
-      errors: errors,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    }
-
-    attrs =
-      case Keyword.fetch(opts, :results) do
-        {:ok, results} -> Map.put(attrs, :results, results)
-        :error -> attrs
-      end
-
     step_run
-    |> StepRun.changeset(attrs)
+    |> StepRun.changeset(StepRun.outcome_attrs({:failed, errors, logs, opts}))
     |> Repo.update()
-    |> broadcast_step()
+    |> maybe_broadcast(opts, &broadcast_step/1)
   end
 
   @doc "Marks a step run as skipped when a condition evaluated to false."
   @spec skip_step_run(StepRun.t(), map(), [map()], keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
-  def skip_step_run(%StepRun{} = step_run, metadata \\ %{}, logs \\ [], _opts \\ []) do
+  def skip_step_run(%StepRun{} = step_run, metadata \\ %{}, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{
-      status: "skipped",
-      results: metadata,
-      logs: logs,
-      finished_at: DateTime.utc_now(:second)
-    })
+    |> StepRun.changeset(StepRun.outcome_attrs({:skipped, metadata, logs}))
     |> Repo.update()
-    |> broadcast_step()
+    |> maybe_broadcast(opts, &broadcast_step/1)
   end
 
   @doc "Marks a step run as waiting, suspending it pending human approval."
   @spec wait_step_run(StepRun.t(), [map()], keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
-  def wait_step_run(%StepRun{} = step_run, logs \\ [], _opts \\ []) do
+  def wait_step_run(%StepRun{} = step_run, logs \\ [], opts \\ []) do
     step_run
-    |> StepRun.changeset(%{status: "waiting", logs: logs})
+    |> StepRun.changeset(StepRun.outcome_attrs({:waiting, logs}))
     |> Repo.update()
-    |> broadcast_step()
+    |> maybe_broadcast(opts, &broadcast_step/1)
   end
 
   # --- Approval lifecycle ---
@@ -1249,130 +1491,117 @@ defmodule Zaq.Engine.Workflows do
   end
 
   @doc "Returns the pending StepApproval for a run, or nil."
-  @spec get_pending_approval(binary(), keyword()) :: StepApproval.t() | nil
-  def get_pending_approval(run_id, _opts \\ []) do
-    Repo.get_by(StepApproval, workflow_run_id: run_id, status: "pending")
-  end
+  @spec get_pending_approval(Execution.run_reference(), keyword()) ::
+          StepApproval.t() | nil | {:error, term()}
+  def get_pending_approval(run, opts \\ [])
 
-  @doc """
-  Approves a waiting workflow run, completing the approval step and resuming execution.
+  def get_pending_approval(%WorkflowRun{execution_reference: reference}, _opts)
+      when not is_nil(reference),
+      do: get_pending_approval(reference)
 
-  Looks up the pending `StepApproval` for the run and the `"waiting"` StepRun,
-  marks both as completed/approved in a transaction, transitions the run to `"paused"`,
-  then calls `resume_run/2`. The approval data flows to downstream steps via
-  StepRunner's resume idempotency cache.
-
-  Returns `{:error, :not_waiting}` if the run is not in `"waiting"` state.
-  Returns `{:error, :already_decided}` if the approval has already been acted on.
-  """
-  @spec approve_step(WorkflowRun.t(), StepApproval.t(), map(), String.t() | nil, keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :not_waiting | :already_decided | term()}
-  def approve_step(
-        %WorkflowRun{} = run,
-        %StepApproval{} = approval,
-        decision,
-        approved_by,
-        _opts \\ []
-      ) do
-    with :ok <- validate_run_waiting(run),
-         :ok <- validate_approval_pending(approval) do
-      Repo.transaction(fn ->
-        now = DateTime.utc_now(:second)
-
-        {:ok, _} =
-          approval
-          |> StepApproval.changeset(%{
-            status: "approved",
-            decision: decision,
-            approved_by: approved_by,
-            approved_at: now
-          })
-          |> Repo.update()
-
-        results = %{approved: true, decision: decision, approved_by: approved_by}
-        complete_waiting_step(run.id, approval.step_name, results)
-        {:ok, paused_run} = update_run(run, %{status: "paused"})
-        paused_run
-      end)
-      |> case do
-        {:ok, paused_run} -> resume_run(paused_run)
-        {:error, reason} -> {:error, reason}
-      end
+  def get_pending_approval({_owner, _id, _incarnation} = reference, _opts) do
+    with {:ok, execution} <- Execution.resolve(reference) do
+      ExecutionStore.pending_approval(execution.store)
     end
   end
 
-  @doc """
-  Rejects a waiting workflow run, failing the approval step and the run.
+  def get_pending_approval(%WorkflowRun{id: id}, opts), do: get_pending_approval(id, opts)
 
-  Returns `{:error, :not_waiting}` if the run is not in `"waiting"` state.
-  Returns `{:error, :already_decided}` if the approval has already been acted on.
-  """
-  @spec reject_step(WorkflowRun.t(), StepApproval.t(), String.t(), String.t() | nil, keyword()) ::
-          {:ok, WorkflowRun.t()} | {:error, :not_waiting | :already_decided | term()}
-  def reject_step(
-        %WorkflowRun{} = run,
-        %StepApproval{} = approval,
-        reason,
-        approved_by,
-        _opts \\ []
-      ) do
-    with :ok <- validate_run_waiting(run),
-         :ok <- validate_approval_pending(approval) do
-      Repo.transaction(fn ->
-        now = DateTime.utc_now(:second)
+  def get_pending_approval(run_id, _opts) do
+    Repo.one(
+      from approval in StepApproval,
+        left_join: step in StepRun,
+        on:
+          step.workflow_run_id == approval.workflow_run_id and
+            step.step_name == approval.step_name and step.status == "waiting",
+        where: approval.workflow_run_id == ^run_id and approval.status == "pending",
+        order_by: [asc_nulls_last: step.step_index, asc: approval.inserted_at, asc: approval.id],
+        limit: 1
+    )
+  end
 
-        {:ok, _} =
-          approval
-          |> StepApproval.changeset(%{
-            status: "rejected",
-            approved_by: approved_by,
-            approved_at: now
-          })
-          |> Repo.update()
-
-        fail_waiting_step(run.id, approval.step_name, reason)
-
-        step_runs = list_step_runs(run.id)
-        log_summary = build_rejection_log_summary(step_runs, approval.step_name, reason)
-
-        {:ok, failed_run} =
-          update_run(run, %{
-            status: "failed",
-            finished_at: now,
-            log_summary: log_summary
-          })
-
-        failed_run
-      end)
-      |> case do
-        {:ok, failed_run} -> {:ok, failed_run}
-        {:error, reason} -> {:error, reason}
-      end
+  defp decide_review(execution, approval_id, {:approve, _payload} = decision, actor) do
+    with {:ok, run} <-
+           ExecutionStore.apply_decision(execution.store, approval_id, decision, actor) do
+      ExecutionDriver.resume(execution.driver, run, [], :sync)
     end
   end
 
-  defp complete_waiting_step(run_id, step_name, results) do
-    case Repo.get_by(StepRun, workflow_run_id: run_id, step_name: step_name, status: "waiting") do
-      %StepRun{step_index: waiting_index} = step_run ->
-        prior_cascade = rebuild_cascade_before(run_id, waiting_index)
-        cascaded = Map.put(results, :__cascade__, Map.put(prior_cascade, step_name, results))
-        {:ok, _} = complete_step_run(step_run, cascaded)
+  defp decide_review(execution, approval_id, decision, actor),
+    do: ExecutionStore.apply_decision(execution.store, approval_id, decision, actor)
+
+  @doc "Records a durable decision, step outcome and run transition in one transaction."
+  def record_review_decision(run_id, approval_id, decision, actor) do
+    result =
+      Repo.transaction(fn ->
+        {run, approval} = lock_pending_review(run_id, approval_id)
+        {approval_attrs, step_outcome} = review_decision(decision, actor)
+
+        with {:ok, _} <- Repo.update(StepApproval.changeset(approval, approval_attrs)),
+             {:ok, step} <- record_review_step(run.id, approval.step_name, step_outcome),
+             attrs =
+               review_run_attrs(decision, approval.step_name, fn -> list_step_runs(run.id) end),
+             {:ok, run} <- update_run(run, attrs, notify: false) do
+          {run, step}
+        else
+          {:error, reason} -> Repo.rollback(reason)
+        end
+      end)
+
+    with {:ok, {run, step}} <- result do
+      broadcast_step({:ok, step})
+      RunNotifications.broadcast_run({:ok, run})
+    end
+  end
+
+  @doc "Builds the approval record and step outcome for a review decision."
+  def review_decision({:approve, decision}, actor) do
+    {%{
+       status: "approved",
+       decision: decision,
+       approved_by: actor,
+       approved_at: DateTime.utc_now(:second)
+     }, {:completed, %{approved: true, decision: decision, approved_by: actor}}}
+  end
+
+  def review_decision({:reject, reason}, actor) do
+    {%{status: "rejected", approved_by: actor, approved_at: DateTime.utc_now(:second)},
+     {:failed, %{rejected: true, reason: reason}}}
+  end
+
+  @doc "Builds the run transition after a review decision has updated the step."
+  def review_run_attrs({:approve, _decision}, _step_name, _steps), do: %{status: "paused"}
+
+  def review_run_attrs({:reject, reason}, step_name, steps) do
+    %{
+      status: "failed",
+      finished_at: DateTime.utc_now(:second),
+      log_summary: build_rejection_log_summary(steps.(), step_name, reason)
+    }
+  end
+
+  defp record_review_step(run_id, step_name, outcome) do
+    waiting =
+      from step in StepRun, where: step.workflow_run_id == ^run_id and step.status == "waiting"
+
+    case Repo.get_by(waiting, step_name: step_name) do
+      %StepRun{} = step ->
+        finish_review_step(step, outcome)
 
       nil ->
-        :ok
+        {:error, :already_decided}
     end
   end
 
-  # Reads the most recent completed step before `step_index` and returns its
-  # accumulated cascade. Each completed action step stores its full cumulative
-  # cascade, so the most recent one holds all prior step data.
-  #
-  # Edge guard steps share their source action's `step_index` but complete with
-  # empty results (no `__cascade__`). Selecting strictly by `step_index` would
-  # tie an action with its outgoing edge and pick non-deterministically, dropping
-  # the cascade when the edge wins. Instead, scan completed steps newest-first
-  # and take the first that actually carries a cascade.
-  defp rebuild_cascade_before(run_id, step_index) do
+  defp finish_review_step(step, {:completed, results}) do
+    prior_steps = completed_steps_before(step.workflow_run_id, step.step_index)
+    complete_step_run(step, approved_step_results(prior_steps, step, results), [], notify: false)
+  end
+
+  defp finish_review_step(step, {:failed, errors}),
+    do: fail_step_run(step, errors, [], notify: false)
+
+  defp completed_steps_before(run_id, step_index) do
     from(sr in StepRun,
       where:
         sr.workflow_run_id == ^run_id and sr.step_index < ^step_index and
@@ -1380,36 +1609,63 @@ defmodule Zaq.Engine.Workflows do
       order_by: [desc: sr.step_index, desc: sr.inserted_at]
     )
     |> Repo.all()
-    |> Enum.find_value(%{}, fn
-      %StepRun{results: results} = step when is_map(results) ->
-        replayed = StepRun.replay_results(step)
-        Map.get(replayed, "__cascade__", Map.get(replayed, :__cascade__))
-
-      _ ->
-        nil
-    end)
   end
 
-  defp fail_waiting_step(run_id, step_name, reason) do
-    case Repo.get_by(StepRun, workflow_run_id: run_id, step_name: step_name, status: "waiting") do
-      %StepRun{} = step_run ->
-        {:ok, _} = fail_step_run(step_run, %{rejected: true, reason: reason})
+  @doc """
+  Adds a review decision to the cascade from earlier completed steps.
 
-      nil ->
-        :ok
+  The store supplies eligible steps ordered by descending step index and
+  insertion time. Guard steps can share an action's index but have no cascade,
+  so use the first step that carries one.
+  """
+  def approved_step_results(prior_steps, waiting_step, results) do
+    prior_cascade =
+      Enum.find_value(prior_steps, %{}, fn
+        %StepRun{results: saved} = step when is_map(saved) ->
+          replayed = StepRun.replay_results(step)
+          Map.get(replayed, "__cascade__", Map.get(replayed, :__cascade__))
+
+        _step ->
+          nil
+      end)
+
+    Map.put(results, :__cascade__, Map.put(prior_cascade, waiting_step.step_name, results))
+  end
+
+  @doc "Checks that the run is waiting and its selected approval is still pending."
+  def validate_pending_review(%WorkflowRun{status: "waiting"}, %StepApproval{status: "pending"}),
+    do: :ok
+
+  def validate_pending_review(%WorkflowRun{status: "waiting"}, _approval),
+    do: {:error, :already_decided}
+
+  def validate_pending_review(_run, _approval), do: {:error, :not_waiting}
+
+  defp lock_pending_review(run_id, approval_id) do
+    run = Repo.one(from r in WorkflowRun, where: r.id == ^run_id, lock: "FOR UPDATE")
+
+    approval =
+      Repo.one(
+        from a in StepApproval,
+          where: a.id == ^approval_id and a.workflow_run_id == ^run_id,
+          lock: "FOR UPDATE"
+      )
+
+    case validate_pending_review(run, approval) do
+      :ok -> {run, approval}
+      {:error, reason} -> Repo.rollback(reason)
     end
   end
 
-  defp validate_run_waiting(%WorkflowRun{status: "waiting"}), do: :ok
-  defp validate_run_waiting(_), do: {:error, :not_waiting}
-
-  defp validate_approval_pending(%StepApproval{status: "pending"}), do: :ok
-  defp validate_approval_pending(_), do: {:error, :already_decided}
-
-  @doc "Returns the first Step.Run for a run with the given step name, or nil."
+  @doc "Returns the most recent Step.Run with the given step name, or nil."
   @spec get_step_run_by_name(binary(), String.t(), keyword()) :: StepRun.t() | nil
   def get_step_run_by_name(run_id, step_name, _opts \\ []) do
-    Repo.get_by(StepRun, workflow_run_id: run_id, step_name: step_name)
+    Repo.one(
+      from sr in StepRun,
+        where: sr.workflow_run_id == ^run_id and sr.step_name == ^step_name,
+        order_by: [desc: sr.inserted_at, desc: sr.id],
+        limit: 1
+    )
   end
 
   @doc "Returns the completed StepRun for a given run and step name, or nil."
@@ -1425,8 +1681,8 @@ defmodule Zaq.Engine.Workflows do
       from sr in StepRun,
         where:
           sr.workflow_run_id == ^run_id and sr.step_name == ^step_name and
-            sr.status in ["completed", "failed", "failed_fatal", "skipped", "waiting"],
-        order_by: [desc: sr.inserted_at],
+            sr.status in ^StepRun.replay_statuses(),
+        order_by: [desc: sr.inserted_at, desc: sr.id],
         limit: 1
     )
   end
@@ -1445,29 +1701,6 @@ defmodule Zaq.Engine.Workflows do
         where: sr.workflow_run_id == ^run_id,
         order_by: [asc: sr.step_index]
     )
-  end
-
-  @doc """
-  Returns `{node, count, cap}` if the run failed because a `map` node tripped its
-  D-A8 `max_items` cap, else `nil`.
-
-  Reads the failed aggregate `StepRun` written by the map extract guard
-  (`DagBuilder` records it). Used by the agent to surface
-  `{:error, {:map_over_limit, …}}` to the run caller. Lives here (not in
-  `DagBuilder`) because it is a run-introspection query, not DAG construction.
-  """
-  @spec map_over_limit(binary()) :: {String.t(), non_neg_integer(), pos_integer()} | nil
-  def map_over_limit(run_id) do
-    run_id
-    |> list_step_runs()
-    |> Enum.find_value(fn sr ->
-      with %{} = errors <- sr.errors,
-           "map_over_limit" <- Map.get(errors, "code") do
-        {sr.step_name, Map.get(errors, "count"), Map.get(errors, "cap")}
-      else
-        _ -> nil
-      end
-    end)
   end
 
   # --- Trace ---
@@ -1516,23 +1749,9 @@ defmodule Zaq.Engine.Workflows do
   end
 
   defp build_rejection_log_summary(step_runs, rejected_step, reason) do
-    %{
-      step_count: length(step_runs),
-      failed_step_count: 1,
-      failed_steps: [rejected_step],
-      rejection_reason: reason,
-      timeline:
-        Enum.map(step_runs, fn sr ->
-          %{
-            step_name: sr.step_name,
-            step_index: sr.step_index,
-            status: sr.status,
-            started_at: sr.started_at,
-            finished_at: sr.finished_at,
-            logs: sr.logs || []
-          }
-        end)
-    }
+    step_runs
+    |> WorkflowRun.summarize_steps([rejected_step])
+    |> Map.put(:rejection_reason, reason)
   end
 
   defp duration_ms(nil, _), do: nil
@@ -1606,14 +1825,9 @@ defmodule Zaq.Engine.Workflows do
     )
   end
 
-  @doc """
-  Returns active workflows linked to a trigger by its `event_name` string.
-
-  Only workflows with `status: "active"` are returned. Used by `TriggerNode`
-  to determine which workflows to fire when a trigger event is received.
-  """
-  @spec list_workflows_for_trigger(String.t(), keyword()) :: [Workflow.t()]
-  def list_workflows_for_trigger(event_name, _opts \\ []) when is_binary(event_name) do
+  @doc "Returns enabled trigger and active workflow pairs for an event, ordered by link position."
+  @spec list_trigger_workflows(String.t()) :: [{Trigger.t(), Workflow.t()}]
+  def list_trigger_workflows(event_name) when is_binary(event_name) do
     Repo.all(
       from w in Workflow,
         join: tw in "trigger_workflows",
@@ -1621,7 +1835,8 @@ defmodule Zaq.Engine.Workflows do
         join: t in Trigger,
         on: t.id == type(tw.trigger_id, :binary_id),
         where: t.event_name == ^event_name and t.enabled == true and w.status == "active",
-        order_by: [asc: tw.position]
+        order_by: [asc: tw.position],
+        select: {t, w}
     )
   end
 
@@ -1657,7 +1872,7 @@ defmodule Zaq.Engine.Workflows do
   @spec create_trigger(map(), keyword()) :: {:ok, Trigger.t()} | {:error, Ecto.Changeset.t()}
   def create_trigger(attrs, _opts \\ []) do
     with {:ok, trigger} <- %Trigger{} |> Trigger.changeset(attrs) |> Repo.insert() do
-      sync_registry(trigger)
+      sync_registry(trigger.event_name)
       sync_cron_schedule(trigger)
       {:ok, trigger}
     end
@@ -1668,7 +1883,8 @@ defmodule Zaq.Engine.Workflows do
           {:ok, Trigger.t()} | {:error, Ecto.Changeset.t()}
   def update_trigger(%Trigger{} = trigger, attrs, _opts \\ []) do
     with {:ok, updated} <- trigger |> Trigger.changeset(attrs) |> Repo.update() do
-      sync_registry(updated)
+      sync_registry(updated.event_name)
+      if trigger.event_name != updated.event_name, do: sync_registry(trigger.event_name)
       sync_cron_schedule(updated)
       {:ok, updated}
     end
@@ -1678,9 +1894,14 @@ defmodule Zaq.Engine.Workflows do
   @spec delete_trigger(Trigger.t(), keyword()) :: {:ok, Trigger.t()} | {:error, term()}
   def delete_trigger(%Trigger{} = trigger, _opts \\ []) do
     with {:ok, deleted} <- Repo.delete(trigger) do
-      sync_cron_schedule_delete(deleted)
+      sync_deleted_trigger(deleted)
       {:ok, deleted}
     end
+  end
+
+  defp sync_deleted_trigger(trigger) do
+    sync_registry(trigger.event_name)
+    sync_cron_schedule_delete(trigger)
   end
 
   @doc """
@@ -1701,13 +1922,15 @@ defmodule Zaq.Engine.Workflows do
     :ok
   end
 
-  defp sync_registry(%Trigger{event_name: name, enabled: true}) do
-    if Process.whereis(EventRegistry), do: EventRegistry.activate(name)
-    :ok
-  end
+  defp sync_registry(name) do
+    if registry = Process.whereis(EventRegistry) do
+      if Repo.exists?(from t in Trigger, where: t.event_name == ^name and t.enabled) do
+        EventRegistry.activate(name, registry)
+      else
+        EventRegistry.deactivate(name, registry)
+      end
+    end
 
-  defp sync_registry(%Trigger{event_name: name, enabled: false}) do
-    if Process.whereis(EventRegistry), do: EventRegistry.deactivate(name)
     :ok
   end
 
@@ -1798,72 +2021,11 @@ defmodule Zaq.Engine.Workflows do
 
   defp node_router, do: Application.get_env(:zaq, :node_router, Zaq.NodeRouter)
 
-  # Dispatches a `:workflow` lifecycle event (e.g. `run.failed`) via NodeRouter.
-  # Mirrors the agent's lifecycle dispatch; used here for the build-failure path
-  # in `ensure_prepared_dag/1`, which the agent no longer owns.
-  defp dispatch_workflow_event(action, run) do
-    %{action: action, run_id: run.id, workflow_id: run.workflow_id}
-    |> Zaq.Event.new(:engine,
-      name: :workflow,
-      actor: run.source_event && run.source_event.actor
-    )
-    |> node_router().dispatch()
-  end
-
-  # Renders a DAG build error into a human-readable run `log_summary` message.
-  # Reachable only via code drift (save-time validation rejects unrunnable
-  # workflows); kept for operator-facing clarity on those rare runs.
-  defp format_build_error(:invalid_steps),
-    do: "Workflow steps configuration is invalid or missing."
-
-  defp format_build_error(:empty_dag),
-    do: "Workflow has no nodes configured."
-
-  defp format_build_error({:unknown_node_type, type}),
-    do: "Unknown node type \"#{type}\". Expected \"action\" or \"agent\"."
-
-  defp format_build_error({:unknown_module, nil}),
-    do: "A node is missing its module configuration."
-
-  defp format_build_error({:unknown_module, mod}),
-    do: "Module not found: \"#{mod}\". Check that the module name is spelled correctly."
-
-  defp format_build_error({:unknown_node, name}),
-    do: "An edge references node \"#{name}\" which does not exist."
-
-  defp format_build_error({:invalid_edge_condition, _}),
-    do: "An edge has an invalid condition configuration."
-
-  defp format_build_error({:invalid_start_edge, to}),
-    do:
-      ~s(The "start" edge to node "#{to}" must declare a mapping or condition; ) <>
-        "a no-op start edge would shadow the node without transforming the trigger payload."
-
-  defp format_build_error({:duplicate_start_edge, to}),
-    do: ~s(Multiple "start" edges target node "#{to}"; at most one is allowed per node.)
-
-  defp format_build_error({:contract_violation, mod, missing}),
-    do:
-      "Module #{inspect(mod)} does not satisfy the Action contract. Missing: #{inspect(missing)}."
-
-  defp format_build_error(reason),
-    do: inspect(reason)
-
   # Fans a workflow UI broadcast out through the Channels role instead of touching
   # `Phoenix.PubSub` from the engine context. Channels owns the real re-broadcast
   # (see `Zaq.Channels.Api` `:broadcast`), so BO LiveView subscribers receive the
   # same topic/message. Dispatched async — broadcasting is fire-and-forget and must
   # never block or fail the run lifecycle.
-  defp dispatch_async(topic, message) when is_binary(topic) do
-    Zaq.Event.new({:broadcast, topic, message}, :channels,
-      type: :async,
-      opts: [action: :broadcast]
-    )
-    |> node_router().dispatch()
-
-    :ok
-  end
-
   @doc """
   Re-broadcasts the current state of a run to its `workflow_run:<run_id>`
   subscribers as `{:run_updated, run}`.
@@ -1876,33 +2038,36 @@ defmodule Zaq.Engine.Workflows do
   def broadcast_run_update(run_id) do
     case get_run(run_id) do
       %WorkflowRun{} = run ->
-        dispatch_async("workflow_run:#{run_id}", {:run_updated, run})
+        RunNotifications.broadcast("workflow_run:#{run_id}", {:run_updated, run})
 
       _ ->
         :ok
     end
   end
 
-  defp broadcast_run({:ok, run} = result) do
-    dispatch_async("workflow_run:#{run.id}", {:run_updated, run})
+  @doc "Broadcasts a successful step write after its enclosing transaction commits."
+  def broadcast_step({:ok, step_run} = result) do
+    case Repo.reload(step_run) do
+      nil ->
+        result
 
-    if run.status in ["completed", "failed", "cancelled", "incomplete"] do
-      dispatch_async("workflow:#{run.workflow_id}", {:run_finished, run})
+      persisted ->
+        normalized = %{persisted | logs: stringify_log_keys(persisted.logs)}
+
+        RunNotifications.broadcast(
+          "workflow_run:#{persisted.workflow_run_id}",
+          {:step_updated, normalized}
+        )
+
+        {:ok, persisted}
     end
-
-    result
   end
 
-  defp broadcast_run(result), do: result
+  def broadcast_step(result), do: result
 
-  defp broadcast_step({:ok, step_run}) do
-    step_run = Repo.reload!(step_run)
-    normalized = %{step_run | logs: stringify_log_keys(step_run.logs)}
-    dispatch_async("workflow_run:#{step_run.workflow_run_id}", {:step_updated, normalized})
-    {:ok, step_run}
+  defp maybe_broadcast(result, opts, broadcast) do
+    if Keyword.get(opts, :notify, true), do: broadcast.(result), else: result
   end
-
-  defp broadcast_step(result), do: result
 
   # Repo.update/1 returns the struct with atom-keyed log maps (as passed to the
   # changeset), whereas Repo.all/1 deserializes JSONB with string keys.  Normalize
