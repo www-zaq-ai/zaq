@@ -27,13 +27,13 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   """
 
   alias Runic.Workflow.Step
-  alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.DagBuilder
+  alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.ExecutionStore
   alias Zaq.Engine.Workflows.Step.Edge
   alias Zaq.Engine.Workflows.StepRunner
   alias Zaq.Engine.Workflows.Steps
-  alias Zaq.Engine.Workflows.WorkflowRun
 
   # Backstop: the global `max_items` cap for a `map` fan-out when a node declares no
   # `params["max_items"]`. Overridable via
@@ -58,7 +58,8 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     with :ok <- DagBuilder.require_non_empty(body, {:map_body_required, name}),
          {:ok, body_specs} <- build_fork_specs(body, name, strategy, run_id, context),
          {:ok, post_specs} <- build_fork_specs(post, name, strategy, run_id, context) do
-      spec = build_execution_spec(name, params, index, run_id, body_specs ++ post_specs)
+      store = if run_id, do: Execution.from_context(context).store
+      spec = build_execution_spec(name, params, index, store, body_specs ++ post_specs)
 
       collect =
         DagBuilder.build_action_node(
@@ -74,7 +75,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     end
   end
 
-  defp build_execution_spec(name, %{"ordered" => true} = params, index, run_id, specs) do
+  defp build_execution_spec(name, %{"ordered" => true} = params, index, store, specs) do
     opts = Map.put(delivery_opts(params), :inherit_cascade, true)
 
     ordered =
@@ -82,7 +83,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
         name: DagBuilder.node_atom("#{name}__iterate"),
         work: fn input ->
           input
-          |> extract_items(name, index, params["over"], opts, run_id)
+          |> extract_items(name, index, params["over"], opts, store)
           |> Enum.reduce(%{input: [], __cascade__: %{}}, fn fact, acc ->
             result = run_ordered_fork(fact, specs)
             reduce_item(result, acc)
@@ -93,7 +94,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     %{ordered: ordered}
   end
 
-  defp build_execution_spec(name, params, index, run_id, specs) do
+  defp build_execution_spec(name, params, index, store, specs) do
     # Batch forks execute atomically, but Runic chooses their order.
     mapped? = Enum.any?(specs, &(map_size(&1.mapping) > 0))
     extract_atom = DagBuilder.node_atom("#{name}__map_extract")
@@ -124,7 +125,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
           index,
           Map.get(params, "over"),
           Map.put(delivery_opts(params), :inherit_cascade, mapped?),
-          run_id
+          store
         ),
       extract_atom: extract_atom,
       map: map_struct,
@@ -342,16 +343,16 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   # plain Runic `Step` whose work reads the `over` collection out of the upstream
   # fact, groups/wraps per the delivery opts, and stamps each unit with
   # `__map_index__` for per-fork identity.
-  defp build_extract_node(extract_atom, name, index, over, opts, run_id) do
+  defp build_extract_node(extract_atom, name, index, over, opts, store) do
     Step.new(%{
       name: extract_atom,
-      work: fn input -> extract_items(input, name, index, over, opts, run_id) end
+      work: fn input -> extract_items(input, name, index, over, opts, store) end
     })
   end
 
-  defp extract_items(input, name, index, over, opts, run_id) when is_map(input) do
+  defp extract_items(input, name, index, over, opts, store) when is_map(input) do
     items = input |> fetch_over(over) |> List.wrap()
-    enforce_max_items!(name, index, length(items), opts, run_id)
+    enforce_max_items!(name, index, length(items), opts, store)
 
     items
     |> group_units(opts)
@@ -368,7 +369,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     |> retain_empty_cascade(input, opts)
   end
 
-  defp extract_items(_input, _name, _index, _over, _opts, _run_id), do: []
+  defp extract_items(_input, _name, _index, _over, _opts, _store), do: []
 
   defp retain_empty_cascade([], input, %{inherit_cascade: true}) do
     [
@@ -386,36 +387,33 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   # bare raise would silently complete the run; instead we record a failed aggregate
   # StepRun for the map node (so `finalize/2` fails the run and BO renders the
   # failure) and then raise to abort this fork + skip the downstream fan-out.
-  # The agent reads the violation back from the row via `Workflows.map_over_limit/1`.
-  defp enforce_max_items!(name, index, count, %{max_items: cap}, run_id)
+  # Finalization reads the violation from the execution store.
+  defp enforce_max_items!(name, index, count, %{max_items: cap}, store)
        when is_integer(cap) and count > cap do
     message =
       "map node #{inspect(name)} would fan out over #{count} items, " <>
         "exceeding the max_items cap of #{cap}"
 
-    record_over_limit(run_id, name, index, count, cap, message)
+    record_over_limit(store, name, index, count, cap, message)
     raise message
   end
 
-  defp enforce_max_items!(_name, _index, _count, _opts, _run_id), do: :ok
+  defp enforce_max_items!(_name, _index, _count, _opts, _store), do: :ok
 
   defp record_over_limit(nil, _name, _index, _count, _cap, _message), do: :ok
 
-  defp record_over_limit(run_id, name, index, count, cap, message) do
+  defp record_over_limit(store, name, index, count, cap, message) do
     {:ok, step_run} =
-      Workflows.create_step_run(%WorkflowRun{id: run_id}, %{
+      ExecutionStore.start_step(store, %{
         step_name: name,
         step_index: index,
         status: "running"
       })
 
-    Workflows.fail_step_run(
-      step_run,
-      %{"reason" => message, "code" => "map_over_limit", "count" => count, "cap" => cap},
-      []
-    )
+    errors = %{"reason" => message, "code" => "map_over_limit", "count" => count, "cap" => cap}
+    ExecutionStore.finish_step(store, step_run, {:failed, errors, [], []})
 
-    Workflows.tick_log_summary(run_id)
+    ExecutionStore.update_summary(store)
     :ok
   end
 

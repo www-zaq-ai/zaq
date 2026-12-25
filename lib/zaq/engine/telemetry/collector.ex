@@ -43,6 +43,10 @@ defmodule Zaq.Engine.Telemetry.Collector do
 
   @impl true
   def init(state) do
+    Process.flag(:trap_exit, true)
+
+    # The named singleton owns this handler ID, even if a killed predecessor left it attached.
+    _ = :telemetry.detach(@handler_id)
     load_and_store_policy()
     :ok = :telemetry.attach_many(@handler_id, @events, &__MODULE__.handle_event/4, %{})
     {:ok, state}

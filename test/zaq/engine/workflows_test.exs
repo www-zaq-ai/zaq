@@ -835,7 +835,7 @@ defmodule Zaq.Engine.WorkflowsTest do
   end
 
   # Registers the current process as `run`'s driver in the node-local
-  # RunRegistry, mirroring what `WorkflowRunAgent.execute/2` does — so
+  # RunRegistry, mirroring the persisted driver, so
   # `interrupt_in_flight_runs/1` sees the run as locally driven. The entry is
   # auto-removed when the test process exits.
   defp register_local_driver(run) do

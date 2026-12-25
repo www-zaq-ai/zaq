@@ -6,13 +6,17 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.Steps.EdgeStep
+  alias Zaq.TestSupport.WorkflowExecutionFixtures
 
   setup do
     stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event -> event end)
     :ok
   end
 
-  # Helper to call EdgeStep.run directly.
+  defp run(%{run_id: run_id} = params) do
+    EdgeStep.run(params, WorkflowExecutionFixtures.execution_context(run_id))
+  end
+
   defp run(params), do: EdgeStep.run(params, %{})
 
   describe "no condition, no mapping (identity)" do
@@ -717,7 +721,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
         gender: "female"
       }
 
-      assert_raise ConditionNotMet, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ConditionNotMet, fn -> run(params) end
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.step_name == "b_to_c_edge"
@@ -739,7 +743,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
         score: 1
       }
 
-      assert_raise ConditionNotMet, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ConditionNotMet, fn -> run(params) end
 
       assert Workflows.list_step_runs(run.id) == []
     end
@@ -756,7 +760,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
         gender: "male"
       }
 
-      assert {:ok, _} = EdgeStep.run(params, %{})
+      assert {:ok, _} = run(params)
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.step_name == "b_to_c_edge"
@@ -780,7 +784,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
         due_date: "2026-07-10"
       }
 
-      assert_raise ConditionNotMet, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ConditionNotMet, fn -> run(params) end
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.step_name == "overdue_edge"
@@ -807,7 +811,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
           fact
         )
 
-      assert {:ok, result} = EdgeStep.run(params, %{})
+      assert {:ok, result} = run(params)
       refute Map.has_key?(result, :run_id)
       assert result == fact
     end
@@ -830,7 +834,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
     test "an unexpected raise propagates AND writes a failed Step.Run row" do
       run = create_run_for_edge_step()
 
-      assert_raise ArgumentError, fn -> EdgeStep.run(crash_params(run.id), %{}) end
+      assert_raise ArgumentError, fn -> run(crash_params(run.id)) end
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.step_name == "crash_edge"
@@ -841,7 +845,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
     test "a crashed edge writes no completed row (pins the reorder)" do
       run = create_run_for_edge_step()
 
-      assert_raise ArgumentError, fn -> EdgeStep.run(crash_params(run.id), %{}) end
+      assert_raise ArgumentError, fn -> run(crash_params(run.id)) end
 
       refute Enum.any?(Workflows.list_step_runs(run.id), &(&1.status == "completed"))
     end
@@ -850,8 +854,8 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
       run = create_run_for_edge_step()
       params = crash_params(run.id)
 
-      assert_raise ArgumentError, fn -> EdgeStep.run(params, %{}) end
-      assert_raise ArgumentError, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ArgumentError, fn -> run(params) end
+      assert_raise ArgumentError, fn -> run(params) end
 
       assert length(Workflows.list_step_runs(run.id)) == 1
     end
@@ -860,7 +864,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
       run = create_run_for_edge_step()
       params = crash_params(run.id) |> Map.delete(:run_id)
 
-      assert_raise ArgumentError, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ArgumentError, fn -> run(params) end
 
       assert Workflows.list_step_runs(run.id) == []
     end
@@ -876,7 +880,7 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStepTest do
         gender: "female"
       }
 
-      assert_raise ConditionNotMet, fn -> EdgeStep.run(params, %{}) end
+      assert_raise ConditionNotMet, fn -> run(params) end
 
       [step_run] = Workflows.list_step_runs(run.id)
       assert step_run.step_name == "skip_edge"

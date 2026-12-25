@@ -9,7 +9,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
   alias Zaq.Engine.Api
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
   alias Zaq.Repo
 
   setup :verify_on_exit!
@@ -989,20 +988,22 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
   defp waiting_run_fixture(workflow) do
     {:ok, run} = Workflows.create_run(workflow, @valid_source_event)
-    {:ok, waiting_run} = WorkflowRunAgent.execute(run)
+    {:ok, waiting_run} = Workflows.start_run(run)
     assert waiting_run.status == "waiting"
     waiting_run
   end
 
   describe "HITL approve/reject" do
-    test "approve button renders when run is waiting", %{conn: conn} do
+    test "review buttons stay disabled when there is no pending approval", %{conn: conn} do
       workflow = workflow_fixture(%{nodes: [@valid_node]})
       run = run_fixture(workflow, %{status: "waiting"})
 
-      {:ok, _view, html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+      {:ok, view, html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
 
       assert html =~ "phx-click=\"approve_step\""
       assert html =~ "phx-click=\"reject_step\""
+      assert has_element?(view, "button[phx-click='approve_step'][disabled]")
+      assert has_element?(view, "button[phx-click='reject_step'][disabled]")
     end
 
     test "approve button does not render when run is running", %{conn: conn} do
@@ -1036,6 +1037,43 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       html = render(view)
       assert html =~ "failed"
+    end
+
+    test "a delayed review click keeps its original approval ID", %{conn: conn} do
+      workflow =
+        workflow_fixture(%{
+          status: "active",
+          nodes: [
+            %{name: "first", type: "action", module: @hitl_module, params: %{}, index: 0},
+            %{name: "second", type: "action", module: @hitl_module, params: %{}, index: 1}
+          ],
+          edges: [%{from: "first", to: "second"}]
+        })
+
+      run = waiting_run_fixture(workflow)
+      first = Workflows.get_pending_approval(run.id)
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+
+      assert has_element?(
+               view,
+               "button[phx-click='approve_step'][phx-value-approval_id='#{first.id}']"
+             )
+
+      view |> element("button[phx-click='approve_step']") |> render_click()
+
+      second = Workflows.get_pending_approval(run.id)
+      assert second.step_name == "second"
+      send(view.pid, {:run_updated, Workflows.get_run!(run.id)})
+
+      assert has_element?(
+               view,
+               "button[phx-click='reject_step'][phx-value-approval_id='#{second.id}']"
+             )
+
+      assert render_click(view, "reject_step", %{"approval_id" => first.id}) =~
+               "Failed to reject run."
+
+      assert Workflows.get_pending_approval(run.id).id == second.id
     end
   end
 
@@ -1383,7 +1421,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :cancel_run} -> %{event | response: :error}
+          %{action: "run.cancel"} -> %{event | response: :error}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
           _ -> event
@@ -1405,7 +1443,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :pause_run} -> %{event | response: {:ok, %{run | status: "paused"}}}
+          %{action: "run.pause"} -> %{event | response: {:ok, %{run | status: "paused"}}}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           _ -> event
         end
@@ -1433,7 +1471,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :pause_run} -> %{event | response: :error}
+          %{action: "run.pause"} -> %{event | response: :error}
           %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
           %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
           _ -> event
@@ -1551,41 +1589,36 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowRunLiveTest do
         await_workflow_task(run.id)
       end
     end
+
+    test "resume_run shows a dispatch failure", %{conn: conn} do
+      workflow = workflow_fixture(%{nodes: [@valid_node]})
+      run = run_fixture(workflow, %{status: "paused"})
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+      assert {:ok, _cancelled} = Workflows.cancel_run(run)
+
+      assert view |> element("button[phx-click='resume_run']") |> render_click() =~
+               "Failed to resume run."
+    end
   end
 
   describe "approve/reject failure cases" do
     test "approve_step shows error flash when dispatch fails", %{conn: conn} do
-      workflow = workflow_fixture(%{nodes: [@valid_node]})
-      run = run_fixture(workflow, %{status: "waiting"})
-
-      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
-        case event.request do
-          %{action: "run.approve"} -> %{event | response: {:error, :failed}}
-          %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
-          %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
-          _ -> event
-        end
-      end)
+      workflow = hitl_workflow_fixture()
+      run = waiting_run_fixture(workflow)
 
       {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+      assert {:ok, _cancelled} = Workflows.cancel_run(run)
       html = view |> element("button[phx-click='approve_step']") |> render_click()
       assert html =~ "Failed to approve run."
     end
 
     test "reject_step shows error flash when dispatch fails", %{conn: conn} do
-      workflow = workflow_fixture(%{nodes: [@valid_node]})
-      run = run_fixture(workflow, %{status: "waiting"})
-
-      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
-        case event.request do
-          %{action: "run.reject"} -> %{event | response: {:error, :failed}}
-          %{module: mod, function: fun, args: args} -> %{event | response: apply(mod, fun, args)}
-          %{action: action} when is_binary(action) -> Api.handle_event(event, :workflow, nil)
-          _ -> event
-        end
-      end)
+      workflow = hitl_workflow_fixture()
+      run = waiting_run_fixture(workflow)
 
       {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")
+      assert {:ok, _cancelled} = Workflows.cancel_run(run)
       html = view |> element("button[phx-click='reject_step']") |> render_click()
       assert html =~ "Failed to reject run."
     end

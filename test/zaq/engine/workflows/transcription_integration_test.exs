@@ -7,6 +7,7 @@ defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
   alias Zaq.Event
   alias Zaq.Storage
   alias Zaq.TestSupport.{IntegrationAgent, MultiAgentOpenAIStub, TranscriptionFixture}
+  alias Zaq.TestSupport.WorkflowReview
 
   @fixture "test/support/fixtures/workflows/transcribe_audio_help_me.json"
 
@@ -207,7 +208,7 @@ defmodule Zaq.Engine.Workflows.TranscriptionIntegrationTest do
   defp approve_pending_step(run_id) do
     run = Workflows.get_run!(run_id)
     approval = Workflows.get_pending_approval(run_id)
-    Workflows.approve_step(run, approval, %{}, nil)
+    WorkflowReview.decide(run, approval, {:approve, %{}}, nil)
   end
 
   defp definition(agent_id) do

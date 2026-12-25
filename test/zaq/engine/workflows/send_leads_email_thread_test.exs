@@ -32,6 +32,7 @@ defmodule Zaq.Engine.Workflows.SendLeadsEmailThreadTest do
   alias Zaq.Agent.Tools.Workflow.DispatchEvent
   alias Zaq.Engine.{TriggerNode, Workflows}
   alias Zaq.Engine.Workflows.Test.{UseCaseFixtures, UseCaseStubs}
+  alias Zaq.TestSupport.WorkflowReview
 
   @craft_email_key "engine:craft_email"
 
@@ -120,7 +121,14 @@ defmodule Zaq.Engine.Workflows.SendLeadsEmailThreadTest do
 
       # Approve → resume → run sends and persists history.
       approval = Workflows.get_pending_approval(run.id)
-      assert {:ok, _} = Workflows.approve_step(run, approval, %{}, "reviewer@acme.com")
+
+      assert {:ok, _} =
+               WorkflowReview.decide(
+                 run,
+                 approval,
+                 {:approve, %{}},
+                 "reviewer@acme.com"
+               )
 
       completed = Workflows.get_run(run.id)
       assert completed.status == "completed"

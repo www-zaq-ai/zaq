@@ -418,6 +418,25 @@ defmodule ZaqWeb.Live.BO.AI.TriggerComponents do
         </p>
       </div>
 
+      <ZaqWeb.Select.select
+        id={@form[:execution_mode].id}
+        name={@form[:execution_mode].name}
+        label="Execution mode"
+        value={@form[:execution_mode].value}
+        options={[{"Persisted", "persisted"}, {"Ephemeral", "ephemeral"}]}
+        hint="Ephemeral runs are held in memory and are lost when Engine restarts."
+        errors={Enum.map(@form[:execution_mode].errors, &translate_error/1)}
+      />
+      <ZaqWeb.Select.select
+        id={@form[:audit_destination].id}
+        name={@form[:audit_destination].name}
+        label="Audit retention"
+        value={@form[:audit_destination].value}
+        options={[{"Inherit from execution mode", ""}, {"Database", "database"}, {"None", "none"}]}
+        hint="The mode defaults are Database for persisted runs and None for ephemeral runs."
+        errors={Enum.map(@form[:audit_destination].errors, &translate_error/1)}
+      />
+
       <div class="flex items-center gap-3">
         <%!-- Hidden fallback so unchecked state sends false instead of omitting the field --%>
         <input type="hidden" name="trigger[enabled]" value="false" />

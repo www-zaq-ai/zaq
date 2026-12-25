@@ -4,7 +4,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
 
   Flow:
     create_workflow → create_trigger → assign_trigger → TriggerNode.fire
-    → Workflows.create_run → Workflows.start_run → WorkflowRunAgent.execute
+    → Workflows.create_run → Workflows.start_run → persisted driver
 
   Four scenarios, one per describe block:
     1. Emails found, fast draft  → run suspends at review_draft ("waiting")
@@ -22,6 +22,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
   alias Zaq.Engine.{TriggerNode, Workflows}
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.Event
+  alias Zaq.TestSupport.WorkflowReview
 
   alias Zaq.Engine.Workflows.Test.{
     DraftReplyErrorStub,
@@ -632,7 +633,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
       assert approval != nil
       assert approval.step_name == "review_draft"
 
-      assert {:ok, _} = Workflows.approve_step(run, approval, %{}, nil)
+      assert {:ok, _} = WorkflowReview.decide(run, approval, {:approve, %{}}, nil)
 
       # Reload from DB to get JSONB-decoded (string-keyed) log_summary
       completed_run = Workflows.get_run(run.id)
@@ -696,7 +697,7 @@ defmodule Zaq.Engine.Workflows.EmailReplyWorkflowDispatchTest do
       assert lt_before["review_draft"]["status"] == "waiting"
 
       approval = Workflows.get_pending_approval(run.id)
-      {:ok, _} = Workflows.approve_step(run, approval, %{}, nil)
+      {:ok, _} = WorkflowReview.decide(run, approval, {:approve, %{}}, nil)
 
       # Reload from DB so log_summary has JSONB-decoded string keys
       completed_run = Workflows.get_run(run.id)

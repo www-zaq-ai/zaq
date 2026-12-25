@@ -28,7 +28,7 @@ defmodule Zaq.Engine.Workflows.MultiConditionRoutingTest do
   The final decremented `number` stored on the branch's last step proves the
   whole selected chain ran, while the other two branches are pruned. Runs through
   the real dispatch path:
-    TriggerNode.fire → Workflows.create_and_start_run → WorkflowRunAgent.execute.
+    TriggerNode.fire → Workflows.create_and_start_run → persisted driver.
   """
   use Zaq.DataCase, async: true
 

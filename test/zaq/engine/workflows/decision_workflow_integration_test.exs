@@ -3,7 +3,6 @@ defmodule Zaq.Engine.Workflows.DecisionWorkflowIntegrationTest do
   use Zaq.DataCase, async: true, group: :system_model_config
 
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
   alias Zaq.System
   alias Zaq.TestSupport.OpenAIStub
 
@@ -116,7 +115,7 @@ defmodule Zaq.Engine.Workflows.DecisionWorkflowIntegrationTest do
     }
 
     {:ok, run} = Workflows.create_run(workflow, source)
-    assert {:ok, finished} = WorkflowRunAgent.execute(run)
+    assert {:ok, finished} = Workflows.start_run(run)
     assert finished.status == "completed"
     steps = Workflows.list_step_runs(run.id)
     first = Enum.find(steps, &(&1.step_name == "classify"))

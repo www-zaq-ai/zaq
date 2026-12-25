@@ -3,6 +3,48 @@ defmodule Zaq.Engine.Workflows.TriggerTest do
 
   alias Zaq.Engine.Workflows.Trigger
 
+  describe "execution settings" do
+    test "defaults to persisted execution with inherited audit retention" do
+      changeset = Trigger.changeset(%Trigger{}, %{event_name: "run"})
+
+      assert %{execution_mode: :persisted, audit_destination: nil} =
+               Ecto.Changeset.apply_changes(changeset)
+    end
+
+    for mode <- [:persisted, :ephemeral], destination <- [nil, :database, :none] do
+      test "#{mode} execution with #{inspect(destination)} audit retention" do
+        mode = unquote(mode)
+        destination = unquote(destination)
+
+        changeset =
+          Trigger.changeset(%Trigger{}, %{
+            event_name: "run",
+            execution_mode: mode,
+            audit_destination: destination
+          })
+
+        assert changeset.valid?
+      end
+    end
+
+    test "keeps explicit Database audit on a mode-only update and can restore inheritance" do
+      trigger = %{
+        Ecto.Changeset.apply_changes(Trigger.changeset(%Trigger{}, %{event_name: "run"}))
+        | audit_destination: :database
+      }
+
+      changeset = Trigger.changeset(trigger, %{"execution_mode" => "ephemeral"})
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :audit_destination) == :database
+
+      changeset =
+        Trigger.changeset(trigger, %{"execution_mode" => "ephemeral", "audit_destination" => ""})
+
+      assert changeset.valid?
+      assert Ecto.Changeset.get_field(changeset, :audit_destination) == nil
+    end
+  end
+
   describe "changeset/2 — event_name required" do
     test "valid with event_name" do
       cs = Trigger.changeset(%Trigger{}, %{event_name: "manual_trigger"})

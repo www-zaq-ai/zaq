@@ -10,6 +10,21 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowComponents do
   alias ZaqWeb.Components.DesignSystem.StatusPill
   alias ZaqWeb.Live.BO.AI.WorkflowResultHelpers
 
+  @doc "Read-only indicator for a programmatically locked workflow."
+  def workflow_lock_indicator(assigns) do
+    ~H"""
+    <span
+      data-testid="workflow-lock"
+      title="This workflow is locked and cannot be edited."
+    >
+      <span aria-hidden="true">
+        <ZaqWeb.CoreComponents.icon name="hero-lock-closed" class="zaq-icon-sm" />
+      </span>
+      <span class="sr-only">Locked workflow — cannot be edited</span>
+    </span>
+    """
+  end
+
   @doc "Nested Action evidence beneath its existing step card, independent of agent-request traces."
   attr :step, :map, required: true
   attr :run_status, :string, default: nil

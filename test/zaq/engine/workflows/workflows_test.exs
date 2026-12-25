@@ -5,6 +5,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
   alias Zaq.Engine.Workflows.{StepApproval, Trigger, Workflow, WorkflowRun}
+  alias Zaq.TestSupport.WorkflowReview
   @ok_module "Zaq.Engine.Workflows.Test.OkAction"
 
   setup do
@@ -760,6 +761,37 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       assert [%Trigger{} = t] = Workflows.list_triggers_for_workflow(reimported.id)
       assert t.event_name == "engine:order_placed"
     end
+
+    test "exports and imports every trigger execution and audit configuration" do
+      for mode <- [:persisted, :ephemeral], audit <- [nil, :database, :none] do
+        assert {:ok, workflow} =
+                 Workflows.import_workflow(%{
+                   "name" => "Export execution settings #{System.unique_integer()}",
+                   "nodes" => [import_node()],
+                   "edges" => []
+                 })
+
+        assert {:ok, trigger} =
+                 Workflows.create_trigger(%{
+                   event_name: "export_execution_settings",
+                   execution_mode: mode,
+                   audit_destination: audit
+                 })
+
+        assert {:ok, _link} = Workflows.assign_workflow_to_trigger(trigger, workflow)
+
+        exported = workflow |> Workflows.export_workflow() |> Jason.encode!() |> Jason.decode!()
+        assert exported["trigger"]["execution_mode"] == Atom.to_string(mode)
+
+        assert Map.fetch!(exported["trigger"], "audit_destination") ==
+                 (audit && Atom.to_string(audit))
+
+        assert {:ok, imported_workflow} = Workflows.import_workflow(exported)
+
+        assert [%Trigger{execution_mode: ^mode, audit_destination: ^audit}] =
+                 Workflows.list_triggers_for_workflow(imported_workflow.id)
+      end
+    end
   end
 
   describe "update_workflow/3 — composition validation (D5)" do
@@ -1136,8 +1168,36 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
 
       assert topic == "workflow:#{workflow.id}"
       assert started.id == run.id
+      assert started.status == "running"
+      assert is_binary(started.execution_attempt)
       assert event.next_hop.destination == :channels
       assert event.next_hop.type == :async
+    end
+
+    test "publishes persisted step and run transitions outside their write transactions" do
+      workflow = create_workflow(@valid_active_attrs)
+      run = create_run(workflow)
+      run_id = run.id
+      test_pid = self()
+
+      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        case event.request do
+          {:broadcast, "workflow_run:" <> ^run_id, {kind, record}} ->
+            send(test_pid, {kind, record.status, Repo.in_transaction?()})
+
+          _ ->
+            :ok
+        end
+
+        event
+      end)
+
+      assert {:ok, %{status: "completed"}} = Workflows.start_run(run)
+      assert_received {:run_updated, "running", false}
+      assert_received {:step_updated, "running", false}
+      assert_received {:step_updated, "completed", false}
+      assert_received {:run_updated, "completed", false}
+      refute_received {_kind, _status, true}
     end
 
     test "does not dispatch run_started for a non-pending run" do
@@ -1455,7 +1515,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
   describe "StepRun.statuses/0" do
     test "returns the expected status list" do
       assert StepRun.statuses() ==
-               ~w(running paused waiting completed failed failed_fatal skipped)
+               ~w(running paused waiting completed failed failed_fatal skipped cancelled)
     end
   end
 
@@ -1818,7 +1878,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
     end
   end
 
-  describe "approve_step/5" do
+  describe "approval decisions" do
     test "returns {:error, :not_waiting} when run is not in waiting state" do
       wf = hitl_workflow()
       run = create_run(wf)
@@ -1832,7 +1892,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
         })
 
       assert {:error, :not_waiting} =
-               Workflows.approve_step(run, approval, %{ok: true}, nil)
+               WorkflowReview.decide(run, approval, {:approve, %{ok: true}}, nil)
     end
 
     test "returns {:error, :already_decided} when approval is not pending" do
@@ -1849,7 +1909,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
         })
 
       assert {:error, :already_decided} =
-               Workflows.approve_step(run, approval, %{ok: true}, nil)
+               WorkflowReview.decide(run, approval, {:approve, %{ok: true}}, nil)
     end
 
     test "full E2E: suspend → approve → run completes, downstream step executed" do
@@ -1863,7 +1923,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       assert approval.status == "pending"
 
       {:ok, completed_run} =
-        Workflows.approve_step(waiting_run, approval, %{note: "LGTM"}, "approver-1")
+        WorkflowReview.decide(waiting_run, approval, {:approve, %{note: "LGTM"}}, "approver-1")
 
       assert completed_run.status == "completed"
 
@@ -1877,9 +1937,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       assert by_name["after"].status == "completed"
     end
 
-    test "complete_waiting_step no-ops when step_name has no waiting StepRun (line 608)" do
-      # Approval step_name has no matching "waiting" StepRun → complete_waiting_step returns :ok.
-      # Uses OkAction so resume_run completes cleanly without external dependencies.
+    test "approving without a waiting step rolls back and publishes nothing" do
       {:ok, wf} =
         Workflows.create_workflow(%{
           name: "ok-wf-#{System.unique_integer()}",
@@ -1907,8 +1965,15 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
           status: "pending"
         })
 
-      assert {:ok, completed_run} = Workflows.approve_step(waiting_run, approval, %{}, nil)
-      assert completed_run.status == "completed"
+      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        flunk("rolled-back review dispatched #{inspect(event.request)}")
+      end)
+
+      assert {:error, :already_decided} =
+               WorkflowReview.decide(waiting_run, approval, {:approve, %{}}, nil)
+
+      assert Workflows.get_run!(run.id).status == "waiting"
+      assert Repo.get!(StepApproval, approval.id).status == "pending"
     end
 
     test "rebuild_cascade_before returns empty map when no prior completed steps (line 629)" do
@@ -1949,12 +2014,14 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
 
       # complete_waiting_step finds step_run at index 0 → rebuild_cascade_before(run.id, 0)
       # queries index < 0 → nil → `_ -> %{}` (line 629)
-      assert {:ok, completed_run} = Workflows.approve_step(waiting_run, approval, %{}, nil)
+      assert {:ok, completed_run} =
+               WorkflowReview.decide(waiting_run, approval, {:approve, %{}}, nil)
+
       assert completed_run.status == "completed"
     end
   end
 
-  describe "reject_step/5" do
+  describe "rejection decisions" do
     test "returns {:error, :not_waiting} when run is not waiting" do
       wf = hitl_workflow()
       run = create_run(wf)
@@ -1968,7 +2035,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
         })
 
       assert {:error, :not_waiting} =
-               Workflows.reject_step(run, approval, "nope", nil)
+               WorkflowReview.decide(run, approval, {:reject, "nope"}, nil)
     end
 
     test "full E2E: suspend → reject → run fails, downstream step not executed" do
@@ -1980,7 +2047,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       approval = Workflows.get_pending_approval(run.id)
 
       {:ok, failed_run} =
-        Workflows.reject_step(waiting_run, approval, "Not approved", "approver-1")
+        WorkflowReview.decide(waiting_run, approval, {:reject, "Not approved"}, "approver-1")
 
       assert failed_run.status == "failed"
 
@@ -1998,7 +2065,8 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       {:ok, waiting_run} = Workflows.start_run(run)
       approval = Workflows.get_pending_approval(run.id)
 
-      {:ok, _} = Workflows.reject_step(waiting_run, approval, "tone is wrong", "reviewer-1")
+      {:ok, _} =
+        WorkflowReview.decide(waiting_run, approval, {:reject, "tone is wrong"}, "reviewer-1")
 
       reloaded = Workflows.get_run!(run.id)
       assert reloaded.log_summary["rejection_reason"] == "tone is wrong"
@@ -2010,7 +2078,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       {:ok, waiting_run} = Workflows.start_run(run)
       approval = Workflows.get_pending_approval(run.id)
 
-      {:ok, _} = Workflows.reject_step(waiting_run, approval, "nope", nil)
+      {:ok, _} = WorkflowReview.decide(waiting_run, approval, {:reject, "nope"}, nil)
 
       reloaded = Workflows.get_run!(run.id)
       assert reloaded.log_summary["failed_steps"] == ["hitl"]
@@ -2023,7 +2091,7 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       {:ok, waiting_run} = Workflows.start_run(run)
       approval = Workflows.get_pending_approval(run.id)
 
-      {:ok, _} = Workflows.reject_step(waiting_run, approval, "nope", nil)
+      {:ok, _} = WorkflowReview.decide(waiting_run, approval, {:reject, "nope"}, nil)
 
       reloaded = Workflows.get_run!(run.id)
       timeline = reloaded.log_summary["timeline"]
@@ -2040,16 +2108,14 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
       {:ok, waiting_run} = Workflows.start_run(run)
       approval = Workflows.get_pending_approval(run.id)
 
-      {:ok, _} = Workflows.reject_step(waiting_run, approval, "nope", nil)
+      {:ok, _} = WorkflowReview.decide(waiting_run, approval, {:reject, "nope"}, nil)
 
       reloaded = Workflows.get_run!(run.id)
       step_runs = Workflows.list_step_runs(run.id)
       assert reloaded.log_summary["step_count"] == length(step_runs)
     end
 
-    test "fail_waiting_step no-ops when step_name has no waiting StepRun (line 638)" do
-      # Approval step_name has no matching "waiting" StepRun → fail_waiting_step returns :ok.
-      # The rejection still marks the run as failed.
+    test "rejecting an approval without a waiting step rolls back and publishes nothing" do
       {:ok, wf} =
         Workflows.create_workflow(%{
           name: "ok-wf-#{System.unique_integer()}",
@@ -2077,8 +2143,15 @@ defmodule Zaq.Engine.Workflows.WorkflowsCoreTest do
           status: "pending"
         })
 
-      assert {:ok, failed_run} = Workflows.reject_step(waiting_run, approval, "denied", nil)
-      assert failed_run.status == "failed"
+      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        flunk("rolled-back review dispatched #{inspect(event.request)}")
+      end)
+
+      assert {:error, :already_decided} =
+               WorkflowReview.decide(waiting_run, approval, {:reject, "denied"}, nil)
+
+      assert Workflows.get_run!(run.id).status == "waiting"
+      assert Repo.get!(StepApproval, approval.id).status == "pending"
     end
   end
 end

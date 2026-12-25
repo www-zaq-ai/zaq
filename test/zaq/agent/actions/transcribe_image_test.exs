@@ -16,6 +16,7 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
   alias Zaq.System.ImageToTextConfig
   alias Zaq.SystemConfigFixtures
   alias Zaq.TestSupport.{IntegrationAgent, OpenAIStub, ToolCallingLLMStub, TranscriptionFixture}
+  alias Zaq.TestSupport.WorkflowReview
 
   @png Base.decode64!(
          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
@@ -276,7 +277,9 @@ defmodule Zaq.Agent.Actions.TranscribeImageTest do
 
     run = Workflows.get_run!(run_id)
     approval = Workflows.get_pending_approval(run_id)
-    assert {:ok, %{status: "completed"}} = Workflows.approve_step(run, approval, %{}, nil)
+
+    assert {:ok, %{status: "completed"}} =
+             WorkflowReview.decide(run, approval, {:approve, %{}}, nil)
 
     assert %{status: "completed", results: %{"text" => "A small image"}, trace_events: []} =
              Workflows.get_step_run_by_name(run_id, "describe")

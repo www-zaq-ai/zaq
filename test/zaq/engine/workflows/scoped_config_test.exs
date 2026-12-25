@@ -21,15 +21,24 @@ defmodule Zaq.Engine.Workflows.ScopedConfigTest do
   defmodule Probe do
     use Jido.Action,
       name: "workflow_config_probe",
-      schema: [input: [type: :any, required: true]],
+      schema: [
+        input: [type: :any, required: true],
+        report_input: [type: :boolean, default: false]
+      ],
       output_schema: [value: [type: :string, required: true]]
 
     @behaviour Zaq.Engine.Workflows.Action
 
     @impl true
-    def run(_params, context) do
+    def run(params, context) do
       value = Zaq.Config.get(:zaq, :workflow_config_probe, "default", config: context[:config])
-      {:ok, %{value: value}}
+
+      if params.report_input do
+        token = Zaq.MapUtils.fetch_either(context.__cascade__.start, :token, "token")
+        {:ok, %{value: value}, logs: [%{event: "probe_input", token: token, provider: value}]}
+      else
+        {:ok, %{value: value}}
+      end
     end
 
     @impl Zaq.Engine.Workflows.Action
@@ -148,6 +157,43 @@ defmodule Zaq.Engine.Workflows.ScopedConfigTest do
     for {config, status} <- [{FirstConfig, "completed"}, {SecondConfig, "incomplete"}] do
       {:ok, run} = Workflows.create_run(workflow, source_event(%{"date" => "2000-01-01"}))
       assert {:ok, %{status: ^status}} = Workflows.start_run(run, config: config)
+    end
+  end
+
+  test "concurrent persisted and ephemeral runs keep distinct input and configuration" do
+    probe = update_in(probe_node().params, &Map.put(&1, :report_input, true))
+    workflow = create_workflow([probe])
+
+    invocations = [
+      {:persisted, FirstConfig, "first", Ecto.UUID.generate()},
+      {:ephemeral, SecondConfig, "second", Ecto.UUID.generate()}
+    ]
+
+    tasks =
+      for {mode, config, provider, token} <- invocations do
+        task =
+          Task.async(fn ->
+            receive do
+              :start ->
+                Workflows.create_and_start_run(workflow, source_event(%{"token" => token}), %{},
+                  mode: mode,
+                  config: config,
+                  audit_destination: :database
+                )
+            end
+          end)
+
+        {task, provider, token}
+      end
+
+    for {task, _, _} <- tasks, do: send(task.pid, :start)
+
+    for {task, provider, token} <- tasks do
+      assert {:ok, %{status: "completed", log_summary: %{timeline: [%{logs: logs}]}}} =
+               Task.await(task)
+
+      log_fields = Enum.map(logs, &Map.new(&1, fn {key, value} -> {to_string(key), value} end))
+      assert %{"event" => "probe_input", "token" => token, "provider" => provider} in log_fields
     end
   end
 

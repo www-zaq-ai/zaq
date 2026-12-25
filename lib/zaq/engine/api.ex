@@ -44,13 +44,13 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.ResourceLifecycle
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
   alias Zaq.Engine.Telemetry
+  alias Zaq.Engine.WorkflowEvents
   alias Zaq.Engine.Workflows
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
   alias Zaq.Oban.JobTracking
   alias Zaq.People.IdentityResolver
-  alias Zaq.Permissions
   alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
   alias Zaq.System
 
@@ -1273,27 +1273,15 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :workflow, _context) do
     case event.request do
-      %{action: "run.approve", run_id: run_id, person_id: person_id} = req ->
-        decision = Map.get(req, :decision, %{})
-        approved_by = to_string(person_id || "admin")
+      %{action: "run.locate_owner"} ->
+        %{event | response: WorkflowEvents.owner(event)}
 
-        %{
-          event
-          | response:
-              handle_workflow_approve(run_id, person_id, decision, approved_by, event.opts)
-        }
+      %{action: "run.audit"} ->
+        %{event | response: WorkflowEvents.audit(event)}
 
-      %{action: "run.reject", run_id: run_id, person_id: person_id} = req ->
-        reason = Map.get(req, :reason, "rejected")
-        approved_by = to_string(person_id || "admin")
-
-        %{
-          event
-          | response: handle_workflow_reject(run_id, person_id, reason, approved_by, event.opts)
-        }
-
-      %{action: action} when action in ["run.approve", "run.reject"] ->
-        %{event | response: {:error, {:invalid_request, event.request}}}
+      %{action: action}
+      when action in ["run.approve", "run.reject", "run.pause", "run.resume", "run.cancel"] ->
+        %{event | response: WorkflowEvents.control(event)}
 
       %{action: action, run_id: run_id}
       when action in [
@@ -1705,36 +1693,6 @@ defmodule Zaq.Engine.Api do
 
   defp rate_by_message_ref(_conversations_module, other, _rater_attrs) do
     {:error, {:invalid_request, %{message_ref: other}}}
-  end
-
-  defp handle_workflow_approve(run_id, person_id, decision, approved_by, opts) do
-    with run when not is_nil(run) <- Workflows.get_run(run_id),
-         true <- permission_granted?(person_id, run, opts),
-         approval when not is_nil(approval) <- Workflows.get_pending_approval(run.id) do
-      Workflows.approve_step(run, approval, decision, approved_by)
-    else
-      false -> {:error, :unauthorized}
-      nil -> {:error, {:invalid_request, %{run_id: run_id}}}
-    end
-  end
-
-  defp handle_workflow_reject(run_id, person_id, reason, approved_by, opts) do
-    with run when not is_nil(run) <- Workflows.get_run(run_id),
-         true <- permission_granted?(person_id, run, opts),
-         approval when not is_nil(approval) <- Workflows.get_pending_approval(run.id) do
-      Workflows.reject_step(run, approval, reason, approved_by)
-    else
-      false -> {:error, :unauthorized}
-      nil -> {:error, {:invalid_request, %{run_id: run_id}}}
-    end
-  end
-
-  defp permission_granted?(nil, _run, opts), do: Keyword.get(opts, :skip_permissions, false)
-
-  defp permission_granted?(person_id, run, _opts) do
-    workflow = Workflows.get_workflow!(run.workflow_id)
-    person = People.get_person(person_id)
-    person != nil and Permissions.can?(person, :run, workflow)
   end
 
   defp confidential_email_settings_event?(%Event{actor: actor, opts: opts}) do
