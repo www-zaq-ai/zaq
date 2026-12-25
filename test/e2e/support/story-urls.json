@@ -33,6 +33,7 @@
   "/storybook/components/forms/ai_model_selector",
   "/storybook/components/forms/button",
   "/storybook/components/forms/checkbox",
+  "/storybook/components/forms/file_picker",
   "/storybook/components/forms/input",
   "/storybook/components/forms/password_requirements",
   "/storybook/components/forms/routing_select",
