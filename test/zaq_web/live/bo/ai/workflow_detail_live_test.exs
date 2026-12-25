@@ -685,6 +685,72 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
       assert [%{params: %{"label" => "changed"}}] = Workflows.get_workflow!(workflow.id).nodes
     end
 
+    test "refreshes the graph when a step is reassigned to a different agent", %{conn: conn} do
+      workflow =
+        workflow_fixture(%{
+          nodes: [
+            %{
+              name: "ask_agent",
+              type: "action",
+              module: "Zaq.Agent.Tools.Workflow.RunAgent",
+              params: %{"agent_id" => 123, "input" => "Hello"},
+              index: 0
+            }
+          ]
+        })
+
+      agents = %{
+        123 => %{name: "Original Agent", model: "original-model"},
+        456 => %{name: "Replacement Agent", model: "replacement-model"}
+      }
+
+      test_pid = self()
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        case event.request do
+          %{module: Zaq.Agent, function: :get_agents_by_ids, args: [ids]} ->
+            send(test_pid, {:agent_lookup, ids})
+            %{event | response: Map.take(agents, ids)}
+
+          %{action: "update"} ->
+            Api.handle_event(event, :workflow, %{})
+
+          %{module: mod, function: fun, args: args} when is_atom(mod) and is_atom(fun) ->
+            %{event | response: apply(mod, fun, args)}
+
+          _ ->
+            event
+        end
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      assert has_element?(view, "svg text", "Original Agent")
+      assert has_element?(view, "svg text", "original-model")
+
+      render_click(view, "select_step", %{"step_name" => "ask_agent"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{
+                 "0" => %{"key" => "agent_id", "value" => "456"},
+                 "1" => %{"key" => "input", "value" => Jason.encode!("Hello")}
+               }
+             }) =~ "Workflow step updated."
+
+      assert has_element?(view, "svg text", "Replacement Agent")
+      assert has_element?(view, "svg text", "replacement-model")
+      refute has_element?(view, "svg text", "Original Agent")
+      refute has_element?(view, "svg text", "agent not found")
+      assert_received {:agent_lookup, [456]}
+
+      render_click(view, "open_edit", %{})
+
+      assert render_submit(view, "save_edit", %{"name" => "Renamed workflow", "description" => ""}) =~
+               "Workflow updated."
+
+      assert has_element?(view, "svg text", "Replacement Agent")
+      refute_received {:agent_lookup, [456]}
+    end
+
     test "edits a batch, a nested action, and its incoming mapping and condition", %{conn: conn} do
       child = %{
         "name" => "join",

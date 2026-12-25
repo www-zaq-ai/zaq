@@ -370,6 +370,16 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   end
 
   defp finish_workflow_update(socket, %Workflow{} = workflow, message) do
+    previous_agent_ids = socket.assigns.workflow.nodes |> extract_agent_ids() |> MapSet.new()
+    saved_agent_ids = workflow.nodes |> extract_agent_ids() |> MapSet.new()
+
+    socket =
+      if previous_agent_ids != saved_agent_ids do
+        assign(socket, :agents_by_id, fetch_agents_by_id(workflow.nodes, socket))
+      else
+        socket
+      end
+
     socket
     |> assign(workflow: workflow)
     |> put_flash(:info, message)
