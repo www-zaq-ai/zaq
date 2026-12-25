@@ -429,7 +429,7 @@ defmodule Zaq.Agent.Tools.Registry do
     %{
       key: "workflow.condition",
       label: "Condition",
-      description: "Checks that all key/value conditions hold on an input map",
+      description: "Matches field comparisons against an input map using all/any groups",
       module: Zaq.Agent.Tools.Workflow.Condition
     },
     %{

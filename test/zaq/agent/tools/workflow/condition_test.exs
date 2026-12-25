@@ -324,6 +324,128 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
     end
   end
 
+  describe "nested groups" do
+    test "an empty outer OR does not match" do
+      params = %{input: %{}, conditions: [], match: :any, on_fail: :continue}
+      assert {:ok, %{passed: false}} = Condition.run(params, @ctx)
+
+      assert {:error, "Condition not met: no alternatives were configured"} =
+               Condition.run(%{params | on_fail: :halt}, @ctx)
+    end
+
+    property "recursive definitions match the boolean result of their AND and OR groups" do
+      leaf =
+        StreamData.map(boolean(), fn expected ->
+          {%{"key" => "present", "value" => expected}, expected}
+        end)
+
+      rule_tree =
+        tree(leaf, fn child ->
+          gen all(
+                match <- member_of(["all", "any"]),
+                entries <- list_of(child, min_length: 1, max_length: 3)
+              ) do
+            {rules, truth_values} = Enum.unzip(entries)
+
+            expected =
+              if match == "all", do: Enum.all?(truth_values), else: Enum.any?(truth_values)
+
+            {%{"match" => match, "conditions" => rules}, expected}
+          end
+        end)
+
+      check all({rule, expected} <- rule_tree) do
+        params = %{input: %{"present" => true}, conditions: [rule], on_fail: :continue}
+        assert {:ok, %{passed: ^expected}} = Condition.run(params, @ctx)
+      end
+    end
+
+    test "evaluates mixed groups from JSONB, including cascade and explicit false" do
+      params = %{
+        "match" => "any",
+        "on_fail" => "continue",
+        "conditions" => [
+          %{"key" => "dm", "value" => true},
+          %{
+            "match" => "all",
+            "conditions" => [
+              %{"key" => "start.enabled", "value" => true},
+              %{
+                "match" => "any",
+                "conditions" => [
+                  %{"key" => "explicit_mention", "value" => true},
+                  %{"key" => "thread", "value" => false}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+
+      context = %{__cascade__: %{"start" => %{"enabled" => true}}}
+
+      assert {:ok, %{passed: true}} =
+               ActionContract.execute(
+                 Condition,
+                 Map.put(params, "input", %{"thread" => false}),
+                 context
+               )
+
+      assert {:ok, %{passed: false, failed_conditions: [_dm, _group]} = result} =
+               ActionContract.execute(Condition, Map.put(params, "input", %{}), context)
+
+      refute Map.has_key?(result, :input)
+    end
+
+    test "preserves explicit nil and only uses a fallback for an unresolved negative comparison" do
+      rule = %{key: "flag", op: :neq, value: true}
+      params = %{conditions: [rule], on_fail: :continue}
+
+      for input <- [%{}, %{"flag" => nil}] do
+        assert {:ok, %{passed: false}} = Condition.run(Map.put(params, :input, input), @ctx)
+      end
+
+      assert {:ok, %{passed: true}} =
+               Condition.run(%{params | conditions: [Map.put(rule, :default, false)]}, @ctx)
+
+      assert {:ok, %{passed: true}} =
+               Condition.run(
+                 %{input: %{"flag" => nil}, conditions: [%{key: "flag", value: nil}]},
+                 @ctx
+               )
+
+      assert {:ok, %{passed: false}} =
+               Condition.run(
+                 %{input: %{}, conditions: [%{key: "flag", op: :empty}], on_fail: :continue},
+                 @ctx
+               )
+    end
+
+    test "rejects malformed entries even when an earlier alternative passes" do
+      valid = %{"key" => "active", "value" => true}
+
+      for invalid <- [
+            %{"match" => "any", "conditions" => []},
+            %{"match" => "all", "conditions" => nil},
+            %{"match" => "none", "conditions" => [valid]},
+            %{"conditions" => [valid]},
+            %{"match" => "any", "conditions" => [valid], "key" => "active"},
+            %{"key" => "active", "op" => "matches", "value" => true},
+            %{"key" => "active", "op" => "in", "value" => true},
+            %{"key" => "", "value" => true},
+            %{"key" => "active"},
+            "invalid"
+          ] do
+        params = %{match: :any, conditions: [valid, invalid], on_fail: :continue}
+
+        assert {:error, "Invalid condition definition at conditions[2]" <> _} =
+                 Condition.run(Map.put(params, :input, %{"active" => true}), @ctx)
+
+        assert {:error, _} = Condition.validate(%{"params" => params})
+      end
+    end
+  end
+
   describe "run/2 — atom key in condition map" do
     test "fetch_value with atom key returns directly from atom-keyed input" do
       input = %{active: true}

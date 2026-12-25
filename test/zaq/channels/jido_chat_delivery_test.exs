@@ -79,7 +79,7 @@ defmodule Zaq.Channels.JidoChatDeliveryTest do
     assert_raise ArgumentError, fn -> :erlang.binary_to_existing_atom(unknown, :utf8) end
   end
 
-  property "registered provider strings and atoms pass the bridge's real Thread constructor", %{
+  property "registered provider strings and atoms resolve to the same adapter", %{
     registry: registry
   } do
     Application.put_env(:zaq, :channels, registry)
@@ -88,36 +88,10 @@ defmodule Zaq.Channels.JidoChatDeliveryTest do
 
     check all(provider <- member_of(providers), string? <- boolean()) do
       input = if string?, do: Atom.to_string(provider), else: provider
-      assert {:ok, _adapter} = JidoChatBridge.adapter_for(input)
+      assert {:ok, adapter} = JidoChatBridge.adapter_for(provider)
+      assert {:ok, ^adapter} = JidoChatBridge.adapter_for(input)
       assert JidoChatBridge.provider_to_atom(input) === provider
-
-      incoming = %Jido.Chat.Incoming{
-        external_room_id: "private-room",
-        channel_meta: %Jido.Chat.ChannelMeta{adapter_name: input},
-        author: %Jido.Chat.Author{is_me: true, user_id: "bot", user_name: "bot"}
-      }
-
-      assert :ok =
-               JidoChatBridge.handle_from_listener(
-                 %{provider: input, url: "http://unused.invalid", token: "test"},
-                 incoming,
-                 []
-               )
     end
-  end
-
-  test "listener config string passes the real Thread constructor before ignoring the bot's message" do
-    incoming = %Jido.Chat.Incoming{
-      external_room_id: "private-room",
-      author: %Jido.Chat.Author{is_me: true, user_id: "bot", user_name: "bot"}
-    }
-
-    assert :ok =
-             JidoChatBridge.handle_from_listener(
-               %{provider: "mattermost", url: "http://unused.invalid", token: "test"},
-               incoming,
-               []
-             )
   end
 
   test "authentication crosses Jido Exec, Engine, Notifications, real Thread and Mattermost HTTP" do

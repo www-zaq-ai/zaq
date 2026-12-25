@@ -1044,7 +1044,7 @@ data-source connector refreshes also update capability data and failure state.
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.
 4. The `Chat` handlers fire: `on_new_mention`, `on_new_message`, `on_subscribed_message`, `on_reaction`.
-5. For qualifying messages, `handle_message_event` converts the `Chat.Incoming` to an `%Incoming{}` via `to_internal/2`, resolves the author's role IDs, calls `CommunicationBridge.route_incoming_message/4`, and delivers the `%Outgoing{}` result returned after Engine routing and Agent execution.
+5. Registered message callbacks share an eligibility decision. Eligible messages enter Engine routing through `CommunicationBridge.route_incoming_message/4`; other human messages are captured without requesting a response.
 
 Both ingress modes converge on the handlers registered in `register_handlers/3`: webhook-mode providers (Telegram) reach them through `Chat.handle_webhook_request/4`, listener-mode providers (Mattermost, Discord) through `Chat.route_event/4`. Reaction normalization belongs to the adapter and `Jido.Chat.EventNormalizer` — never to ZAQ.
 
@@ -1152,9 +1152,9 @@ back to the connector’s usual rules for DMs, mentions and configured message
 patterns. In a shared group, a reply to Bot A can also address Bot B by mention.
 Each connector processes the message at most once even if several triggers match.
 
-Subscribed replies emit `:reply_received` before the bridge decides whether to
-request an agent response. A subscribed DM without a verified reply to the bot
-is captured in history, as is a room message that qualifies for no response.
+Subscribed messages emit `:reply_received` before the eligibility decision.
+Subscription does not affect eligibility: DMs qualify without a verified bot
+reply, and room posts follow the ordinary mention, reply and pattern rules.
 
 ## Jido Chat Bridge State
 

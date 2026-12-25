@@ -23,6 +23,7 @@ defmodule Zaq.Channels.TelegramHistoryDeliveryTest do
       telegram: %{
         bridge: JidoChatBridge,
         adapter: Adapter,
+        ingress_mode: :webhook,
         message_format: :markdown
       }
     })
@@ -88,19 +89,21 @@ defmodule Zaq.Channels.TelegramHistoryDeliveryTest do
         channel_config_id: config.id
       })
 
-    {:ok, transport} =
-      Adapter.transform_incoming(%{
-        "message" => %{
-          "message_id" => 42,
-          "chat" => %{"id" => 123, "type" => "private"},
-          "from" => %{"id" => 456},
-          "text" => "Question"
-        }
-      })
+    update = %{
+      "update_id" => 1,
+      "message" => %{
+        "message_id" => 42,
+        "chat" => %{"id" => 123, "type" => "private"},
+        "from" => %{"id" => 456},
+        "text" => "Question"
+      }
+    }
+
+    {:ok, transport} = Adapter.transform_incoming(update)
 
     %{
       incoming: JidoChatBridge.to_internal(transport, config),
-      transport: transport,
+      update: update,
       config: config,
       person: person
     }
@@ -234,7 +237,11 @@ defmodule Zaq.Channels.TelegramHistoryDeliveryTest do
         configured_agent_id: agent.id
       })
 
-    assert :ok = JidoChatBridge.handle_from_listener(ctx.config, ctx.transport, [])
+    on_exit(fn -> JidoChatBridge.stop_runtime(ctx.config) end)
+
+    assert {:ok, %{handled: true}} =
+             JidoChatBridge.handle_webhook(ctx.config, %{"payload" => ctx.update})
+
     assert_receive {:history_model_request, _}, 5_000
     answer = await_answer(System.monotonic_time(:millisecond) + 5_000)
     assert answer.content == "Final answer"
@@ -242,7 +249,9 @@ defmodule Zaq.Channels.TelegramHistoryDeliveryTest do
     assert Repo.aggregate(Message, :count) == 2
     assert Repo.aggregate(TranscriptMessage, :count) == 2
 
-    assert :ok = JidoChatBridge.handle_from_listener(ctx.config, ctx.transport, [])
+    assert {:ok, %{handled: true}} =
+             JidoChatBridge.handle_webhook(ctx.config, %{"payload" => ctx.update})
+
     refute_receive {:history_model_request, _}, 200
     assert Repo.aggregate(Message, :count) == 2
     assert Repo.aggregate(TranscriptMessage, :count) == 2
