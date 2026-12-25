@@ -20,6 +20,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
         declarative_licensing?: enabled?,
         licensing_requests: %{},
         licensing_access: :unavailable,
+        licensing_user: nil,
         licensing_hosts: hosts,
         licensing_ui_session: Ecto.UUID.generate()
       )
@@ -38,8 +39,19 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
       send_update(Host, id: id, catalog_changed: server)
     end
 
-    assign(socket, licensing_access: access, licensing_requests: requests)
+    assign(socket,
+      licensing_access: access,
+      licensing_requests: requests,
+      licensing_user: receipt_user(socket, access, server)
+    )
   end
+
+  defp receipt_user(socket, :available, _server), do: socket.assigns.current_user
+
+  defp receipt_user(socket, :unavailable, server) when is_pid(server),
+    do: socket.assigns.licensing_user
+
+  defp receipt_user(_socket, _access, _server), do: nil
 
   defp requests(actor, hosts) do
     case Client.request(%{operation: :catalog}, actor, nil) do

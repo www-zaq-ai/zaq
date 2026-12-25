@@ -72,12 +72,13 @@
 
     <%!-- Content --%>
     <div class="w-full flex-1 min-w-0">
-      <div hidden={is_nil(@extension_tab)}>
+      <div hidden={is_nil(@requested_extension_tab) or is_nil(@extension_user)}>
         <.live_component
           module={Host}
           id={@extension_host_id}
           request={@extension_tab && @extension_tab.request}
-          current_user={@current_user}
+          current_user={@extension_user}
+          receipt_scope={@requested_extension_tab}
         />
       </div>
       <ZaqWeb.Live.BO.System.SystemConfig.PeopleAccessTab.panel

@@ -3,6 +3,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   Mounts one named extension target in a Back Office page or slot. The host
   owns the view revision, local overlays and gesture state; the Engine owns
   authorization, the negotiated catalog and all Gateway exchanges.
+
+  A fixed placement can pass a `receipt_scope` to keep its authorized receipts
+  when the catalog temporarily has no target to render. Remove the actor when
+  authorization is lost; receipts are never shared between operators.
   """
 
   use ZaqWeb, :live_component
@@ -49,6 +53,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        timezone: nil,
        actor: nil,
        mount_request: nil,
+       receipt_scope: nil,
        mount_ref: nil,
        page_request: nil,
        navigation: :inline,
@@ -78,11 +83,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     actor = Client.actor(user, socket.assigns.ui_session)
     server = Map.get(assigns, :server)
     navigation = Map.get(assigns, :navigation, :inline)
+    receipt_scope = Map.get(assigns, :receipt_scope, request)
     same_operator? = {actor, server} == {socket.assigns.actor, socket.assigns.server}
+    same_receipt_scope? = same_operator? and receipt_scope == socket.assigns.receipt_scope
 
-    changed? =
-      {request, actor, server} !=
-        {socket.assigns.mount_request, socket.assigns.actor, socket.assigns.server}
+    changed? = request != socket.assigns.mount_request or not same_receipt_scope?
+    retain_receipt? = same_receipt_scope? or (navigation == :page_route and same_operator?)
 
     socket =
       if changed? do
@@ -90,10 +96,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         |> clear_views()
         |> assign(
           mount_request: request,
-          mount_ref: make_ref(),
+          mount_ref: if(same_receipt_scope?, do: socket.assigns.mount_ref, else: make_ref()),
           actor: actor,
           server: server,
-          receipt: if(navigation == :page_route and same_operator?, do: socket.assigns.receipt),
+          receipt_scope: receipt_scope,
+          receipt: if(retain_receipt?, do: socket.assigns.receipt),
           page_request: request
         )
         |> load(request, :main)
@@ -702,6 +709,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp record_receipt(socket, %{status: status, items: items}) do
     if status in [
          :MUTATION_STATUS_APPLIED,
+         :MUTATION_STATUS_UNCHANGED,
          :MUTATION_STATUS_PARTIAL,
          :MUTATION_STATUS_OUTCOME_UNKNOWN
        ] do

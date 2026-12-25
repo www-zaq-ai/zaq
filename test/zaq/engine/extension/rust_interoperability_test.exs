@@ -27,6 +27,7 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
   alias Zaq.NodeRouter
   alias Zaq.System, as: SystemConfig
   alias Zaq.System.SecretConfig
+  alias ZaqWeb.Components.ExtensionUI.Client, as: BOClient
 
   @tag :commercial_gateway
   test "the existing Rust probe discovers and reads scoped HTTP credentials over the unchanged wire" do
@@ -378,56 +379,13 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
 
   @tag :ui_inventory_fixture
   test "real inventory interactions stay bound to the BO session and the opened drawer" do
-    fixture = System.fetch_env!("GATEWAY_UI_INVENTORY_FIXTURE")
-    root = Path.join(System.tmp_dir!(), "zi-#{System.unique_integer([:positive])}")
-
-    gateway =
-      Rust.start!(root,
-        binary: fixture,
-        args: ["--ignored", "--exact", "zaq_ui_inventory_fixture", "--nocapture"]
-      )
-
-    on_exit(fn ->
-      Rust.stop(gateway)
-      File.rm_rf!(root)
-    end)
-
-    discover = %UiDiscover{
-      slots: [%UiVersionedKey{key: "addons.drawer", version: 1}],
-      renderer_offers:
-        for key <- ~w(zaq.group.stack zaq.display.heading zaq.display.icon zaq.link.named
-                      zaq.button.standard zaq.form.standard zaq.field.checkbox) do
-          %UiVersionedKey{key: key, version: 1}
-        end
-    }
-
-    placement = [sections: ["system"], icons: ["settings"], drawer_slots: ["addons.drawer"]]
-
-    runtime =
-      start_supervised!(
-        {Extension, name: nil, settings: [shared_root: root], ui_catalog: {discover, placement}}
-      )
-
-    await_state(runtime, &match?({:ok, _}, &1.ui_catalog.result))
-
+    runtime = start_inventory_peer()
     user = super_admin_fixture(%{must_change_password: false})
-
-    actor = %{
-      user_id: user.id,
-      bo_session_nonce: user.bo_session_nonce,
-      ui_session: Ecto.UUID.generate()
-    }
-
+    actor = BOClient.actor(user, Ecto.UUID.generate())
     other_session = %{actor | ui_session: Ecto.UUID.generate()}
     operation = fn request, identity -> dispatch_inventory(runtime, request, identity) end
 
-    target = %UiTarget{
-      provider_id: "checkpoint.inventory-b",
-      destination: {:page_id, "inventory"}
-    }
-
-    request = %{operation: :render, surface: :page, target: target}
-    assert {:ok, %{instance: inventory}} = operation.(request, actor)
+    assert {:ok, %{instance: inventory}} = operation.(inventory_page(), actor)
 
     open = %{operation: :interact, instance: inventory, gesture: {:node, 5}}
     assert {:error, :stale} = operation.(open, other_session)
@@ -460,6 +418,106 @@ defmodule Zaq.Engine.Extension.RustInteroperabilityTest do
     assert {:error, :unauthorized} = operation.(open, actor)
     assert {:ok, _} = Accounts.update_user(downgraded, %{role_id: user.role_id})
     assert {:error, :stale} = operation.(open, actor)
+  end
+
+  @tag :ui_split_node_fixture
+  test "a remote BO client reads and opens a drawer through the Engine and the real Rust peer" do
+    runtime = start_inventory_peer()
+    {peer, bo_node} = start_bo_peer()
+    assert :peer.call(peer, Process, :whereis, [Zaq.Engine.Supervisor]) == nil
+    assert is_pid(Process.whereis(Zaq.Engine.Supervisor))
+
+    view_pid = :peer.call(peer, :erlang, :spawn, [:timer, :sleep, [:infinity]])
+    assert node(view_pid) == bo_node
+    user = super_admin_fixture(%{must_change_password: false})
+    actor = BOClient.actor(user, Ecto.UUID.generate())
+
+    dispatch = fn request, identity ->
+      :peer.call(peer, BOClient, :request, [request, identity, runtime, view_pid], 10_000)
+    end
+
+    assert {:ok, _context, _catalog} = dispatch.(%{operation: :catalog}, actor)
+    assert {:ok, %{instance: inventory}} = dispatch.(inventory_page(), actor)
+    open = %{operation: :interact, instance: inventory, gesture: {:node, 5}}
+    assert {:error, :stale} = dispatch.(open, %{actor | ui_session: Ecto.UUID.generate()})
+
+    assert {:ok, %{effect: {:drawer_open, %{parent: ^inventory, grant: grant}}}} =
+             dispatch.(open, actor)
+
+    drawer = %{operation: :render, surface: :drawer, parent: inventory, grant: grant}
+    assert {:ok, %{instance: _drawer}} = dispatch.(drawer, actor)
+
+    assert :ok = :peer.stop(peer)
+    await_state(runtime, &(&1.ui_scopes == %{}))
+    assert {:error, :stale} = dispatch_inventory(runtime, open, actor)
+  end
+
+  defp start_bo_peer do
+    unless Node.alive?() do
+      assert {_, 0} = System.cmd("epmd", ["-daemon"])
+      name = String.to_atom("extension_engine_#{System.unique_integer([:positive])}")
+      assert {:ok, _} = :net_kernel.start([name, :shortnames])
+      on_exit(fn -> if Node.alive?(), do: :net_kernel.stop() end)
+    end
+
+    paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
+    name = String.to_atom("extension_bo_#{System.unique_integer([:positive])}")
+
+    {:ok, peer, bo_node} =
+      :peer.start_link(%{
+        name: name,
+        connection: :standard_io,
+        args: [~c"+S", ~c"2", ~c"-setcookie", Atom.to_charlist(Node.get_cookie()) | paths]
+      })
+
+    Process.unlink(peer)
+    on_exit(fn -> if Process.alive?(peer), do: :peer.stop(peer) end)
+    assert Node.connect(bo_node)
+    {peer, bo_node}
+  end
+
+  defp start_inventory_peer do
+    fixture = System.fetch_env!("GATEWAY_UI_INVENTORY_FIXTURE")
+    root = Path.join(System.tmp_dir!(), "zi-#{System.unique_integer([:positive])}")
+
+    gateway =
+      Rust.start!(root,
+        binary: fixture,
+        args: ["--ignored", "--exact", "zaq_ui_inventory_fixture", "--nocapture"]
+      )
+
+    on_exit(fn ->
+      Rust.stop(gateway)
+      File.rm_rf!(root)
+    end)
+
+    discover = %UiDiscover{
+      slots: [%UiVersionedKey{key: "addons.drawer", version: 1}],
+      renderer_offers:
+        for key <- ~w(zaq.group.stack zaq.display.heading zaq.display.icon zaq.link.named
+                      zaq.button.standard zaq.form.standard zaq.field.checkbox) do
+          %UiVersionedKey{key: key, version: 1}
+        end
+    }
+
+    placement = [sections: ["system"], icons: ["settings"], drawer_slots: ["addons.drawer"]]
+
+    runtime =
+      start_supervised!(
+        {Extension, name: nil, settings: [shared_root: root], ui_catalog: {discover, placement}}
+      )
+
+    await_state(runtime, &match?({:ok, _}, &1.ui_catalog.result))
+    runtime
+  end
+
+  defp inventory_page do
+    target = %UiTarget{
+      provider_id: "checkpoint.inventory-b",
+      destination: {:page_id, "inventory"}
+    }
+
+    %{operation: :render, surface: :page, target: target}
   end
 
   defp dispatch_inventory(runtime, request, actor) do

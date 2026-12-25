@@ -24,3 +24,31 @@ This setting is for rehearsal ahead of the coordinated cutover.
 
 See the [extension UI contract](extension-ui.md) for placement, authorization
 and mutation handling.
+
+For the opt-in restart test, set `GATEWAY_UI_LICENSING_FIXTURE` to the
+current licensing transport fixture documented in Gateway's
+`docs/ui-licensing-checkpoint.md`, then run:
+
+```sh
+mix test --only ui_licensing_restart test/zaq_web/components/extension_ui_test.exs
+```
+
+The test uploads an effective license and stages its renewal through Add-ons.
+It restarts the same Gateway build and reconnects to the same isolated ZAQ
+settings store without reseeding. Add-ons still shows both history entries,
+Dashboard shows the effective license's entitlement count, and the encrypted
+license rows are unchanged.
+
+For signed Fetch rehearsal, set `GATEWAY_UI_LICENSING_FETCH_FIXTURE` to the
+Gateway transport executable documented under **Pair signed Fetch with the
+loopback Portal** in Gateway's `docs/ui-licensing-checkpoint.md`, then run:
+
+```sh
+mix test --only ui_licensing_fetch test/zaq_web/components/extension_ui_test.exs
+```
+
+In separate sandboxes the staged Add-ons route verifies a successful
+Fetch, repeated explicit Fetches on the same page that leave the installed
+selection unchanged, and a partial Fetch that applies the current license
+but rejects the substituted successor. The fixture uses signed delivery and
+a verified loopback HTTPS connection. It does not exercise the live Portal.

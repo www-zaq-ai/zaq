@@ -62,6 +62,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      |> assign(:page_title, "System Configuration")
      |> assign(:active_tab, :ai_credentials)
      |> assign(:extension_tab, nil)
+     |> assign(:extension_user, nil)
      |> assign(:extension_host_id, @extension_host_id)
      |> assign(:requested_extension_tab, nil)
      |> assign(:extension_tabs, [])
@@ -1339,16 +1340,23 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
 
   # ── Private ────────────────────────────────────────────────────────────
 
-  defp load_extension_tabs(socket) do
-    actor = Client.actor(socket.assigns.current_user, socket.assigns.extension_ui_session)
+  defp load_extension_tabs(socket, server \\ nil) do
+    user = socket.assigns.current_user
+    actor = Client.actor(user, socket.assigns.extension_ui_session)
 
-    tabs =
-      case Client.request(%{operation: :catalog}, actor, nil) do
-        {:ok, _context, catalog} -> Placements.configuration_tabs(catalog)
-        _unavailable -> []
-      end
+    case Client.request(%{operation: :catalog}, actor, nil) do
+      {:ok, _context, catalog} ->
+        assign(socket,
+          extension_tabs: Placements.configuration_tabs(catalog),
+          extension_user: user
+        )
 
-    assign(socket, :extension_tabs, tabs)
+      {:error, :unavailable} when is_pid(server) ->
+        assign(socket, :extension_tabs, [])
+
+      _unavailable ->
+        assign(socket, extension_tabs: [], extension_user: nil)
+    end
   end
 
   defp select_extension_tab(socket, id) do
@@ -1357,7 +1365,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   end
 
   defp refresh_extension_tabs(socket, server) do
-    socket = load_extension_tabs(socket)
+    socket = load_extension_tabs(socket, server)
 
     case socket.assigns.requested_extension_tab do
       nil ->

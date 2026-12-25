@@ -46,7 +46,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
   def handle_info(:extension_page_denied, socket), do: {:noreply, unavailable(socket, nil)}
 
   def handle_info({:bo_authorization_changed, _scope}, socket),
-    do: {:noreply, resolve_page(socket)}
+    do: {:noreply, resolve_page(socket, :authorization)}
 
   @impl true
   def render(assigns) do
@@ -64,6 +64,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
           id={@host_id}
           request={@request}
           current_user={@host_user}
+          receipt_scope={@route}
           navigation={:page_route}
         />
       </div>
@@ -71,7 +72,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
     """
   end
 
-  defp resolve_page(socket) do
+  defp resolve_page(socket, reason \\ :catalog) do
     {params, query} = socket.assigns.route
     user = socket.assigns.current_user
     actor = Client.actor(user, socket.assigns.ui_session)
@@ -85,6 +86,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
       )
     else
       {:error, :unauthorized} -> unavailable(socket, nil)
+      _unavailable when reason == :authorization -> unavailable(socket, nil)
       _unavailable -> unavailable(socket, user)
     end
   end

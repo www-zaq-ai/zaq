@@ -22,7 +22,7 @@
               module={Host}
               id="dashboard-extension-addons"
               request={@licensing_requests["dashboard-extension-addons"]}
-              current_user={@current_user}
+              current_user={@licensing_user}
             />
             <p
               :if={is_nil(@licensing_requests["dashboard-extension-addons"])}

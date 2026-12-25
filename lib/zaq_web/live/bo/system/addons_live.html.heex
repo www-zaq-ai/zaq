@@ -16,14 +16,15 @@
     </.live_component>
     <.addons_intro
       :if={not @manage_licenses? or @declarative_licensing?}
-      show_actions={not is_nil(@licensing_requests["addons-extension-intro"])}
+      show_actions={not is_nil(@licensing_user)}
     >
       <.live_component
         :if={@declarative_licensing?}
         module={Host}
         id="addons-extension-intro"
         request={@licensing_requests["addons-extension-intro"]}
-        current_user={@current_user}
+        current_user={@licensing_user}
+        receipt_scope="addons.intro.actions"
         notify_mutation?
       />
     </.addons_intro>
@@ -33,7 +34,8 @@
           module={Host}
           id="addons-extension-content"
           request={@licensing_requests["addons-extension-content"]}
-          current_user={@current_user}
+          current_user={@licensing_user}
+          receipt_scope="addons.content"
           notify_mutation?
         />
         <p :if={is_nil(@licensing_requests["addons-extension-content"])} class="zaq-text-body-sm">

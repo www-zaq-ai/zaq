@@ -1,6 +1,7 @@
 defmodule ZaqWeb.Components.ExtensionUITest do
   use ZaqWeb.ConnCase, async: false
 
+  import Ecto.Query, only: [from: 2]
   import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
@@ -17,6 +18,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     UiDeclaration,
     UiDiscover,
     UiManifest,
+    UiManifestInvalidated,
     UiNode,
     UiOutcome,
     UiProvider,
@@ -29,7 +31,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   alias Zaq.ExtensionGateway
   alias Zaq.ExtensionGateway.Rust
+  alias Zaq.Repo
+  alias Zaq.System, as: SystemSettings
   alias Zaq.System.Actions.WriteSetting
+  alias Zaq.System.Config, as: SystemConfig
   alias ZaqWeb.Components.ExtensionUI.{Host, Renderer}
 
   @inventory "checkpoint.inventory-b"
@@ -109,6 +114,63 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#{password}[value]:not([value=''])")
     assert has_element?(view, "#{form_id} button[type=submit][disabled]")
     refute has_element?(view, "#validation [role=status]", "Changes applied.")
+  end
+
+  test "staged Add-ons keeps an authorized mutation receipt while rediscovering its catalog", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    {runtime, gateway, manifest} = start_controlled_licensing_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, licensing_mutation_view()}})
+    render_async(addons, 2_000)
+
+    addons |> element("#addons-extension-content button", "Fetch licenses") |> render_click()
+    assert_receive {:gateway_ui_request, ^gateway, interaction_id, %{operation: {:interact, _}}}
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: "catalog-change",
+      payload: {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "next"}}
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, discover_id, %{operation: {:discover, _}}}
+    assert {:error, :unavailable} = Extension.ui_catalog(server: runtime)
+
+    # Process the local catalog callback before we allow the held reply to complete.
+    send(addons.pid, {:extension_ui_catalog_changed, runtime})
+    _ = :sys.get_state(addons.pid)
+    refute has_element?(addons, "#addons-extension-content button", "Fetch licenses")
+
+    push_peer_reply(gateway, interaction_id, %UiReply{mutation_status: :MUTATION_STATUS_APPLIED})
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-content [role=status]", "Changes applied.")
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:interact, _}}}, 100
+
+    push_peer_reply(gateway, discover_id, %UiReply{
+      outcome: {:manifest, %{manifest | manifest_revision: "next"}}
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, new_id, %{operation: {:render, _}}}, 2_000
+    new_view = %{licensing_mutation_view() | manifest_revision: "next"}
+    push_peer_reply(gateway, new_id, %UiReply{outcome: {:view, new_view}})
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-content [role=status]", "Changes applied.")
+
+    addons |> element("#addons-extension-content button", "Fetch licenses") |> render_click()
+    assert_receive {:gateway_ui_request, ^gateway, revoked_id, %{operation: {:interact, _}}}
+
+    staff = staff_fixture()
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
+    push_peer_reply(gateway, revoked_id, %UiReply{mutation_status: :MUTATION_STATUS_APPLIED})
+    render_async(addons, 2_000)
+    refute has_element?(addons, "#addons-extension-content [role=status]", "Changes applied.")
+    refute has_element?(addons, "#addons-extension-content button", "Fetch licenses")
   end
 
   @tag :ui_inventory_fixture
@@ -562,6 +624,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, view, _html} = render_surface(conn, server, user, dashboard)
     render_async(view, 2_000)
     assert has_element?(view, "#dashboard", "Effective license: offline operation permitted")
+    assert has_element?(view, "#dashboard", "Active license ID:")
+    assert has_element?(view, "#dashboard", "Expires:")
+    assert has_element?(view, "#dashboard span", "Days Left:")
+    assert has_element?(view, "#dashboard .zaq-pill--danger", "0")
     refute has_element?(view, "#dashboard form, #dashboard button, #dashboard table")
 
     {:ok, view, _html} = render_surface(conn, server, user, content)
@@ -598,6 +664,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(view, "#licenses [role=dialog]", "Scheduled"),
            surface_text(view, "#licenses")
 
+    assert has_element?(view, "#licenses [role=dialog]", "Not effective in this snapshot")
+    assert has_element?(view, "#licenses [role=dialog]", "Predecessor:")
+    assert has_element?(view, "#licenses [role=dialog]", "Start:")
+    assert has_element?(view, "#licenses [role=dialog]", "Expiry:")
     assert has_element?(view, "#licenses [role=dialog]", "Unavailable: unsupported version")
     refute has_element?(view, "#licenses [role=dialog] form")
   end
@@ -621,6 +691,56 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     assert has_element?(view, "#dashboard", "No effective license"),
            surface_text(view, "#dashboard")
+  end
+
+  @tag :ui_combined_provider_fixture
+  test "one managed Gateway stream serves licensing, Inventory and Audit independently", %{
+    conn: conn
+  } do
+    {server, gateway, root} = start_peer(Renderer.offers(), :combined)
+    user = super_admin_fixture(%{must_change_password: false})
+
+    mounts = [
+      %{id: "intro", request: slot("addons.intro.actions", "intro", @licensing)},
+      %{id: "inventory", request: page(@inventory, "inventory")},
+      %{id: "audit", request: page("checkpoint.audit-b", "inventory")},
+      %{id: "dashboard", request: slot("dashboard.addons", "dashboard", @licensing)}
+    ]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+    assert has_element?(view, "#intro input[type=file]")
+    assert has_element?(view, "#inventory a", "Item 7")
+    assert has_element?(view, "#audit h2", "Audit log")
+    refute has_element?(view, "#inventory input[type=file], #audit input[type=file]")
+    assert encrypted_license_selection() == %{}
+
+    view |> element("#inventory a", "Item 7") |> render_click()
+    render_async(view, 2_000)
+    assert has_element?(view, "#inventory-main-node-3", "7")
+    assert has_element?(view, "#audit h2", "Audit log")
+    assert encrypted_license_selection() == %{}
+
+    upload_license(view, root, "initial.zaqlic")
+    assert has_element?(view, "#intro [role=status]", "Changes applied.")
+    assert has_element?(view, "#inventory-main-node-3", "7")
+    assert has_element?(view, "#audit h2", "Audit log")
+
+    assert {:ok, {generation, revision}, _catalog} = Extension.ui_catalog(server: server)
+    assert Rust.revoke_audit(gateway)
+    await_gateway(gateway, "UI combined revoke-audit")
+    assert Rust.invalidate_catalog(gateway)
+
+    wait_for_catalog(server, 250, fn context ->
+      match?({^generation, current} when current > revision, context)
+    end)
+
+    render_async(view, 2_000)
+    refute has_element?(view, "#audit h2", "Audit log")
+    assert has_element?(view, "#inventory-main-node-3", "7")
+    assert has_element?(view, "#intro input[type=file]")
+    assert has_element?(view, "#dashboard", "Entitlements: 2")
+    assert map_size(encrypted_license_selection()) == 2
   end
 
   @tag :ui_licensing_parallel_fixture
@@ -738,16 +858,200 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(addons, "#gateway-licenses")
   end
 
+  @tag :ui_licensing_fetch
+  test "signed Portal Fetch applies the effective license and stages its renewal", %{conn: conn} do
+    {view, conn} = start_fetch_surface(conn, "valid")
+    fetch_licenses(view)
+
+    assert has_element?(view, "#addons-extension-content [role=status]", "Changes applied.")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Applied")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Staged")
+    assert has_element?(view, "#addons-extension-content table", "Current")
+    assert has_element?(view, "#addons-extension-content table", "Scheduled")
+
+    snapshot = encrypted_license_selection()
+    assert map_size(snapshot) == 3
+
+    fetch_licenses(view)
+
+    assert has_element?(
+             view,
+             "#addons-extension-content [role=status]",
+             "No changes were applied."
+           )
+
+    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Unchanged")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Unchanged")
+    assert encrypted_license_selection() == snapshot
+
+    assert has_element?(
+             view,
+             "#addons-extension-content button:not([disabled])",
+             "Fetch licenses"
+           )
+
+    fetch_licenses(view)
+    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Unchanged")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Unchanged")
+
+    assert has_element?(
+             view,
+             "#addons-extension-content button:not([disabled])",
+             "Fetch licenses"
+           )
+
+    assert encrypted_license_selection() == snapshot
+    assert_fetch_dashboard(conn)
+  end
+
+  @tag :ui_licensing_fetch
+  test "signed Portal Fetch keeps the effective license when the successor is invalid", %{
+    conn: conn
+  } do
+    {view, conn} = start_fetch_surface(conn, "partial")
+    fetch_licenses(view)
+
+    assert has_element?(view, "#addons-extension-content", "Only some changes were applied.")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Applied")
+    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Invalid")
+    assert has_element?(view, "#addons-extension-content table", "Current")
+    refute has_element?(view, "#addons-extension-content table", "Scheduled")
+    assert map_size(encrypted_license_selection()) == 2
+    assert_fetch_dashboard(conn)
+  end
+
+  defp assert_fetch_dashboard(conn) do
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    render_async(dashboard, 2_000)
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-extension-addons",
+             "Effective license: offline operation permitted"
+           )
+
+    assert has_element?(dashboard, "#dashboard-extension-addons", "Entitlements: 2")
+  end
+
+  defp encrypted_license_selection do
+    # Each explicit Fetch can advance the delivery sequence without altering the installed licenses.
+    Map.reject(encrypted_licensing_rows(), fn {key, _digest} ->
+      String.starts_with?(key, "system.extension.gateway_state.license_v1.seq.")
+    end)
+  end
+
+  defp start_fetch_surface(conn, mode) do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    start_peer(Renderer.offers(), :licensing_fetch, Extension, portal_mode: mode)
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    {:ok, view, _html} = live(conn, "/bo/addons")
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#addons-extension-content", "No effective license")
+    {view, conn}
+  end
+
+  defp fetch_licenses(view) do
+    view |> element("#addons-extension-content button", "Fetch licenses") |> render_click()
+    render_async(view, 15_000)
+    render_async(view, 2_000)
+  end
+
   defp enable_licensing_rehearsal do
     previous = Application.fetch_env!(:zaq, :gateway_ui_licensing)
     Application.put_env(:zaq, :gateway_ui_licensing, true)
     on_exit(fn -> Application.put_env(:zaq, :gateway_ui_licensing, previous) end)
   end
 
+  @tag :ui_licensing_restart
+  test "Gateway restart retains the effective license and staged renewal in ZAQ storage", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    {_server, gateway, root} = start_named_peer(:licensing)
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+    render_async(addons, 2_000)
+    selector = "#addons-extension-intro form"
+
+    submit_license_file(addons, selector, root, "initial.zaqlic")
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-content table", "Current")
+    assert map_size(encrypted_licensing_rows()) == 2
+    initial = encrypted_licensing_rows()
+
+    submit_license_file(addons, selector, root, "initial.zaqlic")
+    render_async(addons, 2_000)
+
+    assert has_element?(
+             addons,
+             "#addons-extension-intro [role=status]",
+             "No changes were applied."
+           )
+
+    assert encrypted_licensing_rows() == initial
+
+    submit_license_file(addons, selector, root, "renewal.zaqlic")
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-intro ol li", "Item 1: Staged")
+    assert has_element?(addons, "#addons-extension-content table", "Scheduled")
+    persisted = encrypted_licensing_rows()
+    assert map_size(persisted) == 3
+
+    GenServer.stop(addons.pid)
+    :ok = stop_supervised(root)
+    Rust.stop(gateway)
+
+    {_server, _gateway, _root} =
+      start_peer(Renderer.offers(), :licensing, Extension, seed?: false)
+
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-content table", "Current")
+    assert has_element?(addons, "#addons-extension-content table", "Scheduled")
+
+    assert has_element?(
+             addons,
+             "#addons-extension-content",
+             "gateway.offline v1 (optional) — Supported"
+           )
+
+    refute has_element?(addons, "#addons-extension-intro [role=status]", "Changes applied.")
+
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    render_async(dashboard, 2_000)
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-extension-addons",
+             "Effective license: offline operation permitted"
+           )
+
+    assert has_element?(dashboard, "#dashboard-extension-addons", "Entitlements: 2")
+    assert encrypted_licensing_rows() == persisted
+  end
+
+  defp encrypted_licensing_rows do
+    Repo.all(
+      from config in SystemConfig,
+        where: like(config.key, "system.extension.gateway_state.license_v1.%"),
+        select: {config.key, config.value}
+    )
+    |> Map.new(fn {key, ciphertext} -> {key, :crypto.hash(:sha256, ciphertext)} end)
+  end
+
   defp upload_license(view, root, filename) do
     selector = "#intro form"
     assert has_element?(view, selector), surface_text(view, "#intro")
+    submit_license_file(view, selector, root, filename)
+  end
 
+  defp submit_license_file(view, selector, root, filename) do
     upload =
       file_input(view, selector, upload_input_name(view, selector), [
         %{name: filename, content: File.read!(Path.join(root, filename))}
@@ -769,6 +1073,41 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   defp start_validation_peer do
+    renderers =
+      for key <- ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard),
+          do: %UiVersionedKey{key: key, version: 1}
+
+    declaration = %UiDeclaration{id: "form", title: "Validation", role: :DECLARATION_ROLE_PAGE}
+
+    manifest = %UiManifest{
+      manifest_revision: "validation",
+      selected_renderers: renderers,
+      providers: [%UiProvider{provider_id: "validation", declarations: [declaration]}]
+    }
+
+    start_controlled_peer(%UiDiscover{renderer_offers: renderers}, [], manifest, nil)
+  end
+
+  defp start_controlled_licensing_peer do
+    slot = %UiVersionedKey{key: "addons.content", version: 1}
+    renderer = %UiVersionedKey{key: "zaq.button.standard", version: 1}
+    declaration = %UiDeclaration{id: "content", role: :DECLARATION_ROLE_CONTRIBUTION, slot: slot}
+
+    manifest = %UiManifest{
+      manifest_revision: "licensing",
+      selected_renderers: [renderer],
+      providers: [%UiProvider{provider_id: @licensing, declarations: [declaration]}]
+    }
+
+    offers = %UiDiscover{slots: [slot], renderer_offers: [renderer]}
+
+    {runtime, gateway} =
+      start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, Extension)
+
+    {runtime, gateway, manifest}
+  end
+
+  defp start_controlled_peer(offers, placement, manifest, name) do
     directory = Path.join(System.tmp_dir!(), "zv-#{System.unique_integer([:positive])}")
     settings = ExtensionGateway.certificates!(directory)
 
@@ -788,28 +1127,33 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       File.rm_rf!(directory)
     end)
 
-    renderers =
-      for key <- ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard),
-          do: %UiVersionedKey{key: key, version: 1}
-
     runtime =
       start_supervised!({
         Extension,
-        name: nil, settings: settings, ui_catalog: {%UiDiscover{renderer_offers: renderers}, []}
+        name: name, settings: settings, ui_catalog: {offers, placement}
       })
 
     assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:discover, _}}}, 2_000
-    declaration = %UiDeclaration{id: "form", title: "Validation", role: :DECLARATION_ROLE_PAGE}
-
-    manifest = %UiManifest{
-      manifest_revision: "validation",
-      selected_renderers: renderers,
-      providers: [%UiProvider{provider_id: "validation", declarations: [declaration]}]
-    }
-
     push_peer_reply(gateway, id, %UiReply{outcome: {:manifest, manifest}})
     wait_for_catalog(runtime, 250, fn _context -> true end)
     {runtime, gateway}
+  end
+
+  defp licensing_mutation_view do
+    %UiView{
+      manifest_revision: "licensing",
+      view_handle: "licensing-content",
+      view_revision: "read",
+      root_node_id: 1,
+      nodes: [
+        %UiNode{
+          node_id: 1,
+          renderer_key: "zaq.button.standard",
+          content: %UiContent{label: "Fetch licenses"},
+          control: %UiControl{control_handle: "fetch", action: :MUTATE, submit: :NO_SUBMISSION}
+        }
+      ]
+    }
   end
 
   defp validation_view do
@@ -885,16 +1229,19 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   defp start_named_inventory, do: start_named_peer(:inventory)
 
   defp start_named_peer(checkpoint) do
+    suspend_default_extension()
+    start_peer(Renderer.offers(), checkpoint, Extension)
+  end
+
+  defp suspend_default_extension do
     :ok = Supervisor.terminate_child(Zaq.Engine.Supervisor, Extension)
 
     on_exit(fn ->
       assert {:ok, _} = Supervisor.restart_child(Zaq.Engine.Supervisor, Extension)
     end)
-
-    start_peer(Renderer.offers(), checkpoint, Extension)
   end
 
-  defp start_peer(offers, checkpoint, name \\ nil) do
+  defp start_peer(offers, checkpoint, name \\ nil, opts \\ []) do
     root = Path.join(System.tmp_dir!(), "znb-#{System.unique_integer([:positive])}")
     {fixture, test} = fixture(checkpoint)
 
@@ -910,7 +1257,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       File.rm_rf!(root)
     end)
 
-    seed_peer(checkpoint, root)
+    if checkpoint == :licensing_fetch,
+      do: configure_test_portal(root, Keyword.fetch!(opts, :portal_mode))
+
+    if Keyword.get(opts, :seed?, true), do: seed_peer(checkpoint, root)
 
     slots =
       ~w(addons.intro.actions addons.content addons.drawer dashboard.addons system-config.tabs)
@@ -920,16 +1270,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       renderer_offers: offers
     }
 
-    editable_slots =
-      if checkpoint == :licensing,
-        do: ~w(addons.intro.actions addons.content),
-        else: ["system-config.tabs"]
-
     placement = [
       sections: ["system"],
       icons: ["settings"],
       drawer_slots: ["addons.drawer"],
-      editable_slots: editable_slots,
+      editable_slots: editable_slots(checkpoint),
       file_extensions: [".zaqlic"]
     ]
 
@@ -943,6 +1288,13 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {server, gateway, root}
   end
 
+  defp editable_slots(:combined), do: ~w(addons.intro.actions addons.content system-config.tabs)
+
+  defp editable_slots(mode) when mode in [:licensing, :licensing_fetch],
+    do: ~w(addons.intro.actions addons.content)
+
+  defp editable_slots(_checkpoint), do: ["system-config.tabs"]
+
   defp fixture(:inventory), do: {"GATEWAY_UI_INVENTORY_FIXTURE", "zaq_ui_inventory_fixture"}
 
   defp fixture(:interactions) do
@@ -954,7 +1306,46 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {"GATEWAY_UI_LICENSING_FIXTURE", "enrollment_tests::licensing_ui::zaq_ui_licensing_fixture"}
   end
 
-  defp seed_peer(:licensing, root) do
+  defp fixture(:licensing_fetch) do
+    {"GATEWAY_UI_LICENSING_FETCH_FIXTURE",
+     "enrollment_tests::licensing_ui::zaq_ui_licensing_fetch_fixture"}
+  end
+
+  defp fixture(:combined) do
+    {"GATEWAY_UI_COMBINED_FIXTURE", "enrollment_tests::licensing_ui::zaq_ui_combined_fixture"}
+  end
+
+  defp configure_test_portal(root, mode) do
+    origin = File.read!(Path.join(root, "portal-origin"))
+    assert %URI{scheme: "https", host: "127.0.0.1", port: port} = URI.parse(origin)
+    assert port in 1..65_535
+
+    old_url = Application.fetch_env(:zaq, :user_portal_base_url)
+    old_req = Req.default_options()
+
+    on_exit(fn ->
+      Req.default_options(old_req)
+
+      case old_url do
+        {:ok, url} -> Application.put_env(:zaq, :user_portal_base_url, url)
+        :error -> Application.delete_env(:zaq, :user_portal_base_url)
+      end
+    end)
+
+    ca = String.to_charlist(Path.join(root, "portal-ca.pem"))
+    Application.put_env(:zaq, :user_portal_base_url, origin <> "/" <> mode)
+    Req.default_options(connect_options: [transport_opts: [cacertfile: ca, verify: :verify_peer]])
+
+    assert {:ok, _} = SystemSettings.set_config("outbound_http.enabled", true)
+    assert {:ok, _} = SystemSettings.set_config("outbound_http.block_loopback", false)
+
+    assert {:ok, _} =
+             SystemSettings.set_config("outbound_http.allowed_ports", Jason.encode!([port]))
+
+    assert {:ok, ["POST"]} = SystemSettings.replace_http_allowed_methods(["POST"])
+  end
+
+  defp seed_peer(checkpoint, root) when checkpoint in [:licensing, :licensing_fetch, :combined] do
     assert {:ok, %{}} =
              WriteSetting.run(
                %{

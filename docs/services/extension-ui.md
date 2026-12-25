@@ -29,6 +29,10 @@ entries and System Configuration tabs. Each role limits the fields and
 same-provider references it accepts. The host resolves named targets and
 never evaluates provider-supplied code, HTML, CSS or arbitrary URLs.
 
+One managed stream can serve multiple registered providers. Gateway selects
+the backend by provider ID. ZAQ uses the same catalog and scoped requests
+regardless of how Gateway hosts a provider.
+
 ## Extension page links
 
 The protected `/bo/extensions/<provider>/<page>` route resolves a page in the
@@ -172,5 +176,27 @@ recognized data in those cases.
 Wire checks cover operation tags, typed value presence, correlation and exact
 file bytes. Invalid trees and inputs can still decode successfully. Runtime
 validation belongs after decoding and before rendering or dispatch.
+
+With the pinned Gateway inventory launcher in `GATEWAY_UI_INVENTORY_FIXTURE`,
+run the split-node check with:
+
+```sh
+mix test --only ui_split_node_fixture test/zaq/engine/extension/rust_interoperability_test.exs
+```
+
+The check sends confidential BO client requests from a separate Erlang node.
+The Engine uses its real managed Gateway stream, rejects a gesture from a
+different BO session, and drops view scopes when the originating node stops.
+
+Set `GATEWAY_UI_COMBINED_FIXTURE` to the combined launcher documented in
+Gateway's `docs/ui-licensing-checkpoint.md`, then run:
+
+```sh
+mix test --only ui_combined_provider_fixture test/zaq_web/components/extension_ui_test.exs
+```
+
+The test renders Licensing, Inventory and Audit on one stream. It verifies
+that a licensing upload and later Audit revocation leave Inventory working,
+and that Dashboard still reads the effective license after rediscovery.
 
 [profiles]: https://gl.eweev.com/eweev/zaq/commercial_gateway/-/work_items/3#note_238924
