@@ -17,9 +17,12 @@ accepted in Back Office. Existing files in `priv/licenses` are not read.
 Set `ZAQ_GATEWAY_UI_LICENSING=true` on a staging BO node paired with a Gateway
 that advertises the licensing contributions in `ui.v2`. The setting selects
 the declarative path for both Add-ons and Dashboard; its default is `false`.
-Add-ons mounts the provider's upload and history contributions, and Dashboard
-uses the read-only summary alongside native Gateway health. A failed
-declarative request does not retry through the dedicated licensing protocol.
+Add-ons mounts the provider's single-file picker and three-column history.
+Details open inline. On a normal load, the current license is selected if it
+appears on the displayed page. If a snapshot-bound read expires, history
+reloads the first page without selecting a license. Dashboard uses the
+read-only summary alongside native Gateway health. A failed declarative
+request does not retry through the dedicated licensing protocol.
 This setting is for rehearsal ahead of the coordinated cutover.
 
 See the [extension UI contract](extension-ui.md) for placement, authorization

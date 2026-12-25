@@ -14,34 +14,39 @@
     >
       <.addons_intro>{license_upload}</.addons_intro>
     </.live_component>
-    <.addons_intro
-      :if={not @manage_licenses? or @declarative_licensing?}
-      show_actions={not is_nil(@licensing_user)}
-    >
-      <.live_component
-        :if={@declarative_licensing?}
-        module={Host}
-        id="addons-extension-intro"
-        request={@licensing_requests["addons-extension-intro"]}
-        current_user={@licensing_user}
-        receipt_scope="addons.intro.actions"
-        notify_mutation?
-      />
-    </.addons_intro>
-    <div :if={@declarative_licensing?} hidden={@licensing_access == :restricted}>
-      <CardShell.card_shell id="addons-gateway-card">
+    <.addons_intro :if={not @manage_licenses? and not @declarative_licensing?} />
+    <div :if={@declarative_licensing?} class="space-y-4">
+      <.addons_intro show_actions={not is_nil(@licensing_user)}>
+        <.live_component
+          module={Host}
+          id="addons-extension-intro"
+          request={@licensing_requests["addons-extension-intro"]}
+          current_user={@licensing_user}
+          receipt_scope="addons.intro.actions"
+          embedded?
+          notify_mutation?
+        />
+      </.addons_intro>
+      <div hidden={@licensing_access == :restricted}>
         <.live_component
           module={Host}
           id="addons-extension-content"
           request={@licensing_requests["addons-extension-content"]}
           current_user={@licensing_user}
           receipt_scope="addons.content"
+          stale_read_parameters={@licensing_history_recovery}
+          stale_read_message={gettext("The selected snapshot expired. Loading current history.")}
+          reload_label={gettext("Reload history")}
+          embedded?
           notify_mutation?
         />
-        <p :if={is_nil(@licensing_requests["addons-extension-content"])} class="zaq-text-body-sm">
-          {gettext("Gateway licensing is unavailable.")}
-        </p>
-      </CardShell.card_shell>
+        <CardShell.card_shell
+          :if={is_nil(@licensing_requests["addons-extension-content"])}
+          id="addons-gateway-card"
+        >
+          <p class="zaq-text-body-sm">{gettext("Gateway licensing is unavailable.")}</p>
+        </CardShell.card_shell>
+      </div>
     </div>
 
     <section aria-labelledby="addons-available-heading" class="space-y-3">

@@ -7,6 +7,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
   import Phoenix.Component
   import Phoenix.LiveView, only: [put_private: 3, send_update: 2]
 
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiArgument, UiValue}
   alias ZaqWeb.Components.ExtensionUI.{Client, Host, Placements}
 
   @provider "gateway.licensing"
@@ -19,6 +20,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
       assign(socket,
         declarative_licensing?: enabled?,
         licensing_requests: %{},
+        licensing_history_recovery: nil,
         licensing_access: :unavailable,
         licensing_user: nil,
         licensing_hosts: hosts,
@@ -33,7 +35,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
   @doc "Reconciles installed contributions after catalog or authorization changes."
   def refresh(socket, server) do
     actor = Client.actor(socket.assigns.current_user, socket.assigns.licensing_ui_session)
-    {access, requests} = requests(actor, socket.assigns.licensing_hosts)
+    {access, requests, history_recovery} = requests(actor, socket.assigns.licensing_hosts)
 
     for {id, request} <- requests, socket.assigns.licensing_requests[id] == request do
       send_update(Host, id: id, catalog_changed: server)
@@ -42,6 +44,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
     assign(socket,
       licensing_access: access,
       licensing_requests: requests,
+      licensing_history_recovery: history_recovery,
       licensing_user: receipt_user(socket, access, server)
     )
   end
@@ -63,13 +66,36 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
             {id, request}
           end
 
-        {:available, requests}
+        {:available, requests, history_recovery(catalog, requests)}
 
       {:error, :unauthorized} ->
-        {:restricted, %{}}
+        {:restricted, %{}, nil}
 
       _unavailable ->
-        {:unavailable, %{}}
+        {:unavailable, %{}, nil}
     end
+  end
+
+  defp history_recovery(catalog, %{"addons-extension-content" => %{target: target}}) do
+    with {:contribution_id, id} <- target.destination,
+         %{parameters: parameters} <-
+           catalog.declarations[{@provider, :DECLARATION_ROLE_CONTRIBUTION, id}],
+         true <- Enum.any?(parameters, &manual_selection?/1) do
+      [
+        %UiArgument{
+          id: "manual_selection",
+          value: %UiValue{value: {:boolean_value, true}}
+        }
+      ]
+    else
+      _unavailable -> nil
+    end
+  end
+
+  defp history_recovery(_catalog, _requests), do: nil
+
+  defp manual_selection?(parameter) do
+    parameter.id == "manual_selection" and parameter.value_kind == :UI_VALUE_KIND_BOOLEAN and
+      parameter.required != true
   end
 end

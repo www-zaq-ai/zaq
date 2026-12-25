@@ -718,7 +718,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, view, _html} = render_surface(conn, server, user, dashboard)
     render_async(view, 2_000)
 
-    assert has_element?(view, "#dashboard", "No effective license"),
+    assert has_element?(view, "#dashboard", "Running in basic mode"),
            surface_text(view, "#dashboard")
 
     refute has_element?(view, "#dashboard form, #dashboard button, #dashboard table")
@@ -730,25 +730,26 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     {:ok, view, _html} = render_surface(conn, server, user, dashboard)
     render_async(view, 2_000)
-    assert has_element?(view, "#dashboard", "Effective license: offline operation permitted")
-    assert has_element?(view, "#dashboard", "Active license ID:")
-    assert has_element?(view, "#dashboard", "Expires:")
-    assert has_element?(view, "#dashboard span", "Days Left:")
-    assert has_element?(view, "#dashboard .zaq-pill--danger", "0")
+    assert has_element?(view, "#dashboard", "Active Gateway license")
+    assert has_element?(view, "#dashboard .break-all", ~r/\w{8}-\w{4}-\w{4}-\w{4}-\w{12}/)
+    refute has_element?(view, "#dashboard", "Expires:")
+    assert has_element?(view, "#dashboard dt", "Days Left")
+    assert has_element?(view, "#dashboard dd[style*=danger]", "0")
     refute has_element?(view, "#dashboard form, #dashboard button, #dashboard table")
 
     {:ok, view, _html} = render_surface(conn, server, user, content)
     render_async(view, 2_000)
-    assert has_element?(view, "#licenses", "gateway.offline v1 (optional) — Supported")
-
-    assert has_element?(
-             view,
-             "#licenses",
-             "unknown.addon v2 (required) — Unavailable: unknown key"
-           )
+    assert has_element?(view, "#licenses h2", "Add-ons for the current license")
+    assert has_element?(view, "#licenses h4", "Supported")
+    assert has_element?(view, "#licenses", "gateway.offline")
+    assert has_element?(view, "#licenses", "v1 · Declared optional")
+    assert has_element?(view, "#licenses h4", "Unavailable")
+    assert has_element?(view, "#licenses", "unknown.addon")
+    assert has_element?(view, "#licenses", "v2 · Declared required")
+    assert has_element?(view, "#licenses", "1 entitlement is unavailable on this Gateway.")
 
     assert has_element?(view, "#licenses table", "Current")
-    refute has_element?(view, "#licenses button", "Fetch licenses")
+    assert has_element?(view, "#licenses button[disabled]", "Fetch licenses")
 
     {:ok, view, _html} = render_surface(conn, server, user, intro)
     render_async(view, 2_000)
@@ -758,25 +759,40 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, view, _html} = render_surface(conn, server, user, intro)
     render_async(view, 2_000)
     upload_license(view, root, "renewal.zaqlic")
-    assert has_element?(view, "#intro ol li", "Item 1: Staged")
+
+    assert has_element?(view, "#intro-outcomes li:nth-child(1)", "Staged"),
+           surface_text(view, "#intro")
 
     {:ok, view, _html} = render_surface(conn, server, user, content)
     render_async(view, 2_000)
     refute has_element?(view, "#licenses [role=dialog]")
-    assert has_element?(view, "#licenses table", "Scheduled")
-    view |> element("#licenses table button", "Inspect") |> render_click()
+    assert has_element?(view, "#licenses table", "Upcoming")
+
+    view
+    |> element("#licenses table button[aria-pressed=false]", "View add-ons")
+    |> render_click()
+
     render_async(view, 2_000)
     render_async(view, 2_000)
 
-    assert has_element?(view, "#licenses [role=dialog]", "Scheduled"),
+    assert has_element?(view, "#licenses h2", "Add-ons for selected license"),
            surface_text(view, "#licenses")
 
-    assert has_element?(view, "#licenses [role=dialog]", "Not effective in this snapshot")
-    assert has_element?(view, "#licenses [role=dialog]", "Predecessor:")
-    assert has_element?(view, "#licenses [role=dialog]", "Start:")
-    assert has_element?(view, "#licenses [role=dialog]", "Expiry:")
-    assert has_element?(view, "#licenses [role=dialog]", "Unavailable: unsupported version")
-    refute has_element?(view, "#licenses [role=dialog] form")
+    assert has_element?(view, "#licenses", "Not effective in this snapshot")
+    assert has_element?(view, "#licenses dt", "Predecessor")
+    assert has_element?(view, "#licenses dt", "Starts")
+    assert has_element?(view, "#licenses dt", "Expires")
+    assert has_element?(view, "#licenses dd", ~r/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/)
+    assert has_element?(view, "#licenses", "Unsupported version")
+    assert has_element?(view, "#licenses button[aria-pressed=true]")
+    refute has_element?(view, "#licenses [role=dialog], #licenses form")
+
+    view
+    |> element("#licenses table button[aria-pressed=false]", "View add-ons")
+    |> render_click()
+
+    render_async(view, 2_000)
+    assert has_element?(view, "#licenses h2", "Add-ons for the current license")
   end
 
   @tag :ui_licensing_parallel_fixture
@@ -796,7 +812,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(view, "#intro input[type=file]"), surface_text(view, "#intro")
     assert has_element?(view, "#licenses table"), surface_text(view, "#licenses")
 
-    assert has_element?(view, "#dashboard", "No effective license"),
+    assert has_element?(view, "#dashboard", "Running in basic mode"),
            surface_text(view, "#dashboard")
   end
 
@@ -846,7 +862,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#audit h2", "Audit log")
     assert has_element?(view, "#inventory-main-node-3", "7")
     assert has_element?(view, "#intro input[type=file]")
-    assert has_element?(view, "#dashboard", "Entitlements: 2")
+    assert has_element?(view, "#dashboard dt", "Entitlements")
+    assert has_element?(view, "#dashboard dd", "2")
     assert map_size(encrypted_license_selection()) == 2
   end
 
@@ -865,7 +882,15 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(addons, "#request-addons[href^='mailto:']")
     assert has_element?(addons, "#addons-contact-sales[href^='mailto:']")
     assert has_element?(addons, "#addon-example-ontology")
-    assert has_element?(addons, "#addons-extension-content", "No effective license")
+
+    assert has_element?(
+             addons,
+             "#addons-extension-content table",
+             "No licenses in this snapshot."
+           )
+
+    assert has_element?(addons, "#addons-extension-intro button[type=submit][disabled]")
+    refute has_element?(addons, "#addons-extension-content", "Provided by ZAQ Gateway")
     refute has_element?(addons, "#gateway-licenses")
 
     selector = "#addons-extension-intro form"
@@ -891,9 +916,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(
              addons,
              "#addons-extension-content",
-             "gateway.offline v1 (optional) — Supported"
+             "gateway.offline"
            )
 
+    assert has_element?(addons, "#addons-extension-content h4", "Supported")
+    assert has_element?(addons, "#addons-extension-content button[aria-pressed=true]")
     refute has_element?(addons, "#addons-extension-content [role=dialog]")
 
     {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
@@ -902,14 +929,16 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(
              dashboard,
              "#dashboard-extension-addons",
-             "Effective license: offline operation permitted"
+             "Active Gateway license"
            )
 
     assert has_element?(
              dashboard,
-             "#dashboard-extension-addons span.zaq-text-body",
-             "Entitlements: 2"
+             "#dashboard-extension-addons dt",
+             "Entitlements"
            )
+
+    assert has_element?(dashboard, "#dashboard-extension-addons dd", "2")
 
     refute has_element?(
              dashboard,
@@ -971,10 +1000,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     fetch_licenses(view)
 
     assert has_element?(view, "#addons-extension-content [role=status]", "Changes applied.")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Applied")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Staged")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Applied")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Staged")
     assert has_element?(view, "#addons-extension-content table", "Current")
-    assert has_element?(view, "#addons-extension-content table", "Scheduled")
+    assert has_element?(view, "#addons-extension-content table", "Upcoming")
 
     snapshot = encrypted_license_selection()
     assert map_size(snapshot) == 3
@@ -987,8 +1016,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
              "No changes were applied."
            )
 
-    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Unchanged")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Unchanged")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Unchanged")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Unchanged")
     assert encrypted_license_selection() == snapshot
 
     assert has_element?(
@@ -998,8 +1027,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
            )
 
     fetch_licenses(view)
-    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Unchanged")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Unchanged")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Unchanged")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Unchanged")
 
     assert has_element?(
              view,
@@ -1019,10 +1048,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     fetch_licenses(view)
 
     assert has_element?(view, "#addons-extension-content", "Only some changes were applied.")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 1: Applied")
-    assert has_element?(view, "#addons-extension-content ol li", "Item 2: Invalid")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Applied")
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Invalid")
     assert has_element?(view, "#addons-extension-content table", "Current")
-    refute has_element?(view, "#addons-extension-content table", "Scheduled")
+    refute has_element?(view, "#addons-extension-content table", "Upcoming")
     assert map_size(encrypted_license_selection()) == 2
     assert_fetch_dashboard(conn)
   end
@@ -1034,10 +1063,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(
              dashboard,
              "#dashboard-extension-addons",
-             "Effective license: offline operation permitted"
+             "Active Gateway license"
            )
 
-    assert has_element?(dashboard, "#dashboard-extension-addons", "Entitlements: 2")
+    assert has_element?(dashboard, "#dashboard-extension-addons dt", "Entitlements")
+    assert has_element?(dashboard, "#dashboard-extension-addons dd", "2")
   end
 
   defp encrypted_license_selection do
@@ -1057,7 +1087,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, view, _html} = live(conn, "/bo/addons")
     render_async(view, 2_000)
 
-    assert has_element?(view, "#addons-extension-content", "No effective license")
+    assert has_element?(view, "#addons-extension-content table", "No licenses in this snapshot.")
     {view, conn}
   end
 
@@ -1105,8 +1135,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     submit_license_file(addons, selector, root, "renewal.zaqlic")
     render_async(addons, 2_000)
-    assert has_element?(addons, "#addons-extension-intro ol li", "Item 1: Staged")
-    assert has_element?(addons, "#addons-extension-content table", "Scheduled")
+    assert has_element?(addons, "#addons-extension-intro-outcomes li:nth-child(1)", "Staged")
+    assert has_element?(addons, "#addons-extension-content table", "Upcoming")
     persisted = encrypted_licensing_rows()
     assert map_size(persisted) == 3
 
@@ -1120,14 +1150,15 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, addons, _html} = live(conn, "/bo/addons")
     render_async(addons, 2_000)
     assert has_element?(addons, "#addons-extension-content table", "Current")
-    assert has_element?(addons, "#addons-extension-content table", "Scheduled")
+    assert has_element?(addons, "#addons-extension-content table", "Upcoming")
 
     assert has_element?(
              addons,
              "#addons-extension-content",
-             "gateway.offline v1 (optional) — Supported"
+             "gateway.offline"
            )
 
+    assert has_element?(addons, "#addons-extension-content h4", "Supported")
     refute has_element?(addons, "#addons-extension-intro [role=status]", "Changes applied.")
 
     {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
@@ -1136,10 +1167,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(
              dashboard,
              "#dashboard-extension-addons",
-             "Effective license: offline operation permitted"
+             "Active Gateway license"
            )
 
-    assert has_element?(dashboard, "#dashboard-extension-addons", "Entitlements: 2")
+    assert has_element?(dashboard, "#dashboard-extension-addons dt", "Entitlements")
+    assert has_element?(dashboard, "#dashboard-extension-addons dd", "2")
     assert encrypted_licensing_rows() == persisted
   end
 

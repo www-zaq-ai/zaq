@@ -17,28 +17,40 @@
       <h2 id="dashboard-addons-heading" class="zaq-text-caption font-mono uppercase">Add-ons</h2>
       <%= cond do %>
         <% @declarative_licensing? -> %>
-          <CardShell.card_shell id="dashboard-addons-card" class="space-y-4">
-            <.live_component
-              module={Host}
-              id="dashboard-extension-addons"
-              request={@licensing_requests["dashboard-extension-addons"]}
-              current_user={@licensing_user}
-            />
-            <p
-              :if={is_nil(@licensing_requests["dashboard-extension-addons"])}
-              class="zaq-text-body-sm"
-            >
-              {extension_addon_message(@licensing_access, @extension_health)}
-            </p>
-            <.extension_health health={@extension_health} />
-            <.link
-              href={~p"/bo/addons"}
-              class="block text-center zaq-text-caption"
-              data-testid="addon-summary-cta"
-            >
-              {gettext("View Add-ons")}
-            </.link>
-          </CardShell.card_shell>
+          <.live_component
+            module={Host}
+            id="dashboard-extension-addons"
+            request={@licensing_requests["dashboard-extension-addons"]}
+            current_user={@licensing_user}
+            embedded?
+            card_id="dashboard-addons-card"
+            card_link={
+              %{
+                href: ~p"/bo/addons",
+                label: gettext("View Add-ons"),
+                summary_testid: "addon-summary-cta",
+                upsell_testid: "addon-upsell-cta"
+              }
+            }
+          >
+            <:card_status><.extension_health health={@extension_health} /></:card_status>
+            <:empty_card :let={status}>
+              <% {title, message} =
+                addon_card_copy(
+                  extension_addon_status(@licensing_access, status),
+                  @extension_health
+                ) %>
+              <AddonUpsellCard.addon_upsell_card
+                id="dashboard-addons-card"
+                title={title}
+                message={message}
+                link_href={~p"/bo/addons"}
+              >
+                <:icon><.icon name="hero-exclamation-triangle" class="zaq-icon-md" /></:icon>
+                <:status><.extension_health health={@extension_health} /></:status>
+              </AddonUpsellCard.addon_upsell_card>
+            </:empty_card>
+          </.live_component>
         <% is_map(@addon_summary) -> %>
           <% days = days_left(@addon_summary.expires_at) %>
           <CardShell.card_shell id="dashboard-addons-card" class="space-y-4">

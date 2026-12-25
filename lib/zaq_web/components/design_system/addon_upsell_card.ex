@@ -7,6 +7,8 @@ defmodule ZaqWeb.Components.DesignSystem.AddonUpsellCard do
   attr :title, :string, required: true
   attr :message, :string, required: true
   attr :link_href, :string, default: nil
+  attr :link_label, :string, default: "View Add-ons"
+  attr :link_testid, :string, default: "addon-upsell-cta"
 
   slot :icon, required: true
   slot :status
@@ -34,9 +36,9 @@ defmodule ZaqWeb.Components.DesignSystem.AddonUpsellCard do
         :if={@link_href}
         navigate={@link_href}
         class="zaq-btn zaq-btn-primary zaq-btn-text_label-default"
-        data-testid="addon-upsell-cta"
+        data-testid={@link_testid}
       >
-        View Add-ons
+        {@link_label}
       </.link>
     </div>
     """

@@ -59,6 +59,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        page_request: nil,
        embedded?: false,
        stale_read_parameters: nil,
+       stale_read_message: nil,
+       reload_label: nil,
+       card_id: nil,
+       card_link: nil,
+       card_status: [],
+       empty_card: [],
        navigation: :inline,
        notify_mutation?: false,
        main: nil,
@@ -118,6 +124,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        navigation: navigation,
        embedded?: Map.get(assigns, :embedded?, false),
        stale_read_parameters: Map.get(assigns, :stale_read_parameters),
+       stale_read_message: Map.get(assigns, :stale_read_message),
+       reload_label: Map.get(assigns, :reload_label),
+       card_id: Map.get(assigns, :card_id),
+       card_link: Map.get(assigns, :card_link),
+       card_status: Map.get(assigns, :card_status, []),
+       empty_card: Map.get(assigns, :empty_card, []),
        notify_mutation?: Map.get(assigns, :notify_mutation?, false)
      )}
   end
@@ -126,12 +138,24 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def render(assigns) do
     ~H"""
     <div id={@id} tabindex="-1" aria-busy={@pending != nil}>
-      <div :if={@main || @pending || @feedback || @receipt} class="zaq-layout-stack-tight">
+      {if !@main, do: render_slot(@empty_card, if(@pending, do: :checking, else: :unavailable))}
+      <div
+        :if={@main || (@empty_card == [] && (@pending || @feedback || @receipt))}
+        class="zaq-layout-stack-tight"
+      >
         <p :if={!@embedded?} class="zaq-text-caption">{gettext("Provided by ZAQ Gateway")}</p>
         <p :if={@pending && !@main} role="status" class="zaq-text-body-sm">
           {gettext("Loading extension…")}
         </p>
         <.host_feedback :if={!@drawer} id={@id} feedback={@feedback} receipt={@receipt} />
+        <Button.button
+          :if={@reload_label && @mount_request && @feedback && !@main && !@pending}
+          variant={:tertiary}
+          phx-click="extension-reload"
+          phx-target={@myself}
+        >
+          {@reload_label}
+        </Button.button>
         <Renderer.graph
           :if={@main}
           id={surface_id(@id, :main)}
@@ -145,7 +169,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           ordinary_edits={@main.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
-        />
+          card_id={@card_id}
+          card_link={@card_link}
+        >
+          <:card_status>{render_slot(@card_status)}</:card_status>
+        </Renderer.graph>
         <span
           :if={@main && @main.focus_after_install}
           id={"#{@id}-focus-#{@main.token}"}
@@ -273,6 +301,22 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   @impl true
+  def handle_event(
+        "extension-reload",
+        _params,
+        %{
+          assigns: %{
+            reload_label: label,
+            mount_request: request,
+            pending: nil,
+            main: nil,
+            feedback: {_, _}
+          }
+        } = socket
+      )
+      when is_binary(label) and is_map(request),
+      do: {:noreply, reload(socket, request)}
+
   def handle_event("extension-control", params, socket) do
     with {:ok, surface, entry, id} <- gesture(socket, params),
          {:ok, %{control: %{submit: :NO_SUBMISSION} = control}} <- control(entry, id) do
@@ -627,13 +671,13 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp recover_stale_read(socket) do
     case {socket.assigns.mount_request, socket.assigns.stale_read_parameters} do
       {%{surface: {:slot, _}, target: %UiTarget{} = target} = request, [_ | _] = parameters} ->
+        message =
+          socket.assigns.stale_read_message || gettext("This view changed. Showing a fresh view.")
+
         socket
         |> clear_views()
         |> load(%{request | target: %{target | parameters: parameters}}, :main)
-        |> assign(
-          :feedback,
-          {:warning, gettext("The previous view changed. Showing the first page.")}
-        )
+        |> assign(:feedback, {:warning, message})
 
       _ordinary_mount ->
         put_error(socket, :ERROR_CODE_STALE)

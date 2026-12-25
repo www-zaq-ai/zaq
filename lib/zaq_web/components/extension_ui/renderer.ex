@@ -68,6 +68,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   attr :secret_revision, :integer, default: 0
   attr :field_errors, :map, default: %{}
   attr :ordinary_edits, :map, default: %{}
+  attr :card_id, :string, default: nil
+  attr :card_link, :map, default: nil
+  slot :card_status
 
   def graph(assigns) do
     context =
@@ -83,7 +86,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         :uploads,
         :secret_revision,
         :field_errors,
-        :ordinary_edits
+        :ordinary_edits,
+        :card_id,
+        :card_link,
+        :card_status
       ])
       |> Map.merge(%{bindings: bindings(), header?: false})
 
@@ -419,17 +425,36 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     assigns =
       assign(assigns, :identifier, assigns.context.view.graph.nodes[identifier].node.content.text)
 
+    assigns = assign(assigns, :card, local_card(assigns))
+
     ~H"""
-    <CompactSummary.compact_summary id={@dom_id} title={@node.content.label} identifier={@identifier}>
-      <:icon><.icon name="hero-check-circle" class="zaq-icon-md" /></:icon>
-      <:metric
-        :for={id <- children(@node, "metrics")}
-        label={@context.view.graph.nodes[id].node.content.label}
-        tone={metric_tone(@context.view.graph.nodes[id].node.content.tone)}
+    <.card_shell id={@card.id || "#{@dom_id}-card"}>
+      <CompactSummary.compact_summary
+        id={@dom_id}
+        title={@node.content.label}
+        identifier={@identifier}
       >
-        <.render_node context={@context} node_id={id} />
-      </:metric>
-    </CompactSummary.compact_summary>
+        <:icon><.icon name="hero-check-circle" class="zaq-icon-md" /></:icon>
+        <:metric
+          :for={id <- children(@node, "metrics")}
+          label={@context.view.graph.nodes[id].node.content.label}
+          tone={metric_tone(@context.view.graph.nodes[id].node.content.tone)}
+        >
+          <.render_node context={@context} node_id={id} />
+        </:metric>
+        <:status>{render_slot(@card.status)}</:status>
+        <:action :if={@card.link}>
+          <.link
+            href={@card.link.href}
+            class="block text-center font-mono zaq-text-caption hover:underline"
+            style="color: var(--zaq-text-color-body-accent);"
+            data-testid={@card.link[:summary_testid]}
+          >
+            {@card.link.label}
+          </.link>
+        </:action>
+      </CompactSummary.compact_summary>
+    </.card_shell>
     """
   end
 
@@ -448,12 +473,27 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     assigns =
       assign(assigns, :message, assigns.context.view.graph.nodes[message].node.content.text)
 
+    assigns = assign(assigns, :card, local_card(assigns))
+
     ~H"""
-    <AddonUpsellCard.addon_upsell_card id={@dom_id} title={@node.content.label} message={@message}>
+    <AddonUpsellCard.addon_upsell_card
+      id={@card.id || @dom_id}
+      title={@node.content.label}
+      message={@message}
+      link_href={@card.link && @card.link.href}
+      link_label={@card.link && @card.link.label}
+      link_testid={@card.link && @card.link[:upsell_testid]}
+    >
       <:icon><.icon name="hero-exclamation-triangle" class="zaq-icon-md" /></:icon>
+      <:status>{render_slot(@card.status)}</:status>
     </AddonUpsellCard.addon_upsell_card>
     """
   end
+
+  defp local_card(%{node: %{node_id: id}, context: %{view: %{graph: %{root_id: id}}} = context}),
+    do: %{id: context.card_id, link: context.card_link, status: context.card_status}
+
+  defp local_card(_assigns), do: %{id: nil, link: nil, status: []}
 
   defp receipt_body(assigns) do
     ~H"""
@@ -880,7 +920,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       id={@dom_id}
       upload={@upload}
       label={@node.content.label}
-      prompt={@node.content.label}
+      prompt={gettext("%{label}…", label: @node.content.label)}
       accept={@node.binding.extension}
       disabled={@context.blocked}
       describedby={if(@node.content.hint, do: "#{@dom_id}-hint")}
