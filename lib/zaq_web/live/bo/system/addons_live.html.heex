@@ -59,16 +59,32 @@
           embedded?
           notify_mutation?
         />
+        <.feedback_banner
+          :if={disconnected?}
+          id="addons-offline-history"
+          kind={:warning}
+          message={gettext("License history is unavailable.")}
+          auto_dismiss={false}
+          dismissible={false}
+        />
+        <div :if={disconnected?}>
+          <Button.button variant={:tertiary} phx-click="reload-licensing">
+            {gettext("Reload history")}
+          </Button.button>
+        </div>
         <CardShell.card_shell
           :if={is_nil(@licensing_requests["addons-extension-content"])}
           id="addons-gateway-card"
           variant={:muted}
           class="space-y-3"
         >
-          <p class="zaq-text-body-sm">{gettext("Gateway licensing is unavailable.")}</p>
-          <Button.button :if={disconnected?} variant={:tertiary} phx-click="reload-licensing">
-            {gettext("Reload history")}
-          </Button.button>
+          <div :if={disconnected?} class="flex flex-wrap items-center justify-between gap-3">
+            <h2 class="zaq-text-h3">{gettext("Loaded on this Gateway")}</h2>
+            <Button.button variant={:secondary} disabled>{gettext("Fetch licenses")}</Button.button>
+          </div>
+          <p :if={!disconnected?} class="zaq-text-body-sm">
+            {gettext("Gateway licensing is unavailable.")}
+          </p>
         </CardShell.card_shell>
       </div>
     </div>

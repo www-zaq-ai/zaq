@@ -2,6 +2,8 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   @moduledoc "Introduces Add-ons and hosts Gateway license management for super admins."
   use ZaqWeb, :live_view
 
+  import ZaqWeb.Components.DesignSystem.FeedbackBanner, only: [feedback_banner: 1]
+
   alias ZaqWeb.Components.DesignSystem.{Button, CardShell, FilePicker}
   alias ZaqWeb.Components.ExtensionUI.Host
   alias ZaqWeb.Live.BO.AI.BOActor
