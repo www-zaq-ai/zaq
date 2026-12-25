@@ -3,9 +3,10 @@ defmodule ZaqWeb.Components.DesignSystem.AddonUpsellCard do
 
   use Phoenix.Component
 
+  attr :id, :string, default: nil
   attr :title, :string, required: true
   attr :message, :string, required: true
-  attr :link_href, :string, required: true
+  attr :link_href, :string, default: nil
 
   slot :icon, required: true
   slot :status
@@ -13,6 +14,7 @@ defmodule ZaqWeb.Components.DesignSystem.AddonUpsellCard do
   def addon_upsell_card(assigns) do
     ~H"""
     <div
+      id={@id}
       class="zaq-card-default zaq-border-default flex flex-col items-center text-center max-w-md w-full gap-4"
       style="background: var(--zaq-surface-color-raised);"
     >
@@ -29,6 +31,7 @@ defmodule ZaqWeb.Components.DesignSystem.AddonUpsellCard do
       </p>
       {render_slot(@status)}
       <.link
+        :if={@link_href}
         navigate={@link_href}
         class="zaq-btn zaq-btn-primary zaq-btn-text_label-default"
         data-testid="addon-upsell-cta"

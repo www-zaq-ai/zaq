@@ -17,16 +17,24 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   alias Zaq.Engine.Extension.UI.View
 
   alias ZaqWeb.Components.DesignSystem.{
+    Accordion,
+    AddonUpsellCard,
     Button,
+    CompactSummary,
     FieldHint,
+    FilePicker,
     Input,
+    KeyValueList,
+    MultiSelect,
+    RadioGroup,
     SecretInput,
     StatusPill,
     Switch,
     Table
   }
 
-  alias ZaqWeb.Components.IconRegistry
+  alias ZaqWeb.Components.{IconRegistry, MasterDetailLayout}
+  alias ZaqWeb.Helpers.DateFormat
 
   @icons %{"settings" => {"section", "system"}}
 
@@ -139,7 +147,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       {"zaq.button.standard", 1} => &button_node(&1, :secondary, false),
       {"zaq.button.primary", 1} => &button_node(&1, :primary, false),
       {"zaq.button.secondary", 1} => &button_node(&1, :secondary, false),
-      {"zaq.button.destructive", 1} => &button_node(&1, :secondary, true)
+      {"zaq.button.destructive", 1} => &button_node(&1, :secondary, true),
+      {"zaq.button.disabled", 1} => &disabled_button/1,
+      {"zaq.button.ghost", 1} => &button_node(&1, :ghost, false),
+      {"zaq.button.read-select", 1} => &selection_button(&1, "false"),
+      {"zaq.button.read-selected", 1} => &selection_button(&1, "true"),
+      {"zaq.display.datetime-seconds", 1} => &datetime_seconds/1,
+      {"zaq.display.heading-secondary", 1} => &secondary_heading/1,
+      {"zaq.display.heading-minor", 1} => &minor_heading/1,
+      {"zaq.display.metric-value", 1} => &metric_value/1,
+      {"zaq.display.result-ref", 1} => &passive_result/1,
+      {"zaq.field.file-picker", 1} => &file_picker/1,
+      {"zaq.form.inline-file", 1} => &inline_file_form/1,
+      {"zaq.group.card-muted", 1} => &muted_card/1,
+      {"zaq.group.key-value-stacked", 1} => &stacked_values/1,
+      {"zaq.group.master-detail", 1} => &master_detail/1,
+      {"zaq.group.receipted", 1} => &receipt_body/1,
+      {"zaq.group.summary-card", 1} => &compact_summary/1,
+      {"zaq.group.upsell-card", 1} => &upsell_card/1,
+      {"zaq.table.compact", 1} => &compact_table/1
     }
   end
 
@@ -176,6 +202,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp layout(assigns, class) do
+    class =
+      if class == "zaq-layout-stack" and Map.get(assigns.context, :compact_cell?),
+        do: "flex flex-col items-start",
+        else: class
+
     assigns = assign(assigns, :class, class)
 
     ~H"""
@@ -222,34 +253,106 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
 
   defp key_value(assigns) do
     ~H"""
-    <dl id={@dom_id} class="zaq-layout-stack-tight">
-      <div :for={id <- children(@node, "body")} class="zaq-layout-inline">
-        <dt class="zaq-text-body-sm">{@context.view.graph.nodes[id].node.content.label}</dt>
-        <dd><.render_node context={Map.put(@context, :hide_label?, true)} node_id={id} /></dd>
-      </div>
-    </dl>
+    <KeyValueList.key_value_list id={@dom_id}>
+      <:entry
+        :for={id <- children(@node, "body")}
+        label={@context.view.graph.nodes[id].node.content.label}
+      >
+        <.render_node context={Map.put(@context, :hide_label?, true)} node_id={id} />
+      </:entry>
+    </KeyValueList.key_value_list>
     """
   end
+
+  defp master_detail(assigns) do
+    details = children(assigns.node, "detail")
+    first = children(assigns.node, "detail-first")
+    assigns = assign(assigns, details: details ++ first, detail_first?: first != [])
+
+    ~H"""
+    <div id={@dom_id}>
+      <MasterDetailLayout.master_detail
+        show_detail={@details != []}
+        container_class="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)]"
+        master_when_detail_class="min-w-0"
+        master_when_no_detail_class="min-w-0 lg:col-span-2"
+        detail_class={if(@detail_first?, do: "min-w-0 order-first lg:order-none", else: "min-w-0")}
+      >
+        <:master><.region node={@node} context={@context} name="master" /></:master>
+        <:detail>
+          <.render_node :for={id <- @details} context={@context} node_id={id} />
+        </:detail>
+      </MasterDetailLayout.master_detail>
+    </div>
+    """
+  end
+
+  defp muted_card(assigns) do
+    assigns = assign(assigns, :context, Map.put(assigns.context, :compact_text?, true))
+
+    ~H"""
+    <.card_shell id={@dom_id} variant={:muted} class="space-y-3">
+      <div
+        :if={children(@node, "header") != []}
+        class="flex flex-wrap items-center justify-between gap-3"
+      >
+        <.region name="header" node={@node} context={Map.put(@context, :muted_heading?, true)} />
+      </div>
+      <.region name="body" node={@node} context={@context} />
+      <.region name="footer" node={@node} context={@context} />
+    </.card_shell>
+    """
+  end
+
+  defp stacked_values(assigns) do
+    code = children(assigns.node, "code")
+
+    assigns =
+      assign(assigns,
+        ids: if(code == [], do: children(assigns.node, "body"), else: code),
+        code?: code != []
+      )
+
+    ~H"""
+    <KeyValueList.key_value_list id={@dom_id} variant={if(@code?, do: :justified, else: :stacked)}>
+      <:entry :for={id <- @ids} label={@context.view.graph.nodes[id].node.content.label}>
+        <code :if={@code?} id={node_id(@context.id, id)}>
+          {code_value(@context.view.graph.nodes[id].node.content.value)}
+        </code>
+        <.render_node :if={!@code?} context={Map.put(@context, :hide_label?, true)} node_id={id} />
+      </:entry>
+    </KeyValueList.key_value_list>
+    """
+  end
+
+  defp code_value(%{value: {:date_iso, value}}), do: value
+
+  defp code_value(%{value: {:utc_seconds, value}}),
+    do: DateTime.to_iso8601(DateTime.from_unix!(value))
+
+  defp code_value(%{value: {_kind, value}}), do: inspect(value, printable_limit: :infinity)
 
   defp accordion(assigns) do
     [header] = children(assigns.node, "header")
     assigns = assign(assigns, :header, assigns.context.view.graph.nodes[header].node)
 
     ~H"""
-    <details id={@dom_id}>
-      <summary id={node_id(@context.id, @header.node_id)} class="zaq-text-h3">
-        {@header.content.text}
-      </summary>
-      <div class="zaq-layout-stack-tight">
-        <.region name="body" node={@node} context={@context} />
-      </div>
-    </details>
+    <Accordion.accordion
+      id={@dom_id}
+      summary_id={node_id(@context.id, @header.node_id)}
+      label={@header.content.text}
+    >
+      <.region name="body" node={@node} context={@context} />
+    </Accordion.accordion>
     """
   end
 
   defp text(assigns) do
     ~H"""
-    <span id={@dom_id} class="zaq-text-body">
+    <span
+      id={@dom_id}
+      class={if(Map.get(@context, :compact_text?), do: "zaq-text-body-sm", else: "zaq-text-body")}
+    >
       <.scalar_label content={@node.content} context={@context} />
       {scalar(@node.content, @context.timezone)}
     </span>
@@ -258,7 +361,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
 
   defp heading(assigns) do
     ~H"""
-    <h2 id={@dom_id} class="zaq-text-h2">{@node.content.text}</h2>
+    <h2
+      id={@dom_id}
+      class={if(Map.get(@context, :muted_heading?), do: "zaq-text-h3", else: "zaq-text-h2")}
+    >
+      {@node.content.text}
+    </h2>
     """
   end
 
@@ -272,6 +380,88 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     </span>
     """
   end
+
+  defp secondary_heading(assigns) do
+    ~H"""
+    <h3 id={@dom_id} class="zaq-text-h4">{@node.content.text}</h3>
+    """
+  end
+
+  defp minor_heading(assigns) do
+    ~H"""
+    <h4 id={@dom_id} class="zaq-text-body-sm font-semibold">{@node.content.text}</h4>
+    """
+  end
+
+  defp datetime_seconds(
+         %{node: %{content: %{value: %{value: {:utc_seconds, seconds}}}}} = assigns
+       ) do
+    datetime = DateTime.from_unix!(seconds)
+
+    value =
+      case assigns.context.timezone && DateTime.shift_zone(datetime, assigns.context.timezone) do
+        {:ok, local} -> DateFormat.format_datetime_seconds(DateTime.to_naive(local))
+        _ -> DateFormat.format_datetime_seconds(datetime)
+      end
+
+    assigns = assign(assigns, :value, value)
+
+    ~H"""
+    <span id={@dom_id}>
+      <.scalar_label content={@node.content} context={@context} />{@value}
+    </span>
+    """
+  end
+
+  defp compact_summary(assigns) do
+    [identifier] = children(assigns.node, "identifier")
+
+    assigns =
+      assign(assigns, :identifier, assigns.context.view.graph.nodes[identifier].node.content.text)
+
+    ~H"""
+    <CompactSummary.compact_summary id={@dom_id} title={@node.content.label} identifier={@identifier}>
+      <:icon><.icon name="hero-check-circle" class="zaq-icon-md" /></:icon>
+      <:metric
+        :for={id <- children(@node, "metrics")}
+        label={@context.view.graph.nodes[id].node.content.label}
+        tone={metric_tone(@context.view.graph.nodes[id].node.content.tone)}
+      >
+        <.render_node context={@context} node_id={id} />
+      </:metric>
+    </CompactSummary.compact_summary>
+    """
+  end
+
+  defp metric_tone(tone) when tone in [:INFO, :SUCCESS, :WARNING, :ERROR], do: badge_tone(tone)
+  defp metric_tone(_tone), do: nil
+
+  defp metric_value(assigns) do
+    ~H"""
+    <span id={@dom_id}>{scalar(@node.content, @context.timezone)}</span>
+    """
+  end
+
+  defp upsell_card(assigns) do
+    [message] = children(assigns.node, "body")
+
+    assigns =
+      assign(assigns, :message, assigns.context.view.graph.nodes[message].node.content.text)
+
+    ~H"""
+    <AddonUpsellCard.addon_upsell_card id={@dom_id} title={@node.content.label} message={@message}>
+      <:icon><.icon name="hero-exclamation-triangle" class="zaq-icon-md" /></:icon>
+    </AddonUpsellCard.addon_upsell_card>
+    """
+  end
+
+  defp receipt_body(assigns) do
+    ~H"""
+    <.region name="body" node={@node} context={@context} />
+    """
+  end
+
+  defp passive_result(assigns), do: ~H""
 
   defp scalar_label(assigns) do
     ~H"""
@@ -330,21 +520,62 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp table_row_node(assigns) do
+    compact? = Map.get(assigns.context, :compact_table?, false)
+    cells = children(assigns.node, "cells")
+
+    selected? =
+      compact? && Enum.any?(cells, &selected_row_control?(&1, assigns.context.view.graph.nodes))
+
+    assigns = assign(assigns, selected?: selected?, cells: cells, compact?: compact?)
+
     ~H"""
     <%= if @context.header? do %>
       <Table.table_head_row>
-        <Table.table_cell :for={id <- children(@node, "cells")} element={:th}>
+        <Table.table_cell :for={id <- @cells} element={:th}>
           <span id={node_id(@context.id, id)}>{@context.view.graph.nodes[id].node.content.text}</span>
         </Table.table_cell>
       </Table.table_head_row>
     <% else %>
-      <Table.table_row id={@dom_id}>
-        <Table.table_cell :for={id <- children(@node, "cells")}>
-          <.render_node context={@context} node_id={id} />
+      <Table.table_row id={@dom_id} variant={if(@selected?, do: :selected, else: :default)}>
+        <Table.table_cell :for={id <- @cells}>
+          <.render_node context={Map.put(@context, :compact_cell?, @compact?)} node_id={id} />
         </Table.table_cell>
       </Table.table_row>
     <% end %>
     """
+  end
+
+  defp compact_table(assigns) do
+    [header] = children(assigns.node, "header")
+    columns = length(children(assigns.context.view.graph.nodes[header].node, "cells"))
+    context = Map.merge(assigns.context, %{compact_table?: true, compact_text?: true})
+    assigns = assign(assigns, columns: columns, context: context)
+
+    ~H"""
+    <Table.table id={@dom_id} wrapper_class="overflow-x-auto">
+      <:head><.region name="header" node={@node} context={%{@context | header?: true}} /></:head>
+      <:body>
+        <Table.table_empty :if={children(@node, "empty") != []} colspan={@columns}>
+          <.region name="empty" node={@node} context={@context} />
+        </Table.table_empty>
+        <.region name="body" node={@node} context={@context} />
+      </:body>
+    </Table.table>
+    <.region name="footer" node={@node} context={@context} />
+    """
+  end
+
+  defp selected_row_control?(id, nodes) do
+    case nodes[id].node do
+      %{renderer_key: "zaq.button.read-selected"} ->
+        true
+
+      %{regions: regions} ->
+        Enum.any?(
+          regions,
+          &Enum.any?(&1.child_ids, fn child -> selected_row_control?(child, nodes) end)
+        )
+    end
   end
 
   defp named_link(assigns) do
@@ -371,7 +602,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         variant: variant,
         destructive?: destructive?,
         submit?: submit?,
-        disabled?: assigns.context.blocked || spent?
+        disabled?:
+          assigns.context.blocked || spent? ||
+            (submit? and Map.get(assigns.context, :disable_submit?, false))
       )
 
     ~H"""
@@ -387,6 +620,29 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     >
       {@node.content.label}
     </Button.button>
+    """
+  end
+
+  defp selection_button(assigns, pressed) do
+    assigns = assign(assigns, :pressed, pressed)
+
+    ~H"""
+    <Button.button
+      id={@dom_id}
+      variant={:tertiary}
+      disabled={@context.blocked}
+      aria-pressed={@pressed}
+      aria-label={@node.content.hint}
+      phx-click={node_event("extension-control", @context, @node.node_id)}
+    >
+      {@node.content.label}
+    </Button.button>
+    """
+  end
+
+  defp disabled_button(assigns) do
+    ~H"""
+    <Button.button id={@dom_id} variant={:secondary} disabled>{@node.content.label}</Button.button>
     """
   end
 
@@ -407,6 +663,65 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       <h3 :if={@node.content} class="zaq-text-h3">{@node.content.label}</h3>
       <.region :for={name <- ~w(header body footer)} name={name} node={@node} context={@context} />
     </.form>
+    """
+  end
+
+  defp inline_file_form(assigns) do
+    [picker_id, submit_id] = children(assigns.node, "body")
+    upload = upload_for(assigns.context, picker_id)
+    entry = List.first(upload.entries)
+
+    context =
+      Map.put(
+        assigns.context,
+        :disable_submit?,
+        not match?(%{valid?: true, cancelled?: false}, entry)
+      )
+
+    picker = assigns.context.view.graph.nodes[picker_id].node
+
+    remove =
+      if entry do
+        JS.push("extension-upload-remove",
+          target: context.target,
+          value: %{node: picker_id, view: context.token, ref: entry.ref}
+        )
+      end
+
+    assigns =
+      assign(assigns,
+        picker: picker,
+        submit_id: submit_id,
+        context: context,
+        remove: remove,
+        errors: Enum.map(upload_errors(upload), &upload_error/1),
+        entry_errors:
+          if(entry, do: Enum.map(upload_errors(upload, entry), &upload_error/1), else: [])
+      )
+
+    ~H"""
+    <FilePicker.inline_file_form
+      id={"#{@dom_id}-layout"}
+      form_id={@dom_id}
+      heading={@node.content && @node.content.label}
+      phx-target={@context.target}
+      phx-auto-recover="ignore"
+      phx-change={node_event("extension-upload-change", @context, @node.node_id)}
+      phx-submit={node_event("extension-submit", @context, @node.node_id)}
+    >
+      <.render_node context={@context} node_id={@picker.node_id} />
+      <.render_node context={@context} node_id={@submit_id} />
+      <:feedback>
+        <FilePicker.file_feedback
+          hint_id={"#{node_id(@context.id, @picker.node_id)}-hint"}
+          hint={@picker.content.hint}
+          errors={@errors}
+          entry_errors={@entry_errors}
+          on_remove={@remove}
+          disabled={@context.blocked}
+        />
+      </:feedback>
+    </FilePicker.inline_file_form>
     """
   end
 
@@ -518,8 +833,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     do: gettext("Sent to ZAQ Gateway when you submit. Never shown here again.")
 
   defp file_field(assigns) do
-    name = upload_name(assigns.context.id, assigns.node.node_id, assigns.context.token)
-    assigns = assign(assigns, :upload, Map.fetch!(assigns.context.uploads, name))
+    assigns = assign(assigns, :upload, upload_for(assigns.context, assigns.node.node_id))
 
     ~H"""
     <div class="zaq-layout-stack-tight">
@@ -557,6 +871,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     </div>
     """
   end
+
+  defp file_picker(assigns) do
+    assigns = assign(assigns, :upload, upload_for(assigns.context, assigns.node.node_id))
+
+    ~H"""
+    <FilePicker.file_picker
+      id={@dom_id}
+      upload={@upload}
+      label={@node.content.label}
+      prompt={@node.content.label}
+      accept={@node.binding.extension}
+      disabled={@context.blocked}
+      describedby={if(@node.content.hint, do: "#{@dom_id}-hint")}
+    />
+    """
+  end
+
+  defp upload_for(context, id),
+    do: Map.fetch!(context.uploads, upload_name(context.id, id, context.token))
 
   defp upload_error(:too_many_files), do: gettext("Choose only one file.")
   defp upload_error(:too_large), do: gettext("This file exceeds the allowed size.")
@@ -606,35 +939,18 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp multiselect_field(assigns) do
-    assigns =
-      assign(assigns,
-        name: "fields[#{assigns.node.node_id}][]",
-        selected: selected_ids(assigns.node.binding),
-        options: choice_options(assigns.node.binding)
-      )
-
     ~H"""
-    <div class="zaq-field-row-block">
-      <label for={@dom_id} class="zaq-field-label-uppercase zaq-text-caption">
-        {@node.content.label}
-      </label>
-      <input type="hidden" name={@name} value="" disabled={@context.blocked} />
-      <select
-        id={@dom_id}
-        name={@name}
-        class="zaq-control-text"
-        size={min(length(@options), 5)}
-        multiple
-        disabled={@context.blocked}
-        required={@node.binding.required == true or (@node.binding.min_selected || 0) > 0}
-      >
-        <option :for={{label, id} <- @options} value={id} selected={id in @selected}>{label}</option>
-      </select>
-      <FieldHint.field_messages
-        errors={Map.get(@context.field_errors, @node.node_id, [])}
-        hint={@node.content.hint}
-      />
-    </div>
+    <MultiSelect.multi_select
+      id={@dom_id}
+      name={"fields[#{@node.node_id}][]"}
+      label={@node.content.label}
+      selected={selected_ids(@node.binding)}
+      options={choice_options(@node.binding)}
+      disabled={@context.blocked}
+      required={@node.binding.required == true or (@node.binding.min_selected || 0) > 0}
+      errors={Map.get(@context.field_errors, @node.node_id, [])}
+      hint={@node.content.hint}
+    />
     """
   end
 
@@ -646,43 +962,21 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   defp selected_ids(_binding), do: []
 
   defp choice_field(assigns, segmented?) do
-    selected = List.first(selected_ids(assigns.node.binding))
-    assigns = assign(assigns, selected: selected, segmented?: segmented?)
+    assigns = assign(assigns, :variant, if(segmented?, do: :segmented, else: :standard))
 
     ~H"""
-    <fieldset
+    <RadioGroup.radio_group
       id={@dom_id}
+      name={"fields[#{@node.node_id}]"}
+      label={@node.content.label}
+      options={choice_options(@node.binding)}
+      selected={List.first(selected_ids(@node.binding))}
+      variant={@variant}
       disabled={@context.blocked}
-      aria-describedby={if(@node.content.hint, do: "#{@dom_id}-hint")}
-    >
-      <legend class="zaq-text-body-sm">{@node.content.label}</legend>
-      <div class={if(@segmented?, do: "zaq-toggle-group flex-wrap", else: "zaq-layout-stack-tight")}>
-        <label
-          :for={%{id: id, value: %{value: {:string_value, label}}} <- @node.binding.options}
-          class={
-            if(@segmented?,
-              do: "zaq-toggle-segment zaq-toggle-segment--text-only zaq-text-body-sm",
-              else: "zaq-checkbox-label zaq-text-body-sm"
-            )
-          }
-        >
-          <input
-            type="radio"
-            class={if(@segmented?, do: "sr-only")}
-            name={"fields[#{@node.node_id}]"}
-            value={id}
-            checked={id == @selected}
-            required={@node.binding.required == true}
-          />
-          {label}
-        </label>
-      </div>
-      <FieldHint.field_messages
-        errors={Map.get(@context.field_errors, @node.node_id, [])}
-        hint={@node.content.hint}
-        hint_id={"#{@dom_id}-hint"}
-      />
-    </fieldset>
+      required={@node.binding.required == true}
+      errors={Map.get(@context.field_errors, @node.node_id, [])}
+      hint={@node.content.hint}
+    />
     """
   end
 

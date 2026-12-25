@@ -18,7 +18,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Uploads do
 
   @doc "Configures native pickers using local node IDs and validated limits."
   def install(socket, prefix, token, view) do
-    for {id, %{profile: %{binding: :file}, node: %{binding: binding}}} <- view.graph.nodes,
+    for {id, %{profile: %{binding: profile}, node: %{binding: binding}}} <- view.graph.nodes,
+        profile in [:file, :file_picker],
         reduce: {socket, %{}} do
       {socket, pickers} ->
         name = Renderer.upload_name(prefix, id, token)

@@ -4,10 +4,13 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
 
   import Phoenix.LiveViewTest
 
+  alias Phoenix.LiveView.{UploadConfig, UploadEntry}
+
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     UiArgument,
     UiBinding,
     UiContent,
+    UiControl,
     UiDiscover,
     UiManifest,
     UiNode,
@@ -320,12 +323,143 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     assert Enum.all?(other, &(&1.version == 1))
   end
 
-  defp html(view) do
-    render_component(&Renderer.graph/1,
-      view: view,
-      id: "preview",
-      target: "#extension",
-      token: "view"
+  test "advertises all 55 native offers, including the 18 additive profiles at version one" do
+    expected = ~w(
+      button.disabled button.ghost button.read-select button.read-selected
+      display.datetime-seconds display.heading-minor display.heading-secondary display.metric-value
+      display.result-ref field.file-picker form.inline-file group.card-muted group.key-value-stacked
+      group.master-detail group.receipted group.summary-card group.upsell-card table.compact
+    )
+
+    offers = Renderer.offers()
+    assert length(offers) == 55
+
+    for key <- expected do
+      assert %UiVersionedKey{key: "zaq.#{key}", version: 1} in offers
+    end
+  end
+
+  test "a compact table keeps selection on an authorized READ and exposes both pressed states" do
+    nodes = [
+      %UiNode{
+        node_id: 1,
+        renderer_key: "zaq.table.compact",
+        regions: [%UiRegion{name: "header", child_ids: [2]}, body([3, 4])]
+      },
+      row(2, 5),
+      row(3, 6),
+      row(4, 7),
+      display(5, %UiContent{text: "Job"}),
+      read_button(6, "read-selected", "Inspect current job"),
+      read_button(7, "read-select", "Inspect queued job")
+    ]
+
+    offers = Renderer.offers()
+    assert {:ok, view} = View.validate(wire(nodes), catalog(offers), "inventory", :editable, [])
+    assert Renderer.supported?(view)
+    dom = html(view)
+    assert Enum.count(LazyHTML.query(dom, "tr#preview-node-3 button[aria-pressed=true]")) == 1
+    assert Enum.count(LazyHTML.query(dom, "tr#preview-node-4 button[aria-pressed=false]")) == 1
+
+    assert Enum.count(
+             LazyHTML.query(dom, ~s(button[aria-label="Inspect current job"][phx-click]))
+           ) == 1
+
+    filtered = Enum.reject(offers, &(&1.key == "zaq.table.compact"))
+
+    assert {:error, :unsupported_renderer} =
+             View.validate(wire(nodes), catalog(filtered), "inventory", :editable, [])
+  end
+
+  test "inline submit only enables for a valid local upload in the owning form" do
+    nodes = [
+      %UiNode{node_id: 1, renderer_key: "zaq.form.inline-file", regions: [body([2, 3])]},
+      %UiNode{
+        node_id: 2,
+        renderer_key: "zaq.field.file-picker",
+        content: %UiContent{label: "Choose an attachment", hint: "One file only"},
+        binding: %UiBinding{
+          id: "attachment",
+          role: :BINDING_ROLE_FILE_INPUT,
+          extension: ".txt",
+          max_bytes: 256,
+          required: true
+        }
+      },
+      %UiNode{
+        node_id: 3,
+        renderer_key: "zaq.button.secondary",
+        content: %UiContent{label: "Import"},
+        control: %UiControl{control_handle: "import", action: :MUTATE, submit: :FORM_FILE}
+      }
+    ]
+
+    assert {:ok, view} =
+             View.validate(wire(nodes), catalog(Renderer.offers()), "inventory", :editable,
+               file_extensions: [".txt"]
+             )
+
+    assert %{"2" => %{node: %{binding: %{id: "attachment"}}}} = Submission.inputs(view, 1)
+
+    for {entries, enabled?} <- [
+          {[], false},
+          {[%UploadEntry{ref: "entry", client_name: "report.txt", valid?: false}], false},
+          {[
+             %UploadEntry{
+               ref: "entry",
+               client_name: "report.txt",
+               valid?: true,
+               cancelled?: false
+             }
+           ], true}
+        ] do
+      name = Renderer.upload_name("preview", 2, "view")
+
+      upload = %UploadConfig{
+        name: name,
+        ref: "phx-picker",
+        entries: entries,
+        errors: [],
+        accept: :any,
+        max_entries: 1,
+        auto_upload?: false
+      }
+
+      dom = html(view, uploads: %{name => upload})
+      assert Enum.count(LazyHTML.query(dom, "#preview-node-1 input[type=file]")) == 1
+
+      assert Enum.count(LazyHTML.query(dom, "#preview-node-3[disabled]")) ==
+               if(enabled?, do: 0, else: 1)
+
+      assert text(dom, "#preview-node-2-hint") == "One file only"
+    end
+  end
+
+  defp row(id, cell) do
+    %UiNode{
+      node_id: id,
+      renderer_key: "zaq.group.table-row",
+      regions: [%UiRegion{name: "cells", child_ids: [cell]}]
+    }
+  end
+
+  defp read_button(id, renderer, name) do
+    %UiNode{
+      node_id: id,
+      renderer_key: "zaq.button.#{renderer}",
+      content: %UiContent{label: "Inspect", hint: name},
+      control: %UiControl{
+        control_handle: "read-#{id}",
+        action: :READ,
+        submit: :NO_SUBMISSION
+      }
+    }
+  end
+
+  defp html(view, options \\ []) do
+    render_component(
+      &Renderer.graph/1,
+      Keyword.merge([view: view, id: "preview", target: "#extension", token: "view"], options)
     )
     |> LazyHTML.from_fragment()
   end

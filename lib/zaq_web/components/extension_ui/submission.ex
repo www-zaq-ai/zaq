@@ -72,7 +72,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
 
   defp collect_fields(nodes, id, fields) do
     case Map.fetch!(nodes, id) do
-      %{profile: %{kind: :field}} = entry ->
+      %{profile: %{kind: kind}} = entry when kind in [:field, :file_picker] ->
         Map.put(fields, Integer.to_string(id), entry)
 
       %{node: node} ->

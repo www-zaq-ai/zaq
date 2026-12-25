@@ -128,6 +128,12 @@ An optional result label decorates the matching ordinal of a validated
 mutation receipt; it cannot change the status or survive rejection of the
 replacement effect.
 
+BO offers the compact history, detail, upload, and summary profiles through
+`ExtensionUI.Renderer`. It adapts them to the shared design-system components.
+Read-selection buttons expose the selected state supplied by the validated
+profile. The inline file submit becomes available only when its local picker
+has a valid entry.
+
 Discover and Manifest each allow 64 renderer entries. The host validates a
 view within the negotiated envelope limit, with at most 256 nodes, eight
 levels, four regions per node, 256 total regions and 255 child references.
