@@ -12,16 +12,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   alias Zaq.Engine.Extension
   alias ZaqWeb.Components.{BOModal, Drawer}
   alias ZaqWeb.Components.DesignSystem.Button
-  alias ZaqWeb.Components.ExtensionUI.{Client, Renderer, Submission, Uploads}
+  alias ZaqWeb.Components.ExtensionUI.{Client, PageRoute, Renderer, Submission, Uploads}
 
   @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
   def watch_catalog(socket, component_ids) do
     if connected?(socket), do: Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
 
-    attach_hook(socket, :extension_ui_catalog, :handle_info, fn
+    socket
+    |> put_private(:extension_catalog_listener, true)
+    |> attach_hook(:extension_ui_catalog, :handle_info, fn
       {:extension_ui_catalog_changed, server}, socket ->
         for id <- component_ids do
           send_update(__MODULE__, id: id, catalog_changed: server)
+        end
+
+        {:halt, socket}
+
+      {:bo_authorization_changed, _scope}, socket ->
+        for id <- component_ids do
+          send_update(__MODULE__, id: id, catalog_changed: nil)
         end
 
         {:halt, socket}
@@ -40,19 +49,24 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        timezone: nil,
        actor: nil,
        mount_request: nil,
+       mount_ref: nil,
        page_request: nil,
+       navigation: :inline,
        main: nil,
        drawer: nil,
        confirmation: nil,
        pending: nil,
        feedback: nil,
-       receipt: nil
+       receipt: nil,
+       retired_uploads: []
      )}
   end
 
   @impl true
+  def update(%{prune_uploads: true}, socket), do: {:ok, prune_uploads(socket)}
+
   def update(%{catalog_changed: server}, socket) do
-    if socket.assigns.server in [nil, server] && socket.assigns.actor do
+    if (is_nil(server) or socket.assigns.server in [nil, server]) && socket.assigns.actor do
       {:ok, reload(socket, socket.assigns.page_request)}
     else
       {:ok, socket}
@@ -60,8 +74,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   def update(%{request: request, current_user: user} = assigns, socket) do
-    actor = actor(user, socket.assigns.ui_session)
+    actor = Client.actor(user, socket.assigns.ui_session)
     server = Map.get(assigns, :server)
+    navigation = Map.get(assigns, :navigation, :inline)
+    same_operator? = {actor, server} == {socket.assigns.actor, socket.assigns.server}
 
     changed? =
       {request, actor, server} !=
@@ -73,9 +89,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         |> clear_views()
         |> assign(
           mount_request: request,
+          mount_ref: make_ref(),
           actor: actor,
           server: server,
-          receipt: nil,
+          receipt: if(navigation == :page_route and same_operator?, do: socket.assigns.receipt),
           page_request: request
         )
         |> load(request, :main)
@@ -83,7 +100,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         socket
       end
 
-    {:ok, assign(socket, id: assigns.id, timezone: Map.get(assigns, :timezone))}
+    {:ok,
+     assign(socket,
+       id: assigns.id,
+       timezone: Map.get(assigns, :timezone),
+       navigation: navigation
+     )}
   end
 
   @impl true
@@ -106,6 +128,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           spent={@main.spent}
           secret_revision={@main.secret_revision}
           field_errors={@main.field_errors}
+          ordinary_edits={@main.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
         />
@@ -130,6 +153,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           spent={@drawer.spent}
           secret_revision={@drawer.secret_revision}
           field_errors={@drawer.field_errors}
+          ordinary_edits={@drawer.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
         />
@@ -238,7 +262,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     with {:ok, _surface, entry, id} <- gesture(socket, params),
          %{node: %{target: target}, profile: %{kind: :link}} <-
            Map.get(entry.view.graph.nodes, id) do
-      {:noreply, reload(socket, %{surface: :page, target: target})}
+      {:noreply, navigate(socket, target)}
     else
       _ -> {:noreply, socket}
     end
@@ -247,6 +271,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def handle_event("extension-submit", %{"control" => submitter} = params, socket) do
     with {:ok, surface, entry, form_id} <- gesture(socket, params),
          {:ok, id} <- parse_node_id(submitter),
+         false <- MapSet.member?(entry.spent, id),
          {:ok, %{form_id: ^form_id, control: %{submit: mode}}} <- control(entry, id) do
       socket =
         update(socket, surface, fn entry ->
@@ -255,6 +280,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
       case submission(socket, entry, form_id, mode, params) do
         {:ok, submission} ->
+          socket = remember_edits(socket, surface, entry, form_id, submission)
           {:noreply, interact(socket, surface, entry, id, {:node, id}, submission, true)}
 
         :error ->
@@ -269,8 +295,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     with {:ok, _surface, entry, id} <- gesture(socket, params),
          {name, _binding} <- Map.get(entry.uploads, id),
          {complete, pending} <- uploaded_entries(socket, name),
-         true <- Enum.any?(complete ++ pending, &(&1.ref == ref)) do
-      {:noreply, cancel_upload(socket, name, ref)}
+         true <- Enum.any?(complete ++ pending, &(&1.ref == ref and not &1.cancelled?)) do
+      {:noreply, Uploads.cancel(socket, name, ref)}
     else
       _ -> {:noreply, socket}
     end
@@ -322,11 +348,6 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end
   end
 
-  defp actor(%{id: id, bo_session_nonce: nonce}, ui_session) when is_integer(id),
-    do: %{user_id: id, bo_session_nonce: nonce, ui_session: ui_session}
-
-  defp actor(_user, _ui_session), do: nil
-
   defp submission(_socket, entry, form_id, :FORM_VALUES, params) do
     fields = Map.get(params, "fields", %{})
     protected = Map.get(params, "protected_secret", %{})
@@ -348,12 +369,36 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp submission(_socket, _entry, _form_id, _mode, _params), do: :error
 
+  defp remember_edits(socket, surface, entry, form_id, {:values, %{fields: fields}}) do
+    by_binding = Map.new(fields, &{&1.id, &1.value})
+
+    edits =
+      for %{node: node} <- Map.values(Submission.inputs(entry.view, form_id)),
+          %{protected?: false} <- [entry.view.forms[form_id].bindings[node.binding.id]],
+          into: %{} do
+        {node.node_id, Map.get(by_binding, node.binding.id)}
+      end
+
+    update(socket, surface, &%{&1 | ordinary_edits: Map.merge(&1.ordinary_edits, edits)})
+  end
+
+  defp remember_edits(socket, _surface, _entry, _form_id, _submission), do: socket
+
   defp reload(socket, request) do
     socket
     |> clear_views()
     |> assign(:page_request, request)
     |> load(request, :main)
   end
+
+  defp navigate(%{assigns: %{navigation: :page_route}} = socket, target) do
+    case PageRoute.path(target) do
+      {:ok, path} -> push_patch(socket, to: path)
+      :error -> put_error(socket, :invalid_argument)
+    end
+  end
+
+  defp navigate(socket, target), do: reload(socket, %{surface: :page, target: target})
 
   defp clear_views(socket) do
     socket
@@ -372,7 +417,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   defp load(socket, request, surface, origin \\ nil) do
-    if connected?(socket) && socket.assigns.actor do
+    if connected?(socket) && socket.assigns.actor && is_map(request) do
       dispatch(socket, Map.put(request, :operation, :render), %{
         operation: :render,
         surface: surface,
@@ -404,12 +449,13 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     ref = make_ref()
     actor = socket.assigns.actor
     server = socket.assigns.server
+    mount_ref = socket.assigns.mount_ref
     view_pid = self()
 
     socket
     |> assign(pending: Map.put(pending, :ref, ref), feedback: nil)
     |> start_async({:extension_ui, ref}, fn ->
-      {actor, server, Client.request(request, actor, server, view_pid)}
+      {actor, server, mount_ref, Client.request(request, actor, server, view_pid)}
     end)
   end
 
@@ -423,37 +469,51 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end)
   end
 
-  defp apply_result(socket, pending, {:ok, {_actor, _server, {:ok, result}}}) do
+  defp apply_result(socket, pending, {:ok, {_actor, _server, _mount_ref, {:ok, result}}}) do
     case pending.operation do
       :render -> install(socket, pending.surface, result, pending.origin)
       :interact -> apply_reply(socket, pending, result)
     end
   end
 
-  defp apply_result(socket, pending, {:ok, {_actor, _server, {:error, :outcome_unknown}}}),
-    do: socket |> spend_control(pending) |> put_error(:outcome_unknown)
+  defp apply_result(
+         socket,
+         pending,
+         {:ok, {_actor, _server, _mount_ref, {:error, :outcome_unknown}}}
+       ),
+       do: reconcile_unknown(socket, pending)
 
-  defp apply_result(socket, _pending, {:ok, {_actor, _server, {:error, reason}}}),
+  defp apply_result(socket, _pending, {:ok, {_actor, _server, _mount_ref, {:error, reason}}}),
     do: put_error(socket, reason)
 
   defp apply_result(socket, %{mutation?: true} = pending, {:exit, _reason}),
-    do: socket |> spend_control(pending) |> put_error(:outcome_unknown)
+    do: reconcile_unknown(socket, pending)
 
   defp apply_result(socket, _pending, _result), do: put_error(socket, :unavailable)
+
+  defp reconcile_unknown(socket, pending) do
+    socket
+    |> spend_control(pending)
+    |> record_receipt(%{status: :MUTATION_STATUS_OUTCOME_UNKNOWN, items: []})
+  end
 
   defp install(socket, surface, %{view: view} = entry, origin) do
     socket = clear_uploads(socket, socket.assigns[surface])
 
     if Renderer.supported?(view) do
-      {socket, uploads} = Uploads.install(socket, surface_id(socket.assigns.id, surface), view)
+      token = Ecto.UUID.generate()
+
+      {socket, uploads} =
+        Uploads.install(socket, surface_id(socket.assigns.id, surface), token, view)
 
       entry =
         Map.merge(entry, %{
-          token: Ecto.UUID.generate(),
+          token: token,
           return_focus: origin,
           spent: MapSet.new(),
           secret_revision: 0,
           field_errors: %{},
+          ordinary_edits: %{},
           uploads: uploads
         })
 
@@ -486,8 +546,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp apply_effect(socket, _pending, {:close_drawer, true}), do: close_drawer(socket)
 
-  defp apply_effect(socket, _pending, {:navigate, target}),
-    do: reload(socket, %{surface: :page, target: target})
+  defp apply_effect(socket, _pending, {:navigate, target}), do: navigate(socket, target)
 
   defp apply_effect(socket, %{surface: surface}, {:confirmation, confirmation}) do
     entry = socket.assigns[surface]
@@ -512,7 +571,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp apply_effect(socket, _pending, _effect), do: socket
 
-  defp discard_result(socket, {:ok, {actor, server, {:ok, result}}}) do
+  defp discard_result(socket, {:ok, {actor, server, mount_ref, {:ok, result}}}) do
     socket =
       case result do
         %{instance: instance} ->
@@ -525,15 +584,15 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           socket
       end
 
-    if {actor, server} == {socket.assigns.actor, socket.assigns.server} do
+    if mount_ref == socket.assigns.mount_ref do
       record_receipt(socket, Map.get(result, :receipt))
     else
       socket
     end
   end
 
-  defp discard_result(socket, {:ok, {actor, server, {:error, :outcome_unknown}}}) do
-    if {actor, server} == {socket.assigns.actor, socket.assigns.server} do
+  defp discard_result(socket, {:ok, {_actor, _server, mount_ref, {:error, :outcome_unknown}}}) do
+    if mount_ref == socket.assigns.mount_ref do
       record_receipt(socket, %{status: :MUTATION_STATUS_OUTCOME_UNKNOWN, items: []})
     else
       socket
@@ -550,8 +609,26 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     |> cleanup(%{operation: :close, instance: entry.instance})
   end
 
-  defp clear_uploads(socket, %{uploads: uploads}), do: Uploads.clear(socket, uploads)
+  defp clear_uploads(socket, %{uploads: uploads}) when map_size(uploads) > 0 do
+    {socket, retired} = Uploads.retire(socket, uploads)
+
+    case socket.assigns.retired_uploads do
+      [] -> socket |> assign(:retired_uploads, retired) |> prune_uploads()
+      names -> assign(socket, :retired_uploads, retired ++ names)
+    end
+  end
+
   defp clear_uploads(socket, _entry), do: socket
+
+  defp prune_uploads(socket) do
+    {socket, waiting} = Uploads.prune(socket, socket.assigns.retired_uploads)
+
+    if waiting != [] do
+      send_update_after(__MODULE__, [id: socket.assigns.id, prune_uploads: true], 50)
+    end
+
+    assign(socket, :retired_uploads, waiting)
+  end
 
   defp maybe_spend_control(socket, _pending, nil), do: socket
   defp maybe_spend_control(socket, pending, _receipt), do: spend_control(socket, pending)
@@ -657,6 +734,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp put_notice(socket, %{text: text}), do: assign(socket, :feedback, {:info, text})
 
   defp put_error(socket, reason) when reason in [:unauthorized, :ERROR_CODE_DENIED] do
+    if socket.assigns.navigation == :page_route, do: send(self(), :extension_page_denied)
     socket |> clear_views() |> assign(:receipt, nil)
   end
 

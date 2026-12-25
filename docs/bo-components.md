@@ -23,6 +23,11 @@ Every BO LiveView template **must** open with `<ZaqWeb.Components.BOLayout.bo_la
 
 The LiveView must assign `current_path` (the request path string, e.g. `"/bo/my-page"`) so the sidebar highlights the active nav item correctly.
 
+The System extensions section uses the authenticated, cached Gateway catalog.
+It lists authorized menu entries in label order and links only to registered
+pages that need no arguments. Catalog or account authorization changes refresh
+it independently of native navigation.
+
 The content slot is `#bo-content`. Sidebar collapse is client-owned state, retained
 by the main app's LiveView DOM callback across server patches. Viewport-filling
 screens must account for a wrapping BO header rather than assume it stays 56px

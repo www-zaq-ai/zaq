@@ -46,6 +46,18 @@
             }
           >{label}</ZaqWeb.Components.DesignSystem.Button.button>
           <ZaqWeb.Components.DesignSystem.Button.button
+            :for={tab <- @extension_tabs}
+            id={"#{tab.id}-tab"}
+            variant={:tertiary}
+            phx-click="switch_tab"
+            phx-value-tab={tab.id}
+            aria-current={if @active_tab == tab.id, do: "page", else: "false"}
+            active={@active_tab == tab.id}
+            class="w-full justify-start zaq-focus-visible"
+          >
+            {tab.label}
+          </ZaqWeb.Components.DesignSystem.Button.button>
+          <ZaqWeb.Components.DesignSystem.Button.button
             :if={BOActor.super_admin?(@current_user)}
             id="gateway-enrollment-link"
             variant={:tertiary}
@@ -60,6 +72,14 @@
 
     <%!-- Content --%>
     <div class="w-full flex-1 min-w-0">
+      <div hidden={is_nil(@extension_tab)}>
+        <.live_component
+          module={Host}
+          id={@extension_host_id}
+          request={@extension_tab && @extension_tab.request}
+          current_user={@current_user}
+        />
+      </div>
       <ZaqWeb.Live.BO.System.SystemConfig.PeopleAccessTab.panel
         :if={@active_tab == :people_access}
         form={@people_access_form}

@@ -11,6 +11,7 @@ defmodule ZaqWeb.Components.BOLayout do
   alias Zaq.System
   alias ZaqWeb.Components.ChannelIcons
   alias ZaqWeb.Components.DesignSystem.{FeedbackBanner, PageHeader}
+  alias ZaqWeb.Components.ExtensionUI.Sidebar
   use ZaqWeb, :verified_routes
 
   attr :current_user, :map, required: true
@@ -71,7 +72,7 @@ defmodule ZaqWeb.Components.BOLayout do
       |> assign(:app_version, app_version)
       |> assign(:update_badge_enabled, update_badge_enabled)
       |> assign(:nav_sections, nav_sections)
-      |> assign(:nav_section_ids, Enum.map(nav_sections, & &1.id))
+      |> assign(:nav_section_ids, Enum.map(nav_sections, & &1.id) ++ ["section-extensions"])
 
     ~H"""
     <div class="min-h-screen flex" style="background: var(--zaq-surface-color-base);" id="bo-root">
@@ -329,6 +330,13 @@ defmodule ZaqWeb.Components.BOLayout do
               />
             </.nav_section>
           <% end %>
+          <.live_component
+            :if={match?(%Zaq.Accounts.User{}, @current_user)}
+            module={Sidebar}
+            id="extension-sidebar"
+            current_user={@current_user}
+            current_path={@current_path}
+          />
         </nav>
 
         <div class="zaq-sidebar-footer p-3 flex-shrink-0 space-y-3">
@@ -665,6 +673,36 @@ defmodule ZaqWeb.Components.BOLayout do
   end
 
   # ── Nav Section with dropdown ────────────────────────────────────────
+  attr :entries, :list, required: true
+  attr :current_path, :string, required: true
+
+  def extension_navigation(assigns) do
+    active? = Enum.any?(assigns.entries, &nav_path_active?(&1.href, assigns.current_path))
+    assigns = assign(assigns, :active?, active?)
+
+    ~H"""
+    <.nav_section
+      :if={@entries != []}
+      id="section-extensions"
+      label={Gettext.dgettext(ZaqWeb.Gettext, "default", "System extensions")}
+      icon="system"
+      current_path={@current_path}
+      active={@active?}
+      open
+    >
+      <:item
+        :for={item <- @entries}
+        href={item.href}
+        icon={item.icon}
+        icon_namespace="section"
+        label={item.label}
+        active={nav_path_active?(item.href, @current_path)}
+      />
+    </.nav_section>
+    """
+  end
+
+  defp nav_path_active?(href, path), do: href == path or String.starts_with?(path, href <> "/")
 
   attr :id, :string, required: true
   attr :label, :string, required: true
@@ -676,6 +714,7 @@ defmodule ZaqWeb.Components.BOLayout do
   slot :item do
     attr :href, :string, required: true
     attr :icon, :string, required: true
+    attr :icon_namespace, :string
     attr :label, :string, required: true
     attr :active, :boolean
   end
@@ -725,9 +764,11 @@ defmodule ZaqWeb.Components.BOLayout do
           <div class="nav-item-wrap">
             <a
               href={item.href}
+              aria-current={item.active && "page"}
+              aria-label={item.label}
               class={if(item.active, do: "zaq-sidebar-nav-item-active", else: "zaq-sidebar-nav-item")}
             >
-              <.nav_icon icon={item.icon} />
+              <.nav_icon icon={item.icon} namespace={Map.get(item, :icon_namespace, "nav")} />
               <span class="nav-label zaq-text-body-sm transition-all duration-200 whitespace-nowrap flex-1">
                 {item.label}
               </span>
@@ -751,11 +792,12 @@ defmodule ZaqWeb.Components.BOLayout do
   # ── Icon component ───────────────────────────────────────────────────
 
   attr :icon, :string, required: true
+  attr :namespace, :string, default: "nav"
 
   defp nav_icon(assigns) do
     ~H"""
     <ZaqWeb.Components.IconRegistry.icon
-      namespace="nav"
+      namespace={@namespace}
       name={@icon}
       class="w-[18px] h-[18px] flex-shrink-0"
     />

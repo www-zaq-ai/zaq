@@ -10,10 +10,22 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   import ZaqWeb.Components.DesignSystem.Checkbox, only: [checkbox: 1]
   import ZaqWeb.Components.DesignSystem.FeedbackBanner, only: [feedback_banner: 1]
   import ZaqWeb.Components.DesignSystem.Link, only: [nav_link: 1]
+  import ZaqWeb.Components.SearchableSelect, only: [searchable_select: 1]
+  import ZaqWeb.Select, only: [select: 1]
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.UiVersionedKey
   alias Zaq.Engine.Extension.UI.View
-  alias ZaqWeb.Components.DesignSystem.{Button, SecretInput, StatusPill, Table}
+
+  alias ZaqWeb.Components.DesignSystem.{
+    Button,
+    FieldHint,
+    Input,
+    SecretInput,
+    StatusPill,
+    Switch,
+    Table
+  }
+
   alias ZaqWeb.Components.IconRegistry
 
   @icons %{"settings" => {"section", "system"}}
@@ -47,6 +59,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   attr :uploads, :map, default: %{}
   attr :secret_revision, :integer, default: 0
   attr :field_errors, :map, default: %{}
+  attr :ordinary_edits, :map, default: %{}
 
   def graph(assigns) do
     context =
@@ -61,7 +74,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         :timezone,
         :uploads,
         :secret_revision,
-        :field_errors
+        :field_errors,
+        :ordinary_edits
       ])
       |> Map.merge(%{bindings: bindings(), header?: false})
 
@@ -84,6 +98,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   @doc "Creates a stable DOM ID for a validated node within a host surface."
   def node_id(prefix, id), do: "#{prefix}-node-#{id}"
 
+  @doc "Names an upload for a single installed view so its replacement cannot reuse it."
+  def upload_name(prefix, id, token), do: "#{node_id(prefix, id)}-#{token}"
+
   defp bindings do
     %{
       {"zaq.group.stack", 1} => &layout(&1, "zaq-layout-stack"),
@@ -101,10 +118,20 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       {"zaq.display.notice", 1} => &notice/1,
       {"zaq.display.icon", 1} => &display_icon/1,
       {"zaq.display.divider", 1} => &divider/1,
+      {"zaq.field.text", 1} => &text_field(&1, "text"),
+      {"zaq.field.text", 2} => &text_field(&1, "text"),
+      {"zaq.field.textarea", 1} => &text_field(&1, "textarea"),
+      {"zaq.field.textarea", 2} => &text_field(&1, "textarea"),
+      {"zaq.field.number", 1} => &scalar_field(&1, "number"),
+      {"zaq.field.date", 1} => &scalar_field(&1, "date"),
       {"zaq.field.checkbox", 1} => &checkbox_field/1,
+      {"zaq.field.switch", 1} => &switch_field/1,
       {"zaq.field.password", 1} => &password_field/1,
       {"zaq.field.file", 1} => &file_field/1,
       {"zaq.field.radio", 1} => &choice_field(&1, false),
+      {"zaq.field.select", 1} => &select_field(&1, :plain),
+      {"zaq.field.searchable-select", 1} => &select_field(&1, :searchable),
+      {"zaq.field.multiselect", 1} => &multiselect_field/1,
       {"zaq.field.segmented-radio", 1} => &choice_field(&1, true),
       {"zaq.form.standard", 1} => &form_node/1,
       {"zaq.table.native", 1} => &table_node/1,
@@ -123,9 +150,17 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     render = Map.fetch!(context.bindings, binding_key(entry))
 
     assigns
-    |> assign(node: entry.node, dom_id: node_id(context.id, id))
+    |> assign(
+      node: node_with_edit(entry.node, context.ordinary_edits),
+      dom_id: node_id(context.id, id)
+    )
     |> render.()
   end
+
+  defp node_with_edit(node, edits) when is_map_key(edits, node.node_id),
+    do: put_in(node.binding.initial, Map.fetch!(edits, node.node_id))
+
+  defp node_with_edit(node, _edits), do: node
 
   defp region(assigns) do
     ~H"""
@@ -394,6 +429,73 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     """
   end
 
+  defp switch_field(assigns) do
+    ~H"""
+    <Switch.switch
+      id={@dom_id}
+      name={"fields[#{@node.node_id}]"}
+      label={@node.content.label}
+      description={@node.content.hint}
+      layout={:setting_row}
+      checked={match?(%{value: {:boolean_value, true}}, @node.binding.initial)}
+      disabled={@context.blocked}
+      errors={Map.get(@context.field_errors, @node.node_id, [])}
+    />
+    """
+  end
+
+  defp text_field(%{node: %{binding: %{confidential: true}}} = assigns, "text"),
+    do: password_field(assigns)
+
+  defp text_field(assigns, type), do: scalar_field(assigns, type)
+
+  defp scalar_field(assigns, type) do
+    binding = assigns.node.binding
+    protected? = binding.confidential == true
+    namespace = if protected?, do: "protected_secret", else: "fields"
+    revision = assigns.context.secret_revision
+
+    assigns =
+      assign(assigns,
+        type: type,
+        protected?: protected?,
+        input_id: if(protected?, do: "#{assigns.dom_id}-value-#{revision}", else: assigns.dom_id),
+        name: "#{namespace}[#{assigns.node.node_id}]",
+        step: input_step(binding.value_kind)
+      )
+
+    ~H"""
+    <div id={if(@protected?, do: "#{@dom_id}-entry-#{@context.secret_revision}")}>
+      <Input.input
+        id={@input_id}
+        name={@name}
+        type={@type}
+        label={@node.content.label}
+        hint={@node.content.hint}
+        hint_id={"#{@input_id}-hint"}
+        value={if(!@protected?, do: input_value(@node.binding.initial))}
+        min={input_value(@node.binding.minimum)}
+        max={input_value(@node.binding.maximum)}
+        maxlength={@node.binding.max_utf8_bytes}
+        step={@step}
+        autocomplete={if(@protected?, do: "off")}
+        spellcheck={if(@protected?, do: "false")}
+        required={@node.binding.required == true}
+        disabled={@context.blocked}
+        errors={Map.get(@context.field_errors, @node.node_id, [])}
+        aria-describedby={if(@node.content.hint, do: "#{@input_id}-hint")}
+      />
+      <p :if={@protected?} class="zaq-text-caption">{protected_field_hint()}</p>
+    </div>
+    """
+  end
+
+  defp input_value(nil), do: nil
+  defp input_value(%{value: {_tag, value}}), do: value
+
+  defp input_step(:UI_VALUE_KIND_NUMBER), do: "any"
+  defp input_step(_kind), do: nil
+
   defp password_field(assigns) do
     ~H"""
     <div id={"#{@dom_id}-entry-#{@context.secret_revision}"}>
@@ -407,12 +509,17 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         required={@node.binding.required == true}
         disabled={@context.blocked}
       />
+      <p class="zaq-text-caption">{protected_field_hint()}</p>
     </div>
     """
   end
 
+  defp protected_field_hint,
+    do: gettext("Sent to ZAQ Gateway when you submit. Never shown here again.")
+
   defp file_field(assigns) do
-    assigns = assign(assigns, :upload, Map.fetch!(assigns.context.uploads, assigns.dom_id))
+    name = upload_name(assigns.context.id, assigns.node.node_id, assigns.context.token)
+    assigns = assign(assigns, :upload, Map.fetch!(assigns.context.uploads, name))
 
     ~H"""
     <div class="zaq-layout-stack-tight">
@@ -456,13 +563,90 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   defp upload_error(:invalid_size), do: gettext("Choose a nonempty file within the size limit.")
   defp upload_error(_error), do: gettext("Choose a file with the requested extension.")
 
-  defp choice_field(assigns, segmented?) do
-    selected =
-      case assigns.node.binding.initial do
-        %{value: {:selection, %{option_ids: [id]}}} -> id
-        _ -> nil
-      end
+  defp select_field(assigns, variant) do
+    assigns =
+      assign(assigns,
+        variant: variant,
+        selected: List.first(selected_ids(assigns.node.binding)),
+        options: choice_options(assigns.node.binding),
+        errors: Map.get(assigns.context.field_errors, assigns.node.node_id, [])
+      )
 
+    ~H"""
+    <fieldset disabled={@context.blocked}>
+      <.select
+        :if={@variant == :plain}
+        id={@dom_id}
+        name={"fields[#{@node.node_id}]"}
+        label={@node.content.label}
+        value={@selected}
+        options={@options}
+        prompt={gettext("Select…")}
+        errors={@errors}
+        hint={@node.content.hint}
+      />
+      <.searchable_select
+        :if={@variant == :searchable}
+        id={@dom_id}
+        name={"fields[#{@node.node_id}]"}
+        label={@node.content.label}
+        label_position="block"
+        value={@selected}
+        options={@options}
+        placeholder={gettext("Search…")}
+        empty_label={gettext("Select…")}
+      />
+      <FieldHint.field_messages
+        :if={@variant == :searchable}
+        errors={@errors}
+        hint={@node.content.hint}
+      />
+    </fieldset>
+    """
+  end
+
+  defp multiselect_field(assigns) do
+    assigns =
+      assign(assigns,
+        name: "fields[#{assigns.node.node_id}][]",
+        selected: selected_ids(assigns.node.binding),
+        options: choice_options(assigns.node.binding)
+      )
+
+    ~H"""
+    <div class="zaq-field-row-block">
+      <label for={@dom_id} class="zaq-field-label-uppercase zaq-text-caption">
+        {@node.content.label}
+      </label>
+      <input type="hidden" name={@name} value="" disabled={@context.blocked} />
+      <select
+        id={@dom_id}
+        name={@name}
+        class="zaq-control-text"
+        size={min(length(@options), 5)}
+        multiple
+        disabled={@context.blocked}
+        required={@node.binding.required == true or (@node.binding.min_selected || 0) > 0}
+      >
+        <option :for={{label, id} <- @options} value={id} selected={id in @selected}>{label}</option>
+      </select>
+      <FieldHint.field_messages
+        errors={Map.get(@context.field_errors, @node.node_id, [])}
+        hint={@node.content.hint}
+      />
+    </div>
+    """
+  end
+
+  defp choice_options(binding) do
+    for %{id: id, value: %{value: {:string_value, label}}} <- binding.options, do: {label, id}
+  end
+
+  defp selected_ids(%{initial: %{value: {:selection, %{option_ids: ids}}}}), do: ids
+  defp selected_ids(_binding), do: []
+
+  defp choice_field(assigns, segmented?) do
+    selected = List.first(selected_ids(assigns.node.binding))
     assigns = assign(assigns, selected: selected, segmented?: segmented?)
 
     ~H"""
@@ -493,9 +677,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
           {label}
         </label>
       </div>
-      <span :if={@node.content.hint} id={"#{@dom_id}-hint"} class="zaq-text-body-sm">
-        {@node.content.hint}
-      </span>
+      <FieldHint.field_messages
+        errors={Map.get(@context.field_errors, @node.node_id, [])}
+        hint={@node.content.hint}
+        hint_id={"#{@dom_id}-hint"}
+      />
     </fieldset>
     """
   end

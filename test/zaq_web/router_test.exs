@@ -32,6 +32,23 @@ defmodule ZaqWeb.RouterTest do
     refute conn.status == 404
   end
 
+  test "extension deep links require a BO session", %{conn: conn} do
+    assert redirected_to(get(conn, "/bo/extensions/example.analytics/reports/0")) == "/bo/login"
+  end
+
+  test "extension deep links cannot bypass a required BO password change", %{conn: conn} do
+    user = super_admin_fixture(%{must_change_password: true})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    assert redirected_to(get(conn, "/bo/extensions/example.analytics/reports/0")) ==
+             "/bo/change-password"
+  end
+
+  test "an undeclared extension page does not disclose provider metadata", %{authed_conn: conn} do
+    assert {:ok, _view, html} = live(conn, "/bo/extensions/example.analytics/reports/0")
+    assert html =~ "This extension page is unavailable."
+  end
+
   test "channels health route is wired", %{conn: conn} do
     conn = get(conn, "/channels/health")
     assert %{"status" => "ok"} = json_response(conn, 200)

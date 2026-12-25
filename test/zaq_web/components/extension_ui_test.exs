@@ -1,12 +1,33 @@
 defmodule ZaqWeb.Components.ExtensionUITest do
   use ZaqWeb.ConnCase, async: false
 
+  import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
 
   alias Zaq.Accounts
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiDiscover, UiTarget, UiVersionedKey}
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    GatewayEnvelope,
+    GatewayHello,
+    UiBinding,
+    UiContent,
+    UiControl,
+    UiDeclaration,
+    UiDiscover,
+    UiManifest,
+    UiNode,
+    UiOutcome,
+    UiProvider,
+    UiRegion,
+    UiReply,
+    UiTarget,
+    UiVersionedKey,
+    UiView
+  }
+
+  alias Zaq.ExtensionGateway
   alias Zaq.ExtensionGateway.Rust
   alias ZaqWeb.Components.ExtensionUI.{Host, Renderer}
 
@@ -34,6 +55,58 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       />
       """
     end
+  end
+
+  test "provider field errors preserve ordinary edits and clear protected inputs", %{conn: conn} do
+    {server, gateway} = start_validation_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "validation", request: page("validation", "form")}]
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, validation_view()}})
+    render_async(view, 2_000)
+
+    form_id = "#validation-main-node-1"
+    password = "#{form_id} input[type=password]"
+    marker = "synthetic-protected-é"
+
+    log =
+      capture_log(fn ->
+        view
+        |> form(form_id, %{fields: %{"2" => "-17"}, protected_secret: %{"3" => marker}})
+        |> put_submitter("#{form_id} button[type=submit]")
+        |> render_submit()
+
+        assert_receive {:gateway_ui_request, ^gateway, interaction_id,
+                        %{operation: {:interact, %{submission: {:values, values}}}}},
+                       2_000
+
+        assert [%{id: "count", value: %{value: {:integer_value, -17}}}] = values.fields
+        assert [%{binding_id: "secret", data: ^marker}] = values.protected_text
+
+        push_peer_reply(gateway, interaction_id, %UiReply{
+          mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+          outcome: {:validation_present, true},
+          field_outcomes: [
+            %UiOutcome{
+              domain: :OUTCOME_DOMAIN_FIELD,
+              binding_id: "secret",
+              field_code: :FIELD_CODE_INVALID
+            }
+          ]
+        })
+
+        refute render_async(view, 2_000) =~ marker
+      end)
+
+    refute log =~ marker
+    assert has_element?(view, "#{form_id} input[type=number][value='-17']")
+    assert has_element?(view, "#{form_id} .zaq-field-error", "This value is invalid.")
+    assert has_element?(view, "#{password}[id$='-value-1']")
+    refute has_element?(view, "#{password}[value]:not([value=''])")
+    assert has_element?(view, "#{form_id} button[type=submit][disabled]")
+    refute has_element?(view, "#validation [role=status]", "Changes applied.")
   end
 
   @tag :ui_inventory_fixture
@@ -93,6 +166,104 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(view, "#details-main-node-3", "7")
     refute has_element?(view, "#details a", "Item 7")
     assert has_element?(view, "#audit", "Audit log")
+  end
+
+  @tag :ui_inventory_fixture
+  test "protected extension routes resolve positional URLs and navigate named links", %{
+    conn: conn
+  } do
+    {server, gateway, _root} = start_named_inventory()
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    base = "/bo/extensions/#{@inventory}"
+
+    {:ok, detail, _html} = live(conn, "#{base}/item/8")
+    render_async(detail, 2_000)
+    assert has_element?(detail, "#extension-page-content h2", "Inventory item")
+    assert has_element?(detail, "#extension-page-content-main-node-3", "8")
+
+    {:ok, view, _html} = live(conn, "#{base}/inventory")
+    render_async(view, 2_000)
+    assert has_element?(view, "#extension-sidebar a[aria-current=page][href='#{base}/inventory']")
+    assert has_element?(view, "#bo-sidebar a[href='/bo/dashboard']", "Dashboard")
+    view |> element("#extension-page-content a", "Item 7") |> render_click()
+    assert_patch(view, "#{base}/item?item=7")
+    render_async(view, 2_000)
+    assert has_element?(view, "#extension-page-content-main-node-3", "7")
+
+    render_patch(view, "#{base}/inventory")
+    render_async(view, 2_000)
+    assert has_element?(view, "#extension-page-content a", "Item 7")
+
+    render_patch(view, "#{base}/item?item=7&item=8")
+    assert has_element?(view, "[role=status]", "This extension page is unavailable.")
+    refute has_element?(view, "#extension-page-content h2", "Inventory item")
+
+    staff = staff_fixture()
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
+    render_async(detail, 2_000)
+    refute has_element?(detail, "#extension-sidebar a")
+
+    assert {:ok, {generation, revision}, _catalog} = Extension.ui_catalog(server: server)
+    assert Rust.invalidate_catalog(gateway)
+
+    wait_for_catalog(server, 250, fn context ->
+      match?({^generation, current} when current > revision, context)
+    end)
+
+    render_async(detail, 2_000)
+    assert has_element?(detail, "[role=status]", "This extension page is unavailable.")
+    refute has_element?(detail, "#extension-page-content h2", "Inventory item")
+    refute has_element?(detail, "#extension-sidebar a")
+  end
+
+  @tag :ui_inventory_fixture
+  test "System Configuration hosts and retires a namespaced Gateway tab", %{conn: conn} do
+    start_named_inventory()
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    tab = "ext.#{@inventory}.inventory"
+    url = "/bo/system-config?tab=#{tab}"
+    selector = "#system-configuration-extension"
+
+    {:ok, view, _html} = live(conn, url)
+    render_async(view, 2_000)
+
+    assert has_element?(
+             view,
+             "button[phx-value-tab='#{tab}'][aria-current=page]",
+             "Inventory settings"
+           )
+
+    assert has_element?(view, "#{selector} input[type=checkbox]")
+
+    view
+    |> form("#{selector} form", fields: %{"3" => "false"})
+    |> put_submitter("#{selector} button[type=submit]")
+    |> render_submit()
+
+    render_async(view, 2_000)
+    assert has_element?(view, "#{selector} [role=status]", "No changes were applied.")
+
+    view |> element("#ai-credentials-tab") |> render_click()
+    assert_patch(view, "/bo/system-config?tab=ai_credentials")
+    refute has_element?(view, "#{selector} form")
+
+    render_patch(view, url)
+    render_async(view, 2_000)
+    assert has_element?(view, "#{selector} input[type=checkbox]")
+    refute has_element?(view, "#{selector} [role=status]", "No changes were applied.")
+
+    staff = staff_fixture()
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
+    render_async(view, 2_000)
+    refute has_element?(view, "button[phx-value-tab='#{tab}']")
+    refute has_element?(view, "#{selector} form")
+    assert has_element?(view, "#ai-credentials-tab[aria-current=page]")
+
+    render_patch(view, url)
+    refute has_element?(view, "#{selector} form")
   end
 
   @tag :ui_inventory_fixture
@@ -181,9 +352,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#{password}[value]:not([value=''])")
 
     upload_form = "#checkpoint-main-node-6"
+    upload_name = upload_input_name(view, upload_form)
 
     invalid =
-      file_input(view, upload_form, "checkpoint-main-node-7", [
+      file_input(view, upload_form, upload_name, [
         %{name: "probe.txt", content: "x", type: "application/octet-stream"}
       ])
 
@@ -199,7 +371,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#{upload_form}", "probe.txt")
 
     upload =
-      file_input(view, upload_form, "checkpoint-main-node-7", [
+      file_input(view, upload_form, upload_name, [
         %{name: "probe.zaqlic", content: <<0, 255>>, type: "application/octet-stream"}
       ])
 
@@ -253,10 +425,80 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   @tag :ui_interactions_fixture
+  test "an invalid effect cannot hide a valid receipt or unspend the mutation", %{conn: conn} do
+    server = start_gateway(Renderer.offers(), :interactions)
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+
+    view |> element("#checkpoint button", "bad-effect") |> render_click()
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+    assert has_element?(view, "#checkpoint button[disabled]", "bad-effect")
+
+    view |> element("#checkpoint button", "invalid-item") |> render_click()
+    render_async(view, 2_000)
+
+    assert has_element?(view, "#checkpoint button[disabled]", "invalid-item")
+    assert has_element?(view, "#checkpoint", "Gateway could not confirm the outcome.")
+    refute has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+  end
+
+  @tag :ui_interactions_fixture
+  test "upload selections are bounded and discarded on invalidation", %{conn: conn} do
+    {server, gateway, _root} = start_peer(Renderer.offers(), :interactions)
+    user = super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
+
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    render_async(view, 2_000)
+
+    upload_form = "#checkpoint-main-node-6"
+    upload_name = upload_input_name(view, upload_form)
+
+    for {filename, bytes, error} <- [
+          {"empty.zaqlic", "", "Choose a nonempty file within the size limit."},
+          {"large.zaqlic", <<0, 1, 2, 3, 4>>, "This file exceeds the allowed size."}
+        ] do
+      upload = file_input(view, upload_form, upload_name, [%{name: filename, content: bytes}])
+      assert {:error, _} = render_upload(upload, filename)
+      assert has_element?(view, "#{upload_form} [role=alert]", error)
+      view |> element("#{upload_form} button", "Remove file") |> render_click()
+    end
+
+    upload =
+      file_input(view, upload_form, upload_name, [%{name: "stale.zaqlic", content: <<0, 255>>}])
+
+    assert render_upload(upload, "stale.zaqlic") =~ "stale.zaqlic"
+    assert {:ok, {generation, revision}, _catalog} = Extension.ui_catalog(server: server)
+    assert Rust.invalidate_catalog(gateway)
+
+    wait_for_catalog(server, 250, fn context ->
+      match?({^generation, current} when current > revision, context)
+    end)
+
+    render_async(view, 2_000)
+    assert has_element?(view, upload_form)
+    refute has_element?(view, upload_form, "stale.zaqlic")
+    refute upload_input_name(view, upload_form) == upload_name
+
+    view
+    |> form(upload_form)
+    |> put_submitter("#{upload_form} button[type=submit]")
+    |> render_submit()
+
+    assert has_element?(view, "#checkpoint", "Some values could not be submitted.")
+    refute has_element?(view, "#checkpoint [role=status]", "Changes applied.")
+  end
+
+  @tag :ui_interactions_fixture
   test "invalidation preserves a pending receipt and authorization loss withholds it", %{
     conn: conn
   } do
-    {server, gateway} = start_peer(Renderer.offers(), :interactions)
+    {server, gateway, _root} = start_peer(Renderer.offers(), :interactions)
     user = super_admin_fixture(%{must_change_password: false})
     mounts = [%{id: "checkpoint", request: page(@inventory, "interactions")}]
 
@@ -297,12 +539,131 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     )
   end
 
+  defp start_validation_peer do
+    directory = Path.join(System.tmp_dir!(), "zv-#{System.unique_integer([:positive])}")
+    settings = ExtensionGateway.certificates!(directory)
+
+    gateway =
+      ExtensionGateway.start!(directory,
+        hello:
+          {:hello,
+           %GatewayHello{
+             selected_version: 1,
+             capabilities: ~w(health.v1 ui.v2),
+             max_envelope_bytes: 65_536
+           }}
+      )
+
+    on_exit(fn ->
+      ExtensionGateway.stop(gateway)
+      File.rm_rf!(directory)
+    end)
+
+    renderers =
+      for key <- ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard),
+          do: %UiVersionedKey{key: key, version: 1}
+
+    runtime =
+      start_supervised!({
+        Extension,
+        name: nil, settings: settings, ui_catalog: {%UiDiscover{renderer_offers: renderers}, []}
+      })
+
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:discover, _}}}, 2_000
+    declaration = %UiDeclaration{id: "form", title: "Validation", role: :DECLARATION_ROLE_PAGE}
+
+    manifest = %UiManifest{
+      manifest_revision: "validation",
+      selected_renderers: renderers,
+      providers: [%UiProvider{provider_id: "validation", declarations: [declaration]}]
+    }
+
+    push_peer_reply(gateway, id, %UiReply{outcome: {:manifest, manifest}})
+    wait_for_catalog(runtime, 250, fn _context -> true end)
+    {runtime, gateway}
+  end
+
+  defp validation_view do
+    form = %UiNode{
+      node_id: 1,
+      renderer_key: "zaq.form.standard",
+      regions: [%UiRegion{name: "body", child_ids: [2, 3, 4]}]
+    }
+
+    number = %UiNode{
+      node_id: 2,
+      renderer_key: "zaq.field.number",
+      content: %UiContent{label: "Count"},
+      binding: %UiBinding{
+        id: "count",
+        role: :BINDING_ROLE_VALUE_INPUT,
+        value_kind: :UI_VALUE_KIND_INTEGER
+      }
+    }
+
+    secret = %UiNode{
+      node_id: 3,
+      renderer_key: "zaq.field.password",
+      content: %UiContent{label: "Access value"},
+      binding: %UiBinding{
+        id: "secret",
+        role: :BINDING_ROLE_VALUE_INPUT,
+        value_kind: :UI_VALUE_KIND_STRING,
+        confidential: true
+      }
+    }
+
+    submit = %UiNode{
+      node_id: 4,
+      renderer_key: "zaq.button.standard",
+      content: %UiContent{label: "Submit"},
+      control: %UiControl{control_handle: "submit", action: :MUTATE, submit: :FORM_VALUES}
+    }
+
+    %UiView{
+      manifest_revision: "validation",
+      view_handle: "validation-view",
+      view_revision: "first",
+      root_node_id: 1,
+      nodes: [form, number, secret, submit]
+    }
+  end
+
+  defp push_peer_reply(gateway, id, reply) do
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: id,
+      payload: {:ui_reply, reply}
+    })
+  end
+
+  defp upload_input_name(view, form) do
+    [name] =
+      view
+      |> render()
+      |> LazyHTML.from_fragment()
+      |> LazyHTML.query("#{form} input[type=file]")
+      |> LazyHTML.attribute("name")
+
+    name
+  end
+
   defp start_gateway(offers, checkpoint \\ :inventory) do
-    {server, _gateway} = start_peer(offers, checkpoint)
+    {server, _gateway, _root} = start_peer(offers, checkpoint)
     server
   end
 
-  defp start_peer(offers, checkpoint) do
+  defp start_named_inventory do
+    :ok = Supervisor.terminate_child(Zaq.Engine.Supervisor, Extension)
+
+    on_exit(fn ->
+      assert {:ok, _} = Supervisor.restart_child(Zaq.Engine.Supervisor, Extension)
+    end)
+
+    start_peer(Renderer.offers(), :inventory, Extension)
+  end
+
+  defp start_peer(offers, checkpoint, name \\ nil) do
     root = Path.join(System.tmp_dir!(), "znb-#{System.unique_integer([:positive])}")
     {fixture, test} = fixture(checkpoint)
 
@@ -336,12 +697,12 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     server =
       start_supervised!(
-        {Extension, name: nil, settings: [shared_root: root], ui_catalog: {discover, placement}},
+        {Extension, name: name, settings: [shared_root: root], ui_catalog: {discover, placement}},
         id: root
       )
 
     wait_for_catalog(server, 250, fn _context -> true end)
-    {server, gateway}
+    {server, gateway, root}
   end
 
   defp fixture(:inventory), do: {"GATEWAY_UI_INVENTORY_FIXTURE", "zaq_ui_inventory_fixture"}

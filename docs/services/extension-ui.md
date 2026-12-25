@@ -29,6 +29,29 @@ entries and System Configuration tabs. Each role limits the fields and
 same-provider references it accepts. The host resolves named targets and
 never evaluates provider-supplied code, HTML, CSS or arbitrary URLs.
 
+## Extension page links
+
+The protected `/bo/extensions/<provider>/<page>` route resolves a page in the
+authorized catalog, even if it has no sidebar entry. Named links use local
+URLs with percent-encoded public parameters, for example
+`/bo/extensions/analytics/reports?id=0&archived=false`. A declaration with
+exactly one required parameter may also accept a single positional segment,
+such as `/bo/extensions/analytics/reports/0`. Positional and named arguments
+cannot be mixed.
+
+The host rejects undeclared, repeated or malformed parameters before
+requesting a view. It decodes parameters using their declared scalar types;
+`false`, `0` and an explicitly empty string keep their values. An unavailable
+or unauthorized page reveals no provider title. Following a named link
+renders the destination under a new view scope.
+
+System Configuration lists authorized declarations from `system-config.tabs`.
+A link such as `/bo/system-config?tab=ext.analytics.settings` mounts the
+registered contribution for that provider. Switching tabs closes the view
+scope and discards its draft. Removing a declaration or losing authorization
+returns the operator to native settings. Provider submissions use the Gateway
+interaction path and never change native settings directly.
+
 ## Exchange
 
 1. **Discover** returns a bounded manifest for the active stream generation.
@@ -113,12 +136,16 @@ named link has a page target and cannot carry a control. Drawers opened by a
 table read or from the Dashboard inherit the read-only restriction, including
 on replacement.
 
-Native forms send password fields under a Phoenix-filtered parameter name.
-The host encodes their exact UTF-8 bytes separately from ordinary values and
-replaces the input after each submit. It does not keep the entered value in
-LiveView assigns or recover it after reconnection. File pickers retain a
-temporary upload for the current form; only a bound submit consumes its
-bytes. Closing a view discards its pending uploads.
+Native forms send password fields and protected `text@2` or `textarea@2`
+under a Phoenix-filtered parameter name. The host encodes the exact submitted
+UTF-8 bytes separately from ordinary values and replaces protected inputs
+after a submit. It retains only ordinary edits for the current view and
+disables browser recovery of submissions. An empty numeric or date control
+omits that value; a cleared multiselect submits an explicitly empty selection.
+
+File pickers are scoped to one installed view. Only a bound submit consumes
+the bytes of a complete upload. Closing or replacing a view cancels its
+uploads, including completed files that have not been submitted.
 
 Confirmation uses a dedicated scoped accept handle. The host owns the
 dialog and Cancel sends nothing. Accept requires a fresh authorized user

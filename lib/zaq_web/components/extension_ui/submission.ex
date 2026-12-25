@@ -13,6 +13,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
     UiValue
   }
 
+  alias ZaqWeb.Components.ExtensionUI.BrowserScalar
+
   @doc "Encodes submitted fields from a validated native form."
   def values(view, form_id, fields, protected \\ %{})
 
@@ -34,31 +36,39 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
 
   defp encode_fields(fields, inputs, bindings, protected?) do
     Enum.reduce_while(fields, {:ok, []}, fn {key, value}, {:ok, encoded} ->
-      with %{node: %{binding: %{id: id}}, profile: profile} <- Map.get(inputs, key),
-           %{protected?: ^protected?} <- Map.get(bindings, id),
-           {:ok, field} <- encode_field(id, profile, value, protected?) do
-        {:cont, {:ok, [field | encoded]}}
-      else
-        _ -> {:halt, :error}
+      case encode_input(Map.get(inputs, key), bindings, value, protected?) do
+        {:ok, field} -> {:cont, {:ok, [field | encoded]}}
+        :omit -> {:cont, {:ok, encoded}}
+        :error -> {:halt, :error}
       end
     end)
   end
 
-  defp encode_field(id, _profile, value, true)
+  defp encode_input(%{node: %{binding: binding}, profile: profile}, bindings, value, protected?) do
+    case Map.get(bindings, binding.id) do
+      %{protected?: ^protected?} -> encode_field(binding, profile, value, protected?)
+      _invalid_field -> :error
+    end
+  end
+
+  defp encode_input(nil, _bindings, _value, _protected?), do: :error
+
+  defp encode_field(%{id: id}, _profile, value, true)
        when is_binary(value) and byte_size(value) <= 4096 do
     if String.valid?(value),
       do: {:ok, %UiPayload{binding_id: id, kind: :PAYLOAD_KIND_PROTECTED_TEXT, data: value}},
       else: :error
   end
 
-  defp encode_field(id, profile, value, false) do
-    case encode(profile.binding, value) do
+  defp encode_field(%{id: id, value_kind: kind}, profile, value, false) do
+    case encode(profile.binding, kind, value) do
       {:ok, encoded} -> {:ok, %UiArgument{id: id, value: %UiValue{value: encoded}}}
+      :omit -> :omit
       :error -> :error
     end
   end
 
-  defp encode_field(_id, _profile, _value, _protected?), do: :error
+  defp encode_field(_binding, _profile, _value, _protected?), do: :error
 
   defp collect_fields(nodes, id, fields) do
     case Map.fetch!(nodes, id) do
@@ -72,12 +82,26 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
     end
   end
 
-  defp encode(:boolean, value) when value in ["true", "false"],
-    do: {:ok, {:boolean_value, value == "true"}}
+  defp encode(profile, _kind, "") when profile in [:number, :date, :single_choice], do: :omit
 
-  defp encode(:single_choice, id) when is_binary(id) and byte_size(id) in 1..128 do
+  defp encode(profile, kind, value) when profile in [:boolean, :text, :number, :date],
+    do: BrowserScalar.parse(kind, value)
+
+  defp encode(:single_choice, _kind, id) when is_binary(id) and byte_size(id) in 1..128 do
     {:ok, {:selection, %UiSelection{option_ids: [id]}}}
   end
 
-  defp encode(_profile, _value), do: :error
+  defp encode(:multi_choice, _kind, ids) when is_list(ids) do
+    # The hidden empty option distinguishes a cleared browser picker from an omitted field.
+    ids = List.delete(ids, "")
+
+    if Enum.count_until(ids, 65) <= 64 and
+         Enum.all?(ids, &(is_binary(&1) and byte_size(&1) in 1..128)) do
+      {:ok, {:selection, %UiSelection{option_ids: ids}}}
+    else
+      :error
+    end
+  end
+
+  defp encode(_profile, _kind, _value), do: :error
 end

@@ -161,14 +161,163 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     assert :error = Submission.values(view, 1, %{}, %{"2" => String.duplicate("x", 4097)})
   end
 
-  test "offers include the exact file and accordion profiles and exclude text profiles" do
+  property "signed integer inputs keep their exact precision" do
+    view = form_view([field(2, "number", :UI_VALUE_KIND_INTEGER)])
+
+    check all(number <- integer(-9_223_372_036_854_775_808..9_223_372_036_854_775_807)) do
+      assert {:ok, %{fields: [%UiArgument{value: %UiValue{value: {:integer_value, ^number}}}]}} =
+               Submission.values(view, 1, %{"2" => Integer.to_string(number)})
+    end
+  end
+
+  test "native scalar controls encode decimal, epoch zero, plain dates and an off switch" do
+    nodes = [
+      field(2, "number", :UI_VALUE_KIND_NUMBER, initial: %UiValue{value: {:number_value, 0.0}}),
+      field(3, "number", :UI_VALUE_KIND_UTC_SECONDS),
+      field(4, "date", :UI_VALUE_KIND_DATE, initial: %UiValue{value: {:date_iso, "2024-02-29"}}),
+      field(5, "switch", :UI_VALUE_KIND_BOOLEAN)
+    ]
+
+    view = form_view(nodes)
+    rendered = html(view)
+
+    assert [_] =
+             Enum.to_list(LazyHTML.query(rendered, ~s(input[type=number][step=any][value="0.0"])))
+
+    assert [_] = Enum.to_list(LazyHTML.query(rendered, ~s(input[type=date][value="2024-02-29"])))
+    assert [_] = Enum.to_list(LazyHTML.query(rendered, ~s(input[name="fields[5]"][value=false])))
+
+    assert {:ok, values} =
+             Submission.values(view, 1, %{
+               "2" => "-1.25",
+               "3" => "0",
+               "4" => "2024-02-29",
+               "5" => "false"
+             })
+
+    assert Map.new(values.fields, &{&1.id, &1.value.value}) == %{
+             "2" => {:number_value, -1.25},
+             "3" => {:utc_seconds, 0},
+             "4" => {:date_iso, "2024-02-29"},
+             "5" => {:boolean_value, false}
+           }
+
+    assert {:ok, %{fields: []}} = Submission.values(view, 1, %{"2" => "", "3" => "", "4" => ""})
+    assert :error = Submission.values(view, 1, %{"2" => "1,25"})
+    assert :error = Submission.values(view, 1, %{"2" => "1.25junk"})
+    assert :error = Submission.values(view, 1, %{"3" => "0.5"})
+    assert :error = Submission.values(view, 1, %{"4" => "2023-02-29"})
+  end
+
+  test "selects reuse option IDs and multiselect distinguishes absent from empty" do
+    options =
+      for id <- ~w(low high) do
+        %UiArgument{id: id, value: %UiValue{value: {:string_value, String.capitalize(id)}}}
+      end
+
+    view =
+      form_view([
+        field(2, "select", :UI_VALUE_KIND_SELECTION, options: options, max_selected: 1),
+        field(3, "searchable-select", :UI_VALUE_KIND_SELECTION,
+          options: options,
+          max_selected: 1
+        ),
+        field(4, "multiselect", :UI_VALUE_KIND_SELECTION, options: options, max_selected: 2)
+      ])
+
+    rendered = html(view)
+    assert Enum.count(LazyHTML.query(rendered, "[data-select-option='Low']")) == 2
+    assert Enum.count(LazyHTML.query(rendered, "select[multiple] option")) == 2
+    assert {:ok, %{fields: []}} = Submission.values(view, 1, %{})
+
+    assert {:ok, %{fields: [%UiArgument{value: %UiValue{value: {:selection, %UiSelection{}}}}]}} =
+             Submission.values(view, 1, %{"4" => [""]})
+
+    assert {:ok, values} =
+             Submission.values(view, 1, %{"2" => "low", "3" => "low", "4" => ["", "low", "high"]})
+
+    assert Map.new(values.fields, fn %{id: id, value: %{value: {:selection, selection}}} ->
+             {id, selection.option_ids}
+           end) == %{"2" => ["low"], "3" => ["low"], "4" => ["low", "high"]}
+
+    assert :error = Submission.values(view, 1, %{"4" => ["", ""]})
+    assert :error = Submission.values(view, 1, %{"4" => %{"0" => "high"}})
+  end
+
+  test "text protection follows the selected exact profile and never accepts defaults" do
+    fields = [
+      field(2, "text", :UI_VALUE_KIND_STRING, confidential: true),
+      field(3, "textarea", :UI_VALUE_KIND_STRING, confidential: true)
+    ]
+
+    protected_versions = %{"zaq.field.text" => 2, "zaq.field.textarea" => 2}
+    offers = Renderer.offers()
+    protected_catalog = catalog(offers, protected_versions)
+    root = %UiNode{node_id: 1, renderer_key: "zaq.form.standard", regions: [body([2, 3])]}
+
+    assert {:error, :invalid_binding} =
+             View.validate(wire([root | fields]), catalog(offers), "inventory", :editable, [])
+
+    [password, textarea] = fields
+    initial = %UiValue{value: {:string_value, "forbidden default"}}
+
+    assert {:error, :invalid_binding} =
+             View.validate(
+               wire([root, password, put_in(textarea.binding.initial, initial)]),
+               protected_catalog,
+               "inventory",
+               :editable,
+               []
+             )
+
+    assert {:ok, view} =
+             View.validate(wire([root | fields]), protected_catalog, "inventory", :editable, [])
+
+    rendered = html(view)
+
+    assert Enum.count(
+             LazyHTML.query(rendered, ~s(input[type=password][name="protected_secret[2]"]))
+           ) == 1
+
+    assert Enum.count(LazyHTML.query(rendered, ~s(textarea[name="protected_secret[3]"]))) == 1
+    assert Enum.empty?(LazyHTML.query(rendered, ~s([name^="fields["])))
+
+    bytes = " a\u0301 é \n"
+
+    assert {:ok, %{fields: [], protected_text: [payload]}} =
+             Submission.values(view, 1, %{}, %{"3" => bytes})
+
+    assert %UiPayload{binding_id: "3", kind: :PAYLOAD_KIND_PROTECTED_TEXT, data: ^bytes} = payload
+    assert :error = Submission.values(view, 1, %{"3" => bytes})
+
+    ordinary = [password, textarea] |> Enum.map(&put_in(&1.binding.confidential, false))
+
+    for selected <- [catalog(offers), protected_catalog] do
+      assert {:ok, view} =
+               View.validate(wire([root | ordinary]), selected, "inventory", :editable, [])
+
+      assert Enum.count(LazyHTML.query(html(view), ~s(textarea[name="fields[3]"]))) == 1
+
+      assert {:ok, %{fields: [%UiArgument{value: %UiValue{value: {:string_value, ""}}}]}} =
+               Submission.values(view, 1, %{"3" => ""})
+
+      assert :error = Submission.values(view, 1, %{}, %{"3" => bytes})
+    end
+  end
+
+  test "offers include exact versions for file, accordion and both text profiles" do
     offers = Renderer.offers()
     assert %UiVersionedKey{key: "zaq.group.accordion", version: 1} in offers
     assert %UiVersionedKey{key: "zaq.field.file", version: 1} in offers
 
-    refute Enum.any?(offers, fn offer ->
-             offer.version != 1 or offer.key in ~w(zaq.field.text zaq.field.textarea)
-           end)
+    {text, other} = Enum.split_with(offers, &(&1.key in ~w(zaq.field.text zaq.field.textarea)))
+
+    assert Enum.group_by(text, & &1.key, & &1.version) == %{
+             "zaq.field.text" => [1, 2],
+             "zaq.field.textarea" => [1, 2]
+           }
+
+    assert Enum.all?(other, &(&1.version == 1))
   end
 
   defp html(view) do
@@ -181,14 +330,44 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     |> LazyHTML.from_fragment()
   end
 
+  defp form_view(fields) do
+    root = %UiNode{
+      node_id: 1,
+      renderer_key: "zaq.form.standard",
+      regions: [body(Enum.map(fields, & &1.node_id))]
+    }
+
+    assert {:ok, view} =
+             View.validate(
+               wire([root | fields]),
+               catalog(Renderer.offers()),
+               "inventory",
+               :editable,
+               []
+             )
+
+    view
+  end
+
+  defp field(id, renderer, kind, opts \\ []) do
+    binding = [id: Integer.to_string(id), role: :BINDING_ROLE_VALUE_INPUT, value_kind: kind]
+
+    %UiNode{
+      node_id: id,
+      renderer_key: "zaq.field.#{renderer}",
+      content: %UiContent{label: "Field #{id}"},
+      binding: struct!(UiBinding, binding ++ opts)
+    }
+  end
+
   defp text(html, selector),
     do: html |> LazyHTML.query(selector) |> LazyHTML.text() |> String.trim()
 
-  defp catalog(offers) do
+  defp catalog(offers, overrides \\ %{}) do
     manifest = %UiManifest{
       manifest_revision: "manifest",
       providers: [%UiProvider{provider_id: "inventory"}],
-      selected_renderers: offers
+      selected_renderers: Enum.filter(offers, &(&1.version == Map.get(overrides, &1.key, 1)))
     }
 
     assert {:ok, catalog} = Catalog.validate(manifest, %UiDiscover{renderer_offers: offers}, [])
