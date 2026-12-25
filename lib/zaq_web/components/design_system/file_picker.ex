@@ -11,7 +11,11 @@ defmodule ZaqWeb.Components.DesignSystem.FilePicker do
   import ZaqWeb.CoreComponents, only: [icon: 1]
 
   attr :id, :string, required: true
-  attr :upload, :any, required: true
+
+  attr :upload, :any,
+    required: true,
+    doc: "LiveView upload configuration, or nil for an inert picker."
+
   attr :label, :string, required: true
   attr :prompt, :string, required: true
   attr :accept, :string, default: nil
@@ -19,12 +23,16 @@ defmodule ZaqWeb.Components.DesignSystem.FilePicker do
   attr :describedby, :string, default: nil
 
   def file_picker(assigns) do
-    assigns = assign(assigns, :entry, List.first(assigns.upload.entries))
+    assigns =
+      assign(assigns,
+        entry: assigns.upload && List.first(assigns.upload.entries),
+        input_id: if(assigns.upload, do: assigns.upload.ref, else: "#{assigns.id}-input")
+      )
 
     ~H"""
     <label
       id={@id}
-      for={@upload.ref}
+      for={@input_id}
       class="relative flex min-w-0 flex-1 basis-52 items-center gap-2 rounded-lg border border-dashed px-4 py-2.5 text-left focus-within:ring-2 focus-within:ring-[var(--zaq-border-color-accent)]"
       style="border-color: var(--zaq-border-color-default); color: var(--zaq-text-color-body-secondary);"
     >
@@ -35,10 +43,21 @@ defmodule ZaqWeb.Components.DesignSystem.FilePicker do
         {if @entry, do: @entry.client_name, else: @prompt}
       </span>
       <.live_file_input
+        :if={@upload}
         upload={@upload}
         accept={@accept || (@upload.accept != :any && @upload.accept)}
         disabled={@disabled}
         class="absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+        aria-label={@label}
+        aria-describedby={@describedby}
+      />
+      <input
+        :if={!@upload}
+        id={@input_id}
+        type="file"
+        disabled
+        accept={@accept}
+        class="absolute inset-0 size-full cursor-not-allowed opacity-0"
         aria-label={@label}
         aria-describedby={@describedby}
       />

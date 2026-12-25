@@ -208,12 +208,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp layout(assigns, class) do
-    class =
-      if class == "zaq-layout-stack" and Map.get(assigns.context, :compact_cell?),
-        do: "flex flex-col items-start",
-        else: class
-
-    assigns = assign(assigns, :class, class)
+    assigns = assign(assigns, :class, layout_class(class, assigns.context))
+    assigns = assign(assigns, :context, layout_context(assigns.node, assigns.context))
 
     ~H"""
     <div id={@dom_id} class={@class}>
@@ -221,6 +217,30 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     </div>
     """
   end
+
+  defp layout_class("zaq-layout-stack", %{compact_cell?: true}), do: "flex flex-col items-start"
+  defp layout_class("zaq-layout-stack", %{compact_text?: true}), do: "space-y-1"
+
+  defp layout_class("zaq-layout-inline", %{compact_text?: true}),
+    do: "flex flex-wrap items-center gap-2"
+
+  defp layout_class(class, _context), do: class
+
+  defp layout_context(
+         %{renderer_key: "zaq.group.row"} = node,
+         %{compact_section?: true} = context
+       ) do
+    with [label, badge] <- children(node, "body"),
+         %{node: %{renderer_key: "zaq.display.text", content: %{text: text}}} when is_binary(text) <-
+           context.view.graph.nodes[label],
+         %{node: %{renderer_key: "zaq.display.badge"}} <- context.view.graph.nodes[badge] do
+      Map.put(context, :emphasized_node, label)
+    else
+      _ordinary_row -> context
+    end
+  end
+
+  defp layout_context(_node, context), do: context
 
   defp grid(assigns) do
     class =
@@ -294,7 +314,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp muted_card(assigns) do
-    assigns = assign(assigns, :context, Map.put(assigns.context, :compact_text?, true))
+    context = Map.put(assigns.context, :compact_text?, true)
+    groups = compact_card_body(children(assigns.node, "body"), context.view.graph.nodes)
+    assigns = assign(assigns, context: context, groups: groups)
 
     ~H"""
     <.card_shell id={@dom_id} variant={:muted} class="space-y-3">
@@ -304,10 +326,37 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       >
         <.region name="header" node={@node} context={Map.put(@context, :muted_heading?, true)} />
       </div>
-      <.region name="body" node={@node} context={@context} />
+      <%= for {heading, ids} <- @groups do %>
+        <%= if heading do %>
+          <section aria-labelledby={node_id(@context.id, heading)} class="space-y-2 zaq-text-body-sm">
+            <.render_node context={@context} node_id={heading} />
+            <div class="space-y-2">
+              <.render_node
+                :for={id <- ids}
+                context={Map.put(@context, :compact_section?, true)}
+                node_id={id}
+              />
+            </div>
+          </section>
+        <% else %>
+          <.render_node :for={id <- ids} context={@context} node_id={id} />
+        <% end %>
+      <% end %>
       <.region name="footer" node={@node} context={@context} />
     </.card_shell>
     """
+  end
+
+  defp compact_card_body(ids, nodes) do
+    ids
+    |> Enum.reduce([{nil, []}], fn id, [{heading, children} | previous] = groups ->
+      case nodes[id].node.renderer_key do
+        "zaq.display.heading-minor" -> [{id, []} | groups]
+        _body_child -> [{heading, [id | children]} | previous]
+      end
+    end)
+    |> Enum.reverse()
+    |> Enum.map(fn {heading, children} -> {heading, Enum.reverse(children)} end)
   end
 
   defp stacked_values(assigns) do
@@ -354,16 +403,28 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp text(assigns) do
+    assigns =
+      assign(
+        assigns,
+        :emphasized?,
+        Map.get(assigns.context, :emphasized_node) == assigns.node.node_id
+      )
+
     ~H"""
-    <span
+    <.dynamic_tag
+      tag_name={if(@emphasized?, do: "strong", else: "span")}
       id={@dom_id}
-      class={if(Map.get(@context, :compact_text?), do: "zaq-text-body-sm", else: "zaq-text-body")}
+      class={if(!@emphasized?, do: display_text_class(@context))}
     >
       <.scalar_label content={@node.content} context={@context} />
       {scalar(@node.content, @context.timezone)}
-    </span>
+    </.dynamic_tag>
     """
   end
+
+  defp display_text_class(%{compact_cell?: true}), do: nil
+  defp display_text_class(%{compact_text?: true}), do: "zaq-text-body-sm"
+  defp display_text_class(_context), do: "zaq-text-body"
 
   defp heading(assigns) do
     ~H"""

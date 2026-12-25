@@ -1000,8 +1000,19 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     fetch_licenses(view)
 
     assert has_element?(view, "#addons-extension-content [role=status]", "Changes applied.")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Applied")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Staged")
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(1)",
+             "Activated by Gateway"
+           )
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(2)",
+             "Loaded, not active"
+           )
+
     assert has_element?(view, "#addons-extension-content table", "Current")
     assert has_element?(view, "#addons-extension-content table", "Upcoming")
 
@@ -1016,8 +1027,18 @@ defmodule ZaqWeb.Components.ExtensionUITest do
              "No changes were applied."
            )
 
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Unchanged")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Unchanged")
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(1)",
+             "Already loaded"
+           )
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(2)",
+             "Already loaded"
+           )
+
     assert encrypted_license_selection() == snapshot
 
     assert has_element?(
@@ -1027,8 +1048,18 @@ defmodule ZaqWeb.Components.ExtensionUITest do
            )
 
     fetch_licenses(view)
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Unchanged")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Unchanged")
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(1)",
+             "Already loaded"
+           )
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(2)",
+             "Already loaded"
+           )
 
     assert has_element?(
              view,
@@ -1048,8 +1079,14 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     fetch_licenses(view)
 
     assert has_element?(view, "#addons-extension-content", "Only some changes were applied.")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(1)", "Applied")
-    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Invalid")
+
+    assert has_element?(
+             view,
+             "#addons-extension-content-outcomes li:nth-child(1)",
+             "Activated by Gateway"
+           )
+
+    assert has_element?(view, "#addons-extension-content-outcomes li:nth-child(2)", "Rejected")
     assert has_element?(view, "#addons-extension-content table", "Current")
     refute has_element?(view, "#addons-extension-content table", "Upcoming")
     assert map_size(encrypted_license_selection()) == 2
@@ -1135,7 +1172,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     submit_license_file(addons, selector, root, "renewal.zaqlic")
     render_async(addons, 2_000)
-    assert has_element?(addons, "#addons-extension-intro-outcomes li:nth-child(1)", "Staged")
+    upload_outcomes = addons |> element("#addons-extension-intro-outcomes-portal") |> render()
+    assert upload_outcomes =~ "Loaded, not active"
     assert has_element?(addons, "#addons-extension-content table", "Upcoming")
     persisted = encrypted_licensing_rows()
     assert map_size(persisted) == 3

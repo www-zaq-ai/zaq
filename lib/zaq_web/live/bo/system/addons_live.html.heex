@@ -16,25 +16,44 @@
     </.live_component>
     <.addons_intro :if={not @manage_licenses? and not @declarative_licensing?} />
     <div :if={@declarative_licensing?} class="space-y-4">
-      <.addons_intro show_actions={not is_nil(@licensing_user)}>
+      <% disconnected? = @manage_licenses? and @licensing_access == :unavailable %>
+      <.addons_intro show_actions={not is_nil(@licensing_user) or disconnected?}>
         <.live_component
           module={Host}
           id="addons-extension-intro"
           request={@licensing_requests["addons-extension-intro"]}
           current_user={@licensing_user}
           receipt_scope="addons.intro.actions"
+          receipt_destination="addons-upload-outcomes"
+          receipt_status_labels={receipt_status_labels()}
+          busy_messages={%{mutation: gettext("Sending license to Gateway…")}}
+          notify_busy?
+          externally_blocked?={MapSet.member?(@busy_licensing_hosts, "addons-extension-content")}
           embedded?
           notify_mutation?
         />
+        <.disconnected_picker :if={disconnected?} />
       </.addons_intro>
-      <div hidden={@licensing_access == :restricted}>
+      <div hidden={@licensing_access == :restricted} class="space-y-4">
+        <div id="addons-upload-outcomes" class="empty:hidden"></div>
         <.live_component
           module={Host}
           id="addons-extension-content"
           request={@licensing_requests["addons-extension-content"]}
           current_user={@licensing_user}
           receipt_scope="addons.content"
+          receipt_status_labels={receipt_status_labels()}
+          busy_messages={
+            %{
+              render: gettext("Loading Gateway license history…"),
+              read: gettext("Loading Gateway license history…"),
+              selection: gettext("Reading selected license…"),
+              mutation: gettext("Gateway is fetching licenses…")
+            }
+          }
           stale_read_parameters={@licensing_history_recovery}
+          notify_busy?
+          externally_blocked?={MapSet.member?(@busy_licensing_hosts, "addons-extension-intro")}
           stale_read_message={gettext("The selected snapshot expired. Loading current history.")}
           reload_label={gettext("Reload history")}
           embedded?
@@ -43,8 +62,13 @@
         <CardShell.card_shell
           :if={is_nil(@licensing_requests["addons-extension-content"])}
           id="addons-gateway-card"
+          variant={:muted}
+          class="space-y-3"
         >
           <p class="zaq-text-body-sm">{gettext("Gateway licensing is unavailable.")}</p>
+          <Button.button :if={disconnected?} variant={:tertiary} phx-click="reload-licensing">
+            {gettext("Reload history")}
+          </Button.button>
         </CardShell.card_shell>
       </div>
     </div>

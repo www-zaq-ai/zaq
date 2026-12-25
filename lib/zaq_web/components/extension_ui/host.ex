@@ -61,6 +61,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        stale_read_parameters: nil,
        stale_read_message: nil,
        reload_label: nil,
+       receipt_destination: nil,
+       receipt_status_labels: %{},
+       busy_messages: %{},
+       notify_busy?: false,
+       externally_blocked?: false,
        card_id: nil,
        card_link: nil,
        card_status: [],
@@ -89,6 +94,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   def update(%{request: request, current_user: user} = assigns, socket) do
+    socket = assign(socket, id: assigns.id, notify_busy?: Map.get(assigns, :notify_busy?, false))
     actor = Client.actor(user, socket.assigns.ui_session)
     server = Map.get(assigns, :server)
     navigation = Map.get(assigns, :navigation, :inline)
@@ -119,13 +125,16 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
     {:ok,
      assign(socket,
-       id: assigns.id,
        timezone: Map.get(assigns, :timezone),
        navigation: navigation,
        embedded?: Map.get(assigns, :embedded?, false),
        stale_read_parameters: Map.get(assigns, :stale_read_parameters),
        stale_read_message: Map.get(assigns, :stale_read_message),
        reload_label: Map.get(assigns, :reload_label),
+       receipt_destination: Map.get(assigns, :receipt_destination),
+       receipt_status_labels: Map.get(assigns, :receipt_status_labels, %{}),
+       busy_messages: Map.get(assigns, :busy_messages, %{}),
+       externally_blocked?: Map.get(assigns, :externally_blocked?, false),
        card_id: Map.get(assigns, :card_id),
        card_link: Map.get(assigns, :card_link),
        card_status: Map.get(assigns, :card_status, []),
@@ -141,16 +150,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       {if !@main, do: render_slot(@empty_card, if(@pending, do: :checking, else: :unavailable))}
       <div
         :if={@main || (@empty_card == [] && (@pending || @feedback || @receipt))}
-        class="zaq-layout-stack-tight"
+        class={if(@embedded?, do: "space-y-4", else: "zaq-layout-stack-tight")}
       >
         <p :if={!@embedded?} class="zaq-text-caption">{gettext("Provided by ZAQ Gateway")}</p>
-        <p :if={@pending && !@main} role="status" class="zaq-text-body-sm">
-          {gettext("Loading extension…")}
+        <p :if={@pending && (!@main || @busy_messages != %{})} role="status" class="zaq-text-body-sm">
+          {busy_message(@pending, @main, @busy_messages)}
         </p>
-        <.host_feedback :if={!@drawer} id={@id} feedback={@feedback} receipt={@receipt} />
+        <.host_feedback
+          :if={!@drawer}
+          id={@id}
+          feedback={@feedback}
+          receipt={@receipt}
+          embedded={@embedded?}
+          destination={@receipt_destination}
+          status_labels={@receipt_status_labels}
+        />
         <Button.button
           :if={@reload_label && @mount_request && @feedback && !@main && !@pending}
           variant={:tertiary}
+          disabled={@externally_blocked?}
           phx-click="extension-reload"
           phx-target={@myself}
         >
@@ -162,7 +180,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           view={@main.view}
           token={@main.token}
           target={@myself}
-          blocked={@pending != nil || @drawer != nil || @confirmation != nil}
+          blocked={@externally_blocked? || @pending != nil || @drawer != nil || @confirmation != nil}
           spent={@main.spent}
           secret_revision={@main.secret_revision}
           field_errors={@main.field_errors}
@@ -191,13 +209,20 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         <:header>
           <h2 id={"#{@id}-drawer-title"} class="zaq-text-h2">{gettext("Gateway details")}</h2>
         </:header>
-        <.host_feedback id={"#{@id}-drawer"} feedback={@feedback} receipt={@receipt} />
+        <.host_feedback
+          id={"#{@id}-drawer"}
+          feedback={@feedback}
+          receipt={@receipt}
+          embedded={false}
+          destination={nil}
+          status_labels={%{}}
+        />
         <Renderer.graph
           id={surface_id(@id, :drawer)}
           view={@drawer.view}
           token={@drawer.token}
           target={@myself}
-          blocked={@pending != nil || @confirmation != nil}
+          blocked={@externally_blocked? || @pending != nil || @confirmation != nil}
           spent={@drawer.spent}
           secret_revision={@drawer.secret_revision}
           field_errors={@drawer.field_errors}
@@ -222,6 +247,25 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp drawer_close(drawer, nil, target),
     do: JS.push("extension-close", target: target, value: %{view: drawer.token})
 
+  defp busy_message(%{operation: :interact, mutation?: true}, _main, messages),
+    do: Map.get(messages, :mutation, gettext("Applying changes…"))
+
+  defp busy_message(
+         %{operation: :interact, mutation?: false, node_id: id},
+         %{view: view},
+         messages
+       ) do
+    activity =
+      if match?(%{profile: %{kind: :row_button}}, view.graph.nodes[id]),
+        do: :selection,
+        else: :read
+
+    Map.get(messages, activity, gettext("Loading extension…"))
+  end
+
+  defp busy_message(_pending, _main, messages),
+    do: Map.get(messages, :render, gettext("Loading extension…"))
+
   defp host_feedback(assigns) do
     ~H"""
     <.feedback_banner
@@ -232,14 +276,15 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       auto_dismiss={false}
       dismissible={false}
     />
-    <.feedback_banner
-      :if={@receipt}
-      id={"#{@id}-receipt"}
-      kind={@receipt.kind}
-      message={@receipt.message}
-      auto_dismiss={false}
-      dismissible={false}
-    />
+    <div :if={@receipt} class={if(@embedded && @receipt.labels != %{}, do: "sr-only")}>
+      <.feedback_banner
+        id={"#{@id}-receipt"}
+        kind={@receipt.kind}
+        message={@receipt.message}
+        auto_dismiss={false}
+        dismissible={false}
+      />
+    </div>
     <ol
       :if={@receipt && @receipt.items != [] && @receipt.labels == %{}}
       aria-label={gettext("Change results")}
@@ -252,11 +297,21 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         )}
       </li>
     </ol>
-    <OutcomeList.outcome_list
-      :if={@receipt && @receipt.labels != %{}}
-      id={"#{@id}-outcomes"}
-      outcomes={labelled_outcomes(@receipt)}
-    />
+    <%= if @receipt && @receipt.labels != %{} do %>
+      <%= if @destination do %>
+        <.portal id={"#{@id}-outcomes-portal"} target={"##{@destination}"}>
+          <OutcomeList.outcome_list
+            id={"#{@id}-outcomes"}
+            outcomes={labelled_outcomes(@receipt, @status_labels)}
+          />
+        </.portal>
+      <% else %>
+        <OutcomeList.outcome_list
+          id={"#{@id}-outcomes"}
+          outcomes={labelled_outcomes(@receipt, @status_labels)}
+        />
+      <% end %>
+    <% end %>
     """
   end
 
@@ -307,6 +362,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         %{
           assigns: %{
             reload_label: label,
+            externally_blocked?: false,
             mount_request: request,
             pending: nil,
             main: nil,
@@ -410,7 +466,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def handle_async({:extension_ui, ref}, result, socket) do
     case socket.assigns.pending do
       %{ref: ^ref} = pending ->
-        {:noreply, apply_result(assign(socket, :pending, nil), pending, result)}
+        {:noreply, apply_result(set_pending(socket, nil), pending, result)}
 
       _ ->
         {:noreply, discard_result(socket, result)}
@@ -473,7 +529,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     socket
     |> release_view(socket.assigns.main)
     |> release_view(socket.assigns.drawer)
-    |> assign(main: nil, drawer: nil, confirmation: nil, pending: nil, feedback: nil)
+    |> set_pending(nil)
+    |> assign(main: nil, drawer: nil, confirmation: nil, feedback: nil)
   end
 
   defp close_drawer(socket) do
@@ -482,7 +539,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
     socket
     |> release_view(socket.assigns.drawer)
-    |> assign(drawer: nil, confirmation: nil, pending: pending)
+    |> set_pending(pending)
+    |> assign(drawer: nil, confirmation: nil)
   end
 
   defp load(socket, request, surface, origin \\ nil) do
@@ -522,10 +580,22 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     view_pid = self()
 
     socket
-    |> assign(pending: Map.put(pending, :ref, ref), feedback: nil)
+    |> set_pending(Map.put(pending, :ref, ref))
+    |> assign(:feedback, nil)
     |> start_async({:extension_ui, ref}, fn ->
       {actor, server, mount_ref, Client.request(request, actor, server, view_pid)}
     end)
+  end
+
+  defp set_pending(socket, pending) do
+    busy? = not is_nil(pending)
+    was_busy? = not is_nil(socket.assigns.pending)
+
+    if socket.assigns.notify_busy? and busy? != was_busy? do
+      send(self(), {:extension_ui_busy, socket.assigns.id, busy?})
+    end
+
+    assign(socket, :pending, pending)
   end
 
   defp cleanup(socket, request) do
@@ -752,10 +822,13 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp spend_control(socket, _pending), do: socket
 
-  defp gesture(%{assigns: %{pending: nil, confirmation: nil} = assigns}, %{
-         "view" => token,
-         "node" => value
-       }) do
+  defp gesture(
+         %{assigns: %{pending: nil, confirmation: nil, externally_blocked?: false} = assigns},
+         %{
+           "view" => token,
+           "node" => value
+         }
+       ) do
     surface = if assigns.drawer, do: :drawer, else: :main
 
     with %{token: ^token} = entry <- assigns[surface],
@@ -850,12 +923,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     })
   end
 
-  defp labelled_outcomes(receipt) do
+  defp labelled_outcomes(receipt, status_labels) do
     for item <- receipt.items do
       %{
         identifier:
           Map.get(receipt.labels, item.ordinal, gettext("Item %{number}", number: item.ordinal)),
-        status: item_status(item.item_status),
+        status: Map.get(status_labels, item.item_status, item_status(item.item_status)),
         tone: item_tone(item.item_status)
       }
     end
@@ -905,11 +978,23 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp put_error(socket, reason) do
     message =
       case reason do
-        :ERROR_CODE_UNSUPPORTED -> gettext("This view needs an unsupported component.")
-        :invalid_argument -> gettext("Some values could not be submitted.")
-        :outcome_unknown -> outcome_unknown()
-        :ERROR_CODE_OUTCOME_UNKNOWN -> outcome_unknown()
-        _ -> gettext("Gateway content is temporarily unavailable.")
+        :ERROR_CODE_UNSUPPORTED ->
+          gettext("This view needs an unsupported component.")
+
+        :ERROR_CODE_BUSY ->
+          gettext("Gateway is busy with another operation. Try again when it finishes.")
+
+        :invalid_argument ->
+          gettext("Some values could not be submitted.")
+
+        :outcome_unknown ->
+          outcome_unknown()
+
+        :ERROR_CODE_OUTCOME_UNKNOWN ->
+          outcome_unknown()
+
+        _ ->
+          gettext("Gateway content is temporarily unavailable.")
       end
 
     assign(socket, :feedback, {:warning, message})

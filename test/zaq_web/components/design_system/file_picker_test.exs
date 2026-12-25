@@ -6,6 +6,21 @@ defmodule ZaqWeb.Components.DesignSystem.FilePickerTest do
   alias Phoenix.LiveView.{UploadConfig, UploadEntry}
   alias ZaqWeb.Components.DesignSystem.FilePicker
 
+  test "an inert picker keeps its native label without registering an upload" do
+    html =
+      render_component(&FilePicker.file_picker/1,
+        id: "disconnected",
+        upload: nil,
+        label: "Select a file",
+        prompt: "Choose a file…"
+      )
+
+    dom = LazyHTML.from_fragment(html)
+    assert Enum.count(LazyHTML.query(dom, "label[for=disconnected-input]")) == 1
+    assert Enum.count(LazyHTML.query(dom, "input#disconnected-input[type=file][disabled]")) == 1
+    assert Enum.empty?(LazyHTML.query(dom, "[data-phx-upload-ref]"))
+  end
+
   test "uses the LiveView upload reference for an accessible, disabled single picker" do
     html =
       render_component(&FilePicker.file_picker/1,

@@ -16,7 +16,7 @@ defmodule Storybook.Components.Forms.FilePicker do
           %UploadEntry{ref: "queued-entry", client_name: "report.txt", valid?: true}
         ])
       },
-      %Variation{id: :disabled, attributes: Map.put(attributes("disabled", []), :disabled, true)}
+      %Variation{id: :unavailable, attributes: Map.put(attributes("unavailable", []), :upload, nil)}
     ]
   end
 

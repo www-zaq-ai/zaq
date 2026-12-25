@@ -435,6 +435,42 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     end
   end
 
+  test "a compact detail card groups its minor headings without requiring more wire nodes" do
+    nodes = [
+      %UiNode{node_id: 1, renderer_key: "zaq.group.card-muted", regions: [body([2, 3, 4, 7, 8])]},
+      display(2, %UiContent{text: "Job overview"}),
+      %UiNode{
+        node_id: 3,
+        renderer_key: "zaq.display.heading-minor",
+        content: %UiContent{text: "Ready"}
+      },
+      %UiNode{node_id: 4, renderer_key: "zaq.group.row", regions: [body([5, 6])]},
+      display(5, %UiContent{text: "Validate payload"}),
+      %UiNode{
+        node_id: 6,
+        renderer_key: "zaq.display.badge",
+        content: %UiContent{text: "Passed", tone: :SUCCESS}
+      },
+      %UiNode{
+        node_id: 7,
+        renderer_key: "zaq.display.heading-minor",
+        content: %UiContent{text: "Waiting"}
+      },
+      display(8, %UiContent{text: "External approval"})
+    ]
+
+    assert {:ok, view} =
+             View.validate(wire(nodes), catalog(Renderer.offers()), "inventory", :editable, [])
+
+    dom = html(view)
+    assert text(dom, "#preview-node-1 #preview-node-2") == "Job overview"
+    assert Enum.empty?(LazyHTML.query(dom, "section #preview-node-2"))
+    assert text(dom, "section[aria-labelledby=preview-node-3] strong") == "Validate payload"
+
+    assert text(dom, "section[aria-labelledby=preview-node-7] #preview-node-8") ==
+             "External approval"
+  end
+
   defp row(id, cell) do
     %UiNode{
       node_id: id,

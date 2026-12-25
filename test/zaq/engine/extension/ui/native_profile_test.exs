@@ -249,7 +249,7 @@ defmodule Zaq.Engine.Extension.UI.NativeProfileTest do
 
       reordered =
         update(nodes, 1, fn root ->
-          %{root | regions: regions(body: [2], results: Enum.to_list((count + 2)..3))}
+          %{root | regions: regions(body: [2], results: Enum.to_list((count + 2)..3//-1))}
         end)
 
       assert {:error, :invalid_composition} = validate(reordered ++ refs, :editable, options)
