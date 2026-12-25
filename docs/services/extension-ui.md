@@ -87,9 +87,11 @@ change notifications carry no provider data and cannot grant access. Peer
 revisions and handles are opaque and cannot be ordered. The host invalidates
 affected scopes on disconnect, handover or lost authorization.
 
-A stale read can be refreshed. If a dispatched mutation loses its outcome,
-the host reports uncertainty and reconciles by reading. It never submits
-again automatically or switches to the old protocol after an error.
+A slot may opt into one fresh render with locally supplied typed arguments
+after Gateway rejects a stale read. The stale handle is discarded, and the
+fresh render is not retried. If a dispatched mutation loses its outcome, the
+host reports uncertainty and reconciles by reading. It never submits again
+automatically or switches to the old protocol after an error.
 License activation and scheduling remain Gateway responsibilities and do
 not depend on a BO view.
 
@@ -126,7 +128,9 @@ profiles add stricter region rules for inline detail, compact tables and file
 forms without changing existing keys. An inert button has no control handle.
 An optional result label decorates the matching ordinal of a validated
 mutation receipt; it cannot change the status or survive rejection of the
-replacement effect.
+replacement effect. A host retains authorized labels within the same receipt
+scope across refreshes. When that scope changes it uses the receipt's
+ordinal and status alone, if the receipt is still authorized.
 
 BO offers the compact history, detail, upload, and summary profiles through
 `ExtensionUI.Renderer`. It adapts them to the shared design-system components.

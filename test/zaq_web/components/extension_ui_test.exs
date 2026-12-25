@@ -12,6 +12,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     GatewayEnvelope,
     GatewayHello,
+    UiArgument,
     UiBinding,
     UiContent,
     UiControl,
@@ -25,6 +26,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     UiRegion,
     UiReply,
     UiTarget,
+    UiValue,
     UiVersionedKey,
     UiView
   }
@@ -59,9 +61,114 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         request={mount.request}
         current_user={@current_user}
         server={@server}
+        stale_read_parameters={mount[:stale_read_parameters]}
       />
       """
     end
+  end
+
+  test "authorized result labels remain passive and survive a same-scope refresh", %{conn: conn} do
+    {server, gateway} = start_native_outcome_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+
+    request = %{
+      surface: {:slot, "addons.content"},
+      target: %UiTarget{provider_id: "native-test", destination: {:contribution_id, "content"}}
+    }
+
+    {:ok, view, _html} = render_surface(conn, server, user, [%{id: "native", request: request}])
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    origin = licensing_mutation_view()
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, origin}})
+    render_async(view, 2_000)
+    view |> element("#native button", "Fetch licenses") |> render_click()
+
+    assert_receive {:gateway_ui_request, ^gateway, mutation_id, %{operation: {:interact, _}}},
+                   2_000
+
+    replacement = %{
+      origin
+      | view_revision: "result",
+        nodes: [
+          %UiNode{
+            node_id: 1,
+            renderer_key: "zaq.group.receipted",
+            regions: [
+              %UiRegion{name: "body", child_ids: [2]},
+              %UiRegion{name: "results", child_ids: [3]}
+            ]
+          },
+          %UiNode{
+            node_id: 2,
+            renderer_key: "zaq.display.text",
+            content: %UiContent{text: "Ready"}
+          },
+          %UiNode{
+            node_id: 3,
+            renderer_key: "zaq.display.result-ref",
+            content: %UiContent{label: "Dispatch 93", value: %UiValue{value: {:integer_value, 1}}}
+          }
+        ]
+    }
+
+    push_peer_reply(gateway, mutation_id, %UiReply{
+      outcome: {:replacement, replacement},
+      mutation_status: :MUTATION_STATUS_APPLIED,
+      item_outcomes: [
+        %UiOutcome{domain: :OUTCOME_DOMAIN_ITEM, ordinal: 1, item_status: :ITEM_STATUS_APPLIED}
+      ]
+    })
+
+    render_async(view, 2_000)
+    assert has_element?(view, "#native-outcomes li", "Dispatch 93")
+    assert has_element?(view, "#native-outcomes li span", "Applied")
+    refute has_element?(view, "#native-main-node-3")
+
+    send(view.pid, {:extension_ui_catalog_changed, server})
+    assert_receive {:gateway_ui_request, ^gateway, fresh_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, fresh_id, %UiReply{outcome: {:view, origin}})
+    render_async(view, 2_000)
+    assert has_element?(view, "#native-outcomes li", "Dispatch 93")
+  end
+
+  test "an opted-in stale read makes exactly one typed first-page request", %{conn: conn} do
+    {server, gateway} = start_native_outcome_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+
+    request = %{
+      surface: {:slot, "addons.content"},
+      target: %UiTarget{provider_id: "native-test", destination: {:contribution_id, "content"}}
+    }
+
+    parameters = [
+      %UiArgument{id: "manual_selection", value: %UiValue{value: {:boolean_value, true}}}
+    ]
+
+    mount = %{id: "native", request: request, stale_read_parameters: parameters}
+    {:ok, view, _html} = render_surface(conn, server, user, [mount])
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id,
+                    %{operation: {:render, %{target: %{parameters: []}}}}},
+                   2_000
+
+    origin = licensing_mutation_view()
+    [button] = origin.nodes
+    read_view = %{origin | nodes: [%{button | control: %{button.control | action: :READ}}]}
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, read_view}})
+    render_async(view, 2_000)
+
+    view |> element("#native button", "Fetch licenses") |> render_click()
+    assert_receive {:gateway_ui_request, ^gateway, read_id, %{operation: {:interact, _}}}, 2_000
+    push_peer_reply(gateway, read_id, %UiReply{outcome: {:error_code, :ERROR_CODE_STALE}})
+
+    assert_receive {:gateway_ui_request, ^gateway, fresh_id,
+                    %{operation: {:render, %{target: %{parameters: ^parameters}}}}},
+                   2_000
+
+    push_peer_reply(gateway, fresh_id, %UiReply{outcome: {:error_code, :ERROR_CODE_STALE}})
+    render_async(view, 2_000)
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}, 100
+    refute has_element?(view, "#native button", "Fetch licenses")
   end
 
   test "provider field errors preserve ordinary edits and clear protected inputs", %{conn: conn} do
@@ -1105,6 +1212,37 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, Extension)
 
     {runtime, gateway, manifest}
+  end
+
+  defp start_native_outcome_peer do
+    slot = %UiVersionedKey{key: "addons.content", version: 1}
+
+    renderers =
+      for key <-
+            ~w(zaq.button.standard zaq.group.receipted zaq.display.text zaq.display.result-ref),
+          do: %UiVersionedKey{key: key, version: 1}
+
+    declaration = %UiDeclaration{
+      id: "content",
+      role: :DECLARATION_ROLE_CONTRIBUTION,
+      slot: slot,
+      parameters: [
+        %UiBinding{
+          id: "manual_selection",
+          role: :BINDING_ROLE_PARAMETER,
+          value_kind: :UI_VALUE_KIND_BOOLEAN
+        }
+      ]
+    }
+
+    manifest = %UiManifest{
+      manifest_revision: "licensing",
+      selected_renderers: renderers,
+      providers: [%UiProvider{provider_id: "native-test", declarations: [declaration]}]
+    }
+
+    offers = %UiDiscover{slots: [slot], renderer_offers: renderers}
+    start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, nil)
   end
 
   defp start_controlled_peer(offers, placement, manifest, name) do

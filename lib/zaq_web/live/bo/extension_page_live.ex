@@ -7,6 +7,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
   use ZaqWeb, :live_view
 
   alias ZaqWeb.Components.BOLayout
+  alias ZaqWeb.Components.DesignSystem.CardShell
   alias ZaqWeb.Components.ExtensionUI.{Client, Host, PageRoute}
 
   @host_id "extension-page-content"
@@ -57,7 +58,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
       page_title={@page_title}
       current_path={@current_path}
     >
-      <div class="zaq-card-default zaq-layout-stack">
+      <CardShell.card_shell id="extension-page-card" class="zaq-layout-stack">
         <p :if={is_nil(@request)} role="status">{gettext("This extension page is unavailable.")}</p>
         <.live_component
           module={Host}
@@ -67,7 +68,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
           receipt_scope={@route}
           navigation={:page_route}
         />
-      </div>
+      </CardShell.card_shell>
     </BOLayout.bo_layout>
     """
   end

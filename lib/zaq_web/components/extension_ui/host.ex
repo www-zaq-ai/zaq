@@ -14,8 +14,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   import ZaqWeb.Components.DesignSystem.FeedbackBanner, only: [feedback_banner: 1]
 
   alias Zaq.Engine.Extension
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.UiTarget
   alias ZaqWeb.Components.{BOModal, Drawer}
-  alias ZaqWeb.Components.DesignSystem.Button
+  alias ZaqWeb.Components.DesignSystem.{Button, OutcomeList}
   alias ZaqWeb.Components.ExtensionUI.{Client, PageRoute, Renderer, Submission, Uploads}
 
   @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
@@ -56,6 +57,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        receipt_scope: nil,
        mount_ref: nil,
        page_request: nil,
+       embedded?: false,
+       stale_read_parameters: nil,
        navigation: :inline,
        notify_mutation?: false,
        main: nil,
@@ -100,7 +103,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           actor: actor,
           server: server,
           receipt_scope: receipt_scope,
-          receipt: if(retain_receipt?, do: socket.assigns.receipt),
+          receipt: retained_receipt(socket.assigns.receipt, same_receipt_scope?, retain_receipt?),
           page_request: request
         )
         |> load(request, :main)
@@ -113,6 +116,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        id: assigns.id,
        timezone: Map.get(assigns, :timezone),
        navigation: navigation,
+       embedded?: Map.get(assigns, :embedded?, false),
+       stale_read_parameters: Map.get(assigns, :stale_read_parameters),
        notify_mutation?: Map.get(assigns, :notify_mutation?, false)
      )}
   end
@@ -122,7 +127,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     ~H"""
     <div id={@id} tabindex="-1" aria-busy={@pending != nil}>
       <div :if={@main || @pending || @feedback || @receipt} class="zaq-layout-stack-tight">
-        <p class="zaq-text-caption">{gettext("Provided by ZAQ Gateway")}</p>
+        <p :if={!@embedded?} class="zaq-text-caption">{gettext("Provided by ZAQ Gateway")}</p>
         <p :if={@pending && !@main} role="status" class="zaq-text-body-sm">
           {gettext("Loading extension…")}
         </p>
@@ -140,6 +145,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           ordinary_edits={@main.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
+        />
+        <span
+          :if={@main && @main.focus_after_install}
+          id={"#{@id}-focus-#{@main.token}"}
+          hidden
+          phx-mounted={JS.focus(to: "##{@main.focus_after_install}")}
         />
       </div>
       <Drawer.drawer
@@ -202,7 +213,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       dismissible={false}
     />
     <ol
-      :if={@receipt && @receipt.items != []}
+      :if={@receipt && @receipt.items != [] && @receipt.labels == %{}}
       aria-label={gettext("Change results")}
       class="zaq-layout-stack-tight"
     >
@@ -213,6 +224,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
         )}
       </li>
     </ol>
+    <OutcomeList.outcome_list
+      :if={@receipt && @receipt.labels != %{}}
+      id={"#{@id}-outcomes"}
+      outcomes={labelled_outcomes(@receipt)}
+    />
     """
   end
 
@@ -523,6 +539,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           secret_revision: 0,
           field_errors: %{},
           ordinary_edits: %{},
+          focus_after_install: nil,
           uploads: uploads
         })
 
@@ -537,15 +554,21 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp apply_reply(socket, pending, reply) do
     socket
-    |> record_receipt(reply.receipt)
+    |> record_reply_receipt(reply)
     |> maybe_spend_control(pending, reply.receipt)
     |> put_field_errors(pending, reply.fields)
     |> apply_effect(pending, reply.effect)
     |> put_notice(reply.notice)
   end
 
-  defp apply_effect(socket, %{surface: surface}, {:replacement, entry}) do
-    install(socket, surface, entry, socket.assigns[surface].return_focus)
+  defp apply_effect(socket, %{surface: surface} = pending, {:replacement, entry}) do
+    old = socket.assigns[surface]
+    focus = replacement_focus(socket.assigns.id, pending, old, entry)
+    socket = install(socket, surface, entry, old.return_focus)
+
+    if focus && socket.assigns[surface],
+      do: update(socket, surface, &%{&1 | focus_after_install: focus}),
+      else: socket
   end
 
   defp apply_effect(socket, %{surface: surface, origin: origin}, {:drawer_open, grant}) do
@@ -572,6 +595,13 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     })
   end
 
+  defp apply_effect(
+         socket,
+         %{surface: :main, mutation?: false},
+         {:error_code, :ERROR_CODE_STALE}
+       ),
+       do: recover_stale_read(socket)
+
   defp apply_effect(socket, _pending, {:error_code, reason}), do: put_error(socket, reason)
   defp apply_effect(socket, _pending, {:error, reason}), do: put_error(socket, reason)
 
@@ -579,6 +609,36 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     do: put_error(socket, :invalid_argument)
 
   defp apply_effect(socket, _pending, _effect), do: socket
+
+  defp replacement_focus(id, %{surface: :main, mutation?: false, node_id: origin}, old, entry) do
+    if match?(%{profile: %{kind: :row_button}}, old.view.graph.nodes[origin]) do
+      Enum.find_value(entry.view.graph.nodes, id, fn
+        {node_id, %{node: %{renderer_key: "zaq.button.read-selected"}}} ->
+          Renderer.node_id(surface_id(id, :main), node_id)
+
+        _node ->
+          nil
+      end)
+    end
+  end
+
+  defp replacement_focus(_id, _pending, _old, _entry), do: nil
+
+  defp recover_stale_read(socket) do
+    case {socket.assigns.mount_request, socket.assigns.stale_read_parameters} do
+      {%{surface: {:slot, _}, target: %UiTarget{} = target} = request, [_ | _] = parameters} ->
+        socket
+        |> clear_views()
+        |> load(%{request | target: %{target | parameters: parameters}}, :main)
+        |> assign(
+          :feedback,
+          {:warning, gettext("The previous view changed. Showing the first page.")}
+        )
+
+      _ordinary_mount ->
+        put_error(socket, :ERROR_CODE_STALE)
+    end
+  end
 
   defp discard_result(socket, {:ok, {actor, server, mount_ref, {:ok, result}}}) do
     socket =
@@ -704,9 +764,22 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   defp field_error_message(:FIELD_CODE_TOO_LARGE), do: gettext("This value is too large.")
   defp field_error_message(:FIELD_CODE_INVALID), do: gettext("This value is invalid.")
 
-  defp record_receipt(socket, nil), do: socket
+  defp retained_receipt(nil, _same_scope?, _retain?), do: nil
+  defp retained_receipt(receipt, true, true), do: receipt
+  defp retained_receipt(receipt, false, true), do: %{receipt | labels: %{}}
+  defp retained_receipt(_receipt, _same_scope?, false), do: nil
 
-  defp record_receipt(socket, %{status: status, items: items}) do
+  defp record_reply_receipt(socket, %{receipt: receipt, effect: {:replacement, %{view: view}}}) do
+    labels = if Renderer.supported?(view), do: view.result_labels, else: %{}
+    record_receipt(socket, receipt, labels)
+  end
+
+  defp record_reply_receipt(socket, reply), do: record_receipt(socket, reply.receipt)
+
+  defp record_receipt(socket, receipt, labels \\ %{})
+  defp record_receipt(socket, nil, _labels), do: socket
+
+  defp record_receipt(socket, %{status: status, items: items}, labels) do
     if status in [
          :MUTATION_STATUS_APPLIED,
          :MUTATION_STATUS_UNCHANGED,
@@ -728,9 +801,28 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     assign(socket, :receipt, %{
       kind: kind,
       message: message,
-      items: Enum.sort_by(items, & &1.ordinal)
+      items: Enum.sort_by(items, & &1.ordinal),
+      labels: labels
     })
   end
+
+  defp labelled_outcomes(receipt) do
+    for item <- receipt.items do
+      %{
+        identifier:
+          Map.get(receipt.labels, item.ordinal, gettext("Item %{number}", number: item.ordinal)),
+        status: item_status(item.item_status),
+        tone: item_tone(item.item_status)
+      }
+    end
+  end
+
+  defp item_tone(:ITEM_STATUS_APPLIED), do: :success
+  defp item_tone(:ITEM_STATUS_STAGED), do: :accent
+  defp item_tone(:ITEM_STATUS_UNCHANGED), do: :neutral
+  defp item_tone(:ITEM_STATUS_INVALID), do: :danger
+  defp item_tone(:ITEM_STATUS_CONFLICT), do: :danger
+  defp item_tone(_status), do: :warning
 
   defp notify_mutation(socket) do
     if socket.assigns.notify_mutation?, do: send(self(), :extension_ui_refresh_after_mutation)
