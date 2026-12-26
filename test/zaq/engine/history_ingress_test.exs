@@ -391,7 +391,6 @@ defmodule Zaq.Engine.HistoryIngressTest do
     count = Repo.aggregate(Message, :count)
     assert :ok = EmailBridge.handle_from_listener(config, echoed, mailbox: "INBOX")
     assert_received {:email_ingress_action, :confirmed_history_delivery}
-    refute_received {:email_ingress_action, :capture_incoming_history}
     refute_received {:email_ingress_action, :route_incoming_message}
     assert Repo.aggregate(Message, :count) == count
     refute_received {:email, _}
@@ -404,7 +403,6 @@ defmodule Zaq.Engine.HistoryIngressTest do
              )
 
     assert Repo.aggregate(Message, :count) == count
-    refute_received {:email_ingress_action, :capture_incoming_history}
     refute_received {:email_ingress_action, :route_incoming_message}
 
     # The automatic-reply header stops generation even before a confirmation is available.
@@ -840,7 +838,7 @@ defmodule Zaq.Engine.HistoryIngressTest do
     assert Repo.aggregate(Message, :count) == 0
   end
 
-  test "passive capture dispatch has no reply or routing hop" do
+  test "unaddressed chat is captured without a reply or routing hop" do
     config = connector("mattermost")
     author("Alex", "mattermost", "alex-1", config.id)
 
@@ -854,10 +852,15 @@ defmodule Zaq.Engine.HistoryIngressTest do
         routing_context: %{channel_config_id: config.id, conversation_type: :room}
       })
 
-    event = Event.new(incoming, :engine, opts: [action: :capture_incoming_history])
+    event =
+      Event.new(incoming, :engine,
+        opts: [action: :route_incoming_message, chat_eligibility: true, confidential: true]
+      )
 
-    result = Api.handle_event(event, :capture_incoming_history, %{})
-    assert %{response: {:ok, %{message_id: _}}, next_hop: nil} = result
+    result = Api.handle_event(event, :route_incoming_message, %{})
+    assert %{response: :ok, next_hop: nil, name: name} = result
+    assert name == event.name
+    assert result.assigns["incoming_message_routing"]["mode"] == "silent"
     assert Repo.aggregate(Message, :count) == 1
   end
 

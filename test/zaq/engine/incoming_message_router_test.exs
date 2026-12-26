@@ -359,6 +359,23 @@ defmodule Zaq.Engine.IncomingMessageRouterTest do
       assert_receive {:node_router_fire, ^routed}
     end
 
+    test "unaddressed chat is silent but addressed chat can emit a workflow-only event" do
+      {:ok, _} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+      opts = [node_router: RecordingNodeRouter, chat_eligibility: true, confidential: true]
+
+      ambient = incoming(%{routing_context: %{chat_evidence: %{is_dm: false}}})
+      assert %{response: :ok, next_hop: nil, assigns: assigns} = route(ambient, opts)
+      assert assigns["incoming_message_routing"]["mode"] == "silent"
+      refute_received {:node_router_fire, _}
+      refute Map.has_key?(assigns, "conversation_binding")
+
+      addressed = incoming(%{routing_context: %{chat_evidence: %{is_dm: true}}})
+      routed = route(addressed, opts)
+      assert routed.assigns["incoming_message_routing"]["mode"] == "none"
+      assert_receive {:node_router_fire, ^routed}
+      refute routed.opts[:confidential]
+    end
+
     test "uses routing context channel config id in restored channel event name" do
       routed = route(incoming(%{routing_context: %{channel_config_id: 42}}))
 
@@ -370,7 +387,14 @@ defmodule Zaq.Engine.IncomingMessageRouterTest do
   defp route(%Incoming{} = incoming, opts \\ []) do
     event_opts =
       opts
-      |> Keyword.take([:pipeline_opts, :agent_hop_type, :node_router, :conversations_module])
+      |> Keyword.take([
+        :pipeline_opts,
+        :agent_hop_type,
+        :node_router,
+        :conversations_module,
+        :chat_eligibility,
+        :confidential
+      ])
       |> Keyword.put(:action, :route_incoming_message)
       |> Keyword.put(:identity_resolver, RejectingIdentityResolver)
       |> Keyword.put_new(:conversations_module, StubConversations)

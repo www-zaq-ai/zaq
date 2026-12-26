@@ -4,12 +4,13 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveCoverageTest do
   import Phoenix.LiveViewTest
   import Mox
   import Zaq.AccountsFixtures
+  import ZaqWeb.RoutingRulesHelpers
 
   alias Phoenix.Component
   alias Zaq.Channels.WebBridge
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.Communication.WebWidgetLive
 
   defmodule Adapter do
@@ -143,7 +144,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveCoverageTest do
     end
   end
 
-  test "unknown selection preserves the current connector and invalid agent is rejected", %{
+  test "settings reject embedded rules and the routing dialog rejects an unavailable agent", %{
     conn: conn
   } do
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
@@ -155,21 +156,29 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveCoverageTest do
     assert render(view) =~ "Configuration not found or archived"
     assert has_element?(view, "input[name='widget[name]'][value='Selection remains']")
 
-    key =
-      AgentRoutingOptions.rule_key(%{channel_config_id: config.id})
-
     view
     |> element("#widget-config-form")
     |> render_submit(%{
       "widget" => %{
-        "name" => config.name,
+        "name" => "Should not save",
         "allowed_domains" => "https://parent.example.test",
-        "rules" => %{key => %{"channel_config_id" => to_string(config.id), "choice" => "999999"}}
+        "rules" => %{
+          "one" => %{"channel_config_id" => to_string(config.id), "choice" => "999999"}
+        }
       }
     })
 
-    assert render(view) =~ "Choose a conversation-enabled agent"
+    assert render(view) =~ "Invalid configuration request."
     assert Repo.get!(ChannelConfig, config.id).name == "Selection remains"
+
+    editor = routing_editor(view, "widget-routing-#{config.id}")
+    render_click(editor, "new_rule")
+    change_rule(editor, ["mode"], %{"mode" => "always"})
+
+    assert change_rule(editor, ["destination"], %{"destination" => "999999"}) =~
+             "This agent is unavailable for routing."
+
+    assert IncomingMessageRouting.list_rules(%{channel_config_id: config.id}) == []
   end
 
   test "disabled status and missing-base installation message are visible", %{conn: conn} do

@@ -87,7 +87,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
         conditions:
           Zoi.list(Zoi.map(),
             description:
-              ~s|Comparisons with "key" and "value", or nested groups with "match" and a non-empty "conditions" array. The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
+              ~s|Comparisons with "key" and "value", or nested groups with "match" and a non-empty "conditions" array. The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in, contains. Use contains for a scalar member of a list-valued fact. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
           )
           |> Zoi.optional(),
         match:
@@ -381,6 +381,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   defp op_phrase(:gte), do: "must be at least"
   defp op_phrase(:lte), do: "must be at most"
   defp op_phrase(:in), do: "must be one of"
+  defp op_phrase(:contains), do: "must contain"
   defp op_phrase(op), do: "must satisfy #{op}"
 
   # Date/datetime conditions read more naturally as before/after than gt/lt.

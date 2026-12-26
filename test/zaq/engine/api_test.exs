@@ -1030,7 +1030,6 @@ defmodule Zaq.Engine.ApiTest do
       {:system_config_update_http_credential_provider, %{provider: :test, attrs: :bad}},
       {:system_config_delete_http_credential_provider, %{}},
       {:system_config_save_telemetry_config, %{}},
-      {:system_config_set_global_default_agent_id, %{}},
       {:system_config_save_embedding_config, %{}},
       {:system_config_save_retrieval_config, "bad"},
       {:system_config_save_image_to_text_config, %{}},
@@ -1050,18 +1049,6 @@ defmodule Zaq.Engine.ApiTest do
       result = Api.handle_event(Event.new(request, :engine), action, nil)
       assert result.response == {:error, {:invalid_request, request}}
     end)
-  end
-
-  test "sets and persists a valid global default agent id" do
-    agent = insert_agent!()
-    request = %{id: agent.id}
-    event = Event.new(request, :engine, assigns: %{source: "system-config"})
-
-    result = Api.handle_event(event, :system_config_set_global_default_agent_id, nil)
-
-    assert result.response == :ok
-    assert Zaq.System.get_global_default_agent_id() == agent.id
-    assert result == %{event | response: :ok}
   end
 
   test "engine API gets and saves skill resource config" do

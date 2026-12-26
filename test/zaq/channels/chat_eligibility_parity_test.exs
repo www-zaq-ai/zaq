@@ -1,32 +1,21 @@
 defmodule Zaq.Channels.ChatEligibilityParityTest do
   use Zaq.DataCase, async: false
 
-  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 1]
-
   alias Jido.Chat
   alias Jido.Chat.{Author, ChannelMeta, Incoming, Mention, ReplyContext}
-  alias Zaq.Agent.Tools.Workflow.Condition
   alias Zaq.Channels.JidoChatBridge
-  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.IncomingMessageRouting
+  alias Zaq.Engine.Workflows.WorkflowRun
 
   defmodule RootAdapter do
     def fetch_message("room", "root", _opts), do: {:ok, %{"user_id" => "bot"}}
     def fetch_message("room", "human-root", _opts), do: {:ok, %{"user_id" => "human"}}
+    def fetch_message("room", "unavailable", _opts), do: {:error, :not_found}
   end
 
-  test "one generic Condition agrees with registered admission for independent and overlapping triggers" do
+  test "registered ingress follows the seeded eligibility policy for independent and overlapping triggers" do
     use_router()
-
-    fixture =
-      Path.expand(
-        "../../support/fixtures/workflows/default_chat_response_eligibility.json",
-        __DIR__
-      )
-      |> File.read!()
-      |> Jason.decode!()
-
-    assert {:ok, workflow} = Workflows.import_workflow(fixture)
-    assert [step] = workflow.nodes
+    initial_runs = Repo.aggregate(WorkflowRun, :count)
 
     bot = %Author{user_id: "bot", user_name: "configured_bot"}
     quoted = %ReplyContext{external_message_id: "quoted", author: bot}
@@ -69,36 +58,76 @@ defmodule Zaq.Channels.ChatEligibilityParityTest do
       {"unaddressed room", :bot, %{}, %{}, false}
     ]
 
-    for {label, connector, message, facts, expected} <- examples do
-      action = if expected, do: :route_incoming_message, else: :receive_incoming_message
-
-      for subscribed? <- [false, true] do
-        process_message(connector, message, subscribed?)
-        assert_received {:eligibility_action, ^action}, label
-        refute_received {:eligibility_action, _}, label
-      end
-
-      facts = Map.merge(%{"is_thread_reply" => false, "bot_identity_configured" => true}, facts)
-
-      assert {:ok, run} =
-               Workflows.create_run(workflow, %{
-                 "request" => facts,
-                 "assigns" => %{"trigger_type" => "manual"},
-                 "trace_id" => Ecto.UUID.generate()
-               })
-
-      params =
-        Map.merge(step.params, %{
-          wrapped_module: Condition,
-          run_id: run.id,
-          step_name: step.name,
-          step_index: step.index,
-          input: facts
-        })
-
-      assert {:ok, %{passed: ^expected}} = run_step(params), label
-      assert [%{results: %{"passed" => ^expected}}] = Workflows.list_step_runs(run.id), label
+    for {label, connector, message, facts, expected} <- examples,
+        subscribed? <- [false, true] do
+      process_message(connector, message, subscribed?)
+      assert_received {:resolved_route, actual_facts, resolution}, label
+      assert Map.take(actual_facts, Map.keys(facts)) == facts, label
+      assert resolution.mode == if(expected, do: :none, else: :silent), label
+      refute_received {:resolved_route, _, _}, label
     end
+
+    assert Repo.aggregate(WorkflowRun, :count) == initial_runs
+  end
+
+  test "registered ingress projects distinct reply, mention, and thread-root evidence" do
+    use_router()
+
+    stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+      assert_chat_ingress(event)
+      send(self(), {:facts, Zaq.Engine.Messages.Incoming.routing_facts(event.request)})
+      %{event | response: :ok}
+    end)
+
+    message = %{
+      external_thread_id: "human-root",
+      external_reply_to_id: "quoted",
+      reply_context: %ReplyContext{
+        external_message_id: "quoted",
+        author: %Author{user_id: "bot", user_name: "configured_bot"}
+      },
+      was_mentioned: true
+    }
+
+    for subscribed? <- [false, true] do
+      process_message(:bot, message, subscribed?)
+
+      assert_received {:facts,
+                       %{
+                         "is_dm" => false,
+                         "is_thread_reply" => true,
+                         "verified_reply_to_bot" => true,
+                         "explicit_bot_mention" => false,
+                         "adapter_reported_mention" => true,
+                         "bot_identity_configured" => true
+                       }}
+
+      refute_received {:facts, _}
+    end
+
+    process_message(:bot, %{external_thread_id: "human-root"}, false)
+
+    assert_received {:facts,
+                     %{"bot_authored_thread_root" => false, "verified_reply_to_bot" => false}}
+
+    process_message(
+      :bot,
+      %{message | external_thread_id: "unavailable", external_reply_to_id: "other"},
+      false
+    )
+
+    assert_received {:facts, facts}
+    refute Map.has_key?(facts, "bot_authored_thread_root")
+    refute Map.has_key?(facts, "verified_reply_to_bot")
+
+    process_message(:no_bot, %{external_thread_id: "root", was_mentioned: true}, false)
+
+    assert_received {:facts,
+                     %{
+                       "bot_identity_configured" => false,
+                       "explicit_bot_mention" => false,
+                       "adapter_reported_mention" => true
+                     }}
   end
 
   defp use_router do
@@ -113,19 +142,22 @@ defmodule Zaq.Channels.ChatEligibilityParityTest do
     end)
 
     stub(Zaq.NodeRouterMock, :dispatch, fn event ->
-      case event.opts[:action] do
-        :route_incoming_message ->
-          send(self(), {:eligibility_action, :route_incoming_message})
-          %{event | response: :ok}
+      assert_chat_ingress(event)
 
-        :receive_incoming_message ->
-          send(self(), {:eligibility_action, :receive_incoming_message})
-          %{event | response: {:ok, %{message_id: "stored"}}}
+      opts =
+        Keyword.put(event.opts, :routing_deadline, System.monotonic_time(:millisecond) + 2_000)
 
-        _ ->
-          event
-      end
+      facts = Zaq.Engine.Messages.Incoming.routing_facts(event.request)
+      resolution = IncomingMessageRouting.resolve(event.request, opts)
+      send(self(), {:resolved_route, facts, resolution})
+      %{event | response: :ok}
     end)
+  end
+
+  defp assert_chat_ingress(event) do
+    assert event.opts[:action] == :route_incoming_message
+    assert event.opts[:chat_eligibility]
+    assert event.opts[:confidential]
   end
 
   defp process_message(connector, message, subscribed?) do

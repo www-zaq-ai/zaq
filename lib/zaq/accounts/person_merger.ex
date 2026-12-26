@@ -34,7 +34,7 @@ defmodule Zaq.Accounts.PersonMerger do
   alias Zaq.Engine.Connect.PersonLifecycle
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Conversations.{Conversation, MessageRating}
-  alias Zaq.Engine.{IncomingMessageRouting, IncomingMessageRoutingRule}
+  alias Zaq.Engine.{IncomingMessageRouting, IncomingMessageRoutingRule, RoutingWorkflowReferences}
   alias Zaq.Engine.Notifications.NotificationLog
   alias Zaq.Permissions
   alias Zaq.Permissions.ResourcePermission
@@ -68,6 +68,7 @@ defmodule Zaq.Accounts.PersonMerger do
           {:ok, Person.t()} | {:error, term()}
   def merge(survivor, losers, opts) do
     transaction(fn ->
+      RoutingWorkflowReferences.lock_mutations()
       {survivor, losers} = locked_people(survivor, losers)
       people = [survivor | losers]
       ids = Enum.map(people, & &1.id)
@@ -403,21 +404,38 @@ defmodule Zaq.Accounts.PersonMerger do
 
   defp routing_results(survivor_id, rules) do
     rules
-    |> Enum.sort_by(&{&1.person_id != survivor_id, &1.person_id, &1.id})
+    |> Enum.sort_by(&{&1.person_id != survivor_id, &1.person_id, &1.position, &1.id})
     |> Enum.group_by(&routing_key/1)
     |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.map(fn {_key, [first | rest]} -> {first, %{person_id: survivor_id}, rest} end)
+    |> Enum.flat_map(fn {_key, ordered} -> merge_routing_scope(survivor_id, ordered) end)
+  end
+
+  defp merge_routing_scope(survivor_id, ordered) do
+    {conditions, fallbacks} = Enum.split_with(ordered, &is_integer(&1.position))
+
+    ordered_conditions =
+      conditions
+      |> Enum.with_index(1)
+      |> Enum.map(fn {rule, position} ->
+        {rule, %{person_id: survivor_id, position: position}, []}
+      end)
+
+    ordered_conditions ++ fallback_result(survivor_id, fallbacks)
+  end
+
+  defp fallback_result(_survivor_id, []), do: []
+
+  defp fallback_result(survivor_id, [first | rest] = fallbacks) do
+    if rest != [] and Enum.any?(fallbacks, &(&1.condition_mode != :legacy)) do
+      Repo.rollback(:conflicting_routing_fallbacks)
+    end
+
+    [{first, %{person_id: survivor_id}, rest}]
   end
 
   defp apply_routing(rules) do
     Enum.each(rules, fn {first, attrs, rest} ->
-      Enum.each(
-        rest,
-        &(IncomingMessageRouting.delete_rule(
-            Map.take(&1, [:person_id, :channel_config_id, :retrieval_channel_id, :topic_id])
-          )
-          |> result!())
-      )
+      Enum.each(rest, &(IncomingMessageRouting.delete_saved_rule(&1) |> result!()))
 
       IncomingMessageRouting.upsert_rule(first, attrs) |> result!()
     end)

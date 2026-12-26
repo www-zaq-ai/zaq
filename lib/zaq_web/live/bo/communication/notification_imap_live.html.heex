@@ -250,25 +250,17 @@
 
           <div class="space-y-3">
             <div>
-              <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
-                Provider Default Agent
-              </label>
-              <select
-                id="imap-provider-default-agent-select"
-                name="imap_config[provider_default_agent_id]"
-                class="w-full font-mono text-[0.82rem] text-black border border-black/10 rounded-xl h-11 px-4 bg-[#fafafa] focus:outline-none focus:ring-2 focus:ring-[#0284c7]/20 focus:border-[#0284c7] transition-all"
-              >
-                <option value="" selected={@provider_default_agent_value == ""}>
-                  No default agent
-                </option>
-                <option
-                  :for={{name, id} <- @agent_options}
-                  value={id}
-                  selected={@provider_default_agent_value == to_string(id)}
-                >
-                  {name}
-                </option>
-              </select>
+              <.live_component
+                :if={is_integer(@selected_config_id)}
+                module={ZaqWeb.Components.RoutingRules}
+                id={"imap-connector-routing-#{@selected_config_id}"}
+                scope={%{channel_config_id: @selected_config_id}}
+                label="IMAP connector routing"
+                current_user={@current_user}
+              />
+              <p :if={not is_integer(@selected_config_id)} class="zaq-field-helper">
+                Save the connector before configuring its routing rules.
+              </p>
             </div>
 
             <div class="flex items-center justify-between gap-3">
@@ -328,37 +320,22 @@
               {elem(hd(@form[:selected_mailboxes].errors), 0)}
             </p>
 
-            <div id="imap-mailbox-agent-assignments" class="space-y-2 pt-1">
+            <div
+              :if={is_integer(@selected_config_id)}
+              id="imap-mailbox-routing"
+              class="space-y-2 pt-1"
+            >
               <label class="font-mono text-[0.7rem] font-semibold text-black/60 uppercase tracking-wider block mb-1">
-                Mailbox Agent Assignments
+                Mailbox routing rules
               </label>
-              <div
+              <.live_component
                 :for={mailbox <- @mailbox_assignment_targets}
-                class="grid grid-cols-[1fr,1.2fr] gap-3 items-center"
-              >
-                <input type="hidden" name={"imap_config[mailbox_agent_ids][#{mailbox}]"} value="" />
-                <p class="font-mono text-[0.72rem] text-black/60">{mailbox}</p>
-                <select
-                  name={"imap_config[mailbox_agent_ids][#{mailbox}]"}
-                  class="w-full font-mono text-[0.78rem] text-black border border-black/10 rounded-lg h-9 px-2 bg-[#fafafa]"
-                >
-                  <option
-                    value=""
-                    selected={mailbox_agent_value(@mailbox_agent_assignments, mailbox) == ""}
-                  >
-                    Use fallback
-                  </option>
-                  <option
-                    :for={{name, id} <- @agent_options}
-                    value={id}
-                    selected={
-                      mailbox_agent_value(@mailbox_agent_assignments, mailbox) == to_string(id)
-                    }
-                  >
-                    {name}
-                  </option>
-                </select>
-              </div>
+                module={ZaqWeb.Components.RoutingRules}
+                id={"imap-mailbox-routing-#{@selected_config_id}-#{Base.url_encode64(mailbox, padding: false)}"}
+                scope={%{channel_config_id: @selected_config_id, topic_id: mailbox}}
+                label={mailbox}
+                current_user={@current_user}
+              />
             </div>
           </div>
 

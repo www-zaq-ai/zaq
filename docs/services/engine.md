@@ -1801,17 +1801,12 @@ conversation/history composition boundary.
   team/channel operations, etc.) to `Zaq.Accounts.People` domain calls.
 - Channel add/edit requires an explicit matching retrieval connector; existing
   connector bindings are immutable. `:channel_routing_targets` returns disabled
-  and enabled non-archived communication connectors, while `:person_routing_rules`
-  supplies persisted overrides. BO caches these datasets outside validation.
-  `ChannelConfig` supplies management discovery; connector-owned incoming eligibility
-  and topic metadata determine which links expose
-  incoming routing controls; Engine and BO do not inspect transport provider names.
-  BO's shared routing input and form adapter produce the ordinary `rules` list,
-  separately from channel `attrs`. `PeopleGateway` validates each rule's Person,
-  connector, retrieval-channel and topic scope against the saved link, including
-  clear requests. It reuses `IncomingMessageRouting.apply_rule_commands/2` inside
-  the channel transaction, so routing errors roll back channel changes too.
-  `IncomingMessageRouting` does not decode BO form fields or discover connector choices.
+  and enabled non-archived communication connectors. BO caches the catalog
+  outside validation. Connector-owned incoming eligibility and topic metadata
+  determine which saved links expose routing controls. The routing dialog saves
+  independently of link attributes. `RoutingRuleSettings` verifies the saved
+  receiving link, retrieval-channel ownership and mailbox selection for Person
+  channel scopes, including clear requests.
 - Session administration uses fixed `:list_person_sessions`, `:revoke_person_session`,
   and `:revoke_all_person_sessions` operations. The gateway resolves the canonical
   Person from the positive `person_id` before calling `PeopleAuth`; BO receives only
@@ -2014,6 +2009,78 @@ the [Person email normalization runbook](../operations/person-email-normalizatio
 - BO Chat's agent selector is transient event state (`event.assigns["agent_selection"]`, `source: "bo_explicit"`), not a persisted routing rule.
 - Email mailbox routing is represented by topic-scoped rules using `channel_config_id + topic_id`.
 - Legacy global settings, provider settings, retrieval-channel fields, and IMAP `agent_routing` settings are not routing sources of truth.
+
+Routing storage supports positive positions for workflow-conditioned rules and
+one optional unpositioned fallback per exact scope. Positions are unique within
+that scope, including the global scope. Existing rows retain their IDs as
+legacy fallbacks.
+
+The upgrade installs the locked **Default Chat Response Eligibility** workflow
+and records its implicit dependency without creating an additional routing
+row. Legacy fallbacks retain their destinations and use the default condition
+only for chat. The seeded definition is available on fresh installations too.
+
+An eligible condition workflow is active and contains only approved read-only
+steps after composition. The routing validator checks access to each referenced
+definition, bounds the graph, restricts conditions to normalized routing facts,
+and requires a single terminal `Condition` using `on_fail: continue`. Edge
+mappings are excluded because they can override the validated condition inputs
+or parameters at execution.
+
+Condition evaluation supplies only typed routing facts and the trusted actor.
+It checks the invocation snapshot against the validated graph before starting
+an ephemeral run with audit disabled. Each evaluation takes the time remaining
+on the caller's routing deadline. A successful boolean `false` is a non-match;
+execution errors, expired deadlines, and invalid outputs are separate results.
+The resolver checks each candidate in scope and position order. A non-match
+continues evaluation; a match can request an agent or emit the workflow-only
+event. A chat message with no matching rule and a false default decision is
+captured silently. A condition error stops routing after applicable capture.
+
+Routing tracks each saved rule's direct and transitive workflow references,
+including the implicit chat policy, before changing a workflow lock. Rule
+and reference writes share a transaction; locks are released after the last
+routing reference disappears. The workflow lock is a boolean, so these
+definitions must not have a second programmatic locking consumer. Routing
+rejects an already-locked definition if it has no routing reference.
+Deleting a Person releases those references in the deletion transaction.
+Person merges preserve each ordered condition and keep the survivor's rules
+first; two scopes with competing authored fallbacks cannot be merged.
+
+Confidential Back Office clients replace one exact scope at a time through the
+existing `:upsert_incoming_message_routing_rules` event. A `replace_scope`
+request supplies the scope revision and the complete ordered list. Saved IDs
+must belong to the scope; omitted rows are removed. A stale revision rejects
+the whole save. Legacy scope commands can update a legacy fallback; they must
+use a scoped save to change an authored **Always** rule. Bootstrap does not add
+a fallback to an existing custom list.
+The Back Office shows persisted rule counts for each exact scope. Open
+**Manage rules** on Global settings, a receiving connector, a retrieval channel,
+an IMAP mailbox, a widget, or a Person to edit that scope independently. For a
+Person's specific channel, open that channel's edit dialog. Zero rules falls
+through to the next scope; **None** on a matching rule still emits
+the workflow-only event. The confidential preview event uses the same candidate
+selection on supplied facts and optional drafts, without capturing history or
+emitting delivery events.
+
+**Upgrade: full cluster shutdown required**
+
+Schedule a short downtime. Stop every ZAQ application node, including Engine,
+Channels, Agent, and Back Office, before running migrations. Keep the database
+available, take a backup, and run migrations once with the new release. Deploy
+the same version to every node before restarting the cluster. Rolling upgrades
+and mixed-version clusters are unsupported for this release.
+
+Existing routing assignments migrate automatically. Before resuming traffic,
+verify the locked default eligibility workflow and its implicit reference,
+confirm existing assignments are present, and check a representative chat
+decision and Back Office rule list.
+
+Keep the cluster offline during a rollback. Use the supported migration
+downgrade only before authored rules exist. The seed migration rejects a
+downgrade if authored rules remain; in that case, keep compatible binaries and
+recover forward. Older resolvers ignore workflow conditions and cannot reliably
+read scopes with multiple rules.
 
 Routing precedence:
 

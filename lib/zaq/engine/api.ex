@@ -12,6 +12,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
+  alias Zaq.Engine.Actions.PreviewIncomingRouting
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
@@ -43,6 +44,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.PeopleGateway
   alias Zaq.Engine.ResourceLifecycle
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
+  alias Zaq.Engine.RoutingRuleSettings
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.WorkflowEvents
   alias Zaq.Engine.Workflows
@@ -285,17 +287,6 @@ defmodule Zaq.Engine.Api do
 
     %{event | response: response, next_hop: nil}
   end
-
-  def handle_event(
-        %Event{request: %Incoming{} = incoming} = event,
-        :capture_incoming_history,
-        _context
-      ) do
-    %{event | response: HistoryIngress.capture(incoming), next_hop: nil}
-  end
-
-  def handle_event(%Event{} = event, :capture_incoming_history, _context),
-    do: %{event | response: {:error, :invalid_request}, next_hop: nil}
 
   def handle_event(%Event{request: delivered} = event, :capture_delivered_history, _context)
       when is_map(delivered) do
@@ -559,6 +550,22 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :route_incoming_message, _context),
     do: %{event | response: {:error, {:invalid_request, event.request}}}
 
+  def handle_event(
+        %Event{request: %{operation: :replace_scope}} = event,
+        :upsert_incoming_message_routing_rules,
+        _context
+      ) do
+    %{event | response: RoutingRuleSettings.save(event)}
+  end
+
+  def handle_event(
+        %Event{request: %{"operation" => "replace_scope"}} = event,
+        :upsert_incoming_message_routing_rules,
+        _context
+      ) do
+    %{event | response: RoutingRuleSettings.save(event)}
+  end
+
   def handle_event(%Event{} = event, :upsert_incoming_message_routing_rules, _context) do
     case event.request do
       %{rules: rules} = params ->
@@ -574,17 +581,30 @@ defmodule Zaq.Engine.Api do
   end
 
   def handle_event(
-        %Event{request: %{scopes: scopes}} = event,
+        %Event{request: %{operation: operation}} = event,
         :get_incoming_message_routing_rules,
         _context
       )
-      when is_list(scopes) and length(scopes) <= 100 do
-    rules = Enum.map(scopes, &%{scope: &1, rule: IncomingMessageRouting.get_rule(&1)})
-    %{event | response: {:ok, rules}}
+      when operation in [:counts, :scope] do
+    %{event | response: RoutingRuleSettings.read(event)}
   end
 
   def handle_event(%Event{} = event, :get_incoming_message_routing_rules, _context),
     do: %{event | response: {:error, :invalid_request}}
+
+  def handle_event(%Event{} = event, :preview_incoming_message_routing, _context) do
+    response =
+      case Jido.Exec.run(PreviewIncomingRouting, %{event: event}, %{},
+             max_retries: 0,
+             log_level: :emergency,
+             telemetry: :silent
+           ) do
+        {:ok, %{result: result}} -> result
+        {:error, _reason} -> {:error, :routing_preview_failed}
+      end
+
+    %{event | response: response}
+  end
 
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
@@ -951,18 +971,6 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :system_config_save_telemetry_config, _context) do
     case event.request do
       %{changeset: changeset} -> %{event | response: System.save_telemetry_config(changeset)}
-      other -> %{event | response: {:error, {:invalid_request, other}}}
-    end
-  end
-
-  def handle_event(%Event{} = event, :system_config_get_global_default_agent_id, _context) do
-    include_none = is_map(event.request) and Map.get(event.request, :include_none, false) == true
-    %{event | response: System.get_global_default_agent_id(include_none: include_none)}
-  end
-
-  def handle_event(%Event{} = event, :system_config_set_global_default_agent_id, _context) do
-    case event.request do
-      %{id: id} -> %{event | response: System.set_global_default_agent_id(id)}
       other -> %{event | response: {:error, {:invalid_request, other}}}
     end
   end

@@ -7,6 +7,8 @@ defmodule Zaq.Engine.Workflows.Workflow do
   a workflow never affect in-progress runs.
 
   A locked definition may run but cannot be updated, archived or deleted.
+  Management ownership is set by trusted creation code, not editable workflow
+  attributes or imported definitions.
 
   Steps are stored as two typed embedded arrays (`nodes` and `edges`),
   validated at changeset time via `StepNode` and `StepEdge` embedded schemas.
@@ -36,6 +38,7 @@ defmodule Zaq.Engine.Workflows.Workflow do
     field :status, :string, default: "draft"
     field :settings, :map, default: %{}
     field :locked, :boolean, default: false
+    field :managed_by, Ecto.Enum, values: [:incoming_routing, :incoming_routing_default]
 
     embeds_many :nodes, StepNode, on_replace: :delete
     embeds_many :edges, StepEdge, on_replace: :delete

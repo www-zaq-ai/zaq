@@ -2,6 +2,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
   use ZaqWeb.ConnCase
 
   import Phoenix.LiveViewTest
+  import ZaqWeb.RoutingRulesHelpers
   import Mox
   import Zaq.AccountsFixtures
   import Zaq.ChannelCapabilityFixtures
@@ -12,7 +13,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
   alias Zaq.Engine.{ChannelConfig, IncomingMessageRouting}
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
-  alias ZaqWeb.Live.BO.Communication.{AgentRoutingOptions, WebWidgetLive}
+  alias ZaqWeb.Live.BO.Communication.WebWidgetLive
 
   defmodule Adapter do
     @behaviour Zaq.Channels.WebBridge
@@ -743,7 +744,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
 
     refute has_element?(view, "#widget-id")
     refute has_element?(view, "#copy-widget-id")
-    assert has_element?(view, "#widget-agent-hint.zaq-field-hint")
+    assert has_element?(view, "#widget-routing-#{config.id}", "Uses fallback routing")
     assert has_element?(view, "#widget-same-site-hint.zaq-field-hint")
     assert has_element?(view, "#generate-widget-key[aria-label='Generate authentication key']")
     assert has_element?(view, "#widget-key-control-row #widget-key-status")
@@ -789,36 +790,17 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     second = Repo.get_by!(ChannelConfig, name: "Shared second")
     view |> element("#edit-widget-#{first.id}") |> render_click()
 
-    key =
-      AgentRoutingOptions.rule_key(%{channel_config_id: first.id})
-
-    assert has_element?(view, "#widget-agent input[name='widget[rules][#{key}][choice]']")
-
-    assert has_element?(
-             view,
-             "input[name='widget[rules][#{key}][channel_config_id]'][value='#{first.id}']"
-           )
-
-    assert has_element?(view, "label[for='widget-agent-trigger']", "Default agent")
-    assert has_element?(view, "#widget-agent", "Use inherited routing")
-
-    view
-    |> element("#widget-config-form")
-    |> render_submit(%{
-      "widget" => %{
-        "rules" => %{key => %{"channel_config_id" => to_string(first.id), "choice" => "__none__"}}
-      }
-    })
+    id = "widget-routing-#{first.id}"
+    assert has_element?(view, "##{id}", "Uses fallback routing")
+    editor = routing_editor(view, id)
+    add_always(editor)
+    render_click(editor, "save_rules")
 
     assert IncomingMessageRouting.get_rule(%{channel_config_id: first.id}).routing_mode == :none
 
-    view
-    |> element("#widget-config-form")
-    |> render_submit(%{
-      "widget" => %{
-        "rules" => %{key => %{"channel_config_id" => to_string(first.id), "choice" => ""}}
-      }
-    })
+    render_click(editor, "remove_rule", %{"id" => "0"})
+    render_click(editor, "save_rules")
+    render_click(editor, "close_rules")
 
     assert IncomingMessageRouting.get_rule(%{channel_config_id: first.id}) == nil
     assert IncomingMessageRouting.get_rule(%{channel_config_id: second.id}).routing_mode == :none
@@ -827,7 +809,7 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
       "widget" => %{
         "name" => "Forged scope",
         "rules" => %{
-          key => %{"channel_config_id" => to_string(second.id), "choice" => ""}
+          "stale" => %{"channel_config_id" => to_string(second.id), "choice" => ""}
         }
       }
     })
@@ -884,22 +866,20 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
 
     {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/web_widget")
     view |> element("#new-widget-config") |> render_click()
-    key = AgentRoutingOptions.rule_key(%{})
-
-    render_change(view, "validate", %{
-      "widget" => %{"rules" => %{key => %{"choice" => to_string(agent.id)}}}
-    })
-
-    assert has_element?(view, "#widget-agent input[data-select-value][value='#{agent.id}']")
+    assert render(view) =~ "Save the widget before configuring its routing rules."
     create(view, "Shared agent", to_string(agent.id))
     config = Repo.get_by!(ChannelConfig, name: "Shared agent")
+    render_change(view, "validate", %{"widget" => %{"name" => "Renamed widget"}})
+    render_submit(view, "save", %{"widget" => %{"name" => "Renamed widget"}})
     rule = IncomingMessageRouting.get_rule(%{channel_config_id: config.id})
     assert rule.routing_mode == :agent
     assert rule.configured_agent_id == agent.id
     refute Map.has_key?(config.settings, "agent_id")
     view |> element("#close-widget-modal") |> render_click()
     view |> element("#edit-widget-#{config.id}") |> render_click()
-    assert has_element?(view, "#widget-agent input[data-select-value][value='#{agent.id}']")
+    assert has_element?(view, "#widget-routing-#{config.id}", "1 rule")
+    editor = routing_editor(view, "widget-routing-#{config.id}")
+    assert render_click(editor, "edit_rule", %{"id" => "0"}) =~ "Shared widget agent"
   end
 
   test "stale edits offer contextual reload instead of a permanent refresh", %{conn: conn} do
@@ -1014,18 +994,23 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLiveTest do
     unless has_element?(view, "#widget-config-form"),
       do: view |> element("#new-widget-config") |> render_click()
 
-    key = AgentRoutingOptions.rule_key(%{})
-
     view
     |> element("#widget-config-form")
     |> render_submit(%{
       "widget" => %{
         "name" => name,
         "allowed_domains" => "https://parent.example.test",
-        "enabled" => "false",
-        "rules" => %{key => %{"choice" => agent_id}}
+        "enabled" => "false"
       }
     })
+
+    if agent_id != "" do
+      config = Repo.get_by!(ChannelConfig, name: name)
+      editor = routing_editor(view, "widget-routing-#{config.id}")
+      add_always(editor, if(agent_id == "__none__", do: :none, else: agent_id))
+      render_click(editor, "save_rules")
+      render_click(editor, "close_rules")
+    end
   end
 
   defp configure_adapter(adapter \\ Adapter) do

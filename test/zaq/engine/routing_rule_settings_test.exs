@@ -1,0 +1,358 @@
+defmodule Zaq.Engine.RoutingRuleSettingsTest do
+  use Zaq.DataCase, async: false
+
+  import Zaq.AccountsFixtures
+
+  alias Zaq.Accounts.{People, Person}
+  alias Zaq.Channels.RetrievalChannel
+  alias Zaq.Engine.{Api, ChannelConfig, IncomingMessageRouting, RoutingRuleSettings}
+  alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Event
+
+  setup do
+    user =
+      user_fixture(%{role: role_fixture(%{name: "super_admin"}), must_change_password: false})
+
+    %{actor: %{provider: "bo", user_id: user.id}}
+  end
+
+  test "saves ordered rules, swaps positions without changing IDs, and rejects stale writes", %{
+    actor: actor
+  } do
+    {:ok, legacy} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+    original_revision = revision(%{})
+
+    assert {:ok, saved} =
+             replace(actor, %{}, original_revision, [
+               builder("is_dm"),
+               builder("has_attachments"),
+               keep(legacy.id)
+             ])
+
+    assert [first, second, ^legacy] = saved.rules
+    assert [1, 2, nil] == Enum.map(saved.rules, & &1.position)
+    assert Enum.all?([first, second], &Repo.get!(Workflow, &1.condition_workflow_id).locked)
+
+    assert {:ok, reordered} =
+             replace(actor, %{}, saved.revision, [
+               keep(second.id),
+               keep(first.id),
+               keep(legacy.id)
+             ])
+
+    assert Enum.map(reordered.rules, & &1.id) == [second.id, first.id, legacy.id]
+    assert {:error, :stale_routing_rules} = replace(actor, %{}, original_revision, [])
+
+    assert {:ok, %{count: 0}} = replace(actor, %{}, reordered.revision, [])
+    assert IncomingMessageRouting.list_rules(%{}) == []
+    refute Repo.get(Workflow, first.condition_workflow_id)
+    refute Repo.get(Workflow, second.condition_workflow_id)
+  end
+
+  test "rejects cross-scope IDs, unauthorized callers and invalid condition ordering", %{
+    actor: actor
+  } do
+    person = Repo.insert!(%Person{full_name: "Another scope"})
+    scope = %{person_id: person.id}
+    {:ok, rule} = IncomingMessageRouting.upsert_rule(scope, %{routing_mode: :none})
+
+    assert {:error, :routing_rule_outside_scope} =
+             replace(actor, %{}, revision(%{}), [keep(rule.id)])
+
+    assert {:error, :unauthorized} = replace(nil, scope, revision(scope), [])
+
+    assert {:error, :unauthorized} =
+             replace(actor, scope, revision(scope), [], confidential: false)
+
+    assert {:error, :invalid_routing_order} =
+             replace(actor, scope, revision(scope), [always(), builder("is_dm")])
+
+    assert {:error, :invalid_routing_scope} =
+             replace(actor, %{person_id: "bad"}, revision(%{}), [])
+
+    assert IncomingMessageRouting.list_rules(scope) == [rule]
+  end
+
+  test "Person channel rules require a saved receiving link and a target on that connector", %{
+    actor: actor
+  } do
+    person = Repo.insert!(%Person{full_name: "Mailbox owner"})
+    other = Repo.insert!(%Person{full_name: "Other owner"})
+
+    imap =
+      insert_connector("email:imap", %{"imap" => %{"selected_mailboxes" => ["INBOX"]}})
+
+    smtp = insert_connector("email:smtp")
+
+    {:ok, link} =
+      People.add_channel(%{
+        person_id: person.id,
+        platform: "email",
+        channel_config_id: imap.id,
+        channel_identifier: "routing-owner@example.test"
+      })
+
+    {:ok, _sending_link} =
+      People.add_channel(%{
+        person_id: person.id,
+        platform: "email",
+        channel_config_id: smtp.id,
+        channel_identifier: "routing-sender@example.test"
+      })
+
+    other_connector = insert_connector("mattermost")
+
+    foreign_room =
+      Repo.insert!(%RetrievalChannel{
+        channel_config_id: other_connector.id,
+        channel_id: "room",
+        channel_name: "Other room",
+        team_id: "test",
+        team_name: "Test"
+      })
+
+    connector_scope = %{person_id: person.id, channel_config_id: imap.id}
+    inbox_scope = Map.put(connector_scope, :topic_id, "INBOX")
+
+    assert {:ok, %{rules: [rule]}} =
+             replace(actor, inbox_scope, revision(inbox_scope), [builder("has_attachments")])
+
+    for scope <- [
+          %{inbox_scope | person_id: other.id},
+          %{inbox_scope | topic_id: "Unselected"},
+          %{connector_scope | channel_config_id: smtp.id},
+          Map.put(connector_scope, :retrieval_channel_id, foreign_room.id)
+        ] do
+      assert {:error, :invalid_routing_scope} = replace(actor, scope, revision(scope), [always()])
+      assert {:error, :invalid_routing_scope} = replace(actor, scope, revision(scope), [])
+      assert {:error, :invalid_routing_scope} = read(actor, %{operation: :scope, scope: scope})
+      assert {:error, :invalid_routing_scope} = preview(actor, %{scope: scope, facts: %{}})
+      assert IncomingMessageRouting.list_rules(scope) == []
+    end
+
+    loaded_revision = revision(inbox_scope)
+    assert {:ok, _} = People.delete_channel(link)
+    assert {:error, :invalid_routing_scope} = replace(actor, inbox_scope, loaded_revision, [])
+    assert IncomingMessageRouting.list_rules(inbox_scope) == [rule]
+    assert Repo.get!(Workflow, rule.condition_workflow_id).locked
+  end
+
+  test "rolls back earlier writes and managed definitions if a later rule is invalid", %{
+    actor: actor
+  } do
+    {:ok, legacy} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+
+    assert {:error, {:unknown_routing_fact, "secret"}} =
+             replace(actor, %{}, revision(%{}), [builder("is_dm"), builder("secret")])
+
+    assert IncomingMessageRouting.list_rules(%{}) == [legacy]
+    refute Repo.get_by(Workflow, managed_by: :incoming_routing)
+  end
+
+  test "legacy bootstrap leaves a custom list without a fallback alone", %{actor: actor} do
+    assert {:ok, %{rules: [rule]}} = replace(actor, %{}, revision(%{}), [builder("is_dm")])
+
+    assert {:ok, %{results: [%{status: "noop"}]}} =
+             IncomingMessageRouting.apply_rule_commands([
+               %{routing_mode: "none", write_mode: "insert_if_absent"}
+             ])
+
+    assert IncomingMessageRouting.list_rules(%{}) == [rule]
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
+  test "legacy clear and upsert commands cannot overwrite an authored fallback", %{actor: actor} do
+    assert {:ok, %{rules: [condition, fallback]}} =
+             replace(actor, %{}, revision(%{}), [builder("is_dm"), always()])
+
+    for mode <- [:clear, :none] do
+      assert {:error, :authored_routing_fallback} =
+               IncomingMessageRouting.apply_rule_commands([%{routing_mode: mode}],
+                 raw_errors: true
+               )
+    end
+
+    assert IncomingMessageRouting.list_rules(%{}) == [condition, fallback]
+  end
+
+  test "moves the previous fallback before putting a different rule in its slot", %{actor: actor} do
+    assert {:ok, %{rules: [first, fallback], revision: revision}} =
+             replace(actor, %{}, revision(%{}), [builder("is_dm"), always()])
+
+    replaced_fallback = Map.merge(always(), %{id: first.id})
+    new_condition = Map.put(builder("has_attachments"), "id", fallback.id)
+
+    assert {:ok, %{rules: [condition, unconditional]}} =
+             replace(actor, %{}, revision, [new_condition, replaced_fallback])
+
+    assert condition.id == fallback.id
+    assert unconditional.id == first.id
+    refute Repo.get(Workflow, first.condition_workflow_id)
+  end
+
+  test "person merges keep ordered conditions and person deletion releases them", %{actor: actor} do
+    survivor = Repo.insert!(%Person{full_name: "Survivor"})
+    other = Repo.insert!(%Person{full_name: "Other"})
+    survivor_scope = %{person_id: survivor.id}
+    other_scope = %{person_id: other.id}
+
+    assert {:ok, %{rules: [first]}} =
+             replace(actor, survivor_scope, revision(survivor_scope), [builder("is_dm")])
+
+    assert {:ok, %{rules: [second]}} =
+             replace(actor, other_scope, revision(other_scope), [builder("has_attachments")])
+
+    assert {:ok, _} = People.merge_persons(survivor, [other])
+    assert [merged_first, merged_second] = IncomingMessageRouting.list_rules(survivor_scope)
+    assert {merged_first.id, merged_first.position} == {first.id, 1}
+    assert {merged_second.id, merged_second.position} == {second.id, 2}
+    assert Repo.get!(Workflow, second.condition_workflow_id).locked
+
+    assert {:ok, _} = People.delete_person(Repo.reload!(survivor))
+    assert IncomingMessageRouting.list_rules(survivor_scope) == []
+    refute Repo.get(Workflow, first.condition_workflow_id)
+    refute Repo.get(Workflow, second.condition_workflow_id)
+  end
+
+  test "person merge rejects competing explicitly authored fallbacks", %{actor: actor} do
+    survivor = Repo.insert!(%Person{full_name: "Survivor"})
+    other = Repo.insert!(%Person{full_name: "Other"})
+    survivor_scope = %{person_id: survivor.id}
+    other_scope = %{person_id: other.id}
+
+    assert {:ok, _} = replace(actor, survivor_scope, revision(survivor_scope), [always()])
+    assert {:ok, _} = replace(actor, other_scope, revision(other_scope), [always()])
+    assert {:error, :conflicting_routing_fallbacks} = People.merge_persons(survivor, [other])
+    assert [_] = IncomingMessageRouting.list_rules(survivor_scope)
+    assert [_] = IncomingMessageRouting.list_rules(other_scope)
+  end
+
+  test "a conditional rule can match ambient chat before the compatibility fallback", %{
+    actor: actor
+  } do
+    assert {:ok, %{rules: [rule]}} =
+             replace(actor, %{}, revision(%{}), [builder("has_attachments")])
+
+    incoming =
+      Incoming.new(%{
+        content: "message",
+        provider: :mattermost,
+        channel_id: "room",
+        attachments: [%Zaq.Contracts.Record{id: "attachment", kind: :file}],
+        routing_context: %{chat_evidence: %{is_dm: false}}
+      })
+
+    opts = [chat_eligibility: true]
+    assert %{mode: :none, rule: ^rule} = IncomingMessageRouting.resolve(incoming, opts)
+
+    assert %{mode: :silent, rule: nil} =
+             IncomingMessageRouting.resolve(%{incoming | attachments: []}, opts)
+
+    assert {:error, :timeout} =
+             IncomingMessageRouting.resolve(
+               incoming,
+               Keyword.put(opts, :routing_deadline, System.monotonic_time(:millisecond) - 1)
+             )
+
+    assert %{mode: :none, rule: nil, source: :no_matching_rule} =
+             IncomingMessageRouting.resolve(%{incoming | attachments: []})
+  end
+
+  test "counts only local rules and reads exact-scope drafts without returning workflow internals",
+       %{actor: actor} do
+    person = Repo.insert!(%Person{full_name: "Scope"})
+    scope = %{person_id: person.id}
+    assert {:ok, _} = replace(actor, %{}, revision(%{}), [always()])
+    assert {:ok, saved} = replace(actor, scope, revision(scope), [builder("is_dm"), always()])
+
+    assert {:ok, [%{scope: %{}, count: 1}, %{scope: ^scope, count: 2}, %{count: 0}]} =
+             read(actor, %{
+               operation: :counts,
+               scopes: [%{}, scope, %{person_id: person.id + 100_000}]
+             })
+
+    assert {:ok, detail} = read(actor, %{operation: :scope, scope: scope})
+    assert detail.revision == saved.revision
+
+    assert [
+             %{condition: %{mode: :builder, params: %{"conditions" => [%{"key" => "is_dm"}]}}},
+             %{condition: %{mode: :always}}
+           ] = detail.rules
+
+    refute Enum.any?(detail.workflows.entries, &(&1.id == hd(saved.rules).condition_workflow_id))
+    assert {:error, :unauthorized} = read(nil, %{operation: :scope, scope: scope})
+  end
+
+  test "preview uses draft conditions and inherited routing without saving anything", %{
+    actor: actor
+  } do
+    person = Repo.insert!(%Person{full_name: "Scope"})
+    scope = %{person_id: person.id}
+    assert {:ok, %{rules: [fallback]}} = replace(actor, %{}, revision(%{}), [always()])
+
+    input = %{scope: scope, rules: [builder("is_dm")], chat: true}
+
+    assert {:ok,
+            %{decision: %{mode: :none, rule_id: {:draft, 1}}, checked: [%{outcome: :matched}]}} =
+             preview(actor, Map.put(input, :facts, %{"is_dm" => true}))
+
+    assert {:ok, %{decision: %{mode: :none, rule_id: id}, checked: checked}} =
+             preview(actor, Map.put(input, :facts, %{"is_dm" => false}))
+
+    assert id == fallback.id
+    assert Enum.map(checked, & &1.outcome) == [:non_match, :matched]
+    assert IncomingMessageRouting.list_rules(scope) == []
+    refute Repo.get_by(Workflow, managed_by: :incoming_routing)
+    assert {:error, :unauthorized} = preview(nil, Map.put(input, :facts, %{}))
+  end
+
+  defp preview(actor, input) do
+    input
+    |> Event.new(:engine, actor: actor, opts: [confidential: true])
+    |> Api.handle_event(:preview_incoming_message_routing, %{})
+    |> Map.fetch!(:response)
+  end
+
+  defp read(actor, request) do
+    request
+    |> Event.new(:engine, actor: actor, opts: [confidential: true])
+    |> Api.handle_event(:get_incoming_message_routing_rules, %{})
+    |> Map.fetch!(:response)
+  end
+
+  defp replace(actor, scope, revision, rules, opts \\ [confidential: true]) do
+    %{operation: :replace_scope, scope: scope, revision: revision, rules: rules}
+    |> Event.new(:engine, actor: actor, opts: opts)
+    |> Api.handle_event(:upsert_incoming_message_routing_rules, %{})
+    |> Map.fetch!(:response)
+  end
+
+  defp revision(scope),
+    do: RoutingRuleSettings.revision(scope, IncomingMessageRouting.list_rules(scope))
+
+  defp insert_connector(provider, settings \\ %{}) do
+    Repo.insert!(%ChannelConfig{
+      name: provider,
+      provider: provider,
+      kind: "retrieval",
+      enabled: false,
+      url: "https://example.test",
+      token: "",
+      settings: settings
+    })
+  end
+
+  defp keep(id), do: %{id: id, routing_mode: "none", condition: "keep"}
+  defp always, do: %{routing_mode: "none", condition: "always"}
+
+  defp builder(key) do
+    %{
+      "routing_mode" => "none",
+      "condition" => %{
+        "mode" => "builder",
+        "params" => %{"conditions" => [%{"key" => key, "value" => true}]}
+      }
+    }
+  end
+end

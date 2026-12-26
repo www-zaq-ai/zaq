@@ -58,6 +58,24 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
       end
     end
 
+    test "contains returns a boolean for matching, absent and non-list facts" do
+      comparison = %{"key" => "attachment_mime_types", "op" => "contains", "value" => "image/png"}
+
+      for {input, passed} <- [
+            {%{"attachment_mime_types" => ["audio/mpeg", "image/png"]}, true},
+            {%{"attachment_mime_types" => "image/png"}, false},
+            {%{"attachment_mime_types" => []}, false},
+            {%{}, false}
+          ] do
+        assert {:ok, %{passed: ^passed}} =
+                 ActionContract.execute(
+                   Condition,
+                   %{"input" => input, "conditions" => [comparison], "on_fail" => "continue"},
+                   @ctx
+                 )
+      end
+    end
+
     property "rejects unsupported resolved inputs before applying condition defaults" do
       invalid = one_of([integer(), float(), boolean(), constant(nil), list_of(integer())])
 

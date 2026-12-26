@@ -1,0 +1,559 @@
+defmodule Zaq.Engine.RoutingRuleSettings do
+  @moduledoc """
+  Versioned exact-scope routing configuration for Back Office administration.
+
+  A save replaces the ordered list atomically. Stable rule IDs belong to one
+  scope, and omitted rows are removed along with their workflow references.
+  Person connector scopes require a saved receiving link.
+  """
+
+  import Ecto.Query
+
+  alias Zaq.Accounts.{BOActor, Person, PersonChannel}
+  alias Zaq.Agent
+  alias Zaq.Channels.{Bridge, RetrievalChannel}
+
+  alias Zaq.Engine.{
+    ChannelConfig,
+    IncomingMessageRouting,
+    IncomingMessageRoutingRule,
+    RoutingConditionWorkflow,
+    RoutingWorkflowReferences
+  }
+
+  alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.{Event, Permissions, Repo}
+  alias Zaq.Identity.ExecutionActor
+  alias Zaq.Utils.ParseUtils
+
+  @scope_keys ~w(person_id channel_config_id retrieval_channel_id topic_id)a
+  @rule_keys ~w(id routing_mode configured_agent_id condition)a
+  @max_rules 100
+
+  @doc "Authorizes a confidential administrative request and returns its workflow access check."
+  def authorize(%Event{actor: actor, opts: opts}) do
+    with true <- opts[:confidential] == true and bo_actor?(actor),
+         {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] <-
+           BOActor.current_user(actor) do
+      {:ok, workflow_access(actor, role)}
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp bo_actor?(%{provider: "bo"}), do: true
+  defp bo_actor?(_actor), do: false
+
+  defp workflow_access(_actor, "super_admin"), do: fn _id -> true end
+
+  defp workflow_access(actor, "admin") do
+    person =
+      case ExecutionActor.identity(actor) do
+        {:ok, {:person, id}} -> Repo.get(Person, id)
+        _ -> nil
+      end
+
+    fn id -> not is_nil(person) and Permissions.can?(person, :run, {"workflow", id}) end
+  end
+
+  @doc "Applies a complete ordered list to the selected scope at the supplied revision."
+  def save(%Event{request: request} = event) when is_map(request) do
+    with {:ok, authorized?} <- authorize(event),
+         {:ok, scope} <- normalized_scope(field(request, :scope)),
+         revision when is_binary(revision) <- field(request, :revision),
+         rules when is_list(rules) and length(rules) <= @max_rules <- field(request, :rules) do
+      RoutingWorkflowReferences.transact(fn ->
+        save_locked(scope, revision, rules, authorized?)
+      end)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_routing_request}
+    end
+  end
+
+  @doc "Previews the same ordered resolution on synthetic facts and an optional unsaved list."
+  def preview(%Event{request: request} = event) when is_map(request) do
+    with {:ok, authorized?} <- authorize(event),
+         {:ok, scope} <- scope(field(request, :scope)),
+         facts when is_map(facts) <- field(request, :facts),
+         {:ok, draft} <- preview_commands(field(request, :rules), scope) do
+      IncomingMessageRouting.preview(
+        preview_incoming(scope),
+        facts,
+        scope,
+        draft,
+        authorized?: authorized?,
+        chat_eligibility: field(request, :chat) == true
+      )
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_routing_request}
+    end
+  end
+
+  def preview(_event), do: {:error, :invalid_routing_request}
+
+  defp preview_commands(nil, _scope), do: {:ok, nil}
+
+  defp preview_commands(input, scope) when is_list(input) and length(input) <= @max_rules,
+    do: commands(input, IncomingMessageRouting.list_rules(scope))
+
+  defp preview_commands(_input, _scope), do: {:error, :invalid_routing_request}
+
+  defp preview_incoming(scope) do
+    person = if scope[:person_id], do: %{id: scope[:person_id]}
+
+    Incoming.new(%{
+      content: "",
+      channel_id: "preview",
+      provider: :web,
+      person: person,
+      routing_context: Map.delete(scope, :person_id)
+    })
+  end
+
+  @doc "Reads counts or one ordered scope for the authenticated configuration UI."
+  def read(%Event{request: request} = event) do
+    with {:ok, authorized?} <- authorize(event) do
+      read_operation(request, authorized?)
+    end
+  end
+
+  defp read_operation(%{operation: :counts, scopes: scopes}, _authorized?)
+       when is_list(scopes) and length(scopes) <= 100 do
+    scopes
+    |> Enum.reduce_while({:ok, []}, fn input, {:ok, acc} ->
+      case normalized_scope(input) do
+        {:ok, scope} -> {:cont, {:ok, [scope | acc]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> scope_counts()
+  end
+
+  defp read_operation(%{operation: :scope, scope: raw_scope} = request, authorized?) do
+    with {:ok, scope} <- scope(raw_scope),
+         {:ok, offset} <- workflow_offset(request[:workflow_offset]) do
+      rules = IncomingMessageRouting.list_rules(scope)
+      agents = Enum.map(Agent.list_conversation_enabled_agents(), &Map.take(&1, [:id, :name]))
+
+      {:ok,
+       %{
+         scope: scope,
+         revision: revision(scope, rules),
+         count: length(rules),
+         rules: serialize_rules(rules, authorized?),
+         agents: agents,
+         fact_types: Incoming.routing_fact_types(),
+         workflows: workflow_choices(offset, authorized?)
+       }}
+    end
+  end
+
+  defp read_operation(_, _), do: {:error, :invalid_routing_request}
+
+  defp scope_counts({:ok, scopes}),
+    do: {:ok, IncomingMessageRouting.count_rules(Enum.reverse(scopes))}
+
+  defp scope_counts(error), do: error
+
+  defp workflow_offset(nil), do: {:ok, 0}
+  defp workflow_offset(offset) when is_integer(offset) and offset in 0..10_000, do: {:ok, offset}
+  defp workflow_offset(_), do: {:error, :invalid_routing_request}
+
+  defp workflow_choices(offset, authorized?) do
+    entries =
+      Repo.all(
+        from workflow in Workflow,
+          where: workflow.status == "active" and is_nil(workflow.managed_by),
+          order_by: [workflow.name, workflow.id],
+          offset: ^offset,
+          limit: 51
+      )
+
+    {page, remaining} = Enum.split(entries, 50)
+
+    choices =
+      for workflow <- page,
+          match?(
+            {:ok, _},
+            RoutingConditionWorkflow.validate(workflow, &Repo.get(Workflow, &1), authorized?)
+          ),
+          do: %{id: workflow.id, name: workflow.name}
+
+    %{entries: choices, next_offset: if(remaining != [], do: offset + 50)}
+  end
+
+  defp serialize_rules(rules, authorized?) do
+    for rule <- Repo.preload(rules, :condition_workflow) do
+      rule
+      |> Map.take([:id, :routing_mode, :configured_agent_id, :position, :condition_mode])
+      |> Map.put(:condition, serialize_condition(rule, authorized?))
+    end
+  end
+
+  defp serialize_condition(%{condition_mode: :legacy}, _), do: %{mode: :legacy}
+  defp serialize_condition(%{condition_mode: :always}, _), do: %{mode: :always}
+
+  defp serialize_condition(
+         %{condition_workflow: %Workflow{managed_by: :incoming_routing, nodes: [node]}},
+         _authorized?
+       ),
+       do: %{mode: :builder, params: Map.take(node.params, ["match", "conditions", "input"])}
+
+  defp serialize_condition(%{condition_workflow: %Workflow{id: id, name: name}}, authorized?) do
+    if authorized?.(id), do: %{mode: :workflow, id: id, name: name}, else: %{mode: :restricted}
+  end
+
+  defp serialize_condition(_rule, _authorized?), do: %{mode: :unavailable}
+
+  defp scope(input) do
+    with {:ok, scope} <- normalized_scope(input),
+         :ok <- check_scope(scope) do
+      {:ok, scope}
+    end
+  end
+
+  defp normalized_scope(input) when is_map(input) and not is_struct(input) do
+    with {:ok, input} <- fields(input, @scope_keys),
+         {:ok, scope} <- parse_scope(input),
+         :ok <- check_scope_shape(scope) do
+      {:ok, scope}
+    end
+  end
+
+  defp normalized_scope(_), do: {:error, :invalid_routing_scope}
+
+  defp check_scope_shape(%{retrieval_channel_id: _, topic_id: _}),
+    do: {:error, :invalid_routing_scope}
+
+  defp check_scope_shape(%{channel_config_id: _}), do: :ok
+  defp check_scope_shape(%{retrieval_channel_id: _}), do: {:error, :invalid_routing_scope}
+  defp check_scope_shape(%{topic_id: _}), do: {:error, :invalid_routing_scope}
+  defp check_scope_shape(_), do: :ok
+
+  @doc "Returns the exact-scope revision used for compare-and-save."
+  def revision(scope, rules) do
+    state =
+      Enum.map(
+        rules,
+        &Map.take(&1, @rule_keys ++ ~w(condition_mode condition_workflow_id position)a)
+      )
+
+    :crypto.hash(:sha256, :erlang.term_to_binary({scope, state}, [:deterministic]))
+    |> Base.url_encode64(padding: false)
+  end
+
+  defp parse_scope(input) do
+    Enum.reduce_while(input, {:ok, %{}}, fn {key, value}, {:ok, scope} ->
+      case coordinate(key, value) do
+        {:ok, nil} -> {:cont, {:ok, scope}}
+        {:ok, value} -> {:cont, {:ok, Map.put(scope, key, value)}}
+        :error -> {:halt, {:error, :invalid_routing_scope}}
+      end
+    end)
+  end
+
+  defp coordinate(_key, nil), do: {:ok, nil}
+
+  defp coordinate(:topic_id, value) when is_binary(value) and byte_size(value) in 1..255 do
+    case String.trim(value) do
+      "" -> :error
+      topic -> {:ok, topic}
+    end
+  end
+
+  defp coordinate(:topic_id, _), do: :error
+  defp coordinate(_key, value), do: positive_id(value)
+
+  defp check_scope(scope, lock_link? \\ false)
+
+  defp check_scope(%{channel_config_id: connector} = scope, lock_link?) do
+    with %ChannelConfig{kind: "retrieval", archived_at: nil} = config <-
+           Repo.get(ChannelConfig, connector),
+         true <- is_nil(scope[:topic_id]) or config.provider == "email:imap",
+         true <- retrieval_belongs_to_connector?(scope[:retrieval_channel_id], connector),
+         true <- person_channel_target?(scope, config, lock_link?) do
+      :ok
+    else
+      _ -> {:error, :invalid_routing_scope}
+    end
+  end
+
+  defp check_scope(%{person_id: person_id}, _lock_link?) do
+    if Repo.get(Person, person_id), do: :ok, else: {:error, :invalid_routing_scope}
+  end
+
+  defp check_scope(_scope, _lock_link?), do: :ok
+
+  defp retrieval_belongs_to_connector?(nil, _connector), do: true
+
+  defp retrieval_belongs_to_connector?(retrieval, connector) do
+    Repo.exists?(
+      from r in RetrievalChannel, where: r.id == ^retrieval and r.channel_config_id == ^connector
+    )
+  end
+
+  defp person_channel_target?(%{person_id: person_id} = scope, config, lock_link?) do
+    connector = config.id
+    %{incoming?: incoming?, topics: topics} = Bridge.incoming_routing(config)
+
+    incoming? and (is_nil(scope[:topic_id]) or scope[:topic_id] in topics) and
+      saved_person_link?(person_id, connector, lock_link?)
+  end
+
+  defp person_channel_target?(_scope, _config, _lock_link?), do: true
+
+  defp saved_person_link?(person_id, connector, lock_link?) do
+    query =
+      from link in PersonChannel,
+        where: link.person_id == ^person_id and link.channel_config_id == ^connector,
+        select: link.id,
+        limit: 1
+
+    query = if lock_link?, do: lock(query, "FOR SHARE"), else: query
+    not is_nil(Repo.one(query))
+  end
+
+  defp save_locked(scope, expected, input, authorized?) do
+    with :ok <- check_scope(scope, true),
+         current = IncomingMessageRouting.list_rules(scope),
+         :ok <- check_revision(scope, current, expected),
+         {:ok, commands} <- commands(input, current),
+         :ok <- remove_omitted(current, commands),
+         :ok <- stage_positions(current, commands),
+         :ok <- persist_commands(scope, commands, authorized?) do
+      saved = IncomingMessageRouting.list_rules(scope)
+      {:ok, %{scope: scope, rules: saved, revision: revision(scope, saved), count: length(saved)}}
+    end
+  end
+
+  defp check_revision(scope, current, expected) do
+    if revision(scope, current) == expected, do: :ok, else: {:error, :stale_routing_rules}
+  end
+
+  defp commands(input, current) do
+    existing = Map.new(current, &{&1.id, &1})
+
+    result =
+      input
+      |> Enum.with_index(1)
+      |> Enum.reduce_while({:ok, []}, fn {raw, index}, {:ok, items} ->
+        case command(raw, existing, index) do
+          {:ok, item} -> {:cont, {:ok, [item | items]}}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+
+    with {:ok, reversed} <- result do
+      validate_order(Enum.reverse(reversed))
+    end
+  end
+
+  defp command(raw, existing, index) when is_map(raw) do
+    with {:ok, attrs} <- fields(raw, @rule_keys),
+         {:ok, rule} <- existing_rule(existing, attrs[:id]),
+         {:ok, destination} <- destination(attrs),
+         {:ok, condition} <- condition(attrs[:condition], rule) do
+      position = if elem(condition, 0) == :workflow, do: index
+      {:ok, %{rule: rule, attrs: Map.put(destination, :position, position), condition: condition}}
+    end
+  end
+
+  defp command(_, _, _), do: {:error, :invalid_routing_request}
+
+  defp existing_rule(_existing, nil), do: {:ok, %IncomingMessageRoutingRule{}}
+
+  defp existing_rule(existing, id) do
+    with {:ok, id} <- positive_id(id),
+         {:ok, rule} <- Map.fetch(existing, id) do
+      {:ok, rule}
+    else
+      :error -> {:error, :routing_rule_outside_scope}
+    end
+  end
+
+  defp destination(%{routing_mode: mode} = attrs) when mode in [:agent, "agent"] do
+    case positive_id(attrs[:configured_agent_id]) do
+      {:ok, id} -> {:ok, %{routing_mode: :agent, configured_agent_id: id}}
+      :error -> {:error, :invalid_routing_destination}
+    end
+  end
+
+  defp destination(%{routing_mode: mode}) when mode in [:none, "none"],
+    do: {:ok, %{routing_mode: :none, configured_agent_id: nil}}
+
+  defp destination(_), do: {:error, :invalid_routing_destination}
+
+  defp condition(mode, %{id: id} = rule) when mode in ["keep", :keep] and not is_nil(id),
+    do: {:ok, {rule.condition_mode, {:keep, rule.condition_workflow_id}}}
+
+  defp condition(mode, _rule) when mode in ["always", :always], do: {:ok, {:always, {:keep, nil}}}
+
+  defp condition(input, _rule) when is_map(input) do
+    with {:ok, input} <- fields(input, [:mode, :workflow_id, :params]) do
+      workflow_condition(input)
+    end
+  end
+
+  defp condition(_, _), do: {:error, :invalid_routing_condition}
+
+  defp workflow_condition(input) do
+    case {input[:mode], input[:workflow_id], input[:params]} do
+      {mode, id, nil} when mode in [:workflow, "workflow"] and is_binary(id) ->
+        {:ok, {:workflow, {:link, id}}}
+
+      {mode, nil, params} when mode in [:builder, "builder"] and is_map(params) ->
+        {:ok, {:workflow, {:build, params}}}
+
+      _ ->
+        {:error, :invalid_routing_condition}
+    end
+  end
+
+  defp validate_order(commands) do
+    ids = Enum.flat_map(commands, fn command -> List.wrap(command.rule.id) end)
+
+    case {Enum.uniq(ids) == ids, Enum.split_while(commands, &is_integer(&1.attrs.position))} do
+      {true, {_ordered, tail}} when length(tail) <= 1 -> {:ok, commands}
+      _ -> {:error, :invalid_routing_order}
+    end
+  end
+
+  defp remove_omitted(current, commands) do
+    kept = MapSet.new(commands, & &1.rule.id)
+
+    current
+    |> Enum.reject(&MapSet.member?(kept, &1.id))
+    |> each(&IncomingMessageRouting.delete_saved_rule/1)
+  end
+
+  # Stage only moving positions outside the occupied and requested ranges, so
+  # swaps preserve rule identity even with an immediate unique constraint.
+  defp stage_positions(current, commands) do
+    used = MapSet.new(current, & &1.position)
+    temporary = Stream.reject((@max_rules + 1)..2_147_483_647, &MapSet.member?(used, &1))
+
+    moving =
+      Enum.filter(
+        commands,
+        &(is_integer(&1.rule.position) and &1.rule.position != &1.attrs.position)
+      )
+
+    Enum.zip(moving, temporary)
+    |> each(fn {command, position} ->
+      command.rule |> Ecto.Changeset.change(position: position) |> Repo.update()
+    end)
+  end
+
+  defp persist_commands(scope, commands, authorized?) do
+    # Move the old fallback out of its slot before creating a replacement.
+    commands
+    |> Enum.sort_by(&is_nil(&1.attrs.position))
+    |> each(&persist_command(scope, &1, authorized?))
+  end
+
+  defp persist_command(
+         scope,
+         %{rule: rule, attrs: attrs, condition: {mode, selection}},
+         authorized?
+       ) do
+    with {:ok, workflow_id} <- select_workflow(selection),
+         attrs <- Map.merge(attrs, %{condition_mode: mode, condition_workflow_id: workflow_id}),
+         {:ok, saved} <- IncomingMessageRouting.upsert_rule(rule, Map.merge(scope, attrs)) do
+      update_references(rule, saved, selection, authorized?)
+    end
+  end
+
+  defp select_workflow({:keep, id}), do: {:ok, id}
+
+  defp select_workflow({:link, id}) do
+    with {:ok, id} <- Ecto.UUID.cast(id),
+         %Workflow{managed_by: nil} <- Repo.get(Workflow, id) do
+      {:ok, id}
+    else
+      _ -> {:error, :condition_workflow_not_found}
+    end
+  end
+
+  defp select_workflow({:build, params}) do
+    with {:ok, workflow} <-
+           RoutingConditionWorkflow.create_managed("Incoming routing condition", params),
+         do: {:ok, workflow.id}
+  end
+
+  defp update_references(
+         %{condition_workflow_id: old},
+         %{id: id, condition_workflow_id: nil},
+         _selection,
+         _authorized?
+       )
+       when not is_nil(old),
+       do: RoutingWorkflowReferences.detach(id, fn -> {:ok, nil} end)
+
+  defp update_references(_old, %{condition_workflow_id: nil}, _selection, _authorized?),
+    do: {:ok, nil}
+
+  defp update_references(
+         _old,
+         %{id: id, condition_workflow_id: workflow},
+         {:build, _},
+         _authorized?
+       ),
+       do: RoutingWorkflowReferences.attach(id, workflow, &(&1 == workflow))
+
+  defp update_references(
+         _old,
+         %{id: id, condition_workflow_id: workflow},
+         {:keep, workflow},
+         authorized?
+       ) do
+    case Repo.get(Workflow, workflow) do
+      %Workflow{managed_by: :incoming_routing} ->
+        RoutingWorkflowReferences.attach(id, workflow, &(&1 == workflow))
+
+      _ ->
+        RoutingWorkflowReferences.attach(id, workflow, authorized?)
+    end
+  end
+
+  defp update_references(
+         _old,
+         %{id: id, condition_workflow_id: workflow},
+         _selection,
+         authorized?
+       ),
+       do: RoutingWorkflowReferences.attach(id, workflow, authorized?)
+
+  defp each(items, call) do
+    Enum.reduce_while(items, :ok, fn item, :ok ->
+      case call.(item) do
+        {:ok, _} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp fields(input, keys) do
+    normalized =
+      for key <- keys,
+          Map.has_key?(input, key) or Map.has_key?(input, Atom.to_string(key)),
+          into: %{} do
+        {key, field(input, key)}
+      end
+
+    if map_size(normalized) == map_size(input),
+      do: {:ok, normalized},
+      else: {:error, :invalid_routing_request}
+  end
+
+  defp field(map, key), do: Map.get(map, key, Map.get(map, Atom.to_string(key)))
+
+  defp positive_id(value) do
+    case ParseUtils.parse_int_strict(value) do
+      {:ok, id} when id in 1..9_223_372_036_854_775_807 -> {:ok, id}
+      _ -> :error
+    end
+  end
+end

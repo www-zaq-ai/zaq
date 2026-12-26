@@ -63,7 +63,7 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
   ## Edge attributes (both optional)
 
   - `"condition"` — map with `"field"`, `"op"`, and optionally `"value"`. Supported
-    ops: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`. An
+    ops: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`, `contains`. An
     optional `"type"` (`"date"` / `"datetime"`) makes the comparison ops resolve
     both operands through `DateOperand` and compare chronologically (fixing
     `%Date{}`/`%DateTime{}` term order); `"value"` then accepts an ISO8601 string, a

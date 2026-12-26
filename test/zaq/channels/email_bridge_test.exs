@@ -718,8 +718,11 @@ defmodule Zaq.Channels.EmailBridgeTest do
       config = insert_imap_channel_config(%{})
       provider_agent = insert_configured_agent(true)
 
-      assert {:ok, config} =
-               ChannelConfig.set_provider_default_agent_id(config, provider_agent.id)
+      assert {:ok, _rule} =
+               IncomingMessageRouting.upsert_rule(%{channel_config_id: config.id}, %{
+                 routing_mode: :agent,
+                 configured_agent_id: provider_agent.id
+               })
 
       payload = %{"body_text" => "hello"}
       sink_opts = [adapter: IncomingAdapterStub, mailbox: "INBOX"]

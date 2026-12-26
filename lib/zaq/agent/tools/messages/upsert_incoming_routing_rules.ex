@@ -11,7 +11,8 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRules do
       %{rules: [%{channel_config_id: 12, topic_id: "INBOX", routing_mode: "agent", configured_agent_id: 34}]}
 
   Use `routing_mode: "none"` to disable routing at a scope and `"clear"` to delete
-  a rule. `"agent"` requires `configured_agent_id`.
+  its fallback rule. `"agent"` requires `configured_agent_id`. The ordered
+  scope replacement command is reserved for confidential BO administration.
   """
 
   @routing_modes ["agent", "none", "clear"]

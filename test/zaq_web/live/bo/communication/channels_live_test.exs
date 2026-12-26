@@ -3,11 +3,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
   import Mox
   import Phoenix.LiveViewTest
+  import ZaqWeb.RoutingRulesHelpers
   import Zaq.AccountsFixtures
   import Zaq.SystemConfigFixtures
   alias Zaq.Accounts
   alias Zaq.Accounts.People
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
@@ -130,7 +130,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   setup :verify_on_exit!
 
   setup %{conn: conn} do
-    user = user_fixture(%{username: "testadmin"})
+    user = user_fixture(%{username: "testadmin", role: role_fixture(%{name: "admin"})})
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
 
     conn = init_test_session(conn, %{user_id: user.id})
@@ -206,8 +206,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-    assert has_element?(view, "#provider-default-agent-select")
-    assert has_element?(view, "#retrieval-channel-agent-select-#{retrieval.id}")
+    assert has_element?(view, "#connector-routing-#{config.id}", "0 rules")
+    assert has_element?(view, "#retrieval-routing-#{retrieval.id}", "0 rules")
+
+    editor = routing_editor(view, "retrieval-routing-#{retrieval.id}")
+    add_always(editor)
+    render_click(editor, "save_rules")
+    assert has_element?(view, "#connector-routing-#{config.id}", "0 rules")
+    assert has_element?(view, "#retrieval-routing-#{retrieval.id}", "1 rule")
   end
 
   test "connector Update saves all fields together and Cancel discards all drafts", %{conn: conn} do
@@ -326,12 +332,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   test "agent routing options exclude conversation-disabled agents", %{conn: conn} do
     config = insert_channel_config(%{})
     _retrieval = insert_retrieval_channel(config)
-    _enabled_agent = create_conversation_agent(true, "channels-enabled")
+    enabled_agent = create_conversation_agent(true, "channels-enabled")
     disabled_agent = create_conversation_agent(false, "channels-disabled")
 
-    {:ok, view, html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-    assert has_element?(view, "#provider-default-agent-select")
+    editor = routing_editor(view, "connector-routing-#{config.id}")
+    html = render_click(editor, "new_rule")
+    assert html =~ enabled_agent.name
     refute html =~ disabled_agent.name
   end
 
@@ -524,7 +532,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     refute render(view) =~ "Remove Channel?"
   end
 
-  test "provider and retrieval agent assignment events cover success and error paths", %{
+  test "clearing either routing scope leaves the other scope intact", %{
     conn: conn
   } do
     config = insert_channel_config(%{})
@@ -532,33 +540,33 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-    render_hook(view, "set_provider_default_agent", %{
-      "config_id" => "bad",
-      "configured_agent_id" => "1"
-    })
+    connector_scope = %{channel_config_id: config.id}
+    retrieval_scope = Map.put(connector_scope, :retrieval_channel_id, retrieval.id)
+    connector_id = "connector-routing-#{config.id}"
+    retrieval_id = "retrieval-routing-#{retrieval.id}"
 
-    assert render(view) =~ "Failed to update provider default agent"
+    connector_editor = routing_editor(view, connector_id)
+    add_always(connector_editor)
+    assert render_click(connector_editor, "save_rules") =~ "Routing rules saved"
+    render_click(connector_editor, "close_rules")
 
-    render_hook(view, "set_retrieval_channel_agent", %{
-      "retrieval_channel_id" => "bad",
-      "configured_agent_id" => "1"
-    })
+    retrieval_editor = routing_editor(view, retrieval_id)
+    add_always(retrieval_editor)
+    assert render_click(retrieval_editor, "save_rules") =~ "Routing rules saved"
+    render_click(retrieval_editor, "close_rules")
+    assert [retrieval_rule] = IncomingMessageRouting.list_rules(retrieval_scope)
 
-    assert render(view) =~ "Failed to update channel agent assignment"
+    connector_editor = routing_editor(view, connector_id)
+    render_click(connector_editor, "remove_rule", %{"id" => "0"})
+    assert render_click(connector_editor, "save_rules") =~ "Routing rules saved"
+    render_click(connector_editor, "close_rules")
+    assert IncomingMessageRouting.list_rules(connector_scope) == []
+    assert IncomingMessageRouting.list_rules(retrieval_scope) == [retrieval_rule]
 
-    render_hook(view, "set_provider_default_agent", %{
-      "config_id" => to_string(config.id),
-      "configured_agent_id" => ""
-    })
-
-    assert render(view) =~ "Provider default agent updated"
-
-    render_hook(view, "set_retrieval_channel_agent", %{
-      "retrieval_channel_id" => to_string(retrieval.id),
-      "configured_agent_id" => ""
-    })
-
-    assert render(view) =~ "Channel agent assignment updated"
+    retrieval_editor = routing_editor(view, retrieval_id)
+    render_click(retrieval_editor, "remove_rule", %{"id" => "0"})
+    assert render_click(retrieval_editor, "save_rules") =~ "Routing rules saved"
+    assert IncomingMessageRouting.list_rules(retrieval_scope) == []
   end
 
   test "fetch_bot_identity fills readonly bot fields and handles missing credentials and errors",
@@ -1252,34 +1260,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
       {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-      render_hook(view, "set_retrieval_channel_agent", %{
-        "retrieval_channel_id" => to_string(retrieval.id),
-        "configured_agent_id" => AgentRouting.none_value()
-      })
+      scope = %{channel_config_id: config.id, retrieval_channel_id: retrieval.id}
+      editor = routing_editor(view, "retrieval-routing-#{retrieval.id}")
+      add_always(editor)
+      assert render_click(editor, "save_rules") =~ "Always → None"
+      assert [%{id: rule_id, routing_mode: :none}] = IncomingMessageRouting.list_rules(scope)
 
-      assert IncomingMessageRouting.get_rule(%{
-               channel_config_id: config.id,
-               retrieval_channel_id: retrieval.id
-             }).routing_mode == :none
+      render_click(editor, "edit_rule", %{"id" => "0"})
+      change_rule(editor, ["destination"], %{"destination" => to_string(agent.id)})
+      render_submit(editor, "apply_rule")
+      assert render_click(editor, "save_rules") =~ "Always → #{agent.name}"
 
-      assert ChannelsLive.retrieval_channel_agent_value(retrieval) == AgentRouting.none_value()
+      assert [%{id: ^rule_id, routing_mode: :agent, configured_agent_id: agent_id}] =
+               IncomingMessageRouting.list_rules(scope)
 
-      render_hook(view, "set_retrieval_channel_agent", %{
-        "retrieval_channel_id" => to_string(retrieval.id),
-        "configured_agent_id" => to_string(agent.id)
-      })
-
-      assert IncomingMessageRouting.get_rule(%{
-               channel_config_id: config.id,
-               retrieval_channel_id: retrieval.id
-             }).routing_mode == :agent
-
-      assert IncomingMessageRouting.get_rule(%{
-               channel_config_id: config.id,
-               retrieval_channel_id: retrieval.id
-             }).configured_agent_id == agent.id
-
-      assert ChannelsLive.retrieval_channel_agent_value(retrieval) == to_string(agent.id)
+      assert agent_id == agent.id
     end
 
     test "available channel normalization handles unknown types and DM fallback", %{conn: conn} do
@@ -1689,12 +1684,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-    render_hook(view, "set_provider_default_agent", %{
-      "config_id" => to_string(config.id),
-      "configured_agent_id" => to_string(agent.id)
-    })
+    editor = routing_editor(view, "connector-routing-#{config.id}")
+    add_always(editor, agent.id)
+    assert render_click(editor, "save_rules") =~ "Routing rules saved"
 
-    assert render(view) =~ "Provider default agent updated"
+    assert [%{routing_mode: :agent, configured_agent_id: agent_id}] =
+             IncomingMessageRouting.list_rules(%{channel_config_id: config.id})
+
+    assert agent_id == agent.id
   end
 
   test "post browsing with threaded replies filters nested replies correctly", %{conn: conn} do
@@ -2154,21 +2151,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   # Test 4 — Invalid conversation agent id on provider default assignment
   # ---------------------------------------------------------------------------
 
-  test "set_provider_default_agent rejects non conversation-enabled agent", %{conn: conn} do
+  test "connector routing rejects a forged conversation-disabled destination", %{conn: conn} do
     config = insert_channel_config(%{})
     disabled_agent = create_conversation_agent(false, "no-conv")
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
-    render_hook(view, "set_provider_default_agent", %{
-      "config_id" => to_string(config.id),
-      "configured_agent_id" => to_string(disabled_agent.id)
-    })
+    editor = routing_editor(view, "connector-routing-#{config.id}")
+    render_click(editor, "new_rule")
+    change_rule(editor, ["mode"], %{"mode" => "always"})
 
-    assert render(view) =~ "Failed to update provider default agent"
+    assert change_rule(editor, ["destination"], %{
+             "destination" => to_string(disabled_agent.id)
+           }) =~ "This agent is unavailable for routing."
 
-    # Config default agent unchanged (remains nil)
-    assert Repo.get!(ChannelConfig, config.id).settings["provider_default_agent_id"] == nil
+    assert IncomingMessageRouting.list_rules(%{channel_config_id: config.id}) == []
   end
 
   # ---------------------------------------------------------------------------

@@ -3,11 +3,9 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
   use ExUnitProperties
 
   alias Zaq.AccountsFixtures
-  alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Engine.Api
   alias Zaq.Engine.{ChannelConfig, IncomingMessageRouting, WidgetConnectorSettings}
   alias Zaq.Event
-  alias Zaq.SystemConfigFixtures
 
   defmodule Router do
     def dispatch(%Event{opts: opts} = event) do
@@ -65,27 +63,6 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
       assert settings.configs == []
       assert settings.selected == nil
       Mox.verify!(Zaq.NodeRouterMock)
-    end
-  end
-
-  test "canonical NONE aliases persist and project consistently" do
-    for choice <- ["__none__", "none", :none] do
-      assert {:ok, result} =
-               save(:new, nil, %{
-                 "name" => "Canonical #{inspect(choice)}",
-                 "enabled" => false,
-                 "agent_id" => choice
-               })
-
-      selected = result.snapshot.selected
-      assert selected.agent_id == "__none__"
-
-      assert IncomingMessageRouting.get_rule(%{channel_config_id: selected.id}).routing_mode ==
-               :none
-
-      assert {:ok, cleared} = save(selected.id, selected.revision, %{"agent_id" => ""})
-      assert cleared.snapshot.selected.agent_id == ""
-      assert IncomingMessageRouting.get_rule(%{channel_config_id: selected.id}) == nil
     end
   end
 
@@ -208,52 +185,21 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
              WidgetConnectorSettings.execute(%{op: :snapshot, id: -1}, @opts)
   end
 
-  test "routing NONE and clear are owned by IncomingMessageRouting" do
-    {:ok, created} =
-      save(:new, nil, %{"name" => "Support", "enabled" => false, "agent_id" => "__none__"})
-
+  test "settings changes preserve existing routing and do not project routing fields" do
+    {:ok, created} = save(:new, nil, %{"name" => "Support", "enabled" => false})
     config = created.snapshot.selected
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}).routing_mode == :none
-    assert config.agent_id == "__none__"
+    scope = %{channel_config_id: config.id}
+    {:ok, rule} = IncomingMessageRouting.upsert_rule(scope, %{routing_mode: :none})
 
-    assert {:ok, _} =
-             save(config.id, config.revision, %{
-               "name" => "Support",
-               "enabled" => false,
-               "agent_id" => ""
-             })
+    for choice <- ["", "__none__", "none", :none, "123"] do
+      assert {:error, :invalid_request} =
+               save(config.id, config.revision, %{"name" => "Unexpected", "agent_id" => choice})
+    end
 
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}) == nil
-  end
-
-  test "a conversation-enabled agent is persisted as a connector routing rule, not settings" do
-    credential = SystemConfigFixtures.ai_credential_fixture()
-
-    agent =
-      %ConfiguredAgent{}
-      |> ConfiguredAgent.changeset(%{
-        name: "Widget agent",
-        job: "Answer questions",
-        model: "gpt-4.1-mini",
-        credential_id: credential.id,
-        strategy: "react",
-        conversation_enabled: true,
-        active: true
-      })
-      |> Repo.insert!()
-
-    assert {:ok, created} =
-             save(:new, nil, %{
-               "name" => "Support",
-               "enabled" => false,
-               "agent_id" => to_string(agent.id)
-             })
-
-    config = created.snapshot.selected
-    assert config.agent_id == to_string(agent.id)
-    rule = IncomingMessageRouting.get_rule(%{channel_config_id: config.id})
-    assert rule.configured_agent_id == agent.id
-    assert rule.routing_mode == :agent
+    assert Repo.get!(ChannelConfig, config.id).name == "Support"
+    assert {:ok, updated} = save(config.id, config.revision, %{"name" => "Updated support"})
+    refute Map.has_key?(updated.snapshot.selected, :agent_id)
+    assert IncomingMessageRouting.list_rules(scope) == [rule]
     refute Map.has_key?(Repo.get!(ChannelConfig, config.id).settings, "agent_id")
   end
 
@@ -377,7 +323,7 @@ defmodule Zaq.Engine.WidgetConnectorSettingsTest do
   end
 
   test "invalid routing rolls back connector creation and stale edits do not change it" do
-    assert {:error, :invalid_agent} =
+    assert {:error, :invalid_request} =
              save(:new, nil, %{"name" => "Bad", "enabled" => false, "agent_id" => "not-an-id"})
 
     assert ChannelConfig.list_by_provider("web_widget") == []

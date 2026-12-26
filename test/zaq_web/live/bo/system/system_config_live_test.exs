@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   import Ecto.Query
   import Mox
   import Phoenix.LiveViewTest
+  import ZaqWeb.RoutingRulesHelpers
   import Zaq.AccountsFixtures
   import Zaq.SystemConfigFixtures
 
@@ -43,7 +44,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     :system_config_get_embedding_config,
     :system_config_get_image_to_text_config,
     :system_config_embedding_ready,
-    :system_config_get_global_default_agent_id,
     :system_config_get_global_base_url,
     :system_config_get_outbound_http_policy,
     :system_config_list_http_credential_providers,
@@ -127,7 +127,13 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   setup :verify_on_exit!
 
   setup %{conn: conn} do
-    user = user_fixture(%{email: "admin@example.com", username: "testadmin_sc"})
+    user =
+      user_fixture(%{
+        email: "admin@example.com",
+        username: "testadmin_sc",
+        role: role_fixture(%{name: "admin"})
+      })
+
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
     conn = conn |> init_test_session(%{user_id: user.id})
     %{conn: conn, user: user}
@@ -142,7 +148,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     test "does not render global default agent selector in ai credentials tab", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=ai_credentials")
 
-      refute has_element?(view, "#global-default-agent-select")
+      refute has_element?(view, "#global-incoming-routing")
     end
   end
 
@@ -173,9 +179,9 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       |> render_click()
 
       assert_patch(view, ~p"/bo/system-config?tab=global")
-      assert has_element?(view, "#global-default-agent-select")
+      assert has_element?(view, "#global-incoming-routing")
       refute render(view) =~ "Default Zaq Agent"
-      assert render(view) =~ "None"
+      assert has_element?(view, "#global-incoming-routing", "Unconfigured")
     end
 
     test "switches to Skills tab", %{conn: conn} do
@@ -216,7 +222,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       {:ok, _view, global_html} = live(conn, ~p"/bo/system-config?tab=global")
       assert global_html =~ "Global"
       refute global_html =~ "Default Zaq Agent"
-      assert global_html =~ "None"
+      assert global_html =~ "Global incoming routing"
 
       {:ok, _view, outbound_html} = live(conn, ~p"/bo/system-config?tab=outbound_http")
       assert outbound_html =~ "Outbound HTTP"
@@ -4925,10 +4931,11 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     } do
       assert {:ok, _} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
-      assert has_element?(view, "#global-default-agent-select input[value='none']")
-
-      assert render_submit(view, "save_global_default_agent", %{"global_default_agent_id" => ""}) =~
-               "Global default agent saved."
+      assert has_element?(view, "#global-incoming-routing", "1 rule")
+      editor = routing_editor(view, "global-incoming-routing")
+      assert render(view) =~ "Default eligibility → None"
+      render_click(editor, "remove_rule", %{"id" => "0"})
+      assert render_click(editor, "save_rules") =~ "Unconfigured"
 
       assert IncomingMessageRouting.get_rule(%{}) == nil
 
@@ -4944,18 +4951,19 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     test "saved None survives reload and subsequent portal activation", %{conn: conn, user: user} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
 
-      for _ <- 1..2 do
-        assert render_submit(view, "save_global_default_agent", %{
-                 "global_default_agent_id" => "none"
-               }) =~
-                 "Global default agent saved."
-      end
+      assert has_element?(view, "#global-incoming-routing", "Unconfigured")
+      editor = routing_editor(view, "global-incoming-routing")
+      add_always(editor)
+      assert render_click(editor, "save_rules") =~ "1 rule"
+      assert render_click(editor, "save_rules") =~ "1 rule"
 
       assert %{routing_mode: :none, configured_agent_id: nil} =
                rule = IncomingMessageRouting.get_rule(%{})
 
       {:ok, reloaded, _html} = live(conn, ~p"/bo/system-config?tab=global")
-      assert has_element?(reloaded, "#global-default-agent-select input[value='none']")
+      assert has_element?(reloaded, "#global-incoming-routing", "1 rule")
+      routing_editor(reloaded, "global-incoming-routing")
+      assert render(reloaded) =~ "Always → None"
 
       expect(ClientMock, :onboard_user, fn email ->
         assert email == user.email
@@ -4966,18 +4974,15 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       assert IncomingMessageRouting.get_rule(%{}) == rule
     end
 
-    test "accepts empty global_default_agent_id and saves", %{conn: conn} do
+    test "saving an empty global rule list leaves routing unconfigured", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
+      editor = routing_editor(view, "global-incoming-routing")
 
-      html =
-        render_submit(view, "save_global_default_agent", %{
-          "global_default_agent_id" => ""
-        })
-
-      assert html =~ "Global default agent saved."
+      assert render_click(editor, "save_rules") =~ "Routing rules saved"
+      assert IncomingMessageRouting.list_rules(%{}) == []
     end
 
-    test "accepts numeric global_default_agent_id", %{conn: conn} do
+    test "saves a global agent destination through the routing dialog", %{conn: conn} do
       credential =
         ai_credential_fixture(%{provider: "openai", endpoint: "https://api.openai.com/v1"})
 
@@ -4997,13 +5002,40 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
 
-      html =
-        render_submit(view, "save_global_default_agent", %{
-          "global_default_agent_id" => Integer.to_string(agent.id)
-        })
+      editor = routing_editor(view, "global-incoming-routing")
+      add_always(editor, agent.id)
 
-      assert html =~ "Global default agent saved."
+      assert render_click(editor, "save_rules") =~ "Always → #{agent.name}"
       assert System.get_global_default_agent_id() == agent.id
+    end
+
+    test "a stale global save reports a conflict and preserves the other writer's rule", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
+      editor = routing_editor(view, "global-incoming-routing")
+      add_always(editor)
+      {:ok, rule} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+
+      assert render_click(editor, "save_rules") =~ "These rules changed since you opened them"
+      assert IncomingMessageRouting.list_rules(%{}) == [rule]
+    end
+
+    test "a global routing save is denied when the editor loses admin access", %{
+      conn: conn,
+      user: user
+    } do
+      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
+      editor = routing_editor(view, "global-incoming-routing")
+      add_always(editor)
+
+      role = role_fixture(%{name: "staff"})
+      user |> Ecto.Changeset.change(role_id: role.id) |> Repo.update!()
+
+      assert render_click(editor, "save_rules") =~
+               "You do not have permission to change these rules"
+
+      assert IncomingMessageRouting.list_rules(%{}) == []
     end
   end
 
@@ -6168,7 +6200,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
 
       assert has_element?(view, "#global-base-url-input")
-      assert has_element?(view, "#global-default-agent-select")
+      assert has_element?(view, "#global-incoming-routing")
     end
   end
 
@@ -7246,7 +7278,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
     do: %Zaq.System.OperationModelConfig{}
 
   defp stub_response_for_action(:system_config_embedding_ready), do: false
-  defp stub_response_for_action(:system_config_get_global_default_agent_id), do: nil
   defp stub_response_for_action(:system_config_get_global_base_url), do: nil
 
   defp stub_response_for_action(:system_config_get_outbound_http_policy),
@@ -7384,7 +7415,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
   defp unexpected_skill_router_action(%Zaq.Event{} = event, action)
        when action in [
               :system_config_agent_list_active_agents,
-              :system_config_get_global_default_agent_id,
               :system_config_get_global_base_url,
               :system_config_get_system_language,
               :system_config_get_system_timezone,
@@ -7418,12 +7448,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
          %Zaq.Event{} = event
        ),
        do: %Zaq.Event{event | response: []}
-
-  defp skill_router_allowed_response(
-         :system_config_get_global_default_agent_id,
-         %Zaq.Event{} = event
-       ),
-       do: %Zaq.Event{event | response: nil}
 
   defp skill_router_allowed_response(:system_config_get_global_base_url, %Zaq.Event{} = event),
     do: %Zaq.Event{event | response: nil}
@@ -7597,28 +7621,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
 
   describe "global settings error handling with mock" do
     setup [:with_node_router_mock_setup]
-
-    test "save_global_default_agent handles unexpected router response", %{conn: conn} do
-      stub_fn = fn %Zaq.Event{} = event ->
-        if event.opts[:action] == :upsert_incoming_message_routing_rules do
-          %Zaq.Event{event | response: :weird}
-        else
-          build_stub_response(event)
-        end
-      end
-
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, stub_fn)
-
-      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
-
-      html =
-        render_submit(view, "save_global_default_agent", %{
-          "global_default_agent_id" => "1"
-        })
-
-      assert html =~ "Failed to save global default agent"
-      assert html =~ ":weird"
-    end
 
     test "save_global_base_url error shows failure flash", %{conn: conn} do
       stub_fn = fn %Zaq.Event{} = event ->
@@ -8882,20 +8884,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       assert has_element?(view, "#mcp-endpoint-modal")
       assert render(view) =~ "Mock MCP Entry"
       assert render(view) =~ "Mock MCP Entry"
-    end
-
-    test "routing upsert denial is shown as a failed global-agent save", %{conn: conn} do
-      conn = put_session(conn, :system_config_node_router_module, Zaq.NodeRouterMock)
-
-      Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
-        if event.opts[:action] == :upsert_incoming_message_routing_rules,
-          do: %Zaq.Event{event | response: {:error, :denied}},
-          else: build_stub_response(event)
-      end)
-
-      {:ok, view, _html} = live(conn, ~p"/bo/system-config?tab=global")
-      html = render_submit(view, "save_global_default_agent", %{"global_default_agent_id" => "1"})
-      assert html =~ "denied"
     end
   end
 

@@ -8,10 +8,10 @@ defmodule Zaq.Engine.Workflows.Step.Edge do
 
   - `from` / `to` — node names (required).
   - `condition` — optional map with `field`, `op`, and optionally `value`. When
-    present, the edge is only taken if `Predicate.evaluate(op, actual, expected)`
+    present, the edge is only taken if `EdgeCondition.evaluate(op, actual, expected)`
     is true. A false result raises `ConditionNotMet` which prunes the downstream
     subgraph. Supported ops: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`,
-    `empty`, `in`.
+    `empty`, `in`, `contains`.
   - `mapping` — optional map of `target_key => source_key` string pairs. Renames
     keys in the upstream fact before passing them to the downstream node. Source
     keys consumed by the mapping are excluded from the output; unmapped keys are

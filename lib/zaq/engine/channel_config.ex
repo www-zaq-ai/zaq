@@ -13,13 +13,9 @@ defmodule Zaq.Engine.ChannelConfig do
   import Ecto.Query
   require Logger
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.Bridge
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.ConnectorConfig.{LiveUpdates, Settings, WidgetSettings}
-  alias Zaq.Engine.IncomingMessageRouting
-  alias Zaq.Event
-  alias Zaq.NodeRouter
   alias Zaq.Storage.VolumeConfig
   alias Zaq.Types.EncryptedString
   alias Zaq.Utils.ParseUtils
@@ -701,60 +697,4 @@ defmodule Zaq.Engine.ChannelConfig do
 
   @doc "Returns selected mailboxes for email:imap config."
   defdelegate imap_selected_mailboxes(config), to: Settings
-
-  @doc "Returns provider-level default configured agent id from the routing-rule table."
-  def get_provider_default_agent_id(config) do
-    config
-    |> get_provider_agent_choice()
-    |> agent_choice_id()
-  end
-
-  defp agent_choice_id(nil), do: nil
-  defp agent_choice_id(choice) when is_integer(choice), do: choice
-
-  defp agent_choice_id(choice) do
-    if choice == AgentRouting.none_value(), do: nil, else: choice
-  end
-
-  @doc "Returns provider-level agent routing choice, including NONE when configured."
-  def get_provider_agent_choice(%__MODULE__{id: id}) when is_integer(id) do
-    case IncomingMessageRouting.get_rule(%{channel_config_id: id}) do
-      %{routing_mode: :none} -> AgentRouting.none_value()
-      %{routing_mode: :agent, configured_agent_id: configured_agent_id} -> configured_agent_id
-      _ -> nil
-    end
-  end
-
-  def get_provider_agent_choice(_config), do: nil
-
-  @doc "Sets or clears provider-level default configured agent id in settings."
-  def set_provider_default_agent_id(%__MODULE__{} = config, agent_id) do
-    rule =
-      cond do
-        agent_id in [AgentRouting.none_value(), "none", :none] ->
-          %{channel_config_id: config.id, routing_mode: :none}
-
-        is_nil(ParseUtils.parse_optional_int(agent_id)) ->
-          %{channel_config_id: config.id, routing_mode: :clear}
-
-        true ->
-          %{
-            channel_config_id: config.id,
-            routing_mode: :agent,
-            configured_agent_id: ParseUtils.parse_optional_int(agent_id)
-          }
-      end
-
-    case dispatch_incoming_routing_rules([rule]) do
-      {:ok, _result} -> {:ok, config}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp dispatch_incoming_routing_rules(rules) do
-    %{rules: rules, raw_errors: true}
-    |> Event.new(:engine, opts: [action: :upsert_incoming_message_routing_rules])
-    |> NodeRouter.dispatch()
-    |> Map.get(:response)
-  end
 end

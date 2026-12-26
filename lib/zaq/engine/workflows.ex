@@ -594,7 +594,7 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec create_workflow(map(), keyword()) :: {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
   def create_workflow(attrs, _opts \\ []) do
-    case %Workflow{} |> Workflow.changeset(attrs) |> validate_composition() |> Repo.insert() do
+    case insert_workflow(%Workflow{}, attrs) do
       {:ok, workflow} = result ->
         node_router().dispatch(
           Zaq.Event.new(%{action: "workflow.created", workflow_id: workflow.id}, :engine,
@@ -607,6 +607,17 @@ defmodule Zaq.Engine.Workflows do
       error ->
         error
     end
+  end
+
+  @doc "Creates an application-managed definition without broadcasting a workflow-created event."
+  @spec create_managed_workflow(map(), :incoming_routing) ::
+          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+  def create_managed_workflow(attrs, :incoming_routing) do
+    insert_workflow(%Workflow{managed_by: :incoming_routing}, attrs)
+  end
+
+  defp insert_workflow(workflow, attrs) do
+    workflow |> Workflow.changeset(attrs) |> validate_composition() |> Repo.insert()
   end
 
   @doc "Updates an unlocked workflow using its current database state."
@@ -907,8 +918,14 @@ defmodule Zaq.Engine.Workflows do
 
   defp resolve_workflow_ref(id) do
     case Repo.get(Workflow, id) do
-      nil -> {:error, {:workflow_ref_not_found, id}}
-      %Workflow{} = workflow -> {:ok, serialize_steps(workflow)}
+      nil ->
+        {:error, {:workflow_ref_not_found, id}}
+
+      %Workflow{managed_by: owner} when not is_nil(owner) ->
+        {:error, {:managed_workflow_reference, id}}
+
+      %Workflow{} = workflow ->
+        {:ok, serialize_steps(workflow)}
     end
   end
 
@@ -959,7 +976,9 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  defp serialize_steps(%Workflow{nodes: nodes, edges: edges}) do
+  @doc "Serializes the authored graph without resolving referenced workflows or loading triggers."
+  @spec serialize_steps(Workflow.t()) :: Composition.snapshot()
+  def serialize_steps(%Workflow{nodes: nodes, edges: edges}) do
     %{
       "nodes" =>
         Enum.map(nodes || [], fn n ->
@@ -1966,8 +1985,14 @@ defmodule Zaq.Engine.Workflows do
   `opts` accepts `position: integer` (default 0) for ordering.
   """
   @spec assign_workflow_to_trigger(Trigger.t(), Workflow.t(), keyword()) ::
-          {:ok, map()} | {:error, Ecto.Changeset.t()}
-  def assign_workflow_to_trigger(%Trigger{} = trigger, %Workflow{} = workflow, opts \\ []) do
+          {:ok, map()} | {:error, :managed_workflow | Ecto.Changeset.t()}
+  def assign_workflow_to_trigger(trigger, workflow, opts \\ [])
+
+  def assign_workflow_to_trigger(%Trigger{}, %Workflow{managed_by: owner}, _opts)
+      when not is_nil(owner),
+      do: {:error, :managed_workflow}
+
+  def assign_workflow_to_trigger(%Trigger{} = trigger, %Workflow{} = workflow, opts) do
     position = Keyword.get(opts, :position, 0)
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     {:ok, id} = Ecto.UUID.dump(Ecto.UUID.generate())

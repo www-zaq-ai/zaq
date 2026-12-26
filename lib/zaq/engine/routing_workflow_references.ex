@@ -1,0 +1,195 @@
+defmodule Zaq.Engine.RoutingWorkflowReferences do
+  @moduledoc """
+  Tracks routing's direct, composed, and implicit workflow dependencies.
+
+  Rule writes must use the same transaction as reference changes. `:default`
+  identifies the implicit chat policy without creating a visible rule row.
+  Routing is the sole consumer of the workflow boolean lock for these
+  definitions. A pre-existing lock with no routing reference is never adopted.
+  """
+
+  use Ecto.Schema
+  import Ecto.Query
+
+  alias Zaq.Engine.{IncomingMessageRoutingRule, RoutingConditionWorkflow, Workflows}
+  alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Repo
+
+  @primary_key false
+  schema "routing_workflow_references" do
+    field :rule_id, :id
+    field :workflow_id, :binary_id
+  end
+
+  @type source :: pos_integer() | :default
+
+  @doc "Loads the locked definitions belonging to this routing reference."
+  def locked_workflows(source) do
+    source
+    |> reference_query()
+    |> join(:inner, [ref], workflow in Workflow, on: ref.workflow_id == workflow.id)
+    |> where([_ref, workflow], workflow.locked == true)
+    |> select([_ref, workflow], workflow)
+    |> Repo.all()
+    |> Map.new(&{&1.id, &1})
+  end
+
+  @doc "Serializes routing rule and workflow dependency mutations in a database transaction."
+  @spec transact((-> {:ok, term()} | {:error, term()})) :: {:ok, term()} | {:error, term()}
+  def transact(operation) do
+    Repo.transact(fn ->
+      lock_mutations()
+      operation.()
+    end)
+  end
+
+  @doc "Locks routing mutations within an existing transaction before locking owner rows."
+  def lock_mutations do
+    true = Repo.in_transaction?()
+
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+      "routing_workflow_references"
+    ])
+
+    :ok
+  end
+
+  @doc "Validates and records the graph used by a saved rule or the implicit default."
+  @spec attach(source(), String.t(), (String.t() -> boolean())) :: {:ok, map()} | {:error, term()}
+  def attach(source, workflow_id, authorized?) do
+    transact(fn ->
+      previous = ids(source)
+
+      with {:ok, workflow_id} <- cast_workflow_id(workflow_id),
+           :ok <- ensure_rule_target(source, workflow_id),
+           {:ok, initial} <- validate_candidate(workflow_id, &Repo.get(Workflow, &1), authorized?),
+           workflows <- lock_definitions(previous ++ initial.workflow_ids),
+           {:ok, verified} <-
+             validate_candidate(workflow_id, &Map.get(workflows, &1), authorized?),
+           :ok <- same_graph(initial, verified),
+           :ok <- lock_references(verified.workflow_ids, workflows),
+           :ok <- replace_refs(source, verified.workflow_ids),
+           :ok <- release_refs(previous -- verified.workflow_ids, workflows) do
+        {:ok, verified}
+      end
+    end)
+  end
+
+  @doc "Removes or clears a rule and releases dependencies that were only used by that rule."
+  @spec detach(source(), (-> {:ok, term()} | {:error, term()})) ::
+          {:ok, term()} | {:error, term()}
+  def detach(source, update_rule) do
+    transact(fn ->
+      previous = ids(source)
+      workflows = lock_definitions(previous)
+
+      with :ok <- replace_refs(source, []),
+           {:ok, result} <- update_rule.(),
+           :ok <- ensure_cleared(source),
+           :ok <- release_refs(previous, workflows) do
+        {:ok, result}
+      end
+    end)
+  end
+
+  defp ensure_rule_target(:default, _workflow_id), do: :ok
+
+  defp ensure_rule_target(rule_id, workflow_id) do
+    case Repo.get(IncomingMessageRoutingRule, rule_id) do
+      %IncomingMessageRoutingRule{condition_workflow_id: ^workflow_id} -> :ok
+      _ -> {:error, :condition_rule_changed}
+    end
+  end
+
+  defp ensure_cleared(:default), do: :ok
+
+  defp ensure_cleared(rule_id) do
+    case Repo.get(IncomingMessageRoutingRule, rule_id) do
+      nil -> :ok
+      %IncomingMessageRoutingRule{condition_workflow_id: nil} -> :ok
+      _ -> {:error, :condition_rule_changed}
+    end
+  end
+
+  defp cast_workflow_id(id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} -> {:ok, id}
+      :error -> {:error, :condition_workflow_not_found}
+    end
+  end
+
+  defp validate_candidate(workflow_id, lookup, authorized?) do
+    case lookup.(workflow_id) do
+      %Workflow{} = workflow -> RoutingConditionWorkflow.validate(workflow, lookup, authorized?)
+      nil -> {:error, :condition_workflow_not_found}
+    end
+  end
+
+  defp same_graph(validation, validation), do: :ok
+  defp same_graph(_, _), do: {:error, :condition_workflow_changed}
+
+  defp lock_definitions(ids) do
+    from(workflow in Workflow,
+      where: workflow.id in ^ids,
+      order_by: workflow.id,
+      lock: "FOR UPDATE"
+    )
+    |> Repo.all()
+    |> Map.new(&{&1.id, &1})
+  end
+
+  defp lock_references(ids, workflows) do
+    Enum.reduce_while(ids, :ok, fn id, :ok ->
+      case lock_reference(Map.fetch!(workflows, id)) do
+        {:ok, _workflow} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp lock_reference(%Workflow{locked: true, id: id} = workflow) do
+    if referenced?(id), do: {:ok, workflow}, else: {:error, :condition_workflow_lock_unowned}
+  end
+
+  defp lock_reference(workflow), do: Workflows.lock_workflow(workflow)
+
+  defp release_refs(ids, workflows) do
+    Enum.reduce_while(ids, :ok, fn id, :ok ->
+      case release_reference(Map.fetch!(workflows, id)) do
+        {:ok, _workflow} -> {:cont, :ok}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp release_reference(%Workflow{id: id} = workflow) do
+    if referenced?(id) do
+      {:ok, workflow}
+    else
+      with {:ok, unlocked} <- Workflows.unlock_workflow(workflow) do
+        dispose_unreferenced(unlocked)
+      end
+    end
+  end
+
+  defp dispose_unreferenced(%Workflow{managed_by: :incoming_routing} = workflow),
+    do: Workflows.delete_workflow(workflow)
+
+  defp dispose_unreferenced(workflow), do: {:ok, workflow}
+
+  defp referenced?(id), do: Repo.exists?(from ref in __MODULE__, where: ref.workflow_id == ^id)
+
+  defp ids(source) do
+    source |> reference_query() |> select([ref], ref.workflow_id) |> Repo.all()
+  end
+
+  defp replace_refs(source, workflow_ids) do
+    Repo.delete_all(reference_query(source))
+    rule_id = if source == :default, do: nil, else: source
+    Repo.insert_all(__MODULE__, Enum.map(workflow_ids, &%{rule_id: rule_id, workflow_id: &1}))
+    :ok
+  end
+
+  defp reference_query(:default), do: from(ref in __MODULE__, where: is_nil(ref.rule_id))
+  defp reference_query(id), do: from(ref in __MODULE__, where: ref.rule_id == ^id)
+end

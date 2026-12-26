@@ -8,7 +8,90 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.{ChannelConfig, IncomingMessageRouting, IncomingMessageRoutingRule}
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows.Workflow
   alias Zaq.SystemConfigFixtures
+
+  describe "ordered rule storage" do
+    test "lists conditional rules in order before the compatibility rule" do
+      workflow = Repo.insert!(%Workflow{name: "Routing condition"})
+      {:ok, fallback} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+
+      attrs = %{
+        condition_mode: :workflow,
+        condition_workflow_id: workflow.id,
+        routing_mode: :none
+      }
+
+      {:ok, second} =
+        IncomingMessageRouting.upsert_rule(
+          %IncomingMessageRoutingRule{},
+          Map.put(attrs, :position, 2)
+        )
+
+      {:ok, first} =
+        IncomingMessageRouting.upsert_rule(
+          %IncomingMessageRoutingRule{},
+          Map.put(attrs, :position, 1)
+        )
+
+      person = insert_person!()
+
+      assert {:ok, _} =
+               IncomingMessageRouting.upsert_rule(
+                 %IncomingMessageRoutingRule{},
+                 Map.merge(attrs, %{position: 1, person_id: person.id})
+               )
+
+      assert IncomingMessageRouting.list_rules(%{}) == [first, second, fallback]
+      assert IncomingMessageRouting.get_rule(%{}) == fallback
+
+      assert {:ok, _} = IncomingMessageRouting.delete_rule(%{})
+      assert IncomingMessageRouting.list_rules(%{}) == [first, second]
+      assert IncomingMessageRouting.get_rule(%{}) == nil
+    end
+
+    test "rejects duplicate positions, duplicate fallbacks and incomplete conditions" do
+      workflow = Repo.insert!(%Workflow{name: "Routing condition"})
+      rule = %IncomingMessageRoutingRule{}
+
+      attrs = %{
+        condition_mode: :workflow,
+        condition_workflow_id: workflow.id,
+        position: 1,
+        routing_mode: :none
+      }
+
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(rule, attrs)
+
+      assert {:error, changeset} =
+               Repo.transaction(fn ->
+                 case IncomingMessageRouting.upsert_rule(rule, attrs) do
+                   {:error, changeset} -> Repo.rollback(changeset)
+                 end
+               end)
+
+      assert errors_on(changeset).position == ["has already been taken"]
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(rule, %{routing_mode: :none})
+
+      assert {:error, changeset} =
+               Repo.transaction(fn ->
+                 case IncomingMessageRouting.upsert_rule(rule, %{
+                        routing_mode: :none,
+                        condition_mode: :always
+                      }) do
+                   {:error, changeset} -> Repo.rollback(changeset)
+                 end
+               end)
+
+      assert errors_on(changeset).person_id == ["has already been taken"]
+
+      changeset =
+        IncomingMessageRouting.change_rule(rule, %{routing_mode: :none, condition_mode: :workflow})
+
+      assert errors_on(changeset).condition_workflow_id == ["can't be blank"]
+      assert errors_on(changeset).position == ["can't be blank"]
+    end
+  end
 
   describe "insert-if-absent commands" do
     test "the existing upsert operation exposes an atomic keep-existing policy" do

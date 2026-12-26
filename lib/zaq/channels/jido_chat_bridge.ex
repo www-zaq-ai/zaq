@@ -846,15 +846,14 @@ defmodule Zaq.Channels.JidoChatBridge do
     else
       channel_config_id = config_value(config, :id)
       message = to_internal(incoming, %{provider: thread.adapter_name, id: channel_config_id})
+      evidence = chat_evidence(config, thread, incoming, patterns)
 
-      if message_eligible?(config, thread, incoming, patterns) do
-        route_eligible_message(config, message, channel_config_id)
-      else
-        receive_message(message,
-          channel_config_id: channel_config_id,
-          node_router: node_router_module()
-        )
-      end
+      routing_context =
+        Incoming.RoutingContext.normalize(%{message.routing_context | chat_evidence: evidence})
+
+      message = %{message | routing_context: routing_context}
+
+      relay_message(config, message, channel_config_id)
     end
   end
 
@@ -865,18 +864,40 @@ defmodule Zaq.Channels.JidoChatBridge do
     is_binary(bot_id) and normalize_reply_id(author && author.user_id) == bot_id
   end
 
-  # One decision keeps overlapping patterns from repeating response processing.
-  defp message_eligible?(config, thread, incoming, patterns) do
+  defp chat_evidence(config, thread, incoming, patterns) do
     text = incoming.text || ""
+    thread_reply = thread_reply?(incoming)
+    bot_name = Settings.jido_chat_bot_name(config)
+    bot_user_id = Settings.jido_chat_bot_user_id(config)
+    dm = incoming.channel_meta.is_dm
+    bot_identity_configured = not (is_nil(bot_name) and is_nil(bot_user_id))
 
-    incoming.channel_meta.is_dm or
-      reply_to_bot?(incoming, config) or
-      textual_mention?(patterns.mention, text) or
-      non_dm_thread_reply_for_bot?(config, thread, incoming) or
-      (not thread_reply?(incoming) and
-         (incoming.was_mentioned or structured_bot_mention?(config, incoming) or
-            Enum.any?(patterns.configured, &Regex.match?(&1, text))))
+    evidence = %{
+      is_dm: dm,
+      explicit_bot_mention:
+        textual_mention?(patterns.mention, text) or structured_bot_mention?(config, incoming) or
+          (thread_reply and textual_mention?(bot_mention_pattern(bot_name), text)),
+      verified_reply_to_bot: verified_reply_to_bot(incoming, config),
+      is_thread_reply: thread_reply,
+      bot_authored_thread_root: nil,
+      configured_pattern_match: Enum.any?(patterns.configured, &Regex.match?(&1, text)),
+      adapter_reported_mention: incoming.was_mentioned,
+      bot_identity_configured: bot_identity_configured
+    }
+
+    %{evidence | bot_authored_thread_root: root_evidence(evidence, config, thread)}
   end
+
+  # Avoid the existing provider lookup when direct addressing already supplies
+  # evidence. An unfetched root is unknown, even when the message names the bot.
+  defp root_evidence(%{is_dm: true}, _config, _thread), do: nil
+  defp root_evidence(%{explicit_bot_mention: true}, _config, _thread), do: nil
+  defp root_evidence(%{verified_reply_to_bot: true}, _config, _thread), do: nil
+
+  defp root_evidence(%{is_thread_reply: true, bot_identity_configured: true}, config, thread),
+    do: bot_authored_thread_root(config, thread)
+
+  defp root_evidence(_evidence, _config, _thread), do: nil
 
   # Chat's supplied mention name can differ from the configured bot name.
   defp response_patterns(config, bot_name) do
@@ -898,7 +919,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     not is_nil(pattern) and is_binary(text) and Regex.match?(pattern, text)
   end
 
-  defp reply_to_bot?(
+  defp verified_reply_to_bot(
          %Chat.Incoming{
            author: %Chat.Author{user_id: sender_id},
            channel_meta: %{adapter_name: adapter_name},
@@ -917,14 +938,20 @@ defmodule Zaq.Channels.JidoChatBridge do
          sender_id when is_binary(sender_id) <- normalize_reply_id(sender_id),
          target_id when is_binary(target_id) <- normalize_reply_id(target_id),
          ^target_id <- normalize_reply_id(context_id),
-         ^bot_id <- normalize_reply_id(author_id) do
-      true
+         author_id when is_binary(author_id) <- normalize_reply_id(author_id) do
+      author_id == bot_id
     else
-      _ -> false
+      _ -> nil
     end
   end
 
-  defp reply_to_bot?(_incoming, _config), do: false
+  defp verified_reply_to_bot(
+         %Chat.Incoming{external_reply_to_id: nil, reply_context: nil},
+         _config
+       ),
+       do: false
+
+  defp verified_reply_to_bot(_incoming, _config), do: nil
 
   # Accept provider ID representations without coercing arbitrary values or repairing IDs.
   defp normalize_reply_id(id) when is_integer(id), do: Integer.to_string(id)
@@ -934,20 +961,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   end
 
   defp normalize_reply_id(_id), do: nil
-
-  defp non_dm_thread_reply_for_bot?(config, thread, %Chat.Incoming{} = incoming) do
-    not incoming.channel_meta.is_dm and thread_reply?(incoming) and
-      (explicit_bot_mention?(config, incoming) or thread_root_authored_by_bot?(config, thread))
-  end
-
-  defp explicit_bot_mention?(config, %Chat.Incoming{} = incoming) do
-    bot_name = Settings.jido_chat_bot_name(config)
-    bot_user_id = Settings.jido_chat_bot_user_id(config)
-
-    structured_bot_mention?(config, incoming) or
-      textual_mention?(bot_mention_pattern(bot_name), incoming.text) or
-      (incoming.was_mentioned and is_nil(bot_name) and is_nil(bot_user_id))
-  end
 
   defp structured_bot_mention?(config, %Chat.Incoming{} = incoming) do
     bot_user_id = Settings.jido_chat_bot_user_id(config)
@@ -960,7 +973,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     end)
   end
 
-  defp thread_root_authored_by_bot?(config, %Thread{} = thread) do
+  defp bot_authored_thread_root(config, %Thread{} = thread) do
     bot_user_id = Settings.jido_chat_bot_user_id(config)
     root_id = thread.external_thread_id
 
@@ -977,7 +990,7 @@ defmodule Zaq.Channels.JidoChatBridge do
          author_id when not is_nil(author_id) <- message_author_id(root_message) do
       to_string(author_id) == bot_user_id
     else
-      _ -> false
+      _ -> nil
     end
   end
 
@@ -989,7 +1002,7 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp message_author_id(%{"raw" => raw}) when is_map(raw), do: message_author_id(raw)
   defp message_author_id(_message), do: nil
 
-  defp route_eligible_message(config, msg, channel_config_id) do
+  defp relay_message(config, msg, channel_config_id) do
     with {:ok, role_ids} <- resolve_roles(msg),
          :ok <-
            normalize_pipeline_result(
@@ -998,6 +1011,7 @@ defmodule Zaq.Channels.JidoChatBridge do
                [role_ids: role_ids],
                actor_from_incoming(msg),
                channel_config_id: channel_config_id,
+               chat_eligibility: true,
                retrieval_channel_id:
                  RetrievalChannel.id_by_config_and_channel(config, msg.channel_id),
                node_router: node_router_module()
