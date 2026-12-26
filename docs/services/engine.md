@@ -2028,6 +2028,12 @@ mappings are excluded because they can override the validated condition inputs
 or parameters at execution.
 
 Condition evaluation supplies only typed routing facts and the trusted actor.
+`has_text` is true when the current incoming message contains non-whitespace
+text, including a caption. It is independent of `has_attachments`. Quoted
+messages, history and attachment metadata do not contribute text. A valid
+attachment-only input uses an empty string consistently for history capture,
+conversation admission, replay, and the Agent handoff. Blank input without a
+valid attachment is rejected.
 It checks the invocation snapshot against the validated graph before starting
 an ephemeral run with audit disabled. Each evaluation takes the time remaining
 on the caller's routing deadline. A successful boolean `false` is a non-match;

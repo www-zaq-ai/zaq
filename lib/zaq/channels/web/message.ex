@@ -8,6 +8,7 @@ defmodule Zaq.Channels.Web.Message do
   """
 
   alias Zaq.Channels.Web.Validation
+  alias Zaq.Engine.Messages.Incoming
 
   @allowed_fields [
     :request_id,
@@ -54,8 +55,9 @@ defmodule Zaq.Channels.Web.Message do
            Validation.identifier(Validation.fetch(attrs, :message_id), :message_id,
              required: true
            ),
-         {:ok, content} <-
-           Validation.required_text(Validation.fetch(attrs, :content), :content, 100_000),
+         {:ok, attachments} <-
+           Validation.list(Validation.fetch(attrs, :attachments), :attachments),
+         {:ok, content} <- validate_content(Validation.fetch(attrs, :content), attachments),
          {:ok, timestamp} <- timestamp(Validation.fetch(attrs, :timestamp)),
          {:ok, channel} <-
            Validation.identifier(Validation.fetch(attrs, :channel), :channel, required: true),
@@ -66,8 +68,6 @@ defmodule Zaq.Channels.Web.Message do
            Validation.identifier(Validation.fetch(attrs, :author_id), :author_id),
          {:ok, author_name} <-
            Validation.identifier(Validation.fetch(attrs, :author_name), :author_name),
-         {:ok, attachments} <-
-           Validation.list(Validation.fetch(attrs, :attachments), :attachments),
          {:ok, prompt_context} <- prompt_context(Validation.fetch(attrs, :prompt_context)) do
       {:ok,
        %__MODULE__{
@@ -87,6 +87,13 @@ defmodule Zaq.Channels.Web.Message do
   end
 
   def new(_attrs), do: {:error, {:invalid_field, :message}}
+
+  defp validate_content(content, attachments) do
+    case Incoming.normalize_content(content, attachments) do
+      {"", [_ | _]} -> {:ok, ""}
+      _ -> Validation.required_text(content, :content, 100_000)
+    end
+  end
 
   defp prompt_context(nil), do: {:ok, nil}
   defp prompt_context(content), do: Validation.required_text(content, :prompt_context, 100_000)

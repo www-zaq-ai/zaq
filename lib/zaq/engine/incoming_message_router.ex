@@ -25,6 +25,19 @@ defmodule Zaq.Engine.IncomingMessageRouter do
   @doc "Routes an incoming-message event to its resolved destination."
   @spec route(Event.t()) :: Event.t()
   def route(%Event{request: %Incoming{} = incoming} = event) do
+    incoming = Incoming.normalize_content(incoming)
+
+    if Incoming.valid_content?(incoming) do
+      route_valid_input(event, incoming)
+    else
+      %{event | response: {:error, :invalid_input}, next_hop: nil}
+    end
+  end
+
+  def route(%Event{} = event),
+    do: %{event | response: {:error, {:invalid_request, event.request}}}
+
+  defp route_valid_input(event, incoming) do
     actor = preserve_invalid_person(event.actor, incoming.person)
     {incoming, actor} = discard_channel_person(incoming, actor)
     {incoming, person_resolved?} = resolve_person(incoming, event.opts)
@@ -39,9 +52,6 @@ defmodule Zaq.Engine.IncomingMessageRouter do
       {:error, reason} -> %{event | response: {:error, reason}, next_hop: nil}
     end
   end
-
-  def route(%Event{} = event),
-    do: %{event | response: {:error, {:invalid_request, event.request}}}
 
   defp resolve_and_apply(event, person_resolved?) do
     resolution =

@@ -141,6 +141,11 @@ a field, operator, and value. The field determines which operators and values
 are available. A presence test can check whether a fact is missing without
 treating an explicit `false` as missing.
 
+To route a captionless audio message, use **Has text is False** and
+**Attachment media categories Contains `audio`**, then select a destination.
+Messages with a caption do not match this rule. The destination's skills
+determine how it processes the attachment.
+
 The builder creates a routing-managed Condition workflow. To reuse an eligible
 workflow, choose **Existing workflow**; routing locks it while a rule
 references it. Choose **Always** for an unconditional fallback at the end of

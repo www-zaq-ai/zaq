@@ -5,6 +5,8 @@ defmodule Zaq.Engine.HistoryIngressTest do
 
   alias Jido.Chat.Telegram.Adapter, as: TelegramAdapter
   alias Zaq.Accounts.People
+  alias Zaq.AccountsFixtures
+  alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Channels.{CommunicationBridge, JidoChatBridge}
   alias Zaq.Channels.EmailBridge
   alias Zaq.Channels.EmailBridge.ImapAdapter.Parser
@@ -17,9 +19,11 @@ defmodule Zaq.Engine.HistoryIngressTest do
   alias Zaq.Engine.History.{CommunicationPolicy, Facts}
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Messages.Outgoing
+  alias Zaq.Engine.RoutingRuleSettings
   alias Zaq.Event
   alias Zaq.Permissions
   alias Zaq.Permissions.ChannelHistoryResource
+  alias Zaq.SystemConfigFixtures
 
   defmodule NoopRouter do
     def fire(event), do: event
@@ -717,6 +721,164 @@ defmodule Zaq.Engine.HistoryIngressTest do
                  )
       end
     end
+  end
+
+  test "captionless Telegram voice is captured, authorized for the routed agent and deduplicated" do
+    config = connector("telegram")
+    author("Voice sender", "telegram", "456", config.id)
+    credential = SystemConfigFixtures.ai_credential_fixture()
+
+    agent =
+      %ConfiguredAgent{}
+      |> ConfiguredAgent.changeset(%{
+        name: "Voice destination",
+        job: "Handle routed messages",
+        model: "gpt-4.1-mini",
+        credential_id: credential.id,
+        strategy: "react",
+        conversation_enabled: true,
+        active: true
+      })
+      |> Repo.insert!()
+
+    user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    scope = %{channel_config_id: config.id}
+
+    rule = %{
+      routing_mode: :agent,
+      configured_agent_id: agent.id,
+      condition: %{
+        mode: :builder,
+        params: %{
+          "match" => "all",
+          "conditions" => [
+            %{"key" => "has_text", "value" => false},
+            %{"key" => "attachment_media_categories", "op" => "contains", "value" => "audio"}
+          ]
+        }
+      }
+    }
+
+    save =
+      Event.new(
+        %{
+          scope: scope,
+          revision: RoutingRuleSettings.revision(scope, []),
+          rules: [rule, %{routing_mode: :none, condition: :always}]
+        },
+        :engine,
+        actor: %{provider: "bo", user_id: user.id},
+        opts: [confidential: true]
+      )
+
+    assert {:ok, %{rules: [voice_rule, _fallback]}} = RoutingRuleSettings.save(save)
+
+    incoming =
+      telegram_incoming(config, %{
+        "message_id" => 721,
+        "chat" => %{"id" => 456, "type" => "private"},
+        "from" => %{"id" => 456},
+        "voice" => %{"file_id" => "voice-721", "mime_type" => "audio/ogg", "duration" => 3}
+      })
+      |> CommunicationBridge.put_conversation_identity()
+
+    event =
+      Event.new(incoming, :engine,
+        opts: [action: :route_incoming_message, chat_eligibility: true, confidential: true]
+      )
+
+    results =
+      [incoming, %{incoming | content: " \t"}]
+      |> Task.async_stream(
+        &IncomingMessageRouter.route(%{event | request: &1}),
+        max_concurrency: 2,
+        timeout: 10_000
+      )
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert [routed] = Enum.filter(results, &match?(%{destination: :agent}, &1.next_hop))
+    assert [%{response: {:ok, :duplicate_incoming}, next_hop: nil}] = results -- [routed]
+    assert routed.assigns["agent_selection"]["agent_id"] == agent.id
+    assert routed.assigns["incoming_message_routing"]["rule_id"] == voice_rule.id
+    assert %Incoming{content: "", attachments: [%Record{mime_type: "audio/ogg"}]} = routed.request
+
+    binding = routed.assigns["conversation_binding"]
+    stored = Repo.get!(Message, binding["user_message_id"])
+    assert stored.content == ""
+    assert [_] = stored.attachments
+
+    execution_binding = %{
+      conversation_id: binding["conversation_id"],
+      user_message_id: binding["user_message_id"],
+      finalization_token: binding["finalization_token"],
+      execution_id: binding["execution_id"]
+    }
+
+    admission =
+      Event.new(%{binding: execution_binding, content: routed.request.content}, :engine,
+        actor: routed.actor,
+        opts: [confidential: true]
+      )
+
+    assert %{response: {:ok, %{kind: :canonical}}} =
+             Api.handle_event(admission, :admit_execution, %{})
+
+    for content <- [nil, "", " \n\t"] do
+      assert %{response: {:ok, :duplicate_incoming}, next_hop: nil} =
+               IncomingMessageRouter.route(%{event | request: %{incoming | content: content}})
+    end
+
+    assert %{response: {:error, :source_conflict}, next_hop: nil} =
+             IncomingMessageRouter.route(%{event | request: %{incoming | content: "New caption"}})
+
+    assert %{response: {:error, :source_conflict}, next_hop: nil} =
+             IncomingMessageRouter.route(%{
+               event
+               | request: %{incoming | attachments: [%Record{id: "other", kind: :file}]}
+             })
+
+    assert Repo.aggregate(from(m in Message, where: m.external_message_id == "721"), :count) == 1
+  end
+
+  test "blank incoming structs with only invalid attachments are rejected before routing" do
+    incoming = %Incoming{
+      provider: :web,
+      channel_id: "room",
+      content: " \n",
+      attachments: [%Record{id: nil, kind: :file}, %{"id" => "not-a-record"}]
+    }
+
+    assert %{response: {:error, :invalid_input}, next_hop: nil} =
+             IncomingMessageRouter.route(Event.new(incoming, :engine))
+
+    assert Repo.aggregate(Message, :count) == 0
+  end
+
+  test "an IMAP file-only input can be captured and admitted as the same message" do
+    config = connector("email:imap")
+    {:ok, person} = People.create_person(%{full_name: "Sender", email: "sender@example.com"})
+    attachment = %Record{id: "invoice", kind: :file, mime_type: "application/pdf"}
+
+    incoming =
+      Parser.to_incoming(
+        %{
+          from: %{address: person.email},
+          to: person.email,
+          message_id: "<files@example.com>",
+          attachments: [attachment]
+        },
+        config,
+        mailbox: "INBOX"
+      )
+
+    assert %{"has_text" => false, "has_attachments" => true} = Incoming.routing_facts(incoming)
+    assert {:ok, capture} = HistoryIngress.capture(incoming)
+    assert {:ok, binding} = Conversations.admit_incoming(%{incoming | person: person})
+    assert binding.user_message_id == capture.message_id
+    assert Repo.get!(Message, binding.user_message_id).content == ""
+
+    assert {:error, :source_conflict} =
+             Conversations.admit_incoming(%{incoming | person: person, attachments: []})
   end
 
   defp telegram_incoming(config, message) do

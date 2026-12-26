@@ -1055,8 +1055,9 @@ Registered message handlers carry connector-scoped chat evidence in
 bot mentions from adapter-reported mentions, exact replies from thread-root
 authorship, and observed false values from unavailable evidence. Subscription
 and ingress path are not routing facts. `Incoming.routing_facts/1` adds verified
-conversation type and known attachment classifications from Record metadata
-without downloading media or including message content.
+conversation type, text presence and known attachment classifications from
+Record metadata. Conditions receive only typed facts; they do not receive
+message text or downloaded media.
 
 For thread replies without direct addressing, Channels checks root authorship
 against the configured bot user ID using the adapter's message-fetch contract.

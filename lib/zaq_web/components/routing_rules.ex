@@ -786,6 +786,7 @@ defmodule ZaqWeb.Components.RoutingRules do
 
   defp fact_label("is_dm"), do: "Direct message"
   defp fact_label("is_thread_reply"), do: "Thread reply"
+  defp fact_label("has_text"), do: "Has text"
   defp fact_label("attachment_mime_types"), do: "Attachment MIME types"
   defp fact_label(key), do: key |> String.replace("_", " ") |> String.capitalize()
 

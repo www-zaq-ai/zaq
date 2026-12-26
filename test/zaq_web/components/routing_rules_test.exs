@@ -115,6 +115,42 @@ defmodule ZaqWeb.Components.RoutingRulesTest do
     assert IncomingMessageRouting.list_rules(scope) == [builder, fallback]
   end
 
+  test "text presence can be authored and previewed with boolean controls", %{
+    conn: conn,
+    person_id: person_id
+  } do
+    user = admin_fixture(%{must_change_password: false})
+    {:ok, view, _html} = fixture(conn, user.id, person_id)
+    editor = routing_editor(view, "person")
+    render_click(editor, "new_rule")
+    assert render_click(editor, "condition_add", %{"path" => "root"}) =~ "Has text"
+
+    change_rule(editor, ["condition", "root-0", "key"], %{
+      "condition" => %{"root-0" => %{"key" => "has_text"}}
+    })
+
+    change_rule(editor, ["condition", "root-0", "value"], %{
+      "condition" => %{"root-0" => %{"value" => "false"}}
+    })
+
+    render_submit(editor, "apply_rule")
+    render_click(editor, "toggle_preview")
+
+    html =
+      render_change(editor, "change_preview", %{
+        "_target" => ["preview_field"],
+        "preview_field" => "has_text"
+      })
+
+    assert html =~ ~s(name="facts[has_text]")
+
+    assert render_submit(editor, "preview_rules", %{"facts" => %{"has_text" => "false"}}) =~
+             "Matched"
+
+    assert render_submit(editor, "preview_rules", %{"facts" => %{"has_text" => "true"}}) =~
+             "Did not match"
+  end
+
   test "a stale save keeps the draft and preserves the other writer's rule",
        %{conn: conn, scope: scope, person_id: person_id} do
     user = admin_fixture(%{must_change_password: false})

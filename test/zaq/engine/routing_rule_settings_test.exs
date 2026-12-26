@@ -5,6 +5,7 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
 
   alias Zaq.Accounts.{People, Person}
   alias Zaq.Channels.RetrievalChannel
+  alias Zaq.Contracts.Record
   alias Zaq.Engine.{Api, ChannelConfig, IncomingMessageRouting, RoutingRuleSettings}
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows.Workflow
@@ -305,6 +306,60 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert IncomingMessageRouting.list_rules(scope) == []
     refute Repo.get_by(Workflow, managed_by: :incoming_routing)
     assert {:error, :unauthorized} = preview(nil, Map.put(input, :facts, %{}))
+  end
+
+  test "text and audio conditions choose the same ordered rule in preview and runtime", %{
+    actor: actor
+  } do
+    condition = %{
+      mode: :builder,
+      params: %{
+        "match" => "all",
+        "conditions" => [
+          %{"key" => "has_text", "value" => false},
+          %{"key" => "attachment_media_categories", "op" => "contains", "value" => "audio"}
+        ]
+      }
+    }
+
+    assert {:ok, %{rules: [audio_rule, fallback]}} =
+             replace(actor, %{}, revision(%{}), [
+               %{routing_mode: :none, condition: condition},
+               always()
+             ])
+
+    audio = %Record{id: "voice", kind: :file, mime_type: "audio/ogg"}
+    image = %Record{id: "photo", kind: :file, mime_type: "image/png"}
+
+    for {provider, content, attachments, expected} <- [
+          {:telegram, nil, [audio], audio_rule},
+          {:mattermost, " \n", [image, audio], audio_rule},
+          {:web, "", [audio], audio_rule},
+          {:email, "", [image], fallback},
+          {:telegram, "Caption", [audio], fallback},
+          {:web, "Text only", [], fallback}
+        ] do
+      incoming =
+        Incoming.new(%{
+          provider: provider,
+          content: content,
+          channel_id: "room",
+          attachments: attachments
+        })
+
+      facts = Incoming.routing_facts(incoming)
+      assert IncomingMessageRouting.resolve(incoming).rule.id == expected.id
+
+      assert {:ok, %{decision: %{rule_id: rule_id}}} =
+               preview(actor, %{scope: %{}, facts: facts})
+
+      assert rule_id == expected.id
+    end
+
+    assert {:ok, %{decision: %{rule_id: fallback_id}}} =
+             preview(actor, %{scope: %{}, facts: %{"attachment_media_categories" => ["audio"]}})
+
+    assert fallback_id == fallback.id
   end
 
   defp preview(actor, input) do

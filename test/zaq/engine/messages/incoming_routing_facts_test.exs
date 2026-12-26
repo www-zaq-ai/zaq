@@ -5,6 +5,30 @@ defmodule Zaq.Engine.Messages.IncomingRoutingFactsTest do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Messages.Incoming
 
+  property "text presence uses only current content and preserves nonblank content" do
+    check all(
+            content <- one_of([constant(nil), string(:printable), member_of(["", "\t \n", " "])])
+          ) do
+      attachment = %Record{id: "audio", kind: :file, mime_type: "audio/ogg"}
+
+      message =
+        incoming(%{
+          content: content,
+          attachments: [attachment],
+          metadata: %{"quoted_text" => "quoted", "caption" => "metadata"}
+        })
+
+      expected = is_binary(content) and String.trim(content) != ""
+      assert Incoming.routing_fact_types()["has_text"] == :boolean
+
+      assert %{"has_text" => ^expected, "has_attachments" => true} =
+               Incoming.routing_facts(message)
+
+      assert message.content == if(expected, do: content, else: "")
+      refute Map.has_key?(Incoming.routing_facts(message), "content")
+    end
+  end
+
   property "only canonical routing evidence supplies boolean message facts" do
     check all(value <- one_of([boolean(), constant(nil), string(:printable), integer()])) do
       incoming =
