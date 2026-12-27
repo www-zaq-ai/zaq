@@ -36,9 +36,9 @@
             <:card_status><.extension_health health={@extension_health} /></:card_status>
             <:empty_card :let={status}>
               <% {title, message} =
-                addon_card_copy(
-                  extension_addon_status(@licensing_access, status),
-                  @extension_health
+                extension_addon_copy(
+                  ExtensionLicensing.fallback(@extension_health, @licensing_access),
+                  status
                 ) %>
               <AddonUpsellCard.addon_upsell_card
                 id="dashboard-addons-card"

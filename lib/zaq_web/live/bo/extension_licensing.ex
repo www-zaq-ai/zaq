@@ -12,6 +12,16 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
 
   @provider "gateway.licensing"
 
+  @doc "Chooses local placement feedback independently of which contributions the catalog offers."
+  def fallback(%{status: :unconfigured}, _access), do: :basic
+  def fallback(_health, :restricted), do: :restricted
+  def fallback(%{status: :checking}, _access), do: :checking
+
+  def fallback(%{status: status}, _access) when status in [:error, :unreachable],
+    do: :disconnected
+
+  def fallback(%{status: :healthy}, _access), do: :connected
+
   @doc "Selects the staged path and resolves the declared requests for the given hosts."
   def attach(socket, hosts) do
     enabled? = Application.get_env(:zaq, :gateway_ui_licensing, false)

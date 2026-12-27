@@ -160,8 +160,23 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
   defp addon_card_copy(:unavailable, _health),
     do: {"License status unavailable", "Check Gateway license status in Add-ons."}
 
-  defp extension_addon_status(:restricted, _status), do: :restricted
-  defp extension_addon_status(_access, status), do: status
+  defp extension_addon_copy(:basic, _render),
+    do: {gettext("No Add-ons"), gettext("Running in basic mode")}
+
+  defp extension_addon_copy(:restricted, _render),
+    do: {gettext("Gateway licenses"), gettext("License details are available to super admins.")}
+
+  defp extension_addon_copy(:checking, _render),
+    do: {gettext("Extension Gateway"), gettext("Checking connection…")}
+
+  defp extension_addon_copy(:disconnected, _render),
+    do: {gettext("Gateway connection unavailable"), gettext("Check the connection in Add-ons.")}
+
+  defp extension_addon_copy(:connected, :checking),
+    do: {gettext("Gateway licenses"), gettext("Checking license status…")}
+
+  defp extension_addon_copy(:connected, _render),
+    do: {gettext("Gateway connected"), gettext("Explore available Add-ons.")}
 
   defp days_left(expires_at), do: max(0, div(expires_at - System.os_time(:second), 86_400))
 

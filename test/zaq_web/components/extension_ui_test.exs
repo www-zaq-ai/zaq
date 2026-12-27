@@ -978,7 +978,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     {:ok, addons, _html} = live(conn, "/bo/addons")
     render_async(addons, 2_000)
-    assert has_element?(addons, "#addons-gateway-card", "Gateway licensing is unavailable.")
+    refute has_element?(addons, "#addons-gateway-card, #addons-gateway-connection")
     refute has_element?(addons, "#addons-extension-intro form")
     refute has_element?(addons, "#addons-extension-content table")
     refute has_element?(addons, "#gateway-licenses")
@@ -986,6 +986,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
     render_async(dashboard, 2_000)
     refute has_element?(dashboard, "#dashboard-extension-addons", "Inventory at a glance")
+    assert has_element?(dashboard, "#dashboard-addons-card", "Gateway connected")
+    refute has_element?(dashboard, "#dashboard-addons-card", "Running in basic mode")
     assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']")
 
     Application.put_env(:zaq, :gateway_ui_licensing, false)
@@ -994,6 +996,133 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(legacy, "#gateway-licenses")
     refute has_element?(legacy, "#addons-extension-content")
     refute has_element?(addons, "#gateway-licenses")
+  end
+
+  test "staged cold boot without a configured Gateway leaves Add-ons public and Dashboard basic",
+       %{
+         conn: conn
+       } do
+    enable_licensing_rehearsal()
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    {:ok, addons, cold_addons} = live(conn, "/bo/addons")
+    refute cold_addons =~ "addons-gateway-connection"
+    refute cold_addons =~ "Upload license"
+    render_async(addons)
+
+    for selector <- ~w(#request-addons #addon-example-ontology #addons-contact-sales) do
+      assert has_element?(addons, selector)
+    end
+
+    refute has_element?(addons, "#addons-gateway-connection, #addons-extension-intro form")
+    refute has_element?(addons, "#addons-gateway-card, #addons-extension-content table")
+
+    {:ok, dashboard, cold_dashboard} = live(conn, "/bo/dashboard")
+    refute cold_dashboard =~ "Gateway connection unavailable"
+    render_async(dashboard)
+    assert has_element?(dashboard, "#dashboard-extension-health[data-status=unconfigured]")
+    assert has_element?(dashboard, "#dashboard-addons-card", "Running in basic mode")
+    assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']", "View Add-ons")
+  end
+
+  test "a configured stopped Gateway shows only connection recovery on staged Add-ons", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    {server, gateway, _manifest} = start_controlled_licensing_peer()
+    ExtensionGateway.stop(gateway)
+    wait_for_gateway_outage(server, 100)
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    {:ok, addons, cold_addons} = live(conn, "/bo/addons")
+    refute cold_addons =~ "addons-gateway-connection"
+    render_async(addons)
+    assert has_element?(addons, "#addons-gateway-connection", "Gateway connection unavailable")
+
+    refute has_element?(
+             addons,
+             "#addons-gateway-card, input[type=file], #addons-extension-content table"
+           )
+
+    refute has_element?(addons, "button", "Fetch licenses")
+    addons |> element("#addons-gateway-connection button", "Check connection") |> render_click()
+    render_async(addons)
+    assert has_element?(addons, "#addons-gateway-connection", "Gateway connection unavailable")
+
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    render_async(dashboard)
+    assert has_element?(dashboard, "#dashboard-addons-card", "Gateway connection unavailable")
+    refute has_element?(dashboard, "#dashboard-addons-card", "Running in basic mode")
+  end
+
+  for {slot, present, missing} <- [
+        {"addons.intro.actions", "#addons-extension-intro", "#addons-extension-content"},
+        {"addons.content", "#addons-extension-content", "#addons-extension-intro"}
+      ] do
+    test "staged Add-ons renders #{slot} independently", %{conn: conn} do
+      enable_licensing_rehearsal()
+      suspend_default_extension()
+      {_server, gateway, _manifest} = start_controlled_licensing_peer(unquote(slot))
+      user = super_admin_fixture(%{must_change_password: false})
+      conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+      {:ok, addons, _html} = live(conn, "/bo/addons")
+
+      assert_receive {:gateway_ui_request, ^gateway, request_id, %{operation: {:render, _}}},
+                     2_000
+
+      push_peer_reply(gateway, request_id, %UiReply{outcome: {:view, licensing_mutation_view()}})
+      render_async(addons)
+      assert has_element?(addons, unquote(present) <> " button", "Fetch licenses")
+      refute has_element?(addons, unquote(missing) <> " button")
+      refute has_element?(addons, "#addons-gateway-card, #addons-gateway-connection")
+      refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}, 100
+    end
+  end
+
+  test "a Dashboard-only licensing contribution leaves Add-ons public", %{conn: conn} do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    {_server, gateway, _manifest} = start_controlled_licensing_peer("dashboard.addons")
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+    render_async(addons)
+    assert has_element?(addons, "#request-addons")
+    refute has_element?(addons, "#addons-gateway-connection, input[type=file]")
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}, 100
+
+    {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:render, _}}}, 2_000
+    [node] = licensing_mutation_view().nodes
+
+    summary = %{
+      node
+      | renderer_key: "zaq.display.text",
+        control: nil,
+        content: %UiContent{text: "Gateway dashboard contribution"}
+    }
+
+    push_peer_reply(gateway, id, %UiReply{
+      outcome: {:view, %{licensing_mutation_view() | nodes: [summary]}}
+    })
+
+    render_async(dashboard)
+
+    assert has_element?(
+             dashboard,
+             "#dashboard-extension-addons",
+             "Gateway dashboard contribution"
+           )
+
+    refute has_element?(
+             dashboard,
+             "#dashboard-extension-addons button, #dashboard-extension-addons form"
+           )
   end
 
   @tag :ui_licensing_fetch
@@ -1460,9 +1589,13 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {[contribution, tab], [slot], [editable_slots: [slot.key]], Extension}
   end
 
-  defp start_controlled_licensing_peer do
-    slot = %UiVersionedKey{key: "addons.content", version: 1}
-    renderer = %UiVersionedKey{key: "zaq.button.standard", version: 1}
+  defp start_controlled_licensing_peer(key \\ "addons.content") do
+    slot = %UiVersionedKey{key: key, version: 1}
+
+    renderer_key =
+      if key == "dashboard.addons", do: "zaq.display.text", else: "zaq.button.standard"
+
+    renderer = %UiVersionedKey{key: renderer_key, version: 1}
     declaration = %UiDeclaration{id: "content", role: :DECLARATION_ROLE_CONTRIBUTION, slot: slot}
 
     manifest = %UiManifest{
@@ -1473,8 +1606,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     offers = %UiDiscover{slots: [slot], renderer_offers: [renderer]}
 
+    editable = if key == "dashboard.addons", do: [], else: [key]
+
     {runtime, gateway} =
-      start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, Extension)
+      start_controlled_peer(offers, [editable_slots: editable], manifest, Extension)
 
     {runtime, gateway, manifest}
   end
@@ -1778,6 +1913,19 @@ defmodule ZaqWeb.Components.ExtensionUITest do
                %{key: key, encrypted: true, value: value},
                %{settings_prefix: "system.extension.gateway_state."}
              )
+  end
+
+  defp wait_for_gateway_outage(_server, 0), do: flunk("Gateway did not report the outage")
+
+  defp wait_for_gateway_outage(server, attempts) do
+    case Extension.snapshot(server: server) do
+      %{status: status} when status in [:error, :unreachable] ->
+        :ok
+
+      _checking ->
+        Process.sleep(20)
+        wait_for_gateway_outage(server, attempts - 1)
+    end
   end
 
   defp wait_for_catalog(_server, 0, _ready?), do: flunk("Gateway did not install its catalog")

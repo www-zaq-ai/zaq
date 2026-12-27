@@ -25,6 +25,8 @@ defmodule ZaqWeb.Live.BO.ExtensionHealthPolling do
 
   defp handle_info(:refresh_extension_health, socket), do: {:halt, refresh(socket)}
 
+  defp handle_info({:extension_ui_catalog_changed, _server}, socket), do: {:cont, refresh(socket)}
+
   defp handle_info(
          {:extension_health_timeout, ref},
          %{assigns: %{extension_health_request: ref}} = socket
@@ -54,7 +56,8 @@ defmodule ZaqWeb.Live.BO.ExtensionHealthPolling do
   defp handle_async(:extension_health, _result, socket), do: {:halt, socket}
   defp handle_async(_key, _result, socket), do: {:cont, socket}
 
-  defp refresh(socket) do
+  @doc "Reads current Gateway connectivity using the existing Engine health event."
+  def refresh(socket) do
     if connected?(socket) and is_nil(socket.assigns.extension_health_request) do
       event =
         Event.new(%{}, :engine,
@@ -63,6 +66,7 @@ defmodule ZaqWeb.Live.BO.ExtensionHealthPolling do
         )
 
       ref = make_ref()
+      cancel_timer(socket)
       timer = Process.send_after(self(), {:extension_health_timeout, ref}, @read_timeout_ms)
 
       socket
@@ -74,15 +78,18 @@ defmodule ZaqWeb.Live.BO.ExtensionHealthPolling do
   end
 
   defp finish(socket, health) do
-    if socket.assigns.extension_health_timer,
-      do: Process.cancel_timer(socket.assigns.extension_health_timer)
-
-    Process.send_after(self(), :refresh_extension_health, @refresh_ms)
+    cancel_timer(socket)
+    timer = Process.send_after(self(), :refresh_extension_health, @refresh_ms)
 
     assign(socket,
       extension_health: health,
       extension_health_request: nil,
-      extension_health_timer: nil
+      extension_health_timer: timer
     )
+  end
+
+  defp cancel_timer(socket) do
+    if socket.assigns.extension_health_timer,
+      do: Process.cancel_timer(socket.assigns.extension_health_timer)
   end
 end

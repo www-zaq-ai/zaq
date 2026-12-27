@@ -16,8 +16,9 @@
     </.live_component>
     <.addons_intro :if={not @manage_licenses? and not @declarative_licensing?} />
     <div :if={@declarative_licensing?} class="space-y-4">
-      <% disconnected? = @manage_licenses? and @licensing_access == :unavailable %>
-      <.addons_intro show_actions={not is_nil(@licensing_user) or disconnected?}>
+      <% disconnected? =
+        ExtensionLicensing.fallback(@extension_health, @licensing_access) == :disconnected %>
+      <.addons_intro show_actions={not is_nil(@licensing_requests["addons-extension-intro"])}>
         <.live_component
           module={Host}
           id="addons-extension-intro"
@@ -32,9 +33,11 @@
           embedded?
           notify_mutation?
         />
-        <.disconnected_picker :if={disconnected?} />
       </.addons_intro>
-      <div hidden={@licensing_access == :restricted} class="space-y-4">
+      <div
+        hidden={is_nil(@licensing_user) and not disconnected?}
+        class="space-y-4"
+      >
         <div id="addons-upload-outcomes" class="empty:hidden"></div>
         <.live_component
           module={Host}
@@ -59,33 +62,22 @@
           embedded?
           notify_mutation?
         />
-        <.feedback_banner
-          :if={disconnected?}
-          id="addons-offline-history"
-          kind={:warning}
-          message={gettext("License history is unavailable.")}
-          auto_dismiss={false}
-          dismissible={false}
-        />
-        <div :if={disconnected?}>
-          <Button.button variant={:tertiary} phx-click="reload-licensing">
-            {gettext("Reload history")}
+        <div :if={disconnected?} id="addons-gateway-connection" class="space-y-2">
+          <.feedback_banner
+            id="addons-gateway-connection-status"
+            kind={:warning}
+            message={gettext("Gateway connection unavailable.")}
+            auto_dismiss={false}
+            dismissible={false}
+          />
+          <Button.button
+            variant={:tertiary}
+            phx-click="check-gateway-connection"
+            disabled={not is_nil(@extension_health_request)}
+          >
+            {gettext("Check connection")}
           </Button.button>
         </div>
-        <CardShell.card_shell
-          :if={is_nil(@licensing_requests["addons-extension-content"])}
-          id="addons-gateway-card"
-          variant={:muted}
-          class="space-y-3"
-        >
-          <div :if={disconnected?} class="flex flex-wrap items-center justify-between gap-3">
-            <h2 class="zaq-text-h3">{gettext("Loaded on this Gateway")}</h2>
-            <Button.button variant={:secondary} disabled>{gettext("Fetch licenses")}</Button.button>
-          </div>
-          <p :if={!disconnected?} class="zaq-text-body-sm">
-            {gettext("Gateway licensing is unavailable.")}
-          </p>
-        </CardShell.card_shell>
       </div>
     </div>
 

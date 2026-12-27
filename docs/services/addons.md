@@ -23,6 +23,13 @@ appears on the displayed page. If a snapshot-bound read expires, history
 reloads the first page without selecting a license. Dashboard uses the
 read-only summary alongside native Gateway health. A failed declarative
 request does not retry through the dedicated licensing protocol.
+
+An installation without a configured Gateway runs in basic mode. Add-ons
+shows the introduction, examples, and sales links. When a configured Gateway
+is unreachable, Add-ons shows the connection status and lets an operator
+check it again. Upload, history, and Dashboard licensing data only appear
+through their respective authorized Gateway contributions.
+
 This setting is for rehearsal ahead of the coordinated cutover.
 
 See the [extension UI contract](extension-ui.md) for placement, authorization

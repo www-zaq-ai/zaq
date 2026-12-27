@@ -4,10 +4,10 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
 
   import ZaqWeb.Components.DesignSystem.FeedbackBanner, only: [feedback_banner: 1]
 
-  alias ZaqWeb.Components.DesignSystem.{Button, CardShell, FilePicker}
+  alias ZaqWeb.Components.DesignSystem.{Button, CardShell}
   alias ZaqWeb.Components.ExtensionUI.Host
   alias ZaqWeb.Live.BO.AI.BOActor
-  alias ZaqWeb.Live.BO.ExtensionLicensing
+  alias ZaqWeb.Live.BO.{ExtensionHealthPolling, ExtensionLicensing}
   alias ZaqWeb.Live.BO.System.LicenseComponent
 
   @addon_examples [
@@ -43,18 +43,24 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
 
   @impl true
   def mount(_params, _session, socket) do
+    socket =
+      socket
+      |> assign(
+        current_path: ~p"/bo/addons",
+        addon_examples: @addon_examples,
+        busy_licensing_hosts: MapSet.new(),
+        manage_licenses?: BOActor.super_admin?(socket.assigns.current_user)
+      )
+      |> ExtensionLicensing.attach([
+        {"addons-extension-intro", "addons.intro.actions"},
+        {"addons-extension-content", "addons.content"}
+      ])
+
     {:ok,
-     socket
-     |> assign(
-       current_path: ~p"/bo/addons",
-       addon_examples: @addon_examples,
-       busy_licensing_hosts: MapSet.new(),
-       manage_licenses?: BOActor.super_admin?(socket.assigns.current_user)
-     )
-     |> ExtensionLicensing.attach([
-       {"addons-extension-intro", "addons.intro.actions"},
-       {"addons-extension-content", "addons.content"}
-     ])}
+     if(socket.assigns.declarative_licensing?,
+       do: ExtensionHealthPolling.attach(socket),
+       else: socket
+     )}
   end
 
   @impl true
@@ -83,37 +89,17 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   end
 
   @impl true
-  def handle_event("reload-licensing", _params, socket),
-    do: {:noreply, ExtensionLicensing.refresh(socket, nil)}
-
-  defp disconnected_picker(assigns) do
-    ~H"""
-    <FilePicker.inline_file_form
-      id="addons-offline-picker"
-      form_id="addons-offline-upload"
-      heading={gettext("Already have a license?")}
-    >
-      <FilePicker.file_picker
-        id="addons-offline-file"
-        upload={nil}
-        label={gettext("Select .zaqlic file")}
-        prompt={gettext("Select .zaqlic file…")}
-        accept=".zaqlic"
-        describedby="addons-offline-file-hint"
-      />
-      <Button.button variant={:secondary} type="submit" disabled>
-        {gettext("Upload license")}
-      </Button.button>
-      <:feedback>
-        <FilePicker.file_feedback
-          hint_id="addons-offline-file-hint"
-          hint={
-            gettext("One .zaqlic file up to 32 KiB. Online-only and offline licenses are accepted.")
-          }
-        />
-      </:feedback>
-    </FilePicker.inline_file_form>
-    """
+  def handle_event("check-gateway-connection", _params, socket) do
+    {:noreply,
+     if(
+       socket.assigns.declarative_licensing? and
+         ExtensionLicensing.fallback(
+           socket.assigns.extension_health,
+           socket.assigns.licensing_access
+         ) == :disconnected,
+       do: ExtensionHealthPolling.refresh(socket),
+       else: socket
+     )}
   end
 
   defp receipt_status_labels do
@@ -159,9 +145,8 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
       </Button.button>
       <div
         :if={@inner_block != []}
-        hidden={not @show_actions}
-        class="mt-6 border-t pt-6"
-        style="border-color: var(--zaq-border-color-default);"
+        class={@show_actions && "mt-6 border-t pt-6"}
+        style={@show_actions && "border-color: var(--zaq-border-color-default);"}
       >
         {render_slot(@inner_block)}
       </div>
