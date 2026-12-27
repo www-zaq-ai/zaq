@@ -8,8 +8,11 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.{Api, ChannelConfig, IncomingMessageRouting, RoutingRuleSettings}
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.Step.Node
   alias Zaq.Engine.Workflows.Workflow
   alias Zaq.Event
+  alias Zaq.Permissions
 
   setup do
     user =
@@ -137,6 +140,26 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert {:error, :invalid_routing_scope} = replace(actor, inbox_scope, loaded_revision, [])
     assert IncomingMessageRouting.list_rules(inbox_scope) == [rule]
     assert Repo.get!(Workflow, rule.condition_workflow_id).locked
+  end
+
+  test "ordinary scopes require receiving capability and selected mailboxes", %{actor: actor} do
+    smtp = insert_connector("email:smtp")
+    imap = insert_connector("email:imap", %{"imap" => %{"selected_mailboxes" => ["INBOX"]}})
+    inbox = %{channel_config_id: imap.id, topic_id: "INBOX"}
+
+    for invalid <- [
+          %{channel_config_id: smtp.id},
+          %{inbox | topic_id: "Not selected"},
+          Map.put(inbox, :retrieval_channel_id, 1)
+        ] do
+      assert {:error, :invalid_routing_scope} =
+               replace(actor, invalid, revision(invalid), [always()])
+
+      assert {:error, :invalid_routing_scope} = read(actor, %{operation: :scope, scope: invalid})
+      assert {:error, :invalid_routing_scope} = preview(actor, %{scope: invalid, facts: %{}})
+    end
+
+    assert {:ok, %{count: 1}} = replace(actor, inbox, revision(inbox), [always()])
   end
 
   test "rolls back earlier writes and managed definitions if a later rule is invalid", %{
@@ -308,6 +331,131 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert {:error, :unauthorized} = preview(nil, Map.put(input, :facts, %{}))
   end
 
+  test "preview refuses a stale draft with keep and still accepts a persisted-only preview", %{
+    actor: actor
+  } do
+    scope = %{}
+    assert {:ok, initial} = replace(actor, scope, revision(scope), [builder("is_dm"), always()])
+    [first, _] = initial.rules
+
+    assert {:ok, _} =
+             replace(actor, scope, initial.revision, [
+               Map.put(builder("has_attachments"), "id", first.id),
+               always()
+             ])
+
+    input = %{
+      scope: scope,
+      revision: initial.revision,
+      rules: [keep(first.id), always()],
+      facts: %{"is_dm" => true}
+    }
+
+    assert {:error, :stale_routing_rules} = preview(actor, input)
+
+    assert {:error, :invalid_routing_request} =
+             preview(actor, %{input | revision: nil})
+
+    assert {:error, :stale_routing_rules} = replace(actor, scope, initial.revision, input.rules)
+
+    assert {:ok, %{checked: [%{outcome: :non_match}, %{outcome: :matched}]}} =
+             preview(actor, Map.drop(input, [:revision, :rules]))
+  end
+
+  test "picker, preview and save agree on ownership of locks on roots and dependencies", %{
+    actor: actor
+  } do
+    external = condition_workflow("External")
+    shared = condition_workflow("Shared")
+    assert {:ok, _} = Workflows.lock_workflow(external)
+    root = composed_workflow("External dependency", external)
+    allowed = composed_workflow("Shared dependency", shared)
+
+    person = Repo.insert!(%Person{full_name: "Another rule owner"})
+    scope = %{person_id: person.id}
+    assert {:ok, _} = replace(actor, scope, revision(scope), [link(shared)])
+
+    assert {:ok, detail} = read(actor, %{operation: :scope, scope: %{}})
+    ids = Enum.map(detail.workflows.entries, & &1.id)
+    assert shared.id in ids
+    assert allowed.id in ids
+    refute external.id in ids
+    refute root.id in ids
+
+    for rejected <- [external, root] do
+      assert {:ok, %{decision: %{mode: :error}}} =
+               preview(actor, %{scope: %{}, rules: [link(rejected)], facts: %{"is_dm" => true}})
+
+      assert {:error, :condition_workflow_lock_unowned} =
+               replace(actor, %{}, revision(%{}), [link(rejected)])
+    end
+
+    assert {:ok, %{decision: %{mode: :none, rule_id: {:draft, 1}}}} =
+             preview(actor, %{scope: %{}, rules: [link(allowed)], facts: %{"is_dm" => true}})
+
+    assert {:ok, %{count: 1}} = replace(actor, %{}, revision(%{}), [link(allowed)])
+  end
+
+  test "workflow listing batches dependency and permission queries and checks transitive grants" do
+    person = Repo.insert!(%Person{full_name: "Workflow administrator"})
+    user = admin_fixture(%{must_change_password: false})
+    actor = %{provider: "bo", user_id: user.id, person_id: person.id}
+    shared = condition_workflow("Allowed child")
+    hidden = condition_workflow("Hidden child")
+    root = composed_workflow("Allowed root", shared)
+    denied = composed_workflow("Denied root", hidden)
+
+    for workflow <- [shared, root, denied] do
+      assert {:ok, _} =
+               Permissions.grant(workflow, %{person_id: person.id, access_rights: ["run"]})
+    end
+
+    {initial, baseline_queries} = measure_picker_queries(actor)
+
+    extra =
+      for i <- 1..10 do
+        workflow = composed_workflow("Extra #{i}", shared)
+
+        assert {:ok, _} =
+                 Permissions.grant(workflow, %{person_id: person.id, access_rights: ["run"]})
+
+        workflow.id
+      end
+
+    {expanded, expanded_queries} = measure_picker_queries(actor)
+    assert MapSet.new(initial) == MapSet.new([shared.id, root.id])
+    assert MapSet.new(expanded) == MapSet.new(initial ++ extra)
+    assert expanded_queries <= baseline_queries + 1
+  end
+
+  test "pagination preserves eligible choices when the first raw page is filtered", %{
+    actor: actor
+  } do
+    Repo.insert_all(
+      Workflow,
+      for i <- 1..50 do
+        %{
+          id: Ecto.UUID.generate(),
+          name: "Filtered #{i}",
+          status: "active",
+          inserted_at: ~U[2026-01-01 00:00:00Z],
+          updated_at: ~U[2026-01-01 00:00:00Z]
+        }
+      end
+    )
+
+    eligible = condition_workflow("Valid next page")
+    assert {:ok, first} = read(actor, %{operation: :scope, scope: %{}})
+    assert first.workflows == %{entries: [], next_offset: 50}
+
+    assert {:ok, second} = read(actor, %{operation: :scope, scope: %{}, workflow_offset: 50})
+
+    assert second.workflows == %{
+             entries: [%{id: eligible.id, name: eligible.name}],
+             next_offset: nil
+           }
+  end
+
   test "text and audio conditions choose the same ordered rule in preview and runtime", %{
     actor: actor
   } do
@@ -363,6 +511,11 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
   end
 
   defp preview(actor, input) do
+    input =
+      if is_list(input[:rules]),
+        do: Map.put_new_lazy(input, :revision, fn -> revision(input.scope) end),
+        else: input
+
     input
     |> Event.new(:engine, actor: actor, opts: [confidential: true])
     |> Api.handle_event(:preview_incoming_message_routing, %{})
@@ -400,6 +553,74 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
 
   defp keep(id), do: %{id: id, routing_mode: "none", condition: "keep"}
   defp always, do: %{routing_mode: "none", condition: "always"}
+
+  defp link(workflow) do
+    %{routing_mode: :none, condition: %{mode: :workflow, workflow_id: workflow.id}}
+  end
+
+  defp condition_workflow(name) do
+    Repo.insert!(%Workflow{
+      name: name,
+      status: "active",
+      nodes: [
+        %Node{
+          name: "eligible",
+          type: "action",
+          module: "Zaq.Agent.Tools.Workflow.Condition",
+          index: 0,
+          params: %{
+            "on_fail" => "continue",
+            "conditions" => [%{"key" => "is_dm", "value" => true}]
+          }
+        }
+      ]
+    })
+  end
+
+  defp composed_workflow(name, dependency) do
+    Repo.insert!(%Workflow{
+      name: name,
+      status: "active",
+      nodes: [
+        %Node{
+          name: "nested",
+          type: "workflow",
+          index: 0,
+          params: %{"workflow_ref" => dependency.id}
+        }
+      ]
+    })
+  end
+
+  defp measure_picker_queries(actor) do
+    ref = make_ref()
+    caller = self()
+
+    :ok =
+      :telemetry.attach(
+        ref,
+        [:zaq, :repo, :query],
+        fn _, _, _, {caller, ref} ->
+          if self() == caller, do: send(caller, ref)
+        end,
+        {caller, ref}
+      )
+
+    try do
+      assert {:ok, detail} = read(actor, %{operation: :scope, scope: %{}})
+      {Enum.map(detail.workflows.entries, & &1.id), count_queries(ref, 0)}
+    after
+      :telemetry.detach(ref)
+    end
+  end
+
+  defp count_queries(ref, count) do
+    receive do
+      ^ref -> count_queries(ref, count + 1)
+    after
+      0 -> count
+    end
+  end
 
   defp builder(key) do
     %{

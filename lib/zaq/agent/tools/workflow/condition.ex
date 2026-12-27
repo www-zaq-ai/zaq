@@ -419,9 +419,15 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   defp root_input(params),
     do: Map.drop(params, [:conditions, :on_fail, :match, "conditions", "on_fail", "match"])
 
-  # Resolve a dotted `input` reference against the run cascade. Falls back to the raw
-  # string when it does not resolve, so an unrelated literal never crashes the run
-  # (its conditions simply miss, as before).
+  # Resolve the original input or a dotted reference against the run cascade.
+  # Unresolved references retain their literal value.
+  defp resolve_reference("start", context) do
+    case FactLookup.fetch(cascade(context), "start") do
+      {:ok, value} -> value
+      :error -> "start"
+    end
+  end
+
   defp resolve_reference(ref, context) do
     case FactLookup.fetch(%{__cascade__: cascade(context)}, ref) do
       {:ok, value} -> value
@@ -468,14 +474,15 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
 
   defp comparison_value(condition, eval_map, op) do
     case FactLookup.fetch(eval_map, field(condition, :key)) do
-      {:ok, nil} when op == :neq -> fallback_value(condition)
+      {:ok, nil} when op == :neq -> fallback_value(condition, op)
       {:ok, _} = found -> found
-      :error -> fallback_value(condition)
+      :error -> fallback_value(condition, op)
     end
   end
 
-  defp fallback_value(condition) do
+  defp fallback_value(condition, op) do
     case field(condition, :default) do
+      nil when op in [:empty, :not_empty] -> {:ok, nil}
       nil -> :error
       value -> {:ok, value}
     end

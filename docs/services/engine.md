@@ -2049,7 +2049,8 @@ and reference writes share a transaction; locks are released after the last
 routing reference disappears. The workflow lock is a boolean, so these
 definitions must not have a second programmatic locking consumer. Routing
 rejects an already-locked definition if it has no routing reference.
-Deleting a Person releases those references in the deletion transaction.
+Removing a retrieval channel or deleting a Person releases the affected
+references in the deletion transaction.
 Person merges preserve each ordered condition and keep the survivor's rules
 first; two scopes with competing authored fallbacks cannot be merged.
 
@@ -2066,8 +2067,9 @@ an IMAP mailbox, a widget, or a Person to edit that scope independently. For a
 Person's specific channel, open that channel's edit dialog. Zero rules falls
 through to the next scope; **None** on a matching rule still emits
 the workflow-only event. The confidential preview event uses the same candidate
-selection on supplied facts and optional drafts, without capturing history or
-emitting delivery events.
+selection and ephemeral executor on supplied facts, without capturing history
+or emitting delivery events. A draft preview requires the scope revision; a
+stale revision rejects the draft before evaluating it.
 
 **Upgrade: full cluster shutdown required**
 
@@ -2084,9 +2086,11 @@ decision and Back Office rule list.
 
 Keep the cluster offline during a rollback. Use the supported migration
 downgrade only before authored rules exist. The seed migration rejects a
-downgrade if authored rules remain; in that case, keep compatible binaries and
-recover forward. Older resolvers ignore workflow conditions and cannot reliably
-read scopes with multiple rules.
+downgrade if authored rules remain. The default eligibility workflow runs only
+ephemerally. If an earlier build left persisted runs or audit history for the
+seed, the downgrade also refuses to delete it. In either case, keep compatible
+binaries and recover forward. Older resolvers ignore workflow conditions and
+cannot reliably read scopes with multiple rules.
 
 Routing precedence:
 

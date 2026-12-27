@@ -147,6 +147,64 @@ defmodule Zaq.Engine.RoutingConditionWorkflowTest do
     assert {:error, :condition_workflow_not_found} = validate(parent)
   end
 
+  test "draft and saved builder share start input, nested conditions and missing evidence" do
+    conditions = [
+      %{
+        "match" => "all",
+        "conditions" => [
+          %{"key" => "has_text", "value" => true},
+          %{"key" => "start.is_dm", "op" => "empty"}
+        ]
+      }
+    ]
+
+    for params <- [
+          %{"conditions" => conditions},
+          %{"conditions" => conditions, "input" => "start"}
+        ] do
+      assert {:ok, workflow} = RoutingConditionWorkflow.create_managed("Parity", params)
+      assert {:ok, validated} = validate(workflow)
+      definition_count = Repo.aggregate(Workflow, :count)
+
+      for {facts, expected} <- [
+            {%{"has_text" => true}, true},
+            {%{"has_text" => true, "is_dm" => false}, false},
+            {%{}, false}
+          ] do
+        assert {:ok, ^expected} =
+                 RoutingConditionWorkflow.preview_builder(params, facts, deadline())
+
+        assert {:ok, ^expected} =
+                 RoutingConditionWorkflow.evaluate(workflow, validated, facts, nil, deadline())
+      end
+
+      assert Repo.aggregate(Workflow, :count) == definition_count
+      assert Workflows.list_runs(workflow.id) == []
+    end
+  end
+
+  test "a downstream Condition can explicitly read the original start facts" do
+    workflow =
+      save_workflow(
+        [
+          condition("first", %{"conditions" => [%{"key" => "has_text", "value" => true}]}),
+          %{condition("last", %{"input" => "start"}) | index: 1}
+        ],
+        edges: [%Edge{from: "first", to: "last"}]
+      )
+
+    assert {:ok, validated} = validate(workflow)
+
+    assert {:ok, true} =
+             RoutingConditionWorkflow.evaluate(
+               workflow,
+               validated,
+               %{"is_dm" => true, "has_text" => false},
+               nil,
+               deadline()
+             )
+  end
+
   test "invalid and rolled-back builder writes leave no managed definition" do
     assert {:error, {:unknown_routing_fact, "secret"}} =
              RoutingConditionWorkflow.create_managed("Invalid", %{
@@ -201,6 +259,45 @@ defmodule Zaq.Engine.RoutingConditionWorkflowTest do
                nil,
                deadline()
              )
+  end
+
+  test "persisted invocations cannot leave run history on the rollback seed" do
+    workflow = Repo.get_by!(Workflow, managed_by: :incoming_routing_default)
+    event = Zaq.Event.new(%{}, :engine)
+
+    assert {:error, :workflow_ephemeral_only} = Workflows.create_run(workflow, event)
+    assert {:error, :workflow_ephemeral_only} = Workflows.create_and_start_run(workflow, event)
+
+    assert {:error, :workflow_ephemeral_only} =
+             Workflows.create_run(workflow, event, %{},
+               mode: :ephemeral,
+               audit_destination: :database
+             )
+
+    assert Workflows.list_runs(workflow.id) == []
+  end
+
+  test "each offered routing operator accepts a correctly typed operand" do
+    for {field, %{type: type, operators: operators}} <- RoutingConditionWorkflow.fact_catalog(),
+        op <- operators do
+      fact =
+        case type do
+          :boolean -> false
+          :string_list -> ["audio"]
+          {:enum, [first | _]} -> first
+        end
+
+      comparison =
+        case op do
+          op when op in ["empty", "not_empty"] -> %{"key" => field, "op" => op}
+          "contains" -> %{"key" => field, "op" => op, "value" => hd(fact)}
+          "in" -> %{"key" => field, "op" => op, "value" => [fact]}
+          _ -> %{"key" => field, "op" => op, "value" => fact}
+        end
+
+      workflow = save_workflow([condition("match", %{"conditions" => [comparison]})])
+      assert {:ok, _} = validate(workflow)
+    end
   end
 
   defp deadline, do: System.monotonic_time(:millisecond) + 2_000

@@ -855,7 +855,8 @@ defmodule Zaq.Engine.Workflows do
   defp insert_run(workflow, source_event, opts, reserved_id) do
     mode = Keyword.get(opts, :mode, :persisted)
 
-    with {:ok, destination} <- Execution.audit_destination(mode, opts) do
+    with {:ok, destination} <- Execution.audit_destination(mode, opts),
+         :ok <- check_run_storage(workflow, mode, destination) do
       changeset =
         WorkflowRun.changeset(%WorkflowRun{audit_destination: destination}, %{
           workflow_id: workflow.id,
@@ -868,6 +869,14 @@ defmodule Zaq.Engine.Workflows do
       create_run_with_mode(changeset, mode, opts, reserved_id)
     end
   end
+
+  defp check_run_storage(workflow, mode, audit) when mode == :persisted or audit == "database" do
+    if Workflow.persisted_run_allowed?(workflow),
+      do: :ok,
+      else: {:error, :workflow_ephemeral_only}
+  end
+
+  defp check_run_storage(_workflow, _mode, _audit), do: :ok
 
   defp create_run_with_mode(changeset, :persisted, _opts, reserved_id)
        when is_binary(reserved_id) do

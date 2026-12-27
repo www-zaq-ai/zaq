@@ -532,6 +532,28 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     refute render(view) =~ "Remove Channel?"
   end
 
+  test "removing a retrieval channel removes its saved workflow rules", %{conn: conn} do
+    config = insert_channel_config(%{})
+    retrieval = insert_retrieval_channel(config)
+    scope = %{channel_config_id: config.id, retrieval_channel_id: retrieval.id}
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
+
+    editor = routing_editor(view, "retrieval-routing-#{retrieval.id}")
+    render_click(editor, "new_rule")
+    render_click(editor, "condition_add", %{"path" => "root"})
+    render_submit(editor, "apply_rule")
+    assert render_click(editor, "save_rules") =~ "Routing rules saved"
+    [rule] = IncomingMessageRouting.list_rules(scope)
+    render_click(editor, "close_rules")
+
+    view |> element("#confirm-remove-retrieval-channel-#{retrieval.id}") |> render_click()
+    view |> element("#remove-retrieval-channel-button") |> render_click()
+
+    refute has_element?(view, "#retrieval-routing-#{retrieval.id}")
+    refute Repo.get(RetrievalChannel, retrieval.id)
+    refute Repo.get(Zaq.Engine.Workflows.Workflow, rule.condition_workflow_id)
+  end
+
   test "clearing either routing scope leaves the other scope intact", %{
     conn: conn
   } do

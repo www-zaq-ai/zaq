@@ -6,58 +6,72 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
   IDs are needed for locking; validation itself does not change or run workflows.
   """
 
-  alias Zaq.Agent.Tools.ActionContract
+  import Ecto.Query
+
   alias Zaq.Agent.Tools.Workflow.Condition
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.{Composition, Workflow}
+  alias Zaq.Engine.Workflows.{Composition, Step.Node, Workflow}
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
+  alias Zaq.Repo
 
   @condition_modules [inspect(Condition), Atom.to_string(Condition)]
   @max_graph_size 64
+  @scalar_operators [
+    {"eq", :fact},
+    {"neq", :fact},
+    {"in", :facts},
+    {"empty", :presence},
+    {"not_empty", :presence}
+  ]
+  @list_operators [
+    {"contains", :string},
+    {"empty", :presence},
+    {"not_empty", :presence},
+    {"eq", :fact},
+    {"neq", :fact}
+  ]
+
+  @doc "Returns each fact's type and available routing operators for authoring."
+  def fact_catalog do
+    Map.new(Incoming.routing_fact_types(), fn {field, type} ->
+      {field, %{type: type, operators: Enum.map(operator_kinds(type), &elem(&1, 0))}}
+    end)
+  end
+
+  defp operator_kinds(:string_list), do: @list_operators
+  defp operator_kinds(_type), do: @scalar_operators
 
   @doc "Saves one routing-owned Condition for a rule being written by trusted Engine code."
   @spec create_managed(String.t(), map()) :: {:ok, Workflow.t()} | {:error, term()}
   def create_managed(name, params) when is_binary(name) and is_map(params) do
-    with {:ok, node} <- managed_node(params) do
-      Workflows.create_managed_workflow(
-        %{"name" => name, "status" => "active", "nodes" => [node], "edges" => []},
-        :incoming_routing
-      )
+    with {:ok, definition} <- managed_definition(name, params) do
+      Workflows.create_managed_workflow(definition, :incoming_routing)
     end
   end
 
-  @doc "Evaluates an unsaved builder condition without creating a workflow or Action run record."
+  @doc "Evaluates an unsaved condition through the ephemeral runner without persisting it."
   def preview_builder(params, facts, deadline) do
-    with {:ok, remaining} <- remaining_budget(deadline),
-         {:ok, node} <- managed_node(params),
-         facts = routing_input(facts),
-         {:ok, input} <-
-           ActionContract.normalize(Condition, Map.put(node["params"], "input", facts)) do
-      context = %{__cascade__: %{"start" => facts}}
-
-      Condition
-      |> Jido.Exec.run(input, context,
-        timeout: remaining,
-        max_retries: 0,
-        log_level: :emergency,
-        telemetry: :silent
-      )
-      |> preview_result(deadline)
+    with {:ok, _remaining} <- remaining_budget(deadline),
+         {:ok, definition} <- managed_definition("Incoming routing condition", params),
+         {:ok, workflow} <- draft_workflow(definition) do
+      validated = %{workflow_id: workflow.id, snapshot: Workflows.serialize_steps(workflow)}
+      evaluate(workflow, validated, facts, nil, deadline)
     end
   end
 
-  defp preview_result(result, deadline) do
-    with {:ok, _} <- remaining_budget(deadline) do
-      case result do
-        {:ok, %{passed: passed}} when is_boolean(passed) -> {:ok, passed}
-        _ -> {:error, :condition_workflow_failed}
-      end
+  defp draft_workflow(definition) do
+    %Workflow{id: Ecto.UUID.generate(), managed_by: :incoming_routing}
+    |> Workflow.changeset(definition)
+    |> Ecto.Changeset.apply_action(:insert)
+    |> case do
+      {:ok, workflow} -> {:ok, workflow}
+      {:error, _changeset} -> {:error, :condition_workflow_unavailable}
     end
   end
 
-  defp managed_node(params) do
+  defp managed_definition(name, params) do
     node = %{
       "name" => "eligible",
       "index" => 0,
@@ -66,7 +80,77 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
       "params" => Map.put(params, "on_fail", "continue")
     }
 
-    with :ok <- validate_step(node), do: {:ok, node}
+    with :ok <- validate_step(node) do
+      {:ok, %{"name" => name, "status" => "active", "nodes" => [node], "edges" => []}}
+    end
+  end
+
+  @doc "Loads a page of candidate graphs in bounded frontiers for in-memory validation."
+  def load_dependencies(workflows) do
+    definitions = Map.new(workflows, &{&1.id, &1})
+    frontiers = Enum.map(workflows, &{[&1.id], MapSet.new(), @max_graph_size})
+    load_frontiers(frontiers, definitions)
+  end
+
+  defp load_frontiers([], definitions), do: definitions
+
+  defp load_frontiers(frontiers, definitions) do
+    missing =
+      frontiers
+      |> Enum.flat_map(fn {ids, _seen, _budget} -> ids end)
+      |> Enum.uniq()
+      |> Enum.reject(&Map.has_key?(definitions, &1))
+
+    definitions = Map.merge(definitions, fetch_definitions(missing))
+
+    frontiers =
+      Enum.flat_map(frontiers, fn frontier ->
+        case advance_frontier(frontier, definitions) do
+          {[_ | _], _, _} = next -> [next]
+          _ -> []
+        end
+      end)
+
+    load_frontiers(frontiers, definitions)
+  end
+
+  defp fetch_definitions([]), do: %{}
+
+  defp fetch_definitions(ids) do
+    workflows =
+      Repo.all(from workflow in Workflow, where: workflow.id in ^ids)
+      |> Map.new(&{&1.id, &1})
+
+    Map.new(ids, &{&1, Map.get(workflows, &1)})
+  end
+
+  defp advance_frontier({ids, seen, budget}, definitions) do
+    seen = Enum.reduce(ids, seen, &MapSet.put(&2, &1))
+
+    Enum.reduce_while(ids, {MapSet.new(), budget}, fn id, {refs, remaining} ->
+      with %Workflow{status: "active", managed_by: nil, nodes: nodes, edges: edges} <-
+             Map.get(definitions, id),
+           {:ok, remaining} <- consume_budget(nodes || [], edges || [], remaining) do
+        {:cont, {collect_frontier_refs(nodes || [], refs, seen), remaining}}
+      else
+        _ -> {:halt, :invalid}
+      end
+    end)
+    |> case do
+      {refs, remaining} ->
+        if MapSet.size(refs) <= remaining, do: {MapSet.to_list(refs), seen, remaining}
+
+      :invalid ->
+        nil
+    end
+  end
+
+  defp collect_frontier_refs(nodes, refs, seen) do
+    for %Node{type: "workflow", params: %{"workflow_ref" => ref}} <- nodes,
+        {:ok, id} <- [Ecto.UUID.cast(ref)],
+        not MapSet.member?(seen, id),
+        into: refs,
+        do: id
   end
 
   @doc "Validates the workflow and all referenced definitions against the routing contract."
@@ -75,6 +159,7 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
            %{
              workflow_id: String.t(),
              workflow_ids: [String.t()],
+             locked_workflow_ids: [String.t()],
              snapshot: Composition.snapshot()
            }}
           | {:error, term()}
@@ -82,13 +167,14 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
     with {:ok, definitions, _remaining} <-
            collect(workflow, lookup, authorized?, %{}, MapSet.new(), @max_graph_size),
          {:ok, graph} <-
-           Composition.expand(definitions[workflow.id], &fetch_snapshot(definitions, &1)),
+           Composition.expand(definitions[workflow.id].graph, &fetch_snapshot(definitions, &1)),
          :ok <- Composition.validate(graph, fn _ -> {:error, :condition_workflow_not_found} end),
          :ok <- validate_graph(graph) do
       {:ok,
        %{
          workflow_id: workflow.id,
          workflow_ids: definitions |> Map.keys() |> Enum.sort(),
+         locked_workflow_ids: for({id, %{locked?: true}} <- definitions, do: id),
          snapshot: graph
        }}
     end
@@ -134,9 +220,12 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
   defp start_validated_run(run, snapshot, deadline) do
     with :ok <- verify_snapshot(run.steps_snapshot, snapshot),
          {:ok, remaining} <- remaining_budget(deadline) do
-      run
-      |> Workflows.start_run(return: :output, timeout_ms: remaining)
-      |> condition_result()
+      result = Workflows.start_run(run, return: :output, timeout_ms: remaining)
+
+      with {:ok, passed} <- condition_result(result),
+           {:ok, _remaining} <- remaining_budget(deadline) do
+        {:ok, passed}
+      end
     else
       {:error, _} = error ->
         Workflows.cancel_run(run)
@@ -164,9 +253,12 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
 
   defp collect(%Workflow{id: id} = workflow, lookup, authorized?, definitions, path, budget) do
     with :ok <- validate_definition(workflow, authorized?.(id), path),
-         graph <- Map.get_lazy(definitions, id, fn -> Workflows.serialize_steps(workflow) end),
-         {:ok, budget} <- consume_budget(graph, budget) do
-      definitions = Map.put(definitions, id, graph)
+         %{graph: graph} = definition <-
+           Map.get_lazy(definitions, id, fn ->
+             %{graph: Workflows.serialize_steps(workflow), locked?: workflow.locked}
+           end),
+         {:ok, budget} <- consume_budget(graph["nodes"], graph["edges"], budget) do
+      definitions = Map.put(definitions, id, definition)
 
       collect_nodes(
         graph["nodes"],
@@ -205,7 +297,7 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
 
   defp fetch_snapshot(definitions, ref) do
     with {:ok, id} <- Ecto.UUID.cast(ref),
-         {:ok, graph} <- Map.fetch(definitions, id) do
+         {:ok, %{graph: graph}} <- Map.fetch(definitions, id) do
       {:ok, graph}
     else
       _ -> {:error, :condition_workflow_not_found}
@@ -221,7 +313,7 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
     end
   end
 
-  defp consume_budget(%{"nodes" => nodes, "edges" => edges}, budget) do
+  defp consume_budget(nodes, edges, budget) do
     remaining = budget - length(nodes) - length(edges)
     if remaining >= 0, do: {:ok, remaining}, else: {:error, :condition_workflow_too_large}
   end
@@ -290,18 +382,20 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
     operand = Map.get(comparison, "value")
     default = Map.get(comparison, "default")
 
+    {_, kind} = List.keyfind(operator_kinds(type), op, 0, {op, nil})
+
     is_nil(Map.get(comparison, "type")) and
-      (is_nil(default) or fact_value?(type, default)) and valid_operand?(type, op, operand)
+      (is_nil(default) or fact_value?(type, default)) and valid_operand?(type, kind, operand)
   end
 
-  defp valid_operand?(_type, op, _operand) when op in ~w(empty not_empty), do: true
-  defp valid_operand?(:string_list, "contains", operand), do: is_binary(operand)
+  defp valid_operand?(_type, :presence, _operand), do: true
+  defp valid_operand?(_type, :string, operand), do: is_binary(operand)
 
-  defp valid_operand?(type, "in", operand) when is_list(operand) and type != :string_list,
+  defp valid_operand?(type, :facts, operand) when is_list(operand),
     do: Enum.all?(operand, &fact_value?(type, &1))
 
-  defp valid_operand?(type, op, operand) when op in ~w(eq neq), do: fact_value?(type, operand)
-  defp valid_operand?(_type, _op, _operand), do: false
+  defp valid_operand?(type, :fact, operand), do: fact_value?(type, operand)
+  defp valid_operand?(_type, _kind, _operand), do: false
 
   defp fact_value?(:boolean, value), do: is_boolean(value)
   defp fact_value?({:enum, values}, value), do: value in values

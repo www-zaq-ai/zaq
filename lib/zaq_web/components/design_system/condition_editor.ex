@@ -171,9 +171,7 @@ defmodule ZaqWeb.Components.DesignSystem.ConditionEditor do
 
   @doc "Renders the typed input for a field or comparison operand."
   def value_input(assigns) do
-    list? =
-      assigns.operator == "in" or
-        (assigns.field[:type] == :string_list and assigns.operator in ["eq", "neq"])
+    list? = list_operand?(assigns.field[:type], assigns.operator)
 
     assigns =
       assign(assigns,
@@ -257,9 +255,7 @@ defmodule ZaqWeb.Components.DesignSystem.ConditionEditor do
     cond do
       op not in Map.get(field, :operators, []) -> entry
       op in ["empty", "not_empty"] -> entry |> Map.put("op", op) |> Map.delete("value")
-      op == "in" -> Map.merge(entry, %{"op" => op, "value" => List.wrap(entry["value"])})
-      entry["op"] == "in" -> Map.merge(entry, %{"op" => op, "value" => default_value(field, op)})
-      true -> entry |> Map.put("op", op) |> Map.put_new("value", default_value(field, op))
+      true -> Map.merge(entry, %{"op" => op, "value" => operand_for_operator(entry, field, op)})
     end
   end
 
@@ -273,6 +269,20 @@ defmodule ZaqWeb.Components.DesignSystem.ConditionEditor do
   end
 
   defp update_field(entry, _, _, _), do: entry
+
+  defp operand_for_operator(entry, field, op) do
+    previous = Map.get(entry, "op", "eq")
+
+    cond do
+      list_operand?(field[:type], op) -> List.wrap(entry["value"])
+      list_operand?(field[:type], previous) -> default_value(field, op)
+      true -> Map.get(entry, "value", default_value(field, op))
+    end
+  end
+
+  defp list_operand?(_type, "in"), do: true
+  defp list_operand?(:string_list, op), do: op in ["eq", "neq"]
+  defp list_operand?(_type, _op), do: false
 
   @doc "Converts a submitted value using the type and operator shown by the input."
   def parse_value(value, type, operator \\ "eq")

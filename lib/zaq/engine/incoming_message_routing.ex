@@ -153,9 +153,19 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   @doc "Clears a group's routing rules before the associated people are removed."
   def delete_person_rules(ids) do
+    delete_matching_rules(where(IncomingMessageRoutingRule, [rule], rule.person_id in ^ids))
+  end
+
+  @doc "Removes ordinary and Person rules before their retrieval channel is deleted."
+  def delete_retrieval_channel_rules(id) do
+    delete_matching_rules(
+      where(IncomingMessageRoutingRule, [rule], rule.retrieval_channel_id == ^id)
+    )
+  end
+
+  defp delete_matching_rules(query) do
     RoutingWorkflowReferences.transact(fn ->
-      IncomingMessageRoutingRule
-      |> where([rule], rule.person_id in ^ids)
+      query
       |> order_by([rule], rule.id)
       |> Repo.all()
       |> Enum.reduce_while({:ok, nil}, &delete_for_group/2)
@@ -384,12 +394,19 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   defp scope_union(scopes) do
     Enum.reduce(scopes, dynamic(false), fn scope, union ->
-      exact = scope |> full_scope() |> Enum.reduce(dynamic(true), &scope_predicate/2)
+      exact = exact_scope_predicate(scope)
       dynamic(^union or ^exact)
     end)
   end
 
-  defp full_scope(scope), do: Map.new(@scope_keys, &{&1, Map.get(scope, &1)})
+  defp full_scope(scope) do
+    Map.new(@scope_keys, fn key ->
+      {key, Map.get(scope, key) || Map.get(scope, Atom.to_string(key))}
+    end)
+  end
+
+  defp exact_scope_predicate(scope),
+    do: scope |> full_scope() |> Enum.reduce(dynamic(true), &scope_predicate/2)
 
   defp scope_predicate({key, nil}, predicate),
     do: dynamic([rule], ^predicate and is_nil(field(rule, ^key)))
@@ -559,21 +576,23 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp match_condition({source, workflow_id}, context, cache) do
-    case Map.fetch(cache, workflow_id) do
+    key = if source == :preview_workflow, do: {:new_link, workflow_id}, else: workflow_id
+
+    case Map.fetch(cache, key) do
       {:ok, result} ->
         {result, cache}
 
       :error ->
         result = evaluate_condition(source, workflow_id, context)
-        {result, Map.put(cache, workflow_id, result)}
+        {result, Map.put(cache, key, result)}
     end
   end
 
   defp evaluate_condition(:preview_workflow, id, context) do
     with {:ok, id} <- Ecto.UUID.cast(id),
-         %Workflow{managed_by: nil} = workflow <- Repo.get(Workflow, id),
+         %Workflow{} = workflow <- Repo.get(Workflow, id),
          {:ok, validated} <-
-           RoutingConditionWorkflow.validate(
+           RoutingWorkflowReferences.validate_link(
              workflow,
              &Repo.get(Workflow, &1),
              context.authorized?
@@ -669,14 +688,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp exact_scope_query(query, scope_attrs) do
-    Enum.reduce(scope_keys(), query, fn key, query ->
-      value = Map.get(scope_attrs, key) || Map.get(scope_attrs, Atom.to_string(key))
-
-      case value do
-        nil -> where(query, [r], is_nil(field(r, ^key)))
-        value -> where(query, [r], field(r, ^key) == ^value)
-      end
-    end)
+    where(query, ^exact_scope_predicate(scope_attrs))
   end
 
   defp candidate_rules_query(%Incoming{} = incoming) do
@@ -760,5 +772,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     %{mode: :none, source: :no_matching_rule, rule: nil, configured_agent_id: nil}
   end
 
-  defp scope_keys, do: @scope_keys
+  @doc "Returns the coordinates that identify an exact routing scope."
+  def scope_keys, do: @scope_keys
 end

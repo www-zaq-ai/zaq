@@ -13,6 +13,7 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
   alias Zaq.Engine.Actions.PreviewIncomingRouting
+  alias Zaq.Engine.Actions.RemoveRetrievalChannel
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
@@ -601,6 +602,22 @@ defmodule Zaq.Engine.Api do
            ) do
         {:ok, %{result: result}} -> result
         {:error, _reason} -> {:error, :routing_preview_failed}
+      end
+
+    %{event | response: response}
+  end
+
+  def handle_event(%Event{} = event, :remove_retrieval_channel, _context) do
+    # Keep deletion in the dispatch process so it can join an existing transaction.
+    response =
+      case Jido.Exec.run(RemoveRetrievalChannel, %{event: event}, %{},
+             timeout: 0,
+             max_retries: 0,
+             log_level: :emergency,
+             telemetry: :silent
+           ) do
+        {:ok, %{result: result}} -> result
+        {:error, _reason} -> {:error, :retrieval_channel_removal_failed}
       end
 
     %{event | response: response}

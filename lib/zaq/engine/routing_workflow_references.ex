@@ -34,6 +34,29 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     |> Map.new(&{&1.id, &1})
   end
 
+  @doc "Returns the IDs routing already owns among the supplied workflow definitions."
+  def owned_workflow_ids([]), do: MapSet.new()
+
+  def owned_workflow_ids(ids) do
+    from(ref in __MODULE__,
+      where: ref.workflow_id in ^ids,
+      distinct: true,
+      select: ref.workflow_id
+    )
+    |> Repo.all()
+    |> MapSet.new()
+  end
+
+  @doc "Checks whether an unmanaged definition can be attached without changing any locks."
+  def validate_link(workflow, lookup, authorized?, owned_ids \\ &owned_workflow_ids/1)
+
+  def validate_link(workflow, lookup, authorized?, owned_ids) do
+    with {:ok, validated} <- validate_candidate(workflow, lookup, authorized?, true),
+         :ok <- check_lock_ownership(validated.locked_workflow_ids, owned_ids) do
+      {:ok, validated}
+    end
+  end
+
   @doc "Serializes routing rule and workflow dependency mutations in a database transaction."
   @spec transact((-> {:ok, term()} | {:error, term()})) :: {:ok, term()} | {:error, term()}
   def transact(operation) do
@@ -55,18 +78,33 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
   end
 
   @doc "Validates and records the graph used by a saved rule or the implicit default."
-  @spec attach(source(), String.t(), (String.t() -> boolean())) :: {:ok, map()} | {:error, term()}
-  def attach(source, workflow_id, authorized?) do
+  @spec attach(source(), String.t(), (String.t() -> boolean()), keyword()) ::
+          {:ok, map()} | {:error, term()}
+  def attach(source, workflow_id, authorized?, opts \\ []) do
+    new_link? = opts[:new_link] == true
+
     transact(fn ->
       previous = ids(source)
 
       with {:ok, workflow_id} <- cast_workflow_id(workflow_id),
            :ok <- ensure_rule_target(source, workflow_id),
-           {:ok, initial} <- validate_candidate(workflow_id, &Repo.get(Workflow, &1), authorized?),
+           {:ok, initial} <-
+             validate_candidate(
+               Repo.get(Workflow, workflow_id),
+               &Repo.get(Workflow, &1),
+               authorized?,
+               new_link?
+             ),
            workflows <- lock_definitions(previous ++ initial.workflow_ids),
            {:ok, verified} <-
-             validate_candidate(workflow_id, &Map.get(workflows, &1), authorized?),
+             validate_candidate(
+               Map.get(workflows, workflow_id),
+               &Map.get(workflows, &1),
+               authorized?,
+               new_link?
+             ),
            :ok <- same_graph(initial, verified),
+           :ok <- check_lock_ownership(verified.locked_workflow_ids, &owned_workflow_ids/1),
            :ok <- lock_references(verified.workflow_ids, workflows),
            :ok <- replace_refs(source, verified.workflow_ids),
            :ok <- release_refs(previous -- verified.workflow_ids, workflows) do
@@ -118,15 +156,28 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     end
   end
 
-  defp validate_candidate(workflow_id, lookup, authorized?) do
-    case lookup.(workflow_id) do
-      %Workflow{} = workflow -> RoutingConditionWorkflow.validate(workflow, lookup, authorized?)
-      nil -> {:error, :condition_workflow_not_found}
-    end
-  end
+  defp validate_candidate(%Workflow{managed_by: owner}, _lookup, _authorized?, true)
+       when not is_nil(owner),
+       do: {:error, :condition_workflow_not_found}
 
-  defp same_graph(validation, validation), do: :ok
+  defp validate_candidate(%Workflow{} = workflow, lookup, authorized?, _new_link?),
+    do: RoutingConditionWorkflow.validate(workflow, lookup, authorized?)
+
+  defp validate_candidate(nil, _lookup, _authorized?, _new_link?),
+    do: {:error, :condition_workflow_not_found}
+
+  defp same_graph(%{snapshot: graph, workflow_ids: ids}, %{snapshot: graph, workflow_ids: ids}),
+    do: :ok
+
   defp same_graph(_, _), do: {:error, :condition_workflow_changed}
+
+  defp check_lock_ownership([], _owned_ids), do: :ok
+
+  defp check_lock_ownership(locked_ids, owned_ids) do
+    if MapSet.subset?(MapSet.new(locked_ids), owned_ids.(locked_ids)),
+      do: :ok,
+      else: {:error, :condition_workflow_lock_unowned}
+  end
 
   defp lock_definitions(ids) do
     from(workflow in Workflow,
@@ -147,10 +198,7 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     end)
   end
 
-  defp lock_reference(%Workflow{locked: true, id: id} = workflow) do
-    if referenced?(id), do: {:ok, workflow}, else: {:error, :condition_workflow_lock_unowned}
-  end
-
+  defp lock_reference(%Workflow{locked: true} = workflow), do: {:ok, workflow}
   defp lock_reference(workflow), do: Workflows.lock_workflow(workflow)
 
   defp release_refs(ids, workflows) do

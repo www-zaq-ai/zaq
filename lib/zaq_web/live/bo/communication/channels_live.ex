@@ -678,7 +678,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("confirm_remove_channel", %{"id" => id}, socket) do
-    {:noreply, assign(socket, :confirm_remove_channel, id)}
+    {:noreply, assign(socket, :confirm_remove_channel, ParseUtils.parse_optional_int(id))}
   end
 
   def handle_event("cancel_remove_channel", _params, socket) do
@@ -686,18 +686,31 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("remove_channel", _params, socket) do
-    id = socket.assigns.confirm_remove_channel
-    rc = Repo.get!(RetChannel, id)
-    Repo.delete!(rc)
+    request = %{
+      channel_config_id: selected_id(socket),
+      retrieval_channel_id: socket.assigns.confirm_remove_channel
+    }
 
-    config = first_enabled_config(socket)
-    sync_result = sync_provider_runtime(config)
+    case EngineDispatch.dispatch(:remove_retrieval_channel, request,
+           actor: BOActor.build(socket.assigns.current_user),
+           opts: [confidential: true]
+         ) do
+      {:ok, %{channel_name: name}} ->
+        config = selected_config(socket.assigns.configs, selected_id(socket))
+        sync_result = sync_provider_runtime(config)
 
-    {:noreply,
-     socket
-     |> assign(:confirm_remove_channel, nil)
-     |> assign(:retrieval_channels, load_retrieval_channels(config))
-     |> maybe_put_runtime_sync_flash(sync_result, "#{rc.channel_name} removed.")}
+        {:noreply,
+         socket
+         |> assign(:confirm_remove_channel, nil)
+         |> assign(:retrieval_channels, load_retrieval_channels(config))
+         |> maybe_put_runtime_sync_flash(sync_result, "#{name} removed.")}
+
+      _ ->
+        {:noreply,
+         socket
+         |> assign(:confirm_remove_channel, nil)
+         |> put_flash(:error, "Could not remove this channel.")}
+    end
   end
 
   # -------------------------------------------------------------------------

@@ -126,22 +126,31 @@ defmodule Zaq.Engine.IncomingMessageRoutingRule do
   end
 
   defp validate_scope(changeset) do
-    channel_config_id = get_field(changeset, :channel_config_id)
-    retrieval_channel_id = get_field(changeset, :retrieval_channel_id)
-    topic_id = get_field(changeset, :topic_id)
+    scope =
+      Map.new([:channel_config_id, :retrieval_channel_id, :topic_id], fn key ->
+        {key, get_field(changeset, key)}
+      end)
 
+    case validate_scope_shape(scope) do
+      :ok -> changeset
+      {:error, {field, message}} -> add_error(changeset, field, message)
+    end
+  end
+
+  @doc "Validates the required and mutually exclusive routing coordinates."
+  def validate_scope_shape(scope) do
     cond do
-      retrieval_channel_id && is_nil(channel_config_id) ->
-        add_error(changeset, :channel_config_id, "is required for channel rules")
+      scope[:retrieval_channel_id] && is_nil(scope[:channel_config_id]) ->
+        {:error, {:channel_config_id, "is required for channel rules"}}
 
-      topic_id && is_nil(channel_config_id) ->
-        add_error(changeset, :channel_config_id, "is required for topic rules")
+      scope[:topic_id] && is_nil(scope[:channel_config_id]) ->
+        {:error, {:channel_config_id, "is required for topic rules"}}
 
-      retrieval_channel_id && topic_id ->
-        add_error(changeset, :topic_id, "cannot be set for retrieval channel rules")
+      scope[:retrieval_channel_id] && scope[:topic_id] ->
+        {:error, {:topic_id, "cannot be set for retrieval channel rules"}}
 
       true ->
-        changeset
+        :ok
     end
   end
 
@@ -183,25 +192,31 @@ defmodule Zaq.Engine.IncomingMessageRoutingRule do
     channel_config_id = get_field(changeset, :channel_config_id)
     retrieval_channel_id = get_field(changeset, :retrieval_channel_id)
 
-    if channel_config_id && retrieval_channel_id do
-      exists? =
-        repo.exists?(
-          from(channel in RetrievalChannel,
-            where:
-              channel.id == ^retrieval_channel_id and
-                channel.channel_config_id == ^channel_config_id
-          ),
-          policy_query_opts(changeset)
-        )
-
-      if exists? do
-        changeset
-      else
-        add_error(changeset, :retrieval_channel_id, "must belong to channel config")
-      end
-    else
+    if retrieval_belongs_to_connector?(
+         retrieval_channel_id,
+         channel_config_id,
+         repo,
+         policy_query_opts(changeset)
+       ) do
       changeset
+    else
+      add_error(changeset, :retrieval_channel_id, "must belong to channel config")
     end
+  end
+
+  @doc "Checks ownership of an optional retrieval channel using the caller's repository options."
+  def retrieval_belongs_to_connector?(retrieval_id, config_id, repo, opts)
+
+  def retrieval_belongs_to_connector?(nil, _config_id, _repo, _opts), do: true
+  def retrieval_belongs_to_connector?(_retrieval_id, nil, _repo, _opts), do: false
+
+  def retrieval_belongs_to_connector?(retrieval_id, config_id, repo, opts) do
+    repo.exists?(
+      from(channel in RetrievalChannel,
+        where: channel.id == ^retrieval_id and channel.channel_config_id == ^config_id
+      ),
+      opts
+    )
   end
 
   defp policy_query_opts(changeset) do

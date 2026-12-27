@@ -183,6 +183,9 @@ and `contains`. Use `in` to check a fact against a list of expected values, or
 `contains` to check whether a list-valued fact includes an expected string,
 number or boolean. `contains` does not match an empty or non-list fact.
 
+Use `input: "start"` to read the workflow's original input map in a downstream
+Condition, or use `start.<field>` in an individual comparison key.
+
 The outer `match` defaults to `"all"` (AND); use `"any"` for OR. A nested group
 has its own `"match"` and a non-empty `"conditions"` list. An empty outer AND
 passes; an empty outer OR does not. Missing fields do not match without an

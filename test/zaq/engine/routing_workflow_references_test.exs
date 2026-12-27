@@ -1,7 +1,12 @@
 defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
   use Zaq.DataCase, async: false
 
+  alias Zaq.Channels.RetrievalChannel
+
   alias Zaq.Engine.{
+    Api,
+    ChannelConfig,
+    IncomingMessageRouting,
     IncomingMessageRoutingRule,
     RoutingConditionWorkflow,
     RoutingWorkflowReferences
@@ -10,6 +15,7 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Step.Node
   alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Event
 
   @condition "Zaq.Agent.Tools.Workflow.Condition"
   @params %{"conditions" => [%{"key" => "is_dm", "value" => true}]}
@@ -89,6 +95,64 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
     refute Repo.get_by(RoutingWorkflowReferences, rule_id: rule.id)
   end
 
+  test "retrieval removal releases only rules belonging to the deleted channel" do
+    config =
+      Repo.insert!(%ChannelConfig{
+        kind: "retrieval",
+        provider: "mattermost",
+        name: "Chat",
+        url: "https://example.test",
+        token: ""
+      })
+
+    channel =
+      Repo.insert!(%RetrievalChannel{
+        channel_config_id: config.id,
+        channel_id: "room",
+        channel_name: "Test room",
+        team_id: "team",
+        team_name: "Test team"
+      })
+
+    person = Repo.insert!(%Zaq.Accounts.Person{full_name: "Rule owner"})
+    managed = create_managed_condition()
+    shared = workflow([condition()])
+    ordinary = retrieval_rule(config.id, channel.id, nil, managed)
+    personal = retrieval_rule(config.id, channel.id, person.id, shared)
+    retained = rule(shared)
+    assert {:ok, _} = RoutingWorkflowReferences.attach(retained.id, shared.id, fn _ -> true end)
+
+    user = Zaq.AccountsFixtures.admin_fixture(%{must_change_password: false})
+    actor = %{provider: "bo", user_id: user.id}
+    request = %{channel_config_id: config.id, retrieval_channel_id: channel.id}
+
+    assert {:error, :unauthorized} = remove_retrieval(request, nil)
+
+    wrong_config = %{request | channel_config_id: config.id + 1}
+    assert {:error, :retrieval_channel_not_found} = remove_retrieval(wrong_config, actor)
+    assert Repo.get(RetrievalChannel, channel.id)
+    assert Repo.reload!(managed).locked
+
+    assert {:error, :rollback} =
+             Repo.transact(fn ->
+               assert {:ok, _} = remove_retrieval(request, actor)
+               {:error, :rollback}
+             end)
+
+    assert Repo.reload(managed).locked
+    assert Repo.reload(ordinary)
+    assert Repo.reload(personal)
+    assert Repo.reload(channel)
+
+    assert {:ok, %{channel_name: "Test room"}} = remove_retrieval(request, actor)
+    refute Repo.get(RetrievalChannel, channel.id)
+    refute Repo.reload(ordinary)
+    refute Repo.reload(personal)
+    refute Repo.reload(managed)
+    assert Repo.reload!(shared).locked
+    assert Repo.reload(retained)
+  end
+
   defp condition do
     %Node{
       name: "eligible",
@@ -113,6 +177,40 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
       condition_workflow_id: workflow.id,
       position: 1
     })
+  end
+
+  defp create_managed_condition do
+    {:ok, workflow} = RoutingConditionWorkflow.create_managed("Retrieval rule", @params)
+    workflow
+  end
+
+  defp retrieval_rule(config_id, channel_id, person_id, workflow) do
+    coords = %{
+      channel_config_id: config_id,
+      retrieval_channel_id: channel_id,
+      person_id: person_id
+    }
+
+    {:ok, rule} =
+      IncomingMessageRouting.upsert_rule(
+        %IncomingMessageRoutingRule{},
+        Map.merge(coords, %{
+          routing_mode: :none,
+          condition_mode: :workflow,
+          condition_workflow_id: workflow.id,
+          position: 1
+        })
+      )
+
+    assert {:ok, _} = RoutingWorkflowReferences.attach(rule.id, workflow.id, fn _ -> true end)
+    rule
+  end
+
+  defp remove_retrieval(request, actor) do
+    request
+    |> Event.new(:engine, actor: actor, opts: [confidential: true])
+    |> Api.handle_event(:remove_retrieval_channel, %{})
+    |> Map.fetch!(:response)
   end
 end
 

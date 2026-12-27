@@ -12,6 +12,36 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
   alias Zaq.SystemConfigFixtures
 
   describe "ordered rule storage" do
+    property "exact counts agree with list and fallback reads for mixed coordinate representations" do
+      person = insert_person!()
+      person_scope = %{person_id: person.id}
+
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(person_scope, %{routing_mode: :none})
+
+      check all(
+              scopes <-
+                list_of(
+                  member_of([
+                    %{},
+                    person_scope,
+                    %{"person_id" => person.id},
+                    %{person_id: person.id + 100_000}
+                  ]),
+                  max_length: 8
+                ),
+              max_runs: 20
+            ) do
+        rows = IncomingMessageRouting.count_rules(scopes)
+        assert Enum.map(rows, & &1.scope) == scopes
+
+        for %{scope: scope, count: count} <- rows do
+          rules = IncomingMessageRouting.list_rules(scope)
+          assert count == length(rules)
+          assert IncomingMessageRouting.get_rule(scope) == List.first(rules)
+        end
+      end
+    end
+
     test "lists conditional rules in order before the compatibility rule" do
       workflow = Repo.insert!(%Workflow{name: "Routing condition"})
       {:ok, fallback} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})

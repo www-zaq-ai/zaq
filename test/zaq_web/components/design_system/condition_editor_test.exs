@@ -84,6 +84,21 @@ defmodule ZaqWeb.Components.DesignSystem.ConditionEditorTest do
     assert html =~ "This group needs at least one condition."
   end
 
+  test "list operators preserve compatible operands when switching between controls" do
+    fields = %{"labels" => %{type: :string_list, operators: ~w(contains eq neq empty)}}
+    tree = %{"conditions" => [%{"key" => "labels", "op" => "contains", "value" => "audio"}]}
+
+    equal = ConditionEditor.update_control(tree, "root-0", "op", "eq", fields)
+    assert [%{"op" => "eq", "value" => ["audio"]}] = equal["conditions"]
+
+    unequal = ConditionEditor.update_control(equal, "root-0", "op", "neq", fields)
+    assert [%{"op" => "neq", "value" => ["audio"]}] = unequal["conditions"]
+
+    contains = ConditionEditor.update_control(unequal, "root-0", "op", "contains", fields)
+    assert [%{"op" => "contains", "value" => value}] = contains["conditions"]
+    assert is_binary(value)
+  end
+
   defp evaluate(params, facts) do
     params
     |> Map.put(:input, facts)

@@ -11,7 +11,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   alias Zaq.Accounts.{BOActor, Person, PersonChannel}
   alias Zaq.Agent
-  alias Zaq.Channels.{Bridge, RetrievalChannel}
+  alias Zaq.Channels.Bridge
 
   alias Zaq.Engine.{
     ChannelConfig,
@@ -27,16 +27,14 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   alias Zaq.Identity.ExecutionActor
   alias Zaq.Utils.ParseUtils
 
-  @scope_keys ~w(person_id channel_config_id retrieval_channel_id topic_id)a
   @rule_keys ~w(id routing_mode configured_agent_id condition)a
   @max_rules 100
 
-  @doc "Authorizes a confidential administrative request and returns its workflow access check."
-  def authorize(%Event{actor: actor, opts: opts}) do
+  defp authorize(%Event{actor: actor, opts: opts}) do
     with true <- opts[:confidential] == true and bo_actor?(actor),
          {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] <-
            BOActor.current_user(actor) do
-      {:ok, workflow_access(actor, role)}
+      {:ok, workflow_principal(role, actor)}
     else
       _ -> {:error, :unauthorized}
     end
@@ -45,24 +43,27 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   defp bo_actor?(%{provider: "bo"}), do: true
   defp bo_actor?(_actor), do: false
 
-  defp workflow_access(_actor, "super_admin"), do: fn _id -> true end
+  defp workflow_principal("super_admin", _actor), do: :super_admin
 
-  defp workflow_access(actor, "admin") do
-    person =
-      case ExecutionActor.identity(actor) do
-        {:ok, {:person, id}} -> Repo.get(Person, id)
-        _ -> nil
-      end
-
-    fn id -> not is_nil(person) and Permissions.can?(person, :run, {"workflow", id}) end
+  defp workflow_principal("admin", actor) do
+    case ExecutionActor.identity(actor) do
+      {:ok, {:person, id}} -> Repo.get(Person, id)
+      _ -> nil
+    end
   end
+
+  defp workflow_access(:super_admin), do: fn _id -> true end
+  defp workflow_access(nil), do: fn _id -> false end
+  defp workflow_access(person), do: fn id -> Permissions.can?(person, :run, {"workflow", id}) end
 
   @doc "Applies a complete ordered list to the selected scope at the supplied revision."
   def save(%Event{request: request} = event) when is_map(request) do
-    with {:ok, authorized?} <- authorize(event),
+    with {:ok, principal} <- authorize(event),
          {:ok, scope} <- normalized_scope(field(request, :scope)),
          revision when is_binary(revision) <- field(request, :revision),
          rules when is_list(rules) and length(rules) <= @max_rules <- field(request, :rules) do
+      authorized? = workflow_access(principal)
+
       RoutingWorkflowReferences.transact(fn ->
         save_locked(scope, revision, rules, authorized?)
       end)
@@ -74,16 +75,16 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   @doc "Previews the same ordered resolution on synthetic facts and an optional unsaved list."
   def preview(%Event{request: request} = event) when is_map(request) do
-    with {:ok, authorized?} <- authorize(event),
+    with {:ok, principal} <- authorize(event),
          {:ok, scope} <- scope(field(request, :scope)),
          facts when is_map(facts) <- field(request, :facts),
-         {:ok, draft} <- preview_commands(field(request, :rules), scope) do
+         {:ok, draft} <- preview_commands(scope, request) do
       IncomingMessageRouting.preview(
         preview_incoming(scope),
         facts,
         scope,
         draft,
-        authorized?: authorized?,
+        authorized?: workflow_access(principal),
         chat_eligibility: field(request, :chat) == true
       )
     else
@@ -94,12 +95,20 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   def preview(_event), do: {:error, :invalid_routing_request}
 
-  defp preview_commands(nil, _scope), do: {:ok, nil}
+  defp preview_commands(scope, request) do
+    case field(request, :rules) do
+      nil ->
+        {:ok, nil}
 
-  defp preview_commands(input, scope) when is_list(input) and length(input) <= @max_rules,
-    do: commands(input, IncomingMessageRouting.list_rules(scope))
+      input when is_list(input) and length(input) <= @max_rules ->
+        with {:ok, _current, commands} <-
+               prepare_commands(scope, field(request, :revision), input),
+             do: {:ok, commands}
 
-  defp preview_commands(_input, _scope), do: {:error, :invalid_routing_request}
+      _ ->
+        {:error, :invalid_routing_request}
+    end
+  end
 
   defp preview_incoming(scope) do
     person = if scope[:person_id], do: %{id: scope[:person_id]}
@@ -115,12 +124,12 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   @doc "Reads counts or one ordered scope for the authenticated configuration UI."
   def read(%Event{request: request} = event) do
-    with {:ok, authorized?} <- authorize(event) do
-      read_operation(request, authorized?)
+    with {:ok, principal} <- authorize(event) do
+      read_operation(request, principal)
     end
   end
 
-  defp read_operation(%{operation: :counts, scopes: scopes}, _authorized?)
+  defp read_operation(%{operation: :counts, scopes: scopes}, _user)
        when is_list(scopes) and length(scopes) <= 100 do
     scopes
     |> Enum.reduce_while({:ok, []}, fn input, {:ok, acc} ->
@@ -132,7 +141,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
     |> scope_counts()
   end
 
-  defp read_operation(%{operation: :scope, scope: raw_scope} = request, authorized?) do
+  defp read_operation(%{operation: :scope, scope: raw_scope} = request, principal) do
     with {:ok, scope} <- scope(raw_scope),
          {:ok, offset} <- workflow_offset(request[:workflow_offset]) do
       rules = IncomingMessageRouting.list_rules(scope)
@@ -143,10 +152,15 @@ defmodule Zaq.Engine.RoutingRuleSettings do
          scope: scope,
          revision: revision(scope, rules),
          count: length(rules),
-         rules: serialize_rules(rules, authorized?),
+         rules:
+           serialize_rules(
+             rules,
+             batched_workflow_access(principal, Enum.map(rules, & &1.condition_workflow_id))
+           ),
          agents: agents,
          fact_types: Incoming.routing_fact_types(),
-         workflows: workflow_choices(offset, authorized?)
+         fact_catalog: RoutingConditionWorkflow.fact_catalog(),
+         workflows: workflow_choices(offset, principal)
        }}
     end
   end
@@ -162,7 +176,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   defp workflow_offset(offset) when is_integer(offset) and offset in 0..10_000, do: {:ok, offset}
   defp workflow_offset(_), do: {:error, :invalid_routing_request}
 
-  defp workflow_choices(offset, authorized?) do
+  defp workflow_choices(offset, principal) do
     entries =
       Repo.all(
         from workflow in Workflow,
@@ -174,16 +188,55 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
     {page, remaining} = Enum.split(entries, 50)
 
-    choices =
-      for workflow <- page,
-          match?(
-            {:ok, _},
-            RoutingConditionWorkflow.validate(workflow, &Repo.get(Workflow, &1), authorized?)
-          ),
-          do: %{id: workflow.id, name: workflow.name}
-
-    %{entries: choices, next_offset: if(remaining != [], do: offset + 50)}
+    %{
+      entries: eligible_choices(page, principal),
+      next_offset: if(remaining != [], do: offset + 50)
+    }
   end
+
+  defp eligible_choices([], _principal), do: []
+  defp eligible_choices(_page, nil), do: []
+
+  defp eligible_choices(page, principal) do
+    definitions = RoutingConditionWorkflow.load_dependencies(page)
+    authorized? = batched_workflow_access(principal, Map.keys(definitions))
+
+    owned_ids =
+      definitions
+      |> Enum.flat_map(fn
+        {id, %Workflow{locked: true}} -> [id]
+        _ -> []
+      end)
+      |> RoutingWorkflowReferences.owned_workflow_ids()
+
+    for workflow <- page,
+        match?(
+          {:ok, _},
+          RoutingWorkflowReferences.validate_link(
+            workflow,
+            &Map.get(definitions, &1),
+            authorized?,
+            fn _ids -> owned_ids end
+          )
+        ),
+        do: %{id: workflow.id, name: workflow.name}
+  end
+
+  defp batched_workflow_access(%Person{} = person, ids) do
+    access = Permissions.access(person, :run)
+
+    grants =
+      ids
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+      |> Enum.map(&{{"workflow", &1}, []})
+      |> Permissions.list_effective_many()
+      |> Map.new()
+
+    fn id -> Permissions.grants_allow?(Map.get(grants, {"workflow", id}, []), access) end
+  end
+
+  defp batched_workflow_access(principal, _ids), do: workflow_access(principal)
 
   defp serialize_rules(rules, authorized?) do
     for rule <- Repo.preload(rules, :condition_workflow) do
@@ -216,22 +269,16 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   end
 
   defp normalized_scope(input) when is_map(input) and not is_struct(input) do
-    with {:ok, input} <- fields(input, @scope_keys),
-         {:ok, scope} <- parse_scope(input),
-         :ok <- check_scope_shape(scope) do
-      {:ok, scope}
+    with {:ok, input} <- fields(input, IncomingMessageRouting.scope_keys()),
+         {:ok, scope} <- parse_scope(input) do
+      case IncomingMessageRoutingRule.validate_scope_shape(scope) do
+        :ok -> {:ok, scope}
+        {:error, _} -> {:error, :invalid_routing_scope}
+      end
     end
   end
 
   defp normalized_scope(_), do: {:error, :invalid_routing_scope}
-
-  defp check_scope_shape(%{retrieval_channel_id: _, topic_id: _}),
-    do: {:error, :invalid_routing_scope}
-
-  defp check_scope_shape(%{channel_config_id: _}), do: :ok
-  defp check_scope_shape(%{retrieval_channel_id: _}), do: {:error, :invalid_routing_scope}
-  defp check_scope_shape(%{topic_id: _}), do: {:error, :invalid_routing_scope}
-  defp check_scope_shape(_), do: :ok
 
   @doc "Returns the exact-scope revision used for compare-and-save."
   def revision(scope, rules) do
@@ -270,11 +317,17 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   defp check_scope(scope, lock_link? \\ false)
 
   defp check_scope(%{channel_config_id: connector} = scope, lock_link?) do
-    with %ChannelConfig{kind: "retrieval", archived_at: nil} = config <-
-           Repo.get(ChannelConfig, connector),
-         true <- is_nil(scope[:topic_id]) or config.provider == "email:imap",
-         true <- retrieval_belongs_to_connector?(scope[:retrieval_channel_id], connector),
-         true <- person_channel_target?(scope, config, lock_link?) do
+    with %ChannelConfig{} = config <- receiving_connector(connector, lock_link?),
+         %{incoming?: true, topics: topics} <- Bridge.incoming_routing(config),
+         true <- is_nil(scope[:topic_id]) or scope[:topic_id] in topics,
+         true <-
+           IncomingMessageRoutingRule.retrieval_belongs_to_connector?(
+             scope[:retrieval_channel_id],
+             connector,
+             Repo,
+             []
+           ),
+         true <- person_channel_target?(scope, connector, lock_link?) do
       :ok
     else
       _ -> {:error, :invalid_routing_scope}
@@ -287,21 +340,17 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   defp check_scope(_scope, _lock_link?), do: :ok
 
-  defp retrieval_belongs_to_connector?(nil, _connector), do: true
+  defp receiving_connector(id, lock?) do
+    query =
+      from config in ChannelConfig,
+        where: config.kind == "retrieval" and is_nil(config.archived_at)
 
-  defp retrieval_belongs_to_connector?(retrieval, connector) do
-    Repo.exists?(
-      from r in RetrievalChannel, where: r.id == ^retrieval and r.channel_config_id == ^connector
-    )
+    query = if lock?, do: lock(query, "FOR SHARE"), else: query
+    Repo.get(query, id)
   end
 
-  defp person_channel_target?(%{person_id: person_id} = scope, config, lock_link?) do
-    connector = config.id
-    %{incoming?: incoming?, topics: topics} = Bridge.incoming_routing(config)
-
-    incoming? and (is_nil(scope[:topic_id]) or scope[:topic_id] in topics) and
-      saved_person_link?(person_id, connector, lock_link?)
-  end
+  defp person_channel_target?(%{person_id: person_id}, connector, lock_link?),
+    do: saved_person_link?(person_id, connector, lock_link?)
 
   defp person_channel_target?(_scope, _config, _lock_link?), do: true
 
@@ -318,9 +367,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   defp save_locked(scope, expected, input, authorized?) do
     with :ok <- check_scope(scope, true),
-         current = IncomingMessageRouting.list_rules(scope),
-         :ok <- check_revision(scope, current, expected),
-         {:ok, commands} <- commands(input, current),
+         {:ok, current, commands} <- prepare_commands(scope, expected, input),
          :ok <- remove_omitted(current, commands),
          :ok <- stage_positions(current, commands),
          :ok <- persist_commands(scope, commands, authorized?) do
@@ -328,6 +375,17 @@ defmodule Zaq.Engine.RoutingRuleSettings do
       {:ok, %{scope: scope, rules: saved, revision: revision(scope, saved), count: length(saved)}}
     end
   end
+
+  defp prepare_commands(scope, expected, input) when is_binary(expected) do
+    current = IncomingMessageRouting.list_rules(scope)
+
+    with :ok <- check_revision(scope, current, expected),
+         {:ok, commands} <- commands(input, current) do
+      {:ok, current, commands}
+    end
+  end
+
+  defp prepare_commands(_scope, _expected, _input), do: {:error, :invalid_routing_request}
 
   defp check_revision(scope, current, expected) do
     if revision(scope, current) == expected, do: :ok, else: {:error, :stale_routing_rules}
@@ -521,10 +579,10 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   defp update_references(
          _old,
          %{id: id, condition_workflow_id: workflow},
-         _selection,
+         {:link, _},
          authorized?
        ),
-       do: RoutingWorkflowReferences.attach(id, workflow, authorized?)
+       do: RoutingWorkflowReferences.attach(id, workflow, authorized?, new_link: true)
 
   defp each(items, call) do
     Enum.reduce_while(items, :ok, fn item, :ok ->

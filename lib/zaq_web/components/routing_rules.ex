@@ -508,14 +508,21 @@ defmodule ZaqWeb.Components.RoutingRules do
 
     request = %{
       scope: socket.assigns.scope,
+      revision: socket.assigns.revision,
       rules: rule_commands(socket),
       facts: socket.assigns.preview_facts,
       chat: socket.assigns.preview_chat == "true"
     }
 
     case dispatch(socket.assigns.current_user, :preview_incoming_message_routing, request) do
-      {:ok, preview} -> {:noreply, assign(socket, preview: preview, error: nil)}
-      {:error, _} -> {:noreply, assign(socket, error: "Could not run the routing preview.")}
+      {:ok, preview} ->
+        {:noreply, assign(socket, preview: preview, error: nil)}
+
+      {:error, :stale_routing_rules} ->
+        {:noreply, assign(socket, error: error_message(:stale_routing_rules))}
+
+      {:error, _} ->
+        {:noreply, assign(socket, error: "Could not run the routing preview.")}
     end
   end
 
@@ -568,7 +575,7 @@ defmodule ZaqWeb.Components.RoutingRules do
           original_conditions: Map.new(data.rules, &{&1.id, &1.condition}),
           agents: data.agents,
           workflows: data.workflows,
-          fields: field_catalog(data.fact_types),
+          fields: label_fields(data.fact_catalog),
           revision: data.revision,
           editing: nil,
           preview: nil,
@@ -768,20 +775,8 @@ defmodule ZaqWeb.Components.RoutingRules do
   defp preview_outcome(:destination_unavailable), do: "Destination unavailable"
   defp preview_outcome(_), do: "Evaluation failed"
 
-  defp field_catalog(types) do
-    Map.new(types, fn {key, type} ->
-      operators =
-        if type == :string_list,
-          do: ~w(contains empty not_empty eq neq),
-          else: ~w(eq neq in empty not_empty)
-
-      {key,
-       %{
-         label: fact_label(key),
-         type: type,
-         operators: operators
-       }}
-    end)
+  defp label_fields(facts) do
+    Map.new(facts, fn {key, fact} -> {key, Map.put(fact, :label, fact_label(key))} end)
   end
 
   defp fact_label("is_dm"), do: "Direct message"
