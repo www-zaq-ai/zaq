@@ -32,6 +32,7 @@ defmodule Zaq.Channels.Api do
     WebBridge
   }
 
+  alias Zaq.Channels.Actions.AuthenticateLinkedDevice
   alias Zaq.Channels.DeliveryConfirmation
   alias Zaq.Channels.HttpClient
   alias Zaq.Channels.Materializers.CommunicationMedia
@@ -89,6 +90,23 @@ defmodule Zaq.Channels.Api do
 
   def handle_event(%Event{} = event, :web_ingress, _context),
     do: %{event | response: {:error, :invalid_web_ingress}}
+
+  def handle_event(%Event{} = event, :authenticate_linked_device, _context) do
+    context = %{
+      actor: event.actor,
+      confidential: event.opts[:confidential],
+      owner: event.opts[:pairing_owner],
+      attempt: event.opts[:pairing_attempt]
+    }
+
+    response =
+      case AuthenticateLinkedDevice.run(%{request: event.request}, context) do
+        {:ok, %{result: result}} -> result
+        {:error, _} = error -> error
+      end
+
+    %{event | request: nil, response: response}
+  end
 
   def handle_event(
         %Event{

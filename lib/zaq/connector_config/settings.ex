@@ -16,6 +16,22 @@ defmodule Zaq.ConnectorConfig.Settings do
   def jido_chat_setting(config, key, default \\ nil) when is_binary(key),
     do: Map.get(jido_chat_settings(config), key, default)
 
+  @doc "Returns effective ingress options, giving stored values precedence over provider defaults."
+  @spec jido_chat_ingress(map()) :: map()
+  def jido_chat_ingress(config) do
+    defaults = ingress_defaults(config)
+
+    case jido_chat_setting(config, "ingress") do
+      ingress when is_map(ingress) -> Map.merge(defaults, ingress)
+      _ -> defaults
+    end
+  end
+
+  defp ingress_defaults(%{provider: provider}) when provider in [:whatsapp, "whatsapp"],
+    do: %{"sync_history" => false, "sync_full_history" => false}
+
+  defp ingress_defaults(_config), do: %{}
+
   def jido_chat_bot_name(config), do: jido_chat_setting(config, "bot_name")
   def jido_chat_bot_user_id(config), do: jido_chat_setting(config, "bot_user_id")
   def imap_settings(config), do: nested(config, "imap")

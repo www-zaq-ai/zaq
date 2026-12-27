@@ -29,6 +29,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   alias Zaq.Channels.{
     Bridge,
+    BridgeSupervisor,
     RetrievalChannel,
     Supervisor,
     WebhookUrl
@@ -216,6 +217,32 @@ defmodule Zaq.Channels.JidoChatBridge do
       )
     end
   end
+
+  @impl true
+  def authenticate(provider, %{op: :begin} = request, {_, owner_pid, _} = owner) do
+    with {:ok, adapter} <- adapter_for(provider) do
+      Adapter.authenticate(adapter, request, owner,
+        supervisor: BridgeSupervisor,
+        owner: owner_pid,
+        attempt_id: Ecto.UUID.generate(),
+        storage_mode: :ram,
+        context: %{provider: provider, owner: owner},
+        sink_mfa: {__MODULE__, :reject_pairing_handoff, []}
+      )
+    end
+  end
+
+  def authenticate(provider, %{op: op, session: _} = request, owner)
+      when op in [:status, :retry, :cancel] do
+    with {:ok, adapter} <- adapter_for(provider) do
+      Adapter.authenticate(adapter, request, owner, [])
+    end
+  end
+
+  def authenticate(_provider, _request, _owner), do: {:error, :invalid_request}
+
+  @doc false
+  def reject_pairing_handoff(_context, _request), do: {:error, :confirmation_unavailable}
 
   @impl true
   def channel_ingress_status(config) when is_map(config) do
@@ -1153,13 +1180,8 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     ingress_mode = ingress_mode_for(config.provider)
 
-    default_ingress = %{"mode" => Atom.to_string(ingress_mode)}
-    configured_ingress = Settings.jido_chat_setting(config, "ingress", %{})
-
     ingress =
-      if is_map(configured_ingress),
-        do: Map.merge(default_ingress, configured_ingress),
-        else: default_ingress
+      Map.put_new(Settings.jido_chat_ingress(config), "mode", Atom.to_string(ingress_mode))
 
     AdapterOptions.build(config.provider, config) ++
       [
@@ -1354,7 +1376,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   defp ingress_subscription_opts(config, params) do
     bridge_id = runtime_bridge_id(config)
-    ingress = normalized_ingress(config)
+    ingress = Settings.jido_chat_ingress(config)
     token = normalized_subscription_token(config)
 
     AdapterOptions.build(config.provider, %{url: config.url, token: token}) ++
@@ -1570,7 +1592,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     %{
       bot_name: Settings.jido_chat_bot_name(config),
       bot_user_id: Settings.jido_chat_bot_user_id(config),
-      ingress: normalized_ingress(config)
+      ingress: Settings.jido_chat_ingress(config)
     }
   end
 
@@ -1579,13 +1601,6 @@ defmodule Zaq.Channels.JidoChatBridge do
       bot_name: Settings.jido_chat_bot_name(config),
       message_patterns: normalized_message_patterns(config)
     }
-  end
-
-  defp normalized_ingress(config) do
-    case Settings.jido_chat_setting(config, "ingress", %{}) do
-      ingress when is_map(ingress) -> ingress
-      _ -> %{}
-    end
   end
 
   defp normalized_message_patterns(config) do

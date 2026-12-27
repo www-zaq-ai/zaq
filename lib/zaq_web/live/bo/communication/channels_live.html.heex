@@ -1334,7 +1334,7 @@
       </div>
 
       <section
-        :if={@config_auth_mode == :linked_device_preview}
+        :if={@config_auth_mode == :linked_device}
         id="whatsapp-setup"
         class="zaq-layout-stack"
       >
@@ -1342,12 +1342,32 @@
         <ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in
           :if={@modal == :new}
           id="whatsapp-sign-in"
-          attempt={%{phase: :ready}}
+          attempt={@linked_device_presentation}
+          on_action={
+            if BOActor.super_admin?(@current_user) and
+                 @linked_device_presentation.phase in [:ready, :failed, :cancel_failed],
+               do: "authenticate_linked_device"
+          }
+          unavailable_message={
+            if @linked_device_presentation.phase == :authenticated,
+              do: "Confirming and saving this account are unavailable. Cancel to end sign-in.",
+              else: "A super admin can start WhatsApp sign-in."
+          }
         >
-          <:instructions>
+          <:instructions :if={
+            @linked_device_presentation.phase not in [
+              :cancelling,
+              :cancel_failed,
+              :begin_unconfirmed
+            ]
+          }>
             <p>
               Open WhatsApp on your phone. Under <strong>Linked devices</strong>, choose
               <strong>Link a device</strong> and scan the QR code.
+            </p>
+            <p class="zaq-text-body-sm">
+              Scanning temporarily links this device. Canceling attempts to unlink it.
+              If it still appears under <strong>Linked devices</strong>, remove it from your phone.
             </p>
           </:instructions>
         </ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in>
@@ -1390,6 +1410,14 @@
         <button
           type="button"
           phx-click="close_modal"
+          disabled={
+            @config_auth_mode == :linked_device and
+              @linked_device_presentation.phase in [
+                :cancelling,
+                :cancel_failed,
+                :begin_unconfirmed
+              ]
+          }
           class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl border border-black/10 text-black/40 hover:text-black hover:border-black/20 transition-all"
         >
           Cancel
@@ -1397,7 +1425,7 @@
         <button
           type="submit"
           form="config-form"
-          disabled={@config_auth_mode == :linked_device_preview}
+          disabled={@config_auth_mode == :linked_device}
           class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl font-bold bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {if @modal == :new, do: "Create", else: "Update"}

@@ -12,6 +12,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect
   alias Zaq.Engine.IncomingMessageRouting
+  alias Zaq.Event
   alias Zaq.Repo
   alias Zaq.System, as: ZaqSystem
   alias ZaqWeb.Live.BO.Communication.ChannelsLive
@@ -169,11 +170,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     {:ok, index, _} = live(conn, ~p"/bo/channels/retrieval")
     assert has_element?(index, "#channel-card-whatsapp", "WhatsApp")
 
-    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+    view = open_whatsapp_setup(conn)
     assert has_element?(view, "#configs-empty-state", "WhatsApp")
-    view |> element("#new-config-button") |> render_click()
     assert has_element?(view, "#channel-config-modal #config-form")
-    assert has_element?(view, "#config-form #whatsapp-setup button[disabled]", "Generate QR code")
+    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Generate QR code")
     assert has_element?(view, "#config-form input[name='form[name]']")
     assert has_element?(view, "#config-form input[type='checkbox'][name='form[enabled]']")
     refute has_element?(view, "#config-form input[name='form[url]']")
@@ -186,8 +186,270 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
              "Create"
            )
 
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :begin, provider: "whatsapp"}} = event}
+
+    assert event.opts[:confidential]
+    assert event.opts[:pairing_owner] == view.pid
+    send(task, {:pairing_response, {:ok, %{phase: :pending, session: self()}}})
+    assert render_async(view, 1_000) =~ "Waiting for approval"
+
     view |> element("#channel-config-modal button", "Cancel") |> render_click()
-    refute has_element?(view, "#whatsapp-setup")
+    assert_receive {:pairing_command, task, %Event{request: %{op: :cancel}}}
+    assert has_element?(view, "#whatsapp-sign-in", "Cancelling…")
+    send(task, {:pairing_response, {:ok, %{phase: :cancelled, session: self()}}})
+    refute render_async(view, 1_000) =~ "whatsapp-setup"
+  end
+
+  test "WhatsApp displays replacement QR codes and reviews an account with confirmation disabled",
+       %{
+         conn: conn
+       } do
+    view = open_whatsapp_setup(conn)
+    session = self()
+
+    render_click(view, "authenticate_linked_device", %{
+      "op" => "confirm",
+      "session" => "untrusted handle",
+      "storage_mode" => "db"
+    })
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :begin} = request} = begin_event}
+
+    assert request == %{op: :begin, provider: "whatsapp"}
+
+    pairing_reply(task, session, %{
+      phase: :challenge,
+      summary: "Scan this QR code in WhatsApp",
+      challenge: %{type: :qr, value: "private test QR", expires_at: ~U[2026-12-31 12:15:00Z]}
+    })
+
+    html = render_async(view, 1_000)
+    assert [first_image] = pairing_qr_images(html)
+    assert html =~ "Scan this QR code in WhatsApp"
+    assert html =~ "QR code expires at 12:15 UTC"
+
+    presentation = :sys.get_state(view.pid).socket.assigns.linked_device_presentation
+    refute inspect(presentation) =~ "private test QR"
+
+    assert_receive {:pairing_command, task, %Event{request: %{op: :status, session: ^session}}},
+                   2_000
+
+    pairing_reply(task, session, %{phase: :challenge, challenge: %{type: :qr, value: "renewed"}})
+    html = render_async(view, 1_000)
+    assert [renewed_image] = pairing_qr_images(html)
+    refute renewed_image == first_image
+
+    assert_receive {:pairing_command, task, %Event{request: %{op: :status, session: ^session}}},
+                   2_000
+
+    pairing_reply(task, session, %{phase: :failed, summary: "The QR code expired"})
+    assert render_async(view, 1_000) =~ "The QR code expired"
+    refute has_element?(view, "#whatsapp-sign-in img")
+
+    view |> element("#whatsapp-sign-in-action", "Try again") |> render_click()
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :retry, session: ^session}} = retry}
+
+    assert retry.opts[:pairing_attempt] == begin_event.opts[:pairing_attempt]
+    assert retry.next_hop.target_node == node(session)
+
+    pairing_reply(task, session, %{
+      phase: :authenticated,
+      summary: "Review the linked WhatsApp account",
+      account: %{display_name: "Review account", external_id: "+15550001"}
+    })
+
+    html = render_async(view, 1_000)
+    assert html =~ "Review account"
+    assert html =~ "+15550001"
+    assert html =~ "Review the linked WhatsApp account"
+    assert html =~ "Confirming and saving this account are unavailable"
+    assert has_element?(view, "#whatsapp-sign-in-action[disabled]", "Confirm account")
+
+    assert has_element?(
+             view,
+             "#channel-config-modal button[form='config-form'][disabled]",
+             "Create"
+           )
+
+    refute html =~ inspect(session)
+    refute Repo.get_by(ChannelConfig, provider: "whatsapp")
+  end
+
+  test "closing during WhatsApp begin cancels its late handle before another attempt", %{
+    conn: conn
+  } do
+    view = open_whatsapp_setup(conn)
+    session = self()
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = first}
+
+    view |> element("#channel-config-modal button", "Cancel") |> render_click()
+    assert has_element?(view, "#whatsapp-sign-in", "Cancelling…")
+    render_click(view, "authenticate_linked_device", %{})
+    refute_receive {:pairing_command, _, %Event{request: %{op: :begin}}}
+
+    pairing_reply(task, session, %{phase: :challenge, challenge: %{type: :qr, value: "late QR"}})
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :cancel, session: ^session}} = cancel}
+
+    assert cancel.opts[:pairing_attempt] == first.opts[:pairing_attempt]
+    refute has_element?(view, "#whatsapp-sign-in img")
+    send(task, {:pairing_response, {:error, :pairing_unavailable}})
+    assert render_async(view, 1_000) =~ "Retry cancellation"
+    assert has_element?(view, "#whatsapp-sign-in", "Couldn't confirm the sign-in ended")
+    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Retry cancellation")
+
+    view |> element("#whatsapp-sign-in-action", "Retry cancellation") |> render_click()
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :cancel, session: ^session}} = retry}
+
+    assert retry.opts[:pairing_attempt] == first.opts[:pairing_attempt]
+    pairing_reply(task, session, %{phase: :cancelled})
+    refute render_async(view, 1_000) =~ "channel-config-modal"
+
+    view |> element("#new-config-button") |> render_click()
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = fresh}
+    refute fresh.opts[:pairing_attempt] == first.opts[:pairing_attempt]
+    send(task, {:pairing_response, {:error, :pairing_unavailable}})
+    assert render_async(view, 1_000) =~ "Try again"
+  end
+
+  test "dismissing WhatsApp hides the QR and ignores a pending poll while cancellation is confirmed",
+       %{conn: conn} do
+    view = open_whatsapp_setup(conn)
+    session = self()
+
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, begin_task, %Event{request: %{op: :begin}}}
+
+    pairing_reply(begin_task, session, %{
+      phase: :challenge,
+      challenge: %{type: :qr, value: "active QR"}
+    })
+
+    assert [_] = view |> render_async(1_000) |> pairing_qr_images()
+
+    assert_receive {:pairing_command, poll_task,
+                    %Event{request: %{op: :status, session: ^session}}},
+                   2_000
+
+    view |> element("#channel-config-modal") |> render_keydown(%{"key" => "Escape"})
+
+    assert_receive {:pairing_command, cancel_task,
+                    %Event{request: %{op: :cancel, session: ^session}}}
+
+    assert has_element?(view, "#whatsapp-sign-in", "Cancelling…")
+    refute has_element?(view, "#whatsapp-sign-in img")
+
+    send(cancel_task, {:pairing_response, {:error, {:rpc_failed, node(session), :nodedown}}})
+
+    pairing_reply(poll_task, session, %{
+      phase: :challenge,
+      challenge: %{type: :qr, value: "late poll QR"}
+    })
+
+    html = render_async(view, 1_000)
+    assert html =~ "Retry cancellation"
+    assert pairing_qr_images(html) == []
+    refute html =~ "late poll QR"
+
+    view |> element("#channel-config-modal .zaq-bo-modal-backdrop") |> render_click()
+    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Retry cancellation")
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+
+    assert_receive {:pairing_command, retry_task,
+                    %Event{request: %{op: :cancel, session: ^session}}}
+
+    send(retry_task, {:pairing_response, {:error, :pairing_expired}})
+    refute render_async(view, 1_000) =~ "channel-config-modal"
+  end
+
+  test "WhatsApp retries an unavailable session and starts afresh after confirmed expiry", %{
+    conn: conn
+  } do
+    view = open_whatsapp_setup(conn)
+    session = self()
+
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = first}
+    pairing_reply(task, session, %{phase: :pending})
+    assert render_async(view, 1_000) =~ "Waiting for approval"
+
+    assert_receive {:pairing_command, task, %Event{request: %{op: :status, session: ^session}}},
+                   2_000
+
+    send(task, {:pairing_response, {:error, :pairing_unavailable}})
+    assert render_async(view, 1_000) =~ "Sign-in is unavailable"
+
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+
+    assert_receive {:pairing_command, task,
+                    %Event{request: %{op: :retry, session: ^session}} = retry}
+
+    assert retry.opts[:pairing_attempt] == first.opts[:pairing_attempt]
+    send(task, {:pairing_response, {:error, :pairing_expired}})
+    assert render_async(view, 1_000) =~ "This sign-in expired"
+
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = fresh}
+    refute fresh.opts[:pairing_attempt] == first.opts[:pairing_attempt]
+    send(task, {:pairing_response, {:error, :pairing_unavailable}})
+  end
+
+  test "an unconfirmed WhatsApp begin blocks another attempt until reload", %{conn: conn} do
+    view = open_whatsapp_setup(conn)
+    view |> element("#whatsapp-sign-in-action") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}}}
+
+    send(task, {:pairing_response, {:error, {:rpc_failed, node(), :timeout}}})
+    assert render_async(view, 1_000) =~ "Reload this page to end the attempt"
+    view |> element("#channel-config-modal .zaq-bo-modal-backdrop") |> render_click()
+    render_click(view, "authenticate_linked_device", %{})
+    assert has_element?(view, "#whatsapp-sign-in", "Reload this page")
+    refute has_element?(view, "#whatsapp-sign-in-action")
+    refute_receive {:pairing_command, _, _}
+  end
+
+  defp open_whatsapp_setup(conn) do
+    user = super_admin_fixture()
+    {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
+    conn = init_test_session(conn, %{user_id: user.id})
+    test_pid = self()
+
+    stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+      if event.opts[:action] == :authenticate_linked_device do
+        send(test_pid, {:pairing_command, self(), event})
+
+        receive do
+          {:pairing_response, response} -> %{event | response: response}
+        end
+      else
+        event
+      end
+    end)
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+    view |> element("#new-config-button") |> render_click()
+    view
+  end
+
+  defp pairing_reply(task, session, presentation),
+    do: send(task, {:pairing_response, {:ok, Map.put(presentation, :session, session)}})
+
+  defp pairing_qr_images(html) do
+    html
+    |> LazyHTML.from_fragment()
+    |> LazyHTML.query("#whatsapp-sign-in img")
+    |> LazyHTML.attribute("src")
   end
 
   test "WhatsApp preview ignores a direct save event", %{conn: conn} do

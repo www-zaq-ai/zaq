@@ -25,6 +25,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
+  alias ZaqWeb.Live.BO.Communication.LinkedDeviceSetup
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
   alias ZaqWeb.Live.BO.EngineDispatch
@@ -77,6 +78,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:selected_config_id, first_config && first_config.id)
      # config modal
      |> assign(:config_auth_mode, config_auth_mode(kind, provider))
+     |> LinkedDeviceSetup.init()
      |> assign(:modal, nil)
      |> assign(:changeset, nil)
      |> assign(:form, nil)
@@ -131,9 +133,20 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> maybe_schedule_pending_ingress_status_refresh()}
   end
 
+  def handle_async({LinkedDeviceSetup, attempt, operation}, result, socket) do
+    socket =
+      socket |> LinkedDeviceSetup.complete(attempt, operation, result) |> apply_modal_transition()
+
+    {:noreply, socket}
+  end
+
   @impl true
   def handle_info(:refresh_pending_ingress_statuses, socket) do
     {:noreply, retry_ingress_status_refresh(socket)}
+  end
+
+  def handle_info({:observe_linked_device, attempt, generation}, socket) do
+    {:noreply, LinkedDeviceSetup.observe(socket, attempt, generation)}
   end
 
   # -------------------------------------------------------------------------
@@ -174,6 +187,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # Config CRUD events
   # -------------------------------------------------------------------------
 
+  def handle_event(
+        "open_modal",
+        _params,
+        %{assigns: %{config_auth_mode: :linked_device, modal: :new}} = socket
+      ) do
+    {:noreply, socket}
+  end
+
   def handle_event("open_modal", %{"action" => "new"}, socket) do
     changeset =
       ChannelConfig.changeset(%ChannelConfig{}, %{"provider" => socket.assigns.provider})
@@ -200,16 +221,17 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("close_modal", _params, socket) do
-    {:noreply,
-     socket
-     |> assign(:modal, nil)
-     |> assign(:changeset, nil)
-     |> assign(:form, nil)
-     |> assign(:modal_errors, [])
-     |> assign(:credential_modal, false)
-     |> assign(:credential_changeset, nil)
-     |> assign(:credential_form, nil)
-     |> assign(:credential_errors, [])}
+    {:noreply, socket |> LinkedDeviceSetup.close() |> apply_modal_transition()}
+  end
+
+  def handle_event("authenticate_linked_device", _params, socket) do
+    %{config_auth_mode: mode, modal: modal, current_user: user} = socket.assigns
+
+    if mode == :linked_device and modal == :new and BOActor.super_admin?(user) do
+      {:noreply, LinkedDeviceSetup.start_or_retry(socket)}
+    else
+      {:noreply, socket}
+    end
   end
 
   def handle_event("open_new_credential", _params, socket) do
@@ -317,7 +339,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   def handle_event(
         "save",
         _params,
-        %{assigns: %{config_auth_mode: :linked_device_preview}} = socket
+        %{assigns: %{config_auth_mode: :linked_device}} = socket
       ) do
     {:noreply, socket}
   end
@@ -809,7 +831,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # Private
   # -------------------------------------------------------------------------
 
-  defp config_auth_mode(:retrieval, "whatsapp"), do: :linked_device_preview
+  defp apply_modal_transition({:keep_open, socket}), do: socket
+
+  defp apply_modal_transition({:close, socket}) do
+    socket
+    |> assign(:modal, nil)
+    |> assign(:changeset, nil)
+    |> assign(:form, nil)
+    |> assign(:modal_errors, [])
+    |> assign(:credential_modal, false)
+    |> assign(:credential_changeset, nil)
+    |> assign(:credential_form, nil)
+    |> assign(:credential_errors, [])
+  end
+
+  defp config_auth_mode(:retrieval, "whatsapp"), do: :linked_device
   defp config_auth_mode(:data_source, _provider), do: :credential
   defp config_auth_mode(_kind, _provider), do: :manual_bot
 

@@ -16,6 +16,7 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
   attr :provider_name, :string, default: "the linked device"
   attr :on_action, :any, default: nil
   attr :on_cancel, :any, default: nil
+  attr :unavailable_message, :string, default: "Account linking is unavailable in this preview."
 
   slot :instructions
 
@@ -30,6 +31,7 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
             provider_name={@provider_name}
             on_action={@on_action}
             on_cancel={@on_cancel}
+            unavailable_message={@unavailable_message}
           >
             {render_slot(@instructions)}
           </.authentication>
@@ -102,7 +104,7 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
         <span :if={@presentation[:runtime_pending]}>Waiting for {@provider_name} to connect.</span>
       </p>
       <p :if={@action && is_nil(@on_action)} class="zaq-text-body-sm">
-        Account linking is unavailable in this preview.
+        {@unavailable_message}
       </p>
     </div>
     <div :if={@on_cancel || @action} class="flex flex-wrap justify-end gap-2">
@@ -129,6 +131,7 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
   defp authentication_action(:ready), do: "Generate QR code"
   defp authentication_action(:authenticated), do: "Confirm account"
   defp authentication_action(:failed), do: "Try again"
+  defp authentication_action(:cancel_failed), do: "Retry cancellation"
   defp authentication_action(_), do: nil
 
   defp qr_challenge(assigns) do
@@ -143,6 +146,9 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
       width="256"
       height="256"
     />
+    <p :if={@image && match?(%{expires_at: %DateTime{}}, @challenge)} class="zaq-text-caption">
+      QR code expires at {Calendar.strftime(@challenge.expires_at, "%H:%M %Z")}.
+    </p>
     <p :if={!@image} role="alert">Unable to display the QR code. Cancel and try again.</p>
     """
   end

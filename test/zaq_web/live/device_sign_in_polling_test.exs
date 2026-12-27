@@ -46,6 +46,21 @@ defmodule ZaqWeb.Live.DeviceSignInPollingTest do
     assert Process.read_timer(second.timer_ref) == false
   end
 
+  test "direct scheduling and stopping support a linked-device reference" do
+    attempt_id = make_ref()
+
+    socket =
+      DeviceSignInPolling.schedule_attempt(%Phoenix.LiveView.Socket{}, attempt_id, :observe)
+
+    %{timer_ref: timer, generation: generation} = socket.private.device_sign_in_polling
+
+    assert DeviceSignInPolling.schedule_attempt(socket, attempt_id, :observe) == socket
+    stopped = DeviceSignInPolling.stop(socket)
+    assert DeviceSignInPolling.stop(stopped) == stopped
+    assert Process.read_timer(timer) == false
+    assert :stale = DeviceSignInPolling.consume(stopped, attempt_id, generation)
+  end
+
   property "arbitrary reopen and switching sequences leave at most one live timer" do
     check all(ids <- list_of(member_of(["a", "b", "c"]), min_length: 1, max_length: 20)) do
       {socket, refs} =

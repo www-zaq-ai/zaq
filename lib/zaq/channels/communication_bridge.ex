@@ -362,6 +362,14 @@ defmodule Zaq.Channels.CommunicationBridge do
     end
   end
 
+  @doc "Authenticate a provisional account for a provider before any connector exists."
+  def authenticate(provider, request, owner) do
+    with {:ok, bridge} <- Bridge.resolve_bridge(provider),
+         true <- bridge_supports?(bridge, :authenticate, 3) || {:error, :unsupported} do
+      bridge.authenticate(provider, request, owner)
+    end
+  end
+
   @doc "Handles a provider webhook delivery through the configured communication bridge."
   @spec handle_webhook(atom() | String.t(), map()) :: {:ok, term()} | {:error, term()}
   def handle_webhook(provider, payload) when is_map(payload) do

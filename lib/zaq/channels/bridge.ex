@@ -40,6 +40,8 @@ defmodule Zaq.Channels.Bridge do
   @callback runtime_supervisor_module() :: module()
   @callback runtime_bridge_id(runtime_target()) :: String.t()
   @callback test_connection(map(), String.t()) :: {:ok, term()} | {:error, term()}
+  @callback authenticate(atom() | String.t(), map(), {pos_integer(), pid(), reference()}) ::
+              {:ok, map()} | {:error, term()}
   @callback before_incoming(map(), map(), keyword(), module()) ::
               {:ok, {map(), map(), keyword()}} | {:error, term()}
   @callback after_incoming(map(), map(), keyword(), term(), module()) :: term()
@@ -58,6 +60,7 @@ defmodule Zaq.Channels.Bridge do
                       before_incoming: 4,
                       after_incoming: 5,
                       test_connection: 2,
+                      authenticate: 3,
                       capability_snapshot: 1
 
   @webhook_capability_keys [
