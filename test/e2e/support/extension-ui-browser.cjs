@@ -108,7 +108,37 @@ async function dashboard(page) {
   await expect(addons.locator("input, button, form")).toHaveCount(0);
 }
 
-async function combinedJourney(page, opts, checkpoint) {
+async function readCurrentAfterRefresh(page, checkpoint) {
+  await checkpoint("licensing-refresh-due");
+  const selected = page.locator(`${history} button[aria-pressed=true]`);
+  const previous = await selected.getAttribute("phx-click");
+  await selected.click();
+  await expect(selected).not.toHaveAttribute("phx-click", previous);
+  await expect(page.locator(history).getByRole("heading", { name: "Add-ons for the current license" })).toBeVisible();
+}
+
+async function expectNoLicensingControls(page) {
+  await expect(page.getByLabel("Select .zaqlic file")).toHaveCount(0);
+  for (const name of ["Upload license", "Fetch licenses", "Reload history"]) {
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(0);
+  }
+  await expect(page.locator(`${history} table`)).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Loaded on this Gateway" })).toHaveCount(0);
+}
+
+async function unconfiguredJourney(page) {
+  const addons = page.getByTestId("dashboard-addons-section");
+  await expect(addons.locator("#dashboard-extension-health")).toHaveAttribute("data-status", "unconfigured");
+  await expect(addons).toContainText("Running in basic mode");
+  await addons.getByRole("link", { name: "View Add-ons" }).click();
+  await expect(page.getByRole("link", { name: "Request Add-ons" })).toBeVisible();
+  await expect(page.locator("#addon-example-ontology")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Contact Sales" })).toBeVisible();
+  await expect(page.locator("#addons-gateway-connection")).toHaveCount(0);
+  await expectNoLicensingControls(page);
+}
+
+async function combinedJourney(page, files, checkpoint) {
   await inventoryNavigation(page);
   await gotoBackOfficeLive(page, "/bo/addons");
   const picker = page.locator(intro);
@@ -119,41 +149,50 @@ async function combinedJourney(page, opts, checkpoint) {
   const submit = picker.getByRole("button", { name: "Upload license" });
   await expect(submit).toBeDisabled();
   await expect(input).toBeEnabled();
-  await input.setInputFiles(opts.initial);
+  await input.setInputFiles(files.initial);
   await picker.getByRole("button", { name: "Remove file" }).click();
   await expect(submit).toBeDisabled();
   await expect(results).toHaveCount(0);
 
-  await upload(page, opts.initial);
+  await upload(page, files.initial);
   await expect(results).toHaveCount(1);
   await expect(results.first()).toContainText("Activated by Gateway");
   await expect(content.getByRole("heading", { name: "Add-ons for the current license" })).toBeVisible();
-  await upload(page, opts.initial);
+  await readCurrentAfterRefresh(page, checkpoint);
+  await upload(page, files.initial);
   await expect(results.first()).toContainText("Already loaded");
-  await upload(page, opts.renewal);
+  await readCurrentAfterRefresh(page, checkpoint);
+  await upload(page, files.renewal);
   await expect(results.first()).toContainText("Loaded, not active");
   await selectedLicense(page);
   await dashboard(page);
 
   await checkpoint("disconnect");
-  await expect(page.getByText("License status unavailable", { exact: true })).toBeVisible();
-  await page.getByTestId("dashboard-addons-section").getByRole("link", { name: "View Add-ons" }).click();
-  await expect(page.getByText("License history is unavailable.")).toBeVisible();
-  await expect(page.locator("#addons-offline-picker").getByLabel("Select .zaqlic file")).toBeDisabled();
-  await expect(page.getByRole("button", { name: "Fetch licenses" })).toBeDisabled();
+  const addons = page.getByTestId("dashboard-addons-section");
+  const addonsLink = addons.getByRole("link", { name: "View Add-ons" });
+  const connection = page.locator("#addons-gateway-connection");
+  await expect(addons.getByText("Gateway connection unavailable", { exact: true })).toBeVisible();
+  await addonsLink.click();
+  await expect(connection).toContainText("Gateway connection unavailable.");
+  await expect(connection.getByRole("button", { name: "Check connection" })).toBeEnabled();
+  await expectNoLicensingControls(page);
   await checkpoint("reconnect");
   await expect(content.getByRole("heading", { name: "Add-ons for the current license" })).toBeVisible();
   await expect(content.getByRole("row")).toHaveCount(3);
+  await expect(connection).toHaveCount(0);
   await expect(results).toHaveCount(0);
-  await gotoBackOfficeLive(page, `${inventory}/inventory`);
-  await expect(page.locator("#extension-page-content").getByRole("heading", { name: "Inventory" })).toBeVisible();
-  await checkpoint("authorization");
-  await expect(page.locator("#extension-sidebar a")).toHaveCount(0);
-  await expect(page.getByText("This extension page is unavailable.")).toBeVisible();
-  await gotoBackOfficeLive(page, "/bo/addons");
-  await expect(page.getByRole("link", { name: "Request Add-ons" })).toBeVisible();
-  await expect(page.getByLabel("Select .zaqlic file")).toHaveCount(0);
-  await expect(page.locator(`${history} table`)).toHaveCount(0);
+  const inventoryPage = await page.context().newPage();
+  try {
+    await gotoBackOfficeLive(inventoryPage, `${inventory}/inventory`);
+    await expect(inventoryPage.locator("#extension-page-content").getByRole("heading", { name: "Inventory" })).toBeVisible();
+    await checkpoint("authorization");
+    await expect(inventoryPage.locator("#extension-sidebar a")).toHaveCount(0);
+    await expect(inventoryPage.getByText("This extension page is unavailable.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Request Add-ons" })).toBeVisible();
+    await expectNoLicensingControls(page);
+  } finally {
+    await inventoryPage.close();
+  }
 }
 
 async function fetchJourney(page, checkpoint) {
@@ -169,6 +208,7 @@ async function fetchJourney(page, checkpoint) {
   await expect(content.getByRole("heading", { name: "Add-ons for the current license" })).toBeVisible();
   await checkpoint("fetched");
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    await readCurrentAfterRefresh(page, checkpoint);
     await expect(fetch).toBeEnabled();
     const previousControl = await fetch.getAttribute("phx-click");
     await fetch.click();
@@ -279,6 +319,9 @@ async function main() {
     page = await context.newPage();
     await loginToBackOffice(page, { username: opts.username, password: "StrongPass1!" });
     switch (opts.flow) {
+      case "unconfigured":
+        await unconfiguredJourney(page);
+        break;
       case "combined":
         await combinedJourney(page, opts, checkpoint);
         break;

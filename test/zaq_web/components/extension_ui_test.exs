@@ -1347,6 +1347,20 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   for engine <- ~w(chromium firefox webkit) do
     @tag :real_browser
     @tag browser_engine: engine
+    @tag timeout: 180_000
+    test "#{engine}: a staged installation without Gateway stays in basic mode" do
+      enable_licensing_rehearsal()
+
+      HistoryBrowser.run!(%{
+        runner: @browser_runner,
+        engine: unquote(engine),
+        flow: :unconfigured,
+        username: browser_admin().username
+      })
+    end
+
+    @tag :real_browser
+    @tag browser_engine: engine
     @tag timeout: 240_000
     test "#{engine}: native licensing and Inventory across navigation, role loss and reconnect" do
       enable_licensing_rehearsal()
@@ -1364,6 +1378,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
           renewal: Path.join(root, "renewal.zaqlic")
         },
         fn
+          "licensing-refresh-due", state ->
+            wait_for_fixture_licensing_refresh(state)
+
           "disconnect", state ->
             assert map_size(encrypted_licensing_rows()) == 3
             persisted = encrypted_licensing_rows()
@@ -1400,6 +1417,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
           username: admin.username
         },
         fn
+          "licensing-refresh-due", state ->
+            wait_for_fixture_licensing_refresh(state)
+
           "fetched", state ->
             assert map_size(encrypted_license_selection()) == 3
             {%{}, Map.put(state, :persisted, encrypted_license_selection())}
@@ -1505,6 +1525,13 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         end
       )
     end
+  end
+
+  defp wait_for_fixture_licensing_refresh(state) do
+    # Gateway schedules the post-mutation refresh within one second. The next
+    # scoped browser read queues behind it before another deliberate mutation.
+    Process.sleep(1_000)
+    {%{}, state}
   end
 
   defp browser_admin do

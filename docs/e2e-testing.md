@@ -229,7 +229,9 @@ mix test test/zaq_web/components/extension_ui_test.exs --only real_browser
 Use `--only browser_engine:chromium` on the same file to run a single engine.
 The suite covers Inventory navigation and focus return, protected settings
 validation, effective and inactive licensing views, repeat Upload and signed
-Fetch, snapshot recovery, and authorization loss or reconnect. It uses
+Fetch, snapshot recovery, and authorization loss. It checks both routes with
+no configured Gateway and with a configured peer stopped, then verifies restored
+licensing content after reconnect. It uses
 synthetic licenses and a loopback Portal for Fetch. It does not reset a shared
 E2E database or expose test-only HTTP routes.
 
