@@ -165,6 +165,90 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     %{conn: conn, user: user}
   end
 
+  test "WhatsApp setup opens from the catalog without requesting a token", %{conn: conn} do
+    {:ok, index, _} = live(conn, ~p"/bo/channels/retrieval")
+    assert has_element?(index, "#channel-card-whatsapp", "WhatsApp")
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+    assert has_element?(view, "#configs-empty-state", "WhatsApp")
+    view |> element("#new-config-button") |> render_click()
+    assert has_element?(view, "#channel-config-modal #config-form")
+    assert has_element?(view, "#config-form #whatsapp-setup button[disabled]", "Generate QR code")
+    assert has_element?(view, "#config-form input[name='form[name]']")
+    assert has_element?(view, "#config-form input[type='checkbox'][name='form[enabled]']")
+    refute has_element?(view, "#config-form input[name='form[url]']")
+    refute has_element?(view, "#config-form input[name='form[token]']")
+    refute has_element?(view, "#config-form input[name^='form[settings][jido_chat]']")
+
+    assert has_element?(
+             view,
+             "#channel-config-modal button[form='config-form'][disabled]",
+             "Create"
+           )
+
+    view |> element("#channel-config-modal button", "Cancel") |> render_click()
+    refute has_element?(view, "#whatsapp-setup")
+  end
+
+  test "WhatsApp preview ignores a direct save event", %{conn: conn} do
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+    view |> element("#new-config-button") |> render_click()
+
+    render_submit(view, "save", %{
+      "form" => %{
+        "name" => "Preview config",
+        "provider" => "mattermost",
+        "kind" => "retrieval",
+        "url" => "https://mattermost.local",
+        "token" => "test-token"
+      }
+    })
+
+    refute Repo.get_by(ChannelConfig, name: "Preview config")
+    assert has_element?(view, "#config-form")
+  end
+
+  test "new and edit show RAM, unavailable database storage and a persistent warning", %{
+    conn: conn
+  } do
+    config =
+      Repo.insert!(%ChannelConfig{
+        name: "WhatsApp Support",
+        provider: "whatsapp",
+        kind: "retrieval",
+        url: "",
+        token: "",
+        enabled: false
+      })
+
+    {:ok, view, _} = live(conn, ~p"/bo/channels/retrieval/whatsapp")
+
+    for button <- ["#new-config-button", "#edit-config-#{config.id}"] do
+      view |> element(button) |> render_click()
+
+      assert has_element?(
+               view,
+               ~s(#config-form input[name="form[settings][storage_mode]"][value="ram"])
+             )
+
+      assert has_element?(
+               view,
+               ~s(#config-form [data-select-value="db"][data-select-disabled="true"]),
+               "Coming soon"
+             )
+
+      assert has_element?(
+               view,
+               ~s(#config-form #whatsapp-setup-warning[data-auto-dismiss-duration="0"]),
+               "Restarting ZAQ clears session data"
+             )
+
+      refute has_element?(view, "#config-form #whatsapp-setup-warning [data-flash-dismiss]")
+
+      view |> element("#channel-config-modal button", "Cancel") |> render_click()
+    end
+  end
+
   test "shows empty state and modal controls", %{conn: conn} do
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 

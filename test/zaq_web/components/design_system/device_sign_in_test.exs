@@ -1,6 +1,9 @@
 defmodule ZaqWeb.Components.DesignSystem.DeviceSignInTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
   import Phoenix.LiveViewTest
+
+  alias Jido.Chat.WhatsApp.Pairing
   alias ZaqWeb.Components.DesignSystem.DeviceSignIn
 
   test "verification URL has an adjacent safe new-tab button and escaped code" do
@@ -78,5 +81,71 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignInTest do
     refute html =~ "OLD_CODE"
     refute html =~ "Open in new tab"
     refute DeviceSignIn.in_progress?(%{status: "unavailable"})
+  end
+
+  test "only a valid QR challenge renders a local image" do
+    value = "sample pairing material"
+    challenge = Pairing.authentication_presentation(%{phase: :pairing, qr: value}, nil)
+    html = render_presentation(challenge)
+    assert html =~ "data:image/png;base64,iVBOR"
+    refute html =~ value
+
+    for invalid <- ["", String.duplicate("x", 2049), nil] do
+      html = render_presentation(put_in(challenge.challenge.value, invalid))
+      assert html =~ "Unable to display"
+      refute html =~ "data:image"
+    end
+
+    expired = Pairing.authentication_presentation(%{phase: :expired, summary: "Expired"}, nil)
+    html = render_presentation(expired)
+    assert html =~ "Expired"
+    assert html =~ "Try again"
+    refute html =~ "data:image"
+  end
+
+  property "QR data stays hidden outside the challenge phase" do
+    check all(
+            value <- string(:alphanumeric, min_length: 16, max_length: 64),
+            phase <- member_of([:ready, :pending, :failed, :authenticated, :saved])
+          ) do
+      html =
+        render_presentation(%{
+          phase: phase,
+          challenge: %{type: :qr, value: value, expires_at: nil},
+          account: %{external_id: "+15550100123"}
+        })
+
+      refute html =~ value
+      refute html =~ "data:image"
+    end
+  end
+
+  test "confirmation identifies the account and distinguishes saved from connected" do
+    identity = %{phone_number: "+15550100123", display_name: "Support"}
+
+    presentation =
+      Pairing.authentication_presentation(%{phase: :confirm, identity: identity}, nil)
+
+    html = render_presentation(presentation, on_action: "confirm_account")
+    assert html =~ identity.phone_number
+    assert html =~ identity.display_name
+    assert html =~ "Confirm account"
+    assert html =~ ~s(phx-click="confirm_account")
+
+    for runtime_pending <- [true, false] do
+      receipt = %{id: 42, runtime_pending: runtime_pending}
+      saved = Pairing.authentication_presentation(%{phase: :saved, saved: receipt}, nil)
+      html = render_presentation(saved)
+      assert html =~ "Account saved."
+      assert html =~ "Waiting for WhatsApp" == runtime_pending
+      refute html =~ "Connected"
+    end
+  end
+
+  defp render_presentation(presentation, attrs \\ []) do
+    render_component(
+      &DeviceSignIn.device_sign_in/1,
+      Keyword.merge([id: "setup", attempt: presentation, provider_name: "WhatsApp"], attrs)
+    )
   end
 end

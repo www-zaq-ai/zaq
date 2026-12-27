@@ -75,7 +75,7 @@
       </div>
       <p class="font-mono text-sm font-bold text-black mb-1">No configs yet</p>
       <p class="font-mono text-[0.7rem] text-black/40">
-        Add a Mattermost connection to get started
+        Add a {@provider_label} connection to get started
       </p>
     </div>
 
@@ -1198,7 +1198,7 @@
         />
       </div>
 
-      <div :if={@kind != :data_source} class="mb-4">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Instance URL
         </label>
@@ -1211,7 +1211,7 @@
         />
       </div>
 
-      <div :if={@kind != :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-6">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot Token
         </label>
@@ -1240,7 +1240,7 @@
         </p>
       </div>
 
-      <div :if={@kind == :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :credential} class="mb-6">
         <% claim = oauth_claim_state_for_changeset(@changeset) %>
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Credential
@@ -1297,7 +1297,7 @@
         </p>
       </div>
 
-      <div :if={@kind != :data_source} class="mb-4">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot Username
         </label>
@@ -1314,7 +1314,7 @@
         </p>
       </div>
 
-      <div :if={@kind != :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-6">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot User ID
         </label>
@@ -1332,6 +1332,26 @@
           Mattermost user ID of the bot account
         </p>
       </div>
+
+      <section
+        :if={@config_auth_mode == :linked_device_preview}
+        id="whatsapp-setup"
+        class="zaq-layout-stack"
+      >
+        <ZaqWeb.Live.BO.Communication.WhatsAppSettings.session_storage id="whatsapp-setup" />
+        <ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in
+          :if={@modal == :new}
+          id="whatsapp-sign-in"
+          attempt={%{phase: :ready}}
+        >
+          <:instructions>
+            <p>
+              Open WhatsApp on your phone. Under <strong>Linked devices</strong>, choose
+              <strong>Link a device</strong> and scan the QR code.
+            </p>
+          </:instructions>
+        </ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in>
+      </section>
 
       <div class="flex items-center gap-3 mb-6">
         <input type="hidden" name="form[enabled]" value="false" />
@@ -1377,7 +1397,8 @@
         <button
           type="submit"
           form="config-form"
-          class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl font-bold bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-all"
+          disabled={@config_auth_mode == :linked_device_preview}
+          class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl font-bold bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {if @modal == :new, do: "Create", else: "Update"}
         </button>

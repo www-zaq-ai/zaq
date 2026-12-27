@@ -76,6 +76,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:provider_default_agent_value, provider_default_agent_value(first_config))
      |> assign(:selected_config_id, first_config && first_config.id)
      # config modal
+     |> assign(:config_auth_mode, config_auth_mode(kind, provider))
      |> assign(:modal, nil)
      |> assign(:changeset, nil)
      |> assign(:form, nil)
@@ -311,6 +312,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      socket
      |> assign(:changeset, changeset)
      |> assign(:form, to_form(changeset, as: :form))}
+  end
+
+  def handle_event(
+        "save",
+        _params,
+        %{assigns: %{config_auth_mode: :linked_device_preview}} = socket
+      ) do
+    {:noreply, socket}
   end
 
   def handle_event("save", %{"form" => params} = event, socket) do
@@ -799,6 +808,10 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # -------------------------------------------------------------------------
   # Private
   # -------------------------------------------------------------------------
+
+  defp config_auth_mode(:retrieval, "whatsapp"), do: :linked_device_preview
+  defp config_auth_mode(:data_source, _provider), do: :credential
+  defp config_auth_mode(_kind, _provider), do: :manual_bot
 
   defp fetch_posts(socket, channel_id, cursor_opts) do
     socket = assign(socket, :posts_status, :loading)
