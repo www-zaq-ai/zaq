@@ -1165,13 +1165,21 @@
     :if={@modal in [:new, :edit]}
     id="channel-config-modal"
     cancel_event="close_modal"
-    title={if @modal == :new, do: "New Config", else: "Edit Config"}
+    title={
+      config_modal_title(@modal, @config_auth_mode, @linked_device_presentation, @provider_label)
+    }
     max_width_class="zaq-modal--width-2xl"
   >
-    <h3 class="font-mono text-base font-bold text-black mb-1">
+    <h3
+      :if={@config_auth_mode != :linked_device || @modal != :new}
+      class="font-mono text-base font-bold text-black mb-1"
+    >
       {if @modal == :new, do: "New Config", else: "Edit Config"}
     </h3>
-    <p class="font-mono text-[0.7rem] text-black/40 mb-6">
+    <p
+      :if={@config_auth_mode != :linked_device || @modal != :new}
+      class="font-mono text-[0.7rem] text-black/40 mb-6"
+    >
       {if @modal == :new,
         do:
           if(@kind == :data_source,
@@ -1185,7 +1193,7 @@
       <input :if={@modal == :new} type="hidden" name="form[provider]" value={@provider} />
       <input type="hidden" name="form[kind]" value={Atom.to_string(@live_action)} />
 
-      <div class="mb-4">
+      <div :if={@config_auth_mode != :linked_device || @modal != :new} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Name
         </label>
@@ -1345,7 +1353,7 @@
           attempt={@linked_device_presentation}
           on_action={
             if BOActor.super_admin?(@current_user) and
-                 @linked_device_presentation.phase in [:ready, :failed, :cancel_failed],
+                 @linked_device_presentation.phase in [:failed, :cancel_failed],
                do: "authenticate_linked_device"
           }
           unavailable_message={

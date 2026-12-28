@@ -204,7 +204,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:modal, :new)
      |> assign(:changeset, changeset)
      |> assign(:form, to_form(changeset, as: :form))
-     |> assign(:modal_errors, [])}
+     |> assign(:modal_errors, [])
+     |> maybe_start_linked_device()}
   end
 
   def handle_event("open_modal", %{"action" => "edit", "id" => id}, socket) do
@@ -225,13 +226,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("authenticate_linked_device", _params, socket) do
-    %{config_auth_mode: mode, modal: modal, current_user: user} = socket.assigns
-
-    if mode == :linked_device and modal == :new and BOActor.super_admin?(user) do
-      {:noreply, LinkedDeviceSetup.start_or_retry(socket)}
-    else
-      {:noreply, socket}
-    end
+    {:noreply, maybe_start_linked_device(socket)}
   end
 
   def handle_event("open_new_credential", _params, socket) do
@@ -830,6 +825,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # -------------------------------------------------------------------------
   # Private
   # -------------------------------------------------------------------------
+
+  defp maybe_start_linked_device(
+         %{assigns: %{config_auth_mode: :linked_device, modal: :new}} = socket
+       ) do
+    if BOActor.super_admin?(socket.assigns.current_user),
+      do: LinkedDeviceSetup.start_or_retry(socket),
+      else: socket
+  end
+
+  defp maybe_start_linked_device(socket), do: socket
+
+  defp config_modal_title(:new, :linked_device, %{account: account}, _provider),
+    do: account.display_name || account.external_id
+
+  defp config_modal_title(:new, :linked_device, _, provider), do: "Link your #{provider} account"
+  defp config_modal_title(:new, _, _, _), do: "New Config"
+  defp config_modal_title(_, _, _, _), do: "Edit Config"
 
   defp apply_modal_transition({:keep_open, socket}), do: socket
 

@@ -173,8 +173,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     view = open_whatsapp_setup(conn)
     assert has_element?(view, "#configs-empty-state", "WhatsApp")
     assert has_element?(view, "#channel-config-modal #config-form")
-    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Generate QR code")
-    assert has_element?(view, "#config-form input[name='form[name]']")
+    assert has_element?(view, "#whatsapp-sign-in", "Preparing QR code")
+    refute has_element?(view, "#whatsapp-sign-in-action")
+    refute has_element?(view, "#config-form input[name='form[name]']")
     assert has_element?(view, "#config-form input[type='checkbox'][name='form[enabled]']")
     refute has_element?(view, "#config-form input[name='form[url]']")
     refute has_element?(view, "#config-form input[name='form[token]']")
@@ -185,8 +186,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
              "#channel-config-modal button[form='config-form'][disabled]",
              "Create"
            )
-
-    view |> element("#whatsapp-sign-in-action") |> render_click()
 
     assert_receive {:pairing_command, task,
                     %Event{request: %{op: :begin, provider: "whatsapp"}} = event}
@@ -220,6 +219,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
                     %Event{request: %{op: :begin} = request} = begin_event}
 
     assert request == %{op: :begin, provider: "whatsapp"}
+    render_click(view, "open_modal", %{"action" => "new"})
+    refute_receive {:pairing_command, _, _}
 
     pairing_reply(task, session, %{
       phase: :challenge,
@@ -265,7 +266,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     })
 
     html = render_async(view, 1_000)
-    assert html =~ "Review account"
+    assert has_element?(view, "#channel-config-modal h3", "Review account")
     assert html =~ "+15550001"
     assert html =~ "Review the linked WhatsApp account"
     assert html =~ "Confirming and saving this account are unavailable"
@@ -281,12 +282,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     refute Repo.get_by(ChannelConfig, provider: "whatsapp")
   end
 
+  test "WhatsApp uses the account number when there is no display name", %{conn: conn} do
+    view = open_whatsapp_setup(conn)
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}}}
+
+    pairing_reply(task, self(), %{phase: :authenticated, account: %{external_id: "+15550002"}})
+    render_async(view, 1_000)
+    assert has_element?(view, "#channel-config-modal h3", "+15550002")
+    refute has_element?(view, "#config-form input[name='form[name]']")
+  end
+
   test "closing during WhatsApp begin cancels its late handle before another attempt", %{
     conn: conn
   } do
     view = open_whatsapp_setup(conn)
     session = self()
-    view |> element("#whatsapp-sign-in-action") |> render_click()
     assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = first}
 
     view |> element("#channel-config-modal button", "Cancel") |> render_click()
@@ -316,7 +326,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     refute render_async(view, 1_000) =~ "channel-config-modal"
 
     view |> element("#new-config-button") |> render_click()
-    view |> element("#whatsapp-sign-in-action") |> render_click()
     assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = fresh}
     refute fresh.opts[:pairing_attempt] == first.opts[:pairing_attempt]
     send(task, {:pairing_response, {:error, :pairing_unavailable}})
@@ -328,7 +337,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     view = open_whatsapp_setup(conn)
     session = self()
 
-    view |> element("#whatsapp-sign-in-action") |> render_click()
     assert_receive {:pairing_command, begin_task, %Event{request: %{op: :begin}}}
 
     pairing_reply(begin_task, session, %{
@@ -379,7 +387,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     view = open_whatsapp_setup(conn)
     session = self()
 
-    view |> element("#whatsapp-sign-in-action") |> render_click()
     assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = first}
     pairing_reply(task, session, %{phase: :pending})
     assert render_async(view, 1_000) =~ "Waiting for approval"
@@ -407,7 +414,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
   test "an unconfirmed WhatsApp begin blocks another attempt until reload", %{conn: conn} do
     view = open_whatsapp_setup(conn)
-    view |> element("#whatsapp-sign-in-action") |> render_click()
     assert_receive {:pairing_command, task, %Event{request: %{op: :begin}}}
 
     send(task, {:pairing_response, {:error, {:rpc_failed, node(), :timeout}}})
@@ -490,13 +496,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
       assert has_element?(
                view,
-               ~s(#config-form input[name="form[settings][storage_mode]"][value="ram"])
+               ~s|#config-form input[type="hidden"][name="form[settings][storage_mode]"][value="ram"]:not([disabled])|
              )
+
+      assert has_element?(view, "#whatsapp-setup-storage legend", "Session storage")
+      assert has_element?(view, "#whatsapp-setup-storage strong", "RAM")
+      assert has_element?(view, "#whatsapp-setup-storage", "DB (Coming soon)")
 
       assert has_element?(
                view,
-               ~s(#config-form [data-select-value="db"][data-select-disabled="true"]),
-               "Coming soon"
+               ~s(#whatsapp-setup-storage-switch[role="switch"][value="db"][aria-checked="false"][disabled])
              )
 
       assert has_element?(
