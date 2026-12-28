@@ -396,6 +396,65 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert {:ok, %{count: 1}} = replace(actor, %{}, revision(%{}), [link(allowed)])
   end
 
+  test "a guarded workflow is unavailable in the picker, preview and save", %{actor: actor} do
+    workflow = condition_workflow("Guarded condition")
+    [node] = workflow.nodes
+
+    workflow =
+      workflow
+      |> Ecto.Changeset.change()
+      |> Ecto.Changeset.put_embed(:edges, [
+        %Zaq.Engine.Workflows.Step.Edge{
+          from: "start",
+          to: node.name,
+          condition: %{"field" => "is_dm", "op" => "eq", "value" => true}
+        }
+      ])
+      |> Repo.update!()
+
+    assert {:ok, detail} = read(actor, %{operation: :scope, scope: %{}})
+    refute Enum.any?(detail.workflows.entries, &(&1.id == workflow.id))
+
+    assert {:ok, %{decision: %{mode: :error}}} =
+             preview(actor, %{scope: %{}, rules: [link(workflow)], facts: %{"is_dm" => false}})
+
+    assert {:error, :condition_workflow_conditional_edge} =
+             replace(actor, %{}, revision(%{}), [link(workflow)])
+
+    assert IncomingMessageRouting.list_rules(%{}) == []
+    refute Repo.reload!(workflow).locked
+  end
+
+  test "preview validates a later invalid builder even when the first rule matches", %{
+    actor: actor
+  } do
+    first = condition_workflow("First match")
+
+    invalid =
+      %{
+        routing_mode: :none,
+        condition: %{
+          mode: :builder,
+          params: %{
+            "conditions" => [%{"key" => "not_a_routing_fact", "value" => true}]
+          }
+        }
+      }
+
+    workflow_count = Repo.aggregate(Workflow, :count)
+    rules = [link(first), invalid]
+
+    assert {:ok, %{decision: %{mode: :error}, checked: []}} =
+             preview(actor, %{scope: %{}, rules: rules, facts: %{"is_dm" => true}})
+
+    assert {:error, {:unknown_routing_fact, "not_a_routing_fact"}} =
+             replace(actor, %{}, revision(%{}), rules)
+
+    assert IncomingMessageRouting.list_rules(%{}) == []
+    assert Repo.aggregate(Workflow, :count) == workflow_count
+    refute Repo.reload!(first).locked
+  end
+
   test "workflow listing batches dependency and permission queries and checks transitive grants" do
     person = Repo.insert!(%Person{full_name: "Workflow administrator"})
     user = admin_fixture(%{must_change_password: false})

@@ -2002,7 +2002,8 @@ the [Person email normalization runbook](../operations/person-email-normalizatio
 ### Incoming Message Routing
 
 - `Zaq.Engine.IncomingMessageRoutingRule` is the single persistence model for incoming-message routing policy.
-- Routing rule writes enter the Engine node through action `:upsert_incoming_message_routing_rules`. The Engine command normalizes rule maps and reuses `IncomingMessageRouting.upsert_rule/2` and `delete_rule/1` for all persistence and validation.
+- Routing writes enter Engine through `:upsert_incoming_message_routing_rules`
+  with an explicit operation. See the write contracts below.
 - `Zaq.Engine.Messages.Incoming.RoutingContext` carries transport-derived routing facts: `channel_config_id`, `retrieval_channel_id`, `topic_id`, and normalized attributes.
 - Channels and BO Chat dispatch `%Incoming{}` to Engine with action `:route_incoming_message`.
 - `Zaq.Engine.IncomingMessageRouter` resolves Person identity, honors any explicit event `agent_selection`, resolves the most specific valid routing rule, and returns an executable `%Zaq.Event{}` for `NodeRouter` continuation.
@@ -2023,9 +2024,10 @@ only for chat. The seeded definition is available on fresh installations too.
 An eligible condition workflow is active and contains only approved read-only
 steps after composition. The routing validator checks access to each referenced
 definition, bounds the graph, restricts conditions to normalized routing facts,
-and requires a single terminal `Condition` using `on_fail: continue`. Edge
-mappings are excluded because they can override the validated condition inputs
-or parameters at execution.
+and requires a single terminal `Condition`. Every `Condition` must use
+`on_fail: continue`. Conditional edges and halting steps could leave the
+workflow without a decision, and edge mappings could override validated
+inputs or parameters.
 
 Condition evaluation supplies only typed routing facts and the trusted actor.
 `has_text` is true when the current incoming message contains non-whitespace
@@ -2054,13 +2056,23 @@ references in the deletion transaction.
 Person merges preserve each ordered condition and keep the survivor's rules
 first; two scopes with competing authored fallbacks cannot be merged.
 
-Confidential Back Office clients replace one exact scope at a time through the
-existing `:upsert_incoming_message_routing_rules` event. A `replace_scope`
-request supplies the scope revision and the complete ordered list. Saved IDs
-must belong to the scope; omitted rows are removed. A stale revision rejects
-the whole save. Legacy scope commands can update a legacy fallback; they must
-use a scoped save to change an authored **Always** rule. Bootstrap does not add
-a fallback to an existing custom list.
+Routing writes require an explicit operation; malformed or ambiguous
+operations are rejected before any write.
+
+- `replace_scope`: a confidential BO administrator supplies the exact scope,
+  revision and complete ordered list. Saved IDs must belong to that scope;
+  omitted rows are removed. A stale revision rejects the whole save.
+- `upsert_fallback`: the registered routing Action sends a list of fallback
+  commands. Each command includes the exact scope and `routing_mode` (`agent`,
+  `none` or `clear`). Agent mode also requires `configured_agent_id`. The batch
+  is atomic and requires a confidential BO administrator or an explicit
+  permission override from the trusted execution context. Use `replace_scope`
+  to edit an authored **Always** rule.
+- `insert_if_absent`: the confidential portal provisioner supplies a configured
+  agent ID to initialize global routing. The operation returns `inserted` or
+  `noop`; it preserves existing assignments, including explicit **None**, and
+  does not add a fallback to an existing custom list.
+
 The Back Office shows persisted rule counts for each exact scope. Open
 **Manage rules** on Global settings, a receiving connector, a retrieval channel,
 an IMAP mailbox, a widget, or a Person to edit that scope independently. For a
@@ -2068,8 +2080,9 @@ Person's specific channel, open that channel's edit dialog. Zero rules falls
 through to the next scope; **None** on a matching rule still emits
 the workflow-only event. The confidential preview event uses the same candidate
 selection and ephemeral executor on supplied facts, without capturing history
-or emitting delivery events. A draft preview requires the scope revision; a
-stale revision rejects the draft before evaluating it.
+or emitting delivery events. Before evaluating a draft, preview checks the
+scope revision and validates every draft rule, including rules that an earlier
+match would skip.
 
 **Upgrade: full cluster shutdown required**
 
@@ -2116,27 +2129,8 @@ assignments and absent/inherited rules are not rewritten by this cutover.
 
 Global settings displays an unset root selection as `Unconfigured`, separately
 from the explicit `None` choice. Neither is the removed `Default Zaq Agent`.
-BO chat's empty transient selection is `Default (routing)`:
-it still follows persisted routing rules, not a synthetic agent. Scoped selectors
-retain `Default` (clear/inherit) and their explicit `NONE` override.
-Saving Global `None` (value `"none"`) persists a terminal `:none` rule so later
-portal bootstrap cannot mistake the deliberate choice for uninitialized routing.
-Selecting `Unconfigured` (empty value), generic clear commands and
-`System.set_global_default_agent_id(nil)` remove the rule. The default global-ID
-getter still returns nil for both absent and None rules; BO opts into
-`include_none: true` to project an explicit None separately.
-
-Rule write commands accept a required `rules` list. Each rule carries optional scope keys (`person_id`, `channel_config_id`, `retrieval_channel_id`, `topic_id`), `routing_mode: "agent" | "none" | "clear"`, and `configured_agent_id` for agent mode. Example: `%{rules: [%{channel_config_id: 12, topic_id: "INBOX", routing_mode: "agent", configured_agent_id: 34}]}`. Single-rule updates submit a one-item list; IMAP mailbox saves use the same batch form so selected mailbox rules are updated through one standardized action call.
-
-A rule may specify `write_mode: "insert_if_absent"` for bootstrap. Engine uses the
-existing `upsert_rule/3` operation with `on_conflict: :nothing`, the same
-changeset/policy validation and a database insert with conflict-do-nothing,
-never a read followed by an upsert. Inserted rules return status `"inserted"`;
-an existing/concurrent winner returns `"noop"` without being changed. If that
-winner disappears before it can be read, `:routing_conflict_retry` is returned.
-Unknown write modes and insert-only clear commands are rejected. Omitted or
-`"upsert"` write mode retains normal administrative update semantics. This command
-extension does not expose another agent tool.
+BO chat's empty transient selection, `Default (routing)`, follows persisted
+routing rules.
 
 ### Messages — Outgoing (`Zaq.Engine.Messages.Outgoing`)
 

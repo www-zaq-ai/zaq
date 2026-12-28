@@ -51,7 +51,34 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
   def validate_link(workflow, lookup, authorized?, owned_ids \\ &owned_workflow_ids/1)
 
   def validate_link(workflow, lookup, authorized?, owned_ids) do
-    with {:ok, validated} <- validate_candidate(workflow, lookup, authorized?, true),
+    validate_link_candidate(workflow, lookup, authorized?, true, owned_ids)
+  end
+
+  @doc "Validates an external workflow selection before an unsaved rule can use it."
+  def prepare_link(id, authorized?) do
+    with {:ok, id} <- cast_workflow_id(id),
+         %Workflow{} = workflow <- Repo.get(Workflow, id),
+         {:ok, validated} <- validate_link(workflow, &Repo.get(Workflow, &1), authorized?) do
+      {:ok, workflow, validated}
+    else
+      nil -> {:error, :condition_workflow_not_found}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Checks an existing rule's workflow without creating or changing references."
+  def validate_kept_link(workflow, authorized?) do
+    validate_link_candidate(
+      workflow,
+      &Repo.get(Workflow, &1),
+      authorized?,
+      false,
+      &owned_workflow_ids/1
+    )
+  end
+
+  defp validate_link_candidate(workflow, lookup, authorized?, new_link?, owned_ids) do
+    with {:ok, validated} <- validate_candidate(workflow, lookup, authorized?, new_link?),
          :ok <- check_lock_ownership(validated.locked_workflow_ids, owned_ids) do
       {:ok, validated}
     end

@@ -558,13 +558,10 @@ mailbox. They must not resolve the destination agent or workflow; final routing 
 is resolved by Engine through `Zaq.Engine.IncomingMessageRouter` and
 `Zaq.Engine.IncomingMessageRoutingRule`.
 
-BO routing writes for global defaults, provider defaults, retrieval-channel assignments,
-and IMAP mailbox rules dispatch to Engine action `:upsert_incoming_message_routing_rules`.
-The registered tool `message.upsert_incoming_routing_rules` uses the same Engine dispatch
-path for agents and workflows. IMAP mailbox saves use the action's batch `rules` input.
-The People BO page uses the same action for person-scoped global, provider,
-retrieval-channel, and IMAP mailbox routing overrides; email person channels map to
-the receiving `email:imap` config, not `email:smtp` delivery config.
+Back Office manages routing one exact scope at a time through the
+[Engine routing write contract](engine.md#incoming-message-routing). Person
+overrides for email target the receiving `email:imap` config, not the
+`email:smtp` delivery config.
 
 ### `Zaq.Engine.Messages.Outgoing`
 

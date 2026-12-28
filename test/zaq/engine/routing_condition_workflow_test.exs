@@ -74,6 +74,32 @@ defmodule Zaq.Engine.RoutingConditionWorkflowTest do
     assert {:error, :condition_workflow_mapping_unsupported} = validate(workflow)
   end
 
+  test "rejects a conditional edge inside a referenced workflow" do
+    edge = %Edge{
+      from: "first",
+      to: "last",
+      condition: %{"field" => "passed", "op" => "eq", "value" => true}
+    }
+
+    child = save_workflow([condition("first"), condition("last")], edges: [edge])
+    root = save_workflow([reference("nested", child)])
+
+    assert {:error, :condition_workflow_conditional_edge} = validate(root)
+  end
+
+  test "rejects a nonterminal condition that can halt before the decision" do
+    edge = %Edge{from: "first", to: "last"}
+
+    for mode <- [nil, "halt"] do
+      workflow =
+        save_workflow([condition("first", %{"on_fail" => mode}), condition("last")],
+          edges: [edge]
+        )
+
+      assert {:error, {:condition_workflow_halting_step, "first"}} = validate(workflow)
+    end
+  end
+
   test "rejects overlarge graphs before expanding references" do
     workflow = save_workflow(Enum.map(1..65, &condition("condition_#{&1}")))
     assert {:error, :condition_workflow_too_large} = validate(workflow)

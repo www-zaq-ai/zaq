@@ -28,6 +28,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   alias Zaq.Utils.ParseUtils
 
   @rule_keys ~w(id routing_mode configured_agent_id condition)a
+  @destination_keys [:routing_mode, :configured_agent_id]
   @max_rules 100
 
   defp authorize(%Event{actor: actor, opts: opts}) do
@@ -56,12 +57,107 @@ defmodule Zaq.Engine.RoutingRuleSettings do
   defp workflow_access(nil), do: fn _id -> false end
   defp workflow_access(person), do: fn id -> Permissions.can?(person, :run, {"workflow", id}) end
 
+  @doc "Applies one explicitly selected and authorized routing write operation."
+  def write(%Event{request: request} = event) when is_map(request) do
+    case request |> Map.take([:operation, "operation"]) |> fields([:operation]) do
+      {:ok, %{operation: operation}} -> write_operation(operation, event)
+      _ -> {:error, :invalid_routing_request}
+    end
+  end
+
+  def write(_event), do: {:error, :invalid_routing_request}
+
+  defp write_operation(operation, event) when operation in [:replace_scope, "replace_scope"],
+    do: save(event)
+
+  defp write_operation(operation, event) when operation in [:upsert_fallback, "upsert_fallback"],
+    do: write_fallbacks(event)
+
+  defp write_operation(operation, event)
+       when operation in [:insert_if_absent, "insert_if_absent"],
+       do: initialize_global_fallback(event)
+
+  defp write_operation(_, _event), do: {:error, :invalid_routing_request}
+
+  defp write_fallbacks(%Event{request: request} = event) do
+    with :ok <- authorize_fallback_write(event),
+         {:ok, %{rules: rules}} when is_list(rules) <- fields(request, [:operation, :rules]),
+         {:ok, commands} <- fallback_commands(rules) do
+      RoutingWorkflowReferences.transact(fn ->
+        IncomingMessageRouting.apply_rule_commands(commands)
+      end)
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_routing_request}
+    end
+  end
+
+  defp authorize_fallback_write(%Event{opts: opts} = event) do
+    if opts[:confidential] == true and opts[:skip_permissions] == true do
+      :ok
+    else
+      with {:ok, _principal} <- authorize(event), do: :ok
+    end
+  end
+
+  defp fallback_commands(rules) do
+    rules
+    |> Enum.reduce_while({:ok, []}, fn rule, {:ok, commands} ->
+      case fallback_command(rule) do
+        {:ok, command} -> {:cont, {:ok, [command | commands]}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, commands} -> {:ok, Enum.reverse(commands)}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp fallback_command(rule) when is_map(rule) do
+    scope_keys = IncomingMessageRouting.scope_keys()
+
+    with {:ok, attrs} <- fields(rule, scope_keys ++ @destination_keys),
+         {:ok, scope} <- attrs |> Map.take(scope_keys) |> normalized_scope(),
+         {:ok, destination} <- fallback_destination(attrs) do
+      {:ok, Map.merge(scope, destination)}
+    end
+  end
+
+  defp fallback_command(_rule), do: {:error, :invalid_routing_request}
+
+  defp fallback_destination(%{routing_mode: mode}) when mode in [:clear, "clear"],
+    do: {:ok, %{routing_mode: :clear}}
+
+  defp fallback_destination(attrs), do: destination(attrs)
+
+  defp initialize_global_fallback(%Event{
+         actor: %{kind: :system, subject: "user-portal-provisioner"},
+         opts: opts,
+         request: request
+       }) do
+    with true <- opts[:confidential] == true,
+         {:ok, %{configured_agent_id: configured_agent_id}} <-
+           fields(request, [:operation, :configured_agent_id]),
+         {:ok, id} <- positive_id(configured_agent_id) do
+      IncomingMessageRouting.apply_rule_commands([
+        %{routing_mode: :agent, configured_agent_id: id, write_mode: :insert_if_absent}
+      ])
+    else
+      false -> {:error, :unauthorized}
+      _ -> {:error, :invalid_routing_request}
+    end
+  end
+
+  defp initialize_global_fallback(_event), do: {:error, :unauthorized}
+
   @doc "Applies a complete ordered list to the selected scope at the supplied revision."
   def save(%Event{request: request} = event) when is_map(request) do
     with {:ok, principal} <- authorize(event),
-         {:ok, scope} <- normalized_scope(field(request, :scope)),
-         revision when is_binary(revision) <- field(request, :revision),
-         rules when is_list(rules) and length(rules) <= @max_rules <- field(request, :rules) do
+         {:ok, %{scope: raw_scope, revision: revision, rules: rules}} <-
+           fields(request, [:operation, :scope, :revision, :rules]),
+         true <- is_binary(revision) and is_list(rules) and length(rules) <= @max_rules,
+         {:ok, scope} <- normalized_scope(raw_scope) do
       authorized? = workflow_access(principal)
 
       RoutingWorkflowReferences.transact(fn ->
@@ -79,14 +175,22 @@ defmodule Zaq.Engine.RoutingRuleSettings do
          {:ok, scope} <- scope(field(request, :scope)),
          facts when is_map(facts) <- field(request, :facts),
          {:ok, draft} <- preview_commands(scope, request) do
-      IncomingMessageRouting.preview(
-        preview_incoming(scope),
-        facts,
-        scope,
-        draft,
-        authorized?: workflow_access(principal),
-        chat_eligibility: field(request, :chat) == true
-      )
+      authorized? = workflow_access(principal)
+
+      case validate_preview_draft(scope, draft, authorized?) do
+        :ok ->
+          IncomingMessageRouting.preview(
+            preview_incoming(scope),
+            facts,
+            scope,
+            draft,
+            authorized?: authorized?,
+            chat_eligibility: field(request, :chat) == true
+          )
+
+        {:error, reason} ->
+          {:ok, %{decision: %{mode: :error, reason: reason}, checked: []}}
+      end
     else
       {:error, _} = error -> error
       _ -> {:error, :invalid_routing_request}
@@ -107,6 +211,50 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
       _ ->
         {:error, :invalid_routing_request}
+    end
+  end
+
+  defp validate_preview_draft(_scope, nil, _authorized?), do: :ok
+
+  defp validate_preview_draft(scope, commands, authorized?) do
+    each(commands, &validate_preview_command(scope, &1, authorized?))
+  end
+
+  defp validate_preview_command(scope, %{condition: {_, selection}} = command, authorized?) do
+    with {:ok, workflow_id} <- preview_workflow_id(selection, authorized?) do
+      attrs = rule_attrs(scope, command, workflow_id)
+
+      case IncomingMessageRouting.change_rule(command.rule, attrs) do
+        %{valid?: true} -> {:ok, nil}
+        _ -> {:error, :invalid_routing_destination}
+      end
+    end
+  end
+
+  defp preview_workflow_id({:keep, nil}, _authorized?), do: {:ok, nil}
+
+  defp preview_workflow_id({:build, params}, _authorized?) do
+    with {:ok, workflow, _validated} <- RoutingConditionWorkflow.prepare_builder(params),
+         do: {:ok, workflow.id}
+  end
+
+  defp preview_workflow_id({:link, id}, authorized?) do
+    with {:ok, workflow, _validated} <- RoutingWorkflowReferences.prepare_link(id, authorized?),
+         do: {:ok, workflow.id}
+  end
+
+  defp preview_workflow_id({:keep, id}, authorized?) do
+    case Repo.get(Workflow, id) do
+      %Workflow{} = workflow ->
+        with {:ok, _validated} <-
+               RoutingWorkflowReferences.validate_kept_link(
+                 workflow,
+                 keep_access(workflow, authorized?)
+               ),
+             do: {:ok, id}
+
+      nil ->
+        {:error, :condition_workflow_not_found}
     end
   end
 
@@ -514,14 +662,20 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   defp persist_command(
          scope,
-         %{rule: rule, attrs: attrs, condition: {mode, selection}},
+         %{rule: rule, condition: {_, selection}} = command,
          authorized?
        ) do
     with {:ok, workflow_id} <- select_workflow(selection),
-         attrs <- Map.merge(attrs, %{condition_mode: mode, condition_workflow_id: workflow_id}),
-         {:ok, saved} <- IncomingMessageRouting.upsert_rule(rule, Map.merge(scope, attrs)) do
+         {:ok, saved} <-
+           IncomingMessageRouting.upsert_rule(rule, rule_attrs(scope, command, workflow_id)) do
       update_references(rule, saved, selection, authorized?)
     end
+  end
+
+  defp rule_attrs(scope, %{attrs: attrs, condition: {mode, _}}, workflow_id) do
+    scope
+    |> Map.merge(attrs)
+    |> Map.merge(%{condition_mode: mode, condition_workflow_id: workflow_id})
   end
 
   defp select_workflow({:keep, id}), do: {:ok, id}
@@ -567,13 +721,8 @@ defmodule Zaq.Engine.RoutingRuleSettings do
          {:keep, workflow},
          authorized?
        ) do
-    case Repo.get(Workflow, workflow) do
-      %Workflow{managed_by: :incoming_routing} ->
-        RoutingWorkflowReferences.attach(id, workflow, &(&1 == workflow))
-
-      _ ->
-        RoutingWorkflowReferences.attach(id, workflow, authorized?)
-    end
+    allowed? = keep_access(Repo.get(Workflow, workflow), authorized?)
+    RoutingWorkflowReferences.attach(id, workflow, allowed?)
   end
 
   defp update_references(
@@ -583,6 +732,11 @@ defmodule Zaq.Engine.RoutingRuleSettings do
          authorized?
        ),
        do: RoutingWorkflowReferences.attach(id, workflow, authorized?, new_link: true)
+
+  defp keep_access(%Workflow{managed_by: :incoming_routing, id: id}, _authorized?),
+    do: &(&1 == id)
+
+  defp keep_access(_workflow, authorized?), do: authorized?
 
   defp each(items, call) do
     Enum.reduce_while(items, :ok, fn item, :ok ->

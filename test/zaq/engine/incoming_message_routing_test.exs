@@ -175,8 +175,9 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
       }
 
       event =
-        Zaq.Event.new(%{rules: [command]}, :engine,
-          opts: [action: :upsert_incoming_message_routing_rules]
+        Zaq.Event.new(%{operation: :insert_if_absent, configured_agent_id: agent.id}, :engine,
+          actor: %{kind: :system, subject: "user-portal-provisioner"},
+          opts: [action: :upsert_incoming_message_routing_rules, confidential: true]
         )
 
       assert %{response: {:ok, %{results: [%{status: "inserted"}]}}} =

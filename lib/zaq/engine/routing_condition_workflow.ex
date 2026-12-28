@@ -54,10 +54,16 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
   @doc "Evaluates an unsaved condition through the ephemeral runner without persisting it."
   def preview_builder(params, facts, deadline) do
     with {:ok, _remaining} <- remaining_budget(deadline),
-         {:ok, definition} <- managed_definition("Incoming routing condition", params),
-         {:ok, workflow} <- draft_workflow(definition) do
-      validated = %{workflow_id: workflow.id, snapshot: Workflows.serialize_steps(workflow)}
+         {:ok, workflow, validated} <- prepare_builder(params) do
       evaluate(workflow, validated, facts, nil, deadline)
+    end
+  end
+
+  @doc "Validates an unsaved builder definition and prepares its ephemeral execution snapshot."
+  def prepare_builder(params) do
+    with {:ok, definition} <- managed_definition("Incoming routing condition", params),
+         {:ok, workflow} <- draft_workflow(definition) do
+      {:ok, workflow, %{workflow_id: workflow.id, snapshot: Workflows.serialize_steps(workflow)}}
     end
   end
 
@@ -319,23 +325,41 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
   end
 
   defp validate_graph(%{"nodes" => nodes, "edges" => edges}) do
-    with :ok <- validate_mappings(edges),
+    with :ok <- validate_edges(edges),
          :ok <- validate_each(nodes, &validate_step/1) do
       parents = MapSet.new(edges, & &1["from"])
-      leaves = Enum.reject(nodes, &MapSet.member?(parents, &1["name"]))
+      {upstream, leaves} = Enum.split_with(nodes, &MapSet.member?(parents, &1["name"]))
 
       case leaves do
-        [%{"params" => %{"on_fail" => mode}}] when mode in ["continue", :continue] -> :ok
-        _ -> {:error, {:condition_terminal_output, Enum.map(leaves, & &1["name"])}}
+        [%{"params" => %{"on_fail" => mode}}] when mode in ["continue", :continue] ->
+          validate_each(upstream, &validate_nonhalting_step/1)
+
+        _ ->
+          {:error, {:condition_terminal_output, Enum.map(leaves, & &1["name"])}}
       end
     end
   end
 
-  defp validate_mappings(edges) do
-    if Enum.any?(edges, &Map.has_key?(&1, "mapping")),
-      do: {:error, :condition_workflow_mapping_unsupported},
-      else: :ok
+  # Pruning the only path to the decision produces an incomplete run, not false.
+  defp validate_edges(edges) do
+    cond do
+      Enum.any?(edges, &Map.has_key?(&1, "condition")) ->
+        {:error, :condition_workflow_conditional_edge}
+
+      Enum.any?(edges, &Map.has_key?(&1, "mapping")) ->
+        {:error, :condition_workflow_mapping_unsupported}
+
+      true ->
+        :ok
+    end
   end
+
+  defp validate_nonhalting_step(%{"params" => %{"on_fail" => mode}})
+       when mode in ["continue", :continue],
+       do: :ok
+
+  defp validate_nonhalting_step(%{"name" => name}),
+    do: {:error, {:condition_workflow_halting_step, name}}
 
   defp validate_step(%{"type" => "action", "module" => module, "params" => params} = node)
        when module in @condition_modules do

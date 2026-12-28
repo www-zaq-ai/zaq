@@ -589,17 +589,18 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp evaluate_condition(:preview_workflow, id, context) do
-    with {:ok, id} <- Ecto.UUID.cast(id),
-         %Workflow{} = workflow <- Repo.get(Workflow, id),
-         {:ok, validated} <-
-           RoutingWorkflowReferences.validate_link(
-             workflow,
-             &Repo.get(Workflow, &1),
-             context.authorized?
-           ) do
-      RoutingConditionWorkflow.evaluate(workflow, validated, context.facts, nil, context.deadline)
-    else
-      _ -> {:error, :condition_workflow_unavailable}
+    case RoutingWorkflowReferences.prepare_link(id, context.authorized?) do
+      {:ok, workflow, validated} ->
+        RoutingConditionWorkflow.evaluate(
+          workflow,
+          validated,
+          context.facts,
+          nil,
+          context.deadline
+        )
+
+      {:error, _} ->
+        {:error, :condition_workflow_unavailable}
     end
   end
 

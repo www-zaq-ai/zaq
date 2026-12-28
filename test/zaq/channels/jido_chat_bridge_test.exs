@@ -1620,7 +1620,14 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "run_pipeline event carries normalized actor" do
-      :ok = Zaq.System.set_global_default_agent_id(insert_configured_agent(true).id)
+      agent = insert_configured_agent(true)
+
+      {:ok, _} =
+        IncomingMessageRouting.upsert_rule(%{}, %{
+          routing_mode: :agent,
+          configured_agent_id: agent.id
+        })
+
       Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
       Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
@@ -1653,7 +1660,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       channel_agent = insert_configured_agent(true)
@@ -1677,7 +1684,11 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       insert_channel_routing_rule(retrieval_channel, channel_agent)
 
-      :ok = Zaq.System.set_global_default_agent_id(global_agent.id)
+      {:ok, _} =
+        IncomingMessageRouting.upsert_rule(%{}, %{
+          routing_mode: :agent,
+          configured_agent_id: global_agent.id
+        })
 
       incoming = %ChatIncoming{
         text: "route me",
@@ -1702,7 +1713,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       inactive_channel_agent = insert_configured_agent(false)
@@ -1748,7 +1759,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       channel_agent = insert_configured_agent(true, false)
@@ -1794,10 +1805,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
-      :ok = Zaq.System.set_global_default_agent_id(nil)
+      {:ok, _} = IncomingMessageRouting.delete_rule(%{})
 
       config =
         insert_channel_config(%{
@@ -1829,7 +1840,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       config =

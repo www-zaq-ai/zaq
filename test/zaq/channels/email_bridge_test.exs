@@ -782,12 +782,17 @@ defmodule Zaq.Channels.EmailBridgeTest do
       Application.put_env(:zaq, :email_bridge_node_router_module, CapturingNodeRouterStub)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       config = insert_imap_channel_config(%{})
       global_agent = insert_configured_agent(true)
-      :ok = Zaq.System.set_global_default_agent_id(global_agent.id)
+
+      {:ok, _} =
+        IncomingMessageRouting.upsert_rule(%{}, %{
+          routing_mode: :agent,
+          configured_agent_id: global_agent.id
+        })
 
       payload = %{"body_text" => "hello"}
       sink_opts = [adapter: IncomingAdapterStub, mailbox: "INBOX"]
@@ -805,10 +810,10 @@ defmodule Zaq.Channels.EmailBridgeTest do
       Application.put_env(:zaq, :email_bridge_node_router_module, CapturingNodeRouterStub)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
-      :ok = Zaq.System.set_global_default_agent_id(nil)
+      {:ok, _} = IncomingMessageRouting.delete_rule(%{})
 
       config =
         insert_imap_channel_config(%{settings: %{"imap" => %{"selected_mailboxes" => ["INBOX"]}}})
@@ -827,10 +832,10 @@ defmodule Zaq.Channels.EmailBridgeTest do
       Application.put_env(:zaq, :email_bridge_node_router_module, CapturingNodeRouterStub)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
-      :ok = Zaq.System.set_global_default_agent_id(nil)
+      {:ok, _} = IncomingMessageRouting.delete_rule(%{})
 
       config = %{
         provider: "email:imap",
@@ -855,7 +860,7 @@ defmodule Zaq.Channels.EmailBridgeTest do
       Application.put_env(:zaq, :email_bridge_node_router_module, CapturingNodeRouterStub)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       config = %{

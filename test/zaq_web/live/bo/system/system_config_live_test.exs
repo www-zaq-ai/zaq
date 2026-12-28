@@ -4945,7 +4945,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       assert %{routing_mode: :agent, configured_agent_id: id} =
                IncomingMessageRouting.get_rule(%{})
 
-      assert id == System.get_global_default_agent_id()
+      assert {:ok, %{id: ^id}} = Agent.get_agent_by_name("ZAQ Assistant")
     end
 
     test "saved None survives reload and subsequent portal activation", %{conn: conn, user: user} do
@@ -5006,7 +5006,11 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLiveTest do
       add_always(editor, agent.id)
 
       assert render_click(editor, "save_rules") =~ "Always → #{agent.name}"
-      assert System.get_global_default_agent_id() == agent.id
+
+      assert %{routing_mode: :agent, configured_agent_id: id} =
+               IncomingMessageRouting.get_rule(%{})
+
+      assert id == agent.id
     end
 
     test "a stale global save reports a conflict and preserves the other writer's rule", %{
