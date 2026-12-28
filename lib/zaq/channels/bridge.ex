@@ -35,6 +35,8 @@ defmodule Zaq.Channels.Bridge do
   @callback start_runtime(runtime_target(), keyword()) :: :ok | {:error, term()}
   @callback stop_runtime(map()) :: :ok | {:error, term()}
   @callback sync_runtime(map() | nil, map()) :: :ok | {:error, term()}
+  @callback sync_runtime(nil, map(), keyword()) :: :ok | {:error, term()}
+  @callback cleanup_connection(map(), pid() | nil, keyword()) :: {:ok, term()} | {:error, term()}
   @callback sync_provider_runtime(runtime_target()) :: :ok | {:error, term()}
   @callback sync_provider_runtime(runtime_target(), keyword()) :: :ok | {:error, term()}
   @callback build_runtime_specs(map()) :: {:ok, {map() | nil, list()}} | {:error, term()}
@@ -53,6 +55,8 @@ defmodule Zaq.Channels.Bridge do
                       start_runtime: 2,
                       stop_runtime: 1,
                       sync_runtime: 2,
+                      sync_runtime: 3,
+                      cleanup_connection: 3,
                       sync_provider_runtime: 1,
                       sync_provider_runtime: 2,
                       runtime_update_enabled_enabled: 2,
@@ -329,6 +333,10 @@ defmodule Zaq.Channels.Bridge do
     end
   end
 
+  @doc "Whether this provider authenticates a linked device before connector creation."
+  def linked_device?(provider),
+    do: match?(%{ingress_mode: :linked_device}, provider_config(provider))
+
   @doc "Maps provider string keys to configured bridge keys."
   @spec provider_to_bridge_key(String.t()) :: atom() | nil
   def provider_to_bridge_key(@smtp_provider), do: :email
@@ -403,7 +411,7 @@ defmodule Zaq.Channels.Bridge do
 
   defp dispatch_auth_handshake(bridge, provider, mode, context, params) do
     provider_mode =
-      if Access.get(provider_config(provider), :ingress_mode) == :linked_device do
+      if linked_device?(provider) do
         :provisional
       else
         :configured
@@ -423,7 +431,7 @@ defmodule Zaq.Channels.Bridge do
   def fetch_connection_details(provider) do
     case ChannelConfig.get_by_provider(to_string(provider)) do
       nil -> %{}
-      config -> %{url: config.url, token: config.token}
+      config -> fetch_connection_details_for_config(config)
     end
   end
 
@@ -434,10 +442,14 @@ defmodule Zaq.Channels.Bridge do
   def fetch_connection_details_for_config(config) when is_map(config) do
     runtime_config = ChannelConfig.to_runtime_config(config)
 
-    %{
+    details = %{
       url: Map.get(runtime_config, :url) || Map.get(runtime_config, "url"),
       token: Map.get(runtime_config, :token) || Map.get(runtime_config, "token")
     }
+
+    if linked_device?(Map.get(config, :provider) || Map.get(config, "provider")),
+      do: Map.put(details, :id, Map.get(config, :id) || Map.get(config, "id")),
+      else: details
   end
 
   @doc "Fetches an enabled connector by provider; supply its ID if the provider is ambiguous."

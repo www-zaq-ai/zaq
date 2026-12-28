@@ -1018,8 +1018,28 @@ and the original params. The confidential linked-device Action checks that the
 current BO user is a super admin and passes the provider and trusted owner/attempt
 tuple separately from the request. The Channels registry's
 `ingress_mode: :linked_device` selects provisional authentication.
-JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`. WhatsApp
-pairing uses temporary in-memory storage. Engine Connect owns OAuth grants.
+JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`.
+Confirmation uses the displayed account ID and the original session owner.
+The private sink delegates authentication requests to `AuthenticateLinkedDevice`.
+This Action sends the confirmed account and host records to Engine in a confidential
+event and passes the prepared connection to `CommunicationBridge.sync_config_runtime/3` after Engine authorizes
+activation. Engine saves the connector and credential together. Saved
+startup stays blocked until the adapter finishes writing files and requests
+activation. A pending activation can be retried on the same session.
+`JidoChatBridge.runtime_options/2` builds the sink and storage options for pairing and saved startup.
+Settings supplies history and storage defaults together. WhatsApp routes only
+`:creds` to the host. Amarula stores the remaining namespaces in a subdirectory
+per profile. Trusted runtime options can supply `:storage_namespaces` and
+`:storage_root` through `:pairing_runtime`
+at sign-in and the matching listener options at startup. Omitted routes retain
+adapter defaults. Engine Connect owns OAuth grants.
+
+Ingress queries the current listener through the shared `:auth_status` protocol.
+For outbound messages the adapter resolves the saved binding through the
+connector's trusted sink, using the same lookup as startup.
+Disabling stops the listener and retains the profile. Archive requests logout
+from the active listener. Offline cleanup removes local data and warns the
+operator that remote logout could not be confirmed.
 
 Shared routing helpers pass normalized incoming envelopes to Engine admission.
 Engine persists the prompt before Agent execution and finalizes the outcome before
@@ -1049,7 +1069,9 @@ data-source connector refreshes also update capability data and failure state.
 ### Ingress flow
 
 1. The adapter listener calls `from_listener/3` (configured as `sink_mfa` target).
-2. `from_listener/3` ensures the runtime is started and looks up the `State` pid.
+2. `from_listener/3` handles private authentication and storage requests before
+   chat processing. Storage goes directly to Engine via a confidential event.
+   For chat payloads the bridge starts the runtime and looks up the `State` pid.
 3. `State.process_listener_payload/4` branches on the payload shape:
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.

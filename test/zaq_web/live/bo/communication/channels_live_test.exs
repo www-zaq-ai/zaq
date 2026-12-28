@@ -202,7 +202,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     refute render_async(view, 1_000) =~ "whatsapp-setup"
   end
 
-  test "WhatsApp displays replacement QR codes and reviews an account with confirmation disabled",
+  test "WhatsApp displays replacement QR codes and enables confirmation only after account review",
        %{
          conn: conn
        } do
@@ -269,8 +269,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert has_element?(view, "#channel-config-modal h3", "Review account")
     assert html =~ "+15550001"
     assert html =~ "Review the linked WhatsApp account"
-    assert html =~ "Confirming and saving this account are unavailable"
-    assert has_element?(view, "#whatsapp-sign-in-action[disabled]", "Confirm account")
+    refute html =~ "Confirming and saving this account are unavailable"
+    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Confirm account")
 
     assert has_element?(
              view,
@@ -280,6 +280,40 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     refute html =~ inspect(session)
     refute Repo.get_by(ChannelConfig, provider: "whatsapp")
+  end
+
+  test "confirmation uses the reviewed account and retries pending activation on the same session",
+       %{conn: conn} do
+    view = open_whatsapp_setup(conn)
+    session = self()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :begin}} = start}
+    render_click(view, "confirm_linked_device", %{"account_id" => "other"})
+    refute_receive {:pairing_command, _, _}
+    pairing_reply(task, session, %{phase: :authenticated, account: %{external_id: "+15550001"}})
+    render_async(view, 1_000)
+    assert has_element?(view, "#whatsapp-sign-in-action:enabled", "Confirm account")
+    render_click(view, "confirm_linked_device", %{"account_id" => "other"})
+
+    assert_receive {:pairing_command, task, %Event{request: request} = event}
+
+    assert request == %{
+             op: :confirm,
+             account_id: "+15550001",
+             provider: "whatsapp",
+             session: session
+           }
+
+    assert event.opts[:pairing_attempt] == start.opts[:pairing_attempt]
+    assert event.opts[:confidential]
+    render_click(view, "confirm_linked_device", %{})
+    refute_receive {:pairing_command, _, _}
+    pairing_reply(task, session, %{phase: :saved, receipt: %{id: 42}, runtime_pending: true})
+    assert render_async(view, 1_000) =~ "Account saved."
+    view |> element("#whatsapp-sign-in-action", "Try again") |> render_click()
+    assert_receive {:pairing_command, task, %Event{request: %{op: :retry, session: ^session}}}
+    pairing_reply(task, session, %{phase: :saved, receipt: %{id: 42}, runtime_pending: false})
+    assert render_async(view, 1_000) =~ "Account linked."
+    refute has_element?(view, "#whatsapp-sign-in")
   end
 
   test "WhatsApp uses the account number when there is no display name", %{conn: conn} do
@@ -476,7 +510,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert has_element?(view, "#config-form")
   end
 
-  test "new and edit show RAM, unavailable database storage and a persistent warning", %{
+  test "new and edit explain encrypted credentials and local session files", %{
     conn: conn
   } do
     config =
@@ -494,27 +528,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     for button <- ["#new-config-button", "#edit-config-#{config.id}"] do
       view |> element(button) |> render_click()
 
-      assert has_element?(
-               view,
-               ~s|#config-form input[type="hidden"][name="form[settings][storage_mode]"][value="ram"]:not([disabled])|
-             )
-
       assert has_element?(view, "#whatsapp-setup-storage legend", "Session storage")
-      assert has_element?(view, "#whatsapp-setup-storage strong", "RAM")
-      assert has_element?(view, "#whatsapp-setup-storage", "DB (Coming soon)")
 
       assert has_element?(
                view,
-               ~s(#whatsapp-setup-storage-switch[role="switch"][value="db"][aria-checked="false"][disabled])
+               "#whatsapp-setup-storage",
+               "encrypts the linked device credentials in the database"
              )
 
       assert has_element?(
                view,
-               ~s(#config-form #whatsapp-setup-warning[data-auto-dismiss-duration="0"]),
-               "Restarting ZAQ clears session data"
+               "#whatsapp-setup-storage",
+               "Other session data stays in local files"
              )
 
-      refute has_element?(view, "#config-form #whatsapp-setup-warning [data-flash-dismiss]")
+      refute has_element?(view, "#whatsapp-setup-storage-switch")
+      refute has_element?(view, "#config-form input[name='form[settings][storage_mode]']")
+      refute has_element?(view, "#whatsapp-setup-warning")
 
       view |> element("#channel-config-modal button", "Cancel") |> render_click()
     end

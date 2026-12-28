@@ -10,6 +10,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Accounts.People
   alias Zaq.Channels.Events, as: ChannelsEvents
   alias Zaq.Contracts.Record
+  alias Zaq.Engine.Actions.ConfirmLinkedDevice
+  alias Zaq.Engine.Actions.LinkedDeviceStorage
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
   alias Zaq.Engine.Actions.SaveEmailConnector
@@ -729,6 +731,26 @@ defmodule Zaq.Engine.Api do
         _context
       ) do
     %{event | response: DataSources.reconcile_archived_config_watches(id)}
+  end
+
+  def handle_event(%Event{} = event, action, _context)
+      when action in [:linked_device_storage, :confirm_linked_device] do
+    handler =
+      if action == :linked_device_storage, do: LinkedDeviceStorage, else: ConfirmLinkedDevice
+
+    context = %{
+      actor: event.actor,
+      confidential: event.opts[:confidential],
+      device: event.opts[:device_context]
+    }
+
+    response =
+      case handler.run(%{request: event.request}, context) do
+        {:ok, %{result: result}} -> result
+        {:error, _} = error -> error
+      end
+
+    %{event | request: nil, opts: Keyword.delete(event.opts, :device_context), response: response}
   end
 
   def handle_event(%Event{} = event, :connect_fetch_credential, _context) do

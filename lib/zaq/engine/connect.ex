@@ -140,6 +140,29 @@ defmodule Zaq.Engine.Connect do
     |> get_credential(id)
   end
 
+  @doc "Reads a scoped API key without treating unreadable ciphertext as an absent value."
+  def fetch_api_key(scope, filters) when is_binary(scope) and is_list(filters) do
+    query =
+      [access_scopes: [scope], filters: filters]
+      |> credential_query()
+      |> where([c], c.auth_kind == "api_key")
+      |> select([c], {c.id, c.metadata, fragment("?::text", c.api_key)})
+
+    case Repo.one(query, @credential_query_opts) do
+      nil ->
+        {:error, :not_found}
+
+      {id, metadata, nil} ->
+        {:ok, id, metadata, nil}
+
+      {id, metadata, ciphertext} ->
+        case SecretConfig.decrypt_strict(ciphertext) do
+          {:ok, value} when is_binary(value) and value != "" -> {:ok, id, metadata, value}
+          _ -> {:error, :unreadable_secret}
+        end
+    end
+  end
+
   defp get_credential(query, id) do
     case Repo.get(query, id, @credential_query_opts) do
       %Credential{} = credential -> {:ok, credential}

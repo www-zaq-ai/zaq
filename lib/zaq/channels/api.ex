@@ -96,7 +96,8 @@ defmodule Zaq.Channels.Api do
       actor: event.actor,
       confidential: event.opts[:confidential],
       owner: event.opts[:pairing_owner],
-      attempt: event.opts[:pairing_attempt]
+      attempt: event.opts[:pairing_attempt],
+      runtime_opts: Keyword.get(event.opts, :pairing_runtime, [])
     }
 
     response =

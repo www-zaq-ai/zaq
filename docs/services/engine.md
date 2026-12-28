@@ -700,6 +700,29 @@ remain available after Oban status expires.
 
 ### Connect storage (`Zaq.Engine.Connect`)
 
+#### Linked-device storage
+
+`LinkedDeviceCredentials` uses the existing encrypted `connect_credentials.api_key`
+field for one complete, opaque record supplied by the adapter. Its trusted
+`access_scope` is `linked_device`. The credential has no grants. The unique
+credential name includes the provider and pairing attempt ID so concurrent
+confirmations cannot commit duplicate profiles. Its metadata holds the connector ID,
+the confirmed account ID, pairing attempt, namespace, record key and an
+encrypted, stable profile identifier.
+
+Engine provisioning and startup require an enabled linked-device retrieval connector
+with the confirmed account ID in `settings["account_id"]`. The private storage
+Action rechecks the connector, account and binding on each confidential request.
+The sink retained from pairing must match the original attempt. A saved
+listener must match the connector ID and Engine-issued binding.
+An absent key returns `:error`. Decryption failure returns a storage error so
+the adapter cannot mistake corruption for a new account. Clearing a profile
+removes the value and invalidates the binding for subsequent writes.
+Before archive, Engine marks the exact credential for deletion to block new
+reads and writes. Channels clears that profile through the adapter. Engine
+then verifies the cleared credential and deletes it in the archive transaction.
+If cleanup fails, the connector remains available for an archive retry.
+
 #### Canonical credential-bound storage (`zaq-jrg.1`)
 
 - `Credential.personal_credential_policy` is `:disabled` (default), `:optional`,

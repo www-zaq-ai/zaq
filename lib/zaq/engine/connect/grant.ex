@@ -116,6 +116,10 @@ defmodule Zaq.Engine.Connect.Grant do
 
   @doc "Builds a canonical storage changeset from trusted configuration, without copying secrets."
   @spec credential_changeset(t(), Zaq.Engine.Connect.Credential.t(), map()) :: Ecto.Changeset.t()
+  def credential_changeset(grant, %{access_scope: "linked_device"}, _attrs) do
+    grant |> change() |> add_error(:credential_id, "linked devices cannot receive grants")
+  end
+
   def credential_changeset(grant, credential, attrs) do
     derived_fields = [
       :credential_id,

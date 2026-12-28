@@ -29,6 +29,11 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
         |> present(%{phase: :pending, summary: "Preparing QR code"})
         |> command(attempt, :begin)
 
+      {:saved, %{operation: nil} = attempt} ->
+        socket
+        |> command(attempt, :retry)
+        |> present(%{phase: :pending, summary: "Starting the saved connection…"})
+
       {:failed, %{operation: nil} = attempt} ->
         socket
         |> command(attempt, :retry)
@@ -42,13 +47,34 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
     end
   end
 
+  def confirm(socket) do
+    with %{phase: :authenticated, account: %{external_id: account}} <-
+           socket.assigns.linked_device_presentation,
+         %{operation: nil, session: session} = attempt when is_pid(session) <-
+           socket.private[:linked_device_setup] do
+      socket
+      |> command(attempt, :confirm, %{account_id: account})
+      |> present(%{phase: :pending, summary: "Saving this account…"})
+    else
+      _ -> socket
+    end
+  end
+
   def close(socket) do
     case {socket.assigns.linked_device_presentation.phase, socket.private[:linked_device_setup]} do
       {phase, _} when phase in [:cancelling, :cancel_failed, :begin_unconfirmed] ->
         {:keep_open, socket}
 
+      {:saved, _} ->
+        id = socket.assigns.linked_device_presentation.receipt.id
+        {:close, socket} = finish_close(socket)
+        {:pending_activation, id, socket}
+
       {_, nil} ->
         finish_close(socket)
+
+      {_, %{operation: :confirm}} ->
+        {:keep_open, socket}
 
       {_, %{operation: :begin}} ->
         {:keep_open, show_cancelling(socket)}
@@ -96,6 +122,24 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
 
   defp complete_command(socket, %{operation: :begin} = attempt, result),
     do: complete_begin(socket, attempt, result)
+
+  defp complete_command(
+         socket,
+         %{session: session} = attempt,
+         {:ok, %{session: session, phase: :saved, receipt: %{id: id}, runtime_pending: pending}}
+       )
+       when is_integer(id) do
+    if pending do
+      show_result(socket, attempt, %{
+        phase: :saved,
+        runtime_pending: true,
+        receipt: %{id: id}
+      })
+    else
+      {:close, socket} = finish_close(socket)
+      {:saved, id, socket}
+    end
+  end
 
   defp complete_command(
          socket,
@@ -169,7 +213,7 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
 
     case socket.private[:linked_device_setup] do
       %{id: id, session: session, operation: nil}
-      when is_pid(session) and presentation.phase in [:pending, :challenge, :authenticated] ->
+      when is_pid(session) and presentation.phase in [:pending, :challenge] ->
         DeviceSignInPolling.schedule_attempt(socket, id, @poll_event)
 
       _ ->
@@ -200,10 +244,10 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
 
   defp presentation_summary(%{phase: phase}), do: %{phase: phase}
 
-  defp command(socket, attempt, operation) do
+  defp command(socket, attempt, operation, fields \\ %{}) do
     owner = self()
     actor = BOActor.build(socket.assigns.current_user)
-    request = %{op: operation, provider: socket.assigns.provider}
+    request = Map.merge(fields, %{op: operation, provider: socket.assigns.provider})
     request = if attempt.session, do: Map.put(request, :session, attempt.session), else: request
 
     event =

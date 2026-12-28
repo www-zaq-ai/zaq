@@ -225,6 +225,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     {:noreply, socket |> LinkedDeviceSetup.close() |> apply_modal_transition()}
   end
 
+  def handle_event("confirm_linked_device", _params, socket) do
+    if socket.assigns.config_auth_mode == :linked_device and socket.assigns.modal == :new and
+         BOActor.super_admin?(socket.assigns.current_user),
+       do: {:noreply, LinkedDeviceSetup.confirm(socket)},
+       else: {:noreply, socket}
+  end
+
   def handle_event("authenticate_linked_device", _params, socket) do
     {:noreply, maybe_start_linked_device(socket)}
   end
@@ -432,7 +439,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       {:ok, result} ->
         {:noreply,
          socket
-         |> delete_config_success_socket()
+         |> refresh_config_list()
          |> put_archive_result_flash(result, "Channel config archived.")}
 
       {:error, :connector_not_found} ->
@@ -440,6 +447,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
          socket
          |> assign(:confirm_delete, nil)
          |> put_flash(:error, "Config not found.")}
+
+      {:error, {:ingress_teardown_failed, _}}
+      when socket.assigns.config_auth_mode == :linked_device ->
+        {:noreply,
+         socket
+         |> assign(:confirm_delete, nil)
+         |> put_flash(
+           :error,
+           "Device cleanup could not be confirmed. Check the linked device before retrying deletion."
+         )}
 
       {:error, {:ingress_teardown_failed, reason}} ->
         {:noreply,
@@ -845,6 +862,23 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp apply_modal_transition({:keep_open, socket}), do: socket
 
+  defp apply_modal_transition({result, id, socket})
+       when result in [:saved, :pending_activation] do
+    socket =
+      {:close, socket}
+      |> apply_modal_transition()
+      |> assign(:selected_config_id, id)
+      |> refresh_config_list()
+
+    case result do
+      :saved ->
+        put_flash(socket, :info, "Account linked.")
+
+      :pending_activation ->
+        put_flash(socket, :error, "Account saved. Connection setup is incomplete.")
+    end
+  end
+
   defp apply_modal_transition({:close, socket}) do
     socket
     |> assign(:modal, nil)
@@ -857,7 +891,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     |> assign(:credential_errors, [])
   end
 
-  defp config_auth_mode(:retrieval, "whatsapp"), do: :linked_device
+  defp config_auth_mode(:retrieval, provider),
+    do: if(Bridge.linked_device?(provider), do: :linked_device, else: :manual_bot)
+
   defp config_auth_mode(:data_source, _provider), do: :credential
   defp config_auth_mode(_kind, _provider), do: :manual_bot
 
@@ -1312,6 +1348,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
           "#{message} Runtime sync is pending: #{inspect(result.runtime)}"
         )
 
+      result.ingress == {:warning, :offline_cleanup} ->
+        put_flash(
+          socket,
+          :info,
+          "#{message} Local data removed. Check the linked device on your phone and unlink it if still listed."
+        )
+
       match?({:warning, _}, result.ingress) ->
         {:warning, reason} = result.ingress
 
@@ -1326,7 +1369,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     end
   end
 
-  defp delete_config_success_socket(socket) do
+  defp refresh_config_list(socket) do
     configs = list_configs(socket.assigns.provider)
     first_config = selected_config(configs, selected_id(socket))
 

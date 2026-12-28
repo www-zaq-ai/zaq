@@ -82,7 +82,13 @@ defmodule ZaqWeb.Components.DesignSystem.DeviceSignIn do
   end
 
   defp authentication(assigns) do
-    assigns = assign(assigns, :action, authentication_action(assigns.presentation.phase))
+    action =
+      case assigns.presentation do
+        %{phase: :saved, runtime_pending: true} -> "Try again"
+        %{phase: phase} -> authentication_action(phase)
+      end
+
+    assigns = assign(assigns, :action, action)
 
     ~H"""
     <div class="zaq-layout-stack zaq-text-body">

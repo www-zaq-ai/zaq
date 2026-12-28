@@ -1352,18 +1352,24 @@
           id="whatsapp-sign-in"
           attempt={@linked_device_presentation}
           on_action={
-            if BOActor.super_admin?(@current_user) and
-                 @linked_device_presentation.phase in [:failed, :cancel_failed],
-               do: "authenticate_linked_device"
+            if BOActor.super_admin?(@current_user) do
+              case @linked_device_presentation.phase do
+                :authenticated ->
+                  "confirm_linked_device"
+
+                phase when phase in [:failed, :cancel_failed, :saved] ->
+                  "authenticate_linked_device"
+
+                _ ->
+                  nil
+              end
+            end
           }
-          unavailable_message={
-            if @linked_device_presentation.phase == :authenticated,
-              do: "Confirming and saving this account are unavailable. Cancel to end sign-in.",
-              else: "A super admin can start WhatsApp sign-in."
-          }
+          unavailable_message="A super admin can link this account."
         >
           <:instructions :if={
             @linked_device_presentation.phase not in [
+              :saved,
               :cancelling,
               :cancel_failed,
               :begin_unconfirmed
@@ -1387,6 +1393,7 @@
           type="checkbox"
           name="form[enabled]"
           id="form_enabled"
+          disabled={@config_auth_mode == :linked_device}
           value="true"
           checked={@form[:enabled].value}
           class="w-4 h-4 rounded border-black/20 accent-[#03b6d4]"
@@ -1428,7 +1435,7 @@
           }
           class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl border border-black/10 text-black/40 hover:text-black hover:border-black/20 transition-all"
         >
-          Cancel
+          {if @linked_device_presentation.phase == :saved, do: "Close", else: "Cancel"}
         </button>
         <button
           type="submit"

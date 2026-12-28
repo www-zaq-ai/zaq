@@ -318,7 +318,11 @@ defmodule Zaq.Engine.Connect.Mutations do
   defp lock_credential(%Credential{id: id}), do: lock_credential(id)
 
   defp lock_credential(id) when is_integer(id) do
-    Repo.one(from c in Credential, where: c.id == ^id, lock: "FOR UPDATE") ||
+    Repo.one(
+      from c in Credential,
+        where: c.id == ^id and c.access_scope != "linked_device",
+        lock: "FOR UPDATE"
+    ) ||
       Repo.rollback(:not_found)
   end
 

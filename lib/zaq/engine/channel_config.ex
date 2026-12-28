@@ -47,11 +47,40 @@ defmodule Zaq.Engine.ChannelConfig do
     timestamps(type: :utc_datetime)
   end
 
+  @doc "Builds a retrieval connector for an account confirmed by its adapter."
+  def linked_device_changeset(provider, attempt, user_id, identity) do
+    settings = %{
+      "account_id" => identity.external_id,
+      "pairing_attempt_id" => attempt,
+      "paired_by" => user_id,
+      "files_pending" => true
+    }
+
+    attrs = %{
+      name: account_name(identity),
+      provider: provider,
+      kind: "retrieval",
+      enabled: true,
+      settings: settings
+    }
+
+    changeset(%__MODULE__{}, attrs)
+  end
+
+  defp account_name(%{display_name: name, external_id: id}) when is_binary(name) do
+    case String.trim(name) do
+      "" -> id
+      value -> value
+    end
+  end
+
+  defp account_name(%{external_id: id}), do: id
+
   def changeset(config, attrs) do
     config
     |> cast(attrs, [:name, :provider, :kind, :url, :token, :enabled, :settings])
     |> validate_required([:name, :provider, :kind])
-    |> validate_inclusion(:provider, @valid_providers)
+    |> validate_provider()
     |> validate_inclusion(:kind, @valid_kinds)
     |> maybe_require_connection_fields()
     |> maybe_validate_imap_settings()
@@ -170,16 +199,18 @@ defmodule Zaq.Engine.ChannelConfig do
     |> maybe_put_runtime_token("token")
   end
 
+  defp validate_provider(changeset) do
+    if get_field(changeset, :kind) == "retrieval" and
+         Bridge.linked_device?(get_field(changeset, :provider)),
+       do: changeset,
+       else: validate_inclusion(changeset, :provider, @valid_providers)
+  end
+
   defp maybe_require_connection_fields(changeset) do
     kind = get_field(changeset, :kind)
 
     case {kind, get_field(changeset, :provider)} do
       {"data_source", _provider} ->
-        changeset
-        |> maybe_put_placeholder(:url)
-        |> maybe_put_placeholder(:token)
-
-      {"retrieval", "web_widget"} ->
         changeset
         |> maybe_put_placeholder(:url)
         |> maybe_put_placeholder(:token)
@@ -190,7 +221,14 @@ defmodule Zaq.Engine.ChannelConfig do
       {_kind, @imap_provider} ->
         validate_required(changeset, [:settings, :token])
 
-      {_kind, _provider} ->
+      {"retrieval", provider} ->
+        if provider == "web_widget" or Bridge.linked_device?(provider) do
+          changeset |> maybe_put_placeholder(:url) |> maybe_put_placeholder(:token)
+        else
+          validate_required(changeset, [:url, :token])
+        end
+
+      _ ->
         validate_required(changeset, [:url, :token])
     end
   end

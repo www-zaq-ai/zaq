@@ -16,21 +16,33 @@ defmodule Zaq.ConnectorConfig.Settings do
   def jido_chat_setting(config, key, default \\ nil) when is_binary(key),
     do: Map.get(jido_chat_settings(config), key, default)
 
+  @runtime_only_keys [:storage_namespaces, :storage_root, :sink_mfa]
+  @excluded_ingress_keys @runtime_only_keys ++ Enum.map(@runtime_only_keys, &Atom.to_string/1)
+
   @doc "Returns effective ingress options, giving stored values precedence over provider defaults."
   @spec jido_chat_ingress(map()) :: map()
   def jido_chat_ingress(config) do
-    defaults = ingress_defaults(config)
+    defaults = jido_chat_defaults(config).ingress
 
     case jido_chat_setting(config, "ingress") do
-      ingress when is_map(ingress) -> Map.merge(defaults, ingress)
-      _ -> defaults
+      ingress when is_map(ingress) ->
+        Map.merge(defaults, Map.drop(ingress, @excluded_ingress_keys))
+
+      _ ->
+        defaults
     end
   end
 
-  defp ingress_defaults(%{provider: provider}) when provider in [:whatsapp, "whatsapp"],
-    do: %{"sync_history" => false, "sync_full_history" => false}
+  def jido_chat_storage(config), do: jido_chat_defaults(config).storage
 
-  defp ingress_defaults(_config), do: %{}
+  defp jido_chat_defaults(%{provider: provider}) when provider in [:whatsapp, "whatsapp"] do
+    %{
+      ingress: %{"sync_history" => false, "sync_full_history" => false},
+      storage: [storage_namespaces: [creds: :host]]
+    }
+  end
+
+  defp jido_chat_defaults(_config), do: %{ingress: %{}, storage: []}
 
   def jido_chat_bot_name(config), do: jido_chat_setting(config, "bot_name")
   def jido_chat_bot_user_id(config), do: jido_chat_setting(config, "bot_user_id")

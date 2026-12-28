@@ -154,7 +154,7 @@ defmodule Zaq.Engine.Connect.CredentialResolver do
   defp configuration(id) do
     Repo.one(
       from c in Credential,
-        where: c.id == ^id,
+        where: c.id == ^id and c.access_scope != "linked_device",
         lock: "FOR UPDATE",
         select: struct(c, ^@configuration_fields)
     ) ||
