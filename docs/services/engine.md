@@ -2018,8 +2018,9 @@ legacy fallbacks.
 
 The upgrade installs the locked **Default Chat Response Eligibility** workflow
 and records its implicit dependency without creating an additional routing
-row. Legacy fallbacks retain their destinations and use the default condition
-only for chat. The seeded definition is available on fresh installations too.
+row. Migrations own that reference; runtime rule edits only change references
+for saved rules. Legacy fallbacks retain their destinations and use the default
+condition only for chat. The seeded definition is available on fresh installations too.
 
 An eligible condition workflow is active and contains only approved read-only
 steps after composition. The routing validator checks access to each referenced
@@ -2064,7 +2065,8 @@ operations are rejected before any write.
   omitted rows are removed. A stale revision rejects the whole save.
 - `upsert_fallback`: the registered routing Action sends a list of fallback
   commands. Each command includes the exact scope and `routing_mode` (`agent`,
-  `none` or `clear`). Agent mode also requires `configured_agent_id`. The batch
+  `none` or `clear`). Agent mode also requires `configured_agent_id`. Omit
+  unused scope coordinates; a blank topic is rejected. The batch
   is atomic and requires a confidential BO administrator or an explicit
   permission override from the trusted execution context. Use `replace_scope`
   to edit an authored **Always** rule.

@@ -367,15 +367,6 @@ defmodule Zaq.Engine.ChannelConfig do
     |> Zaq.Repo.all()
   end
 
-  @doc "Returns enabled receiving channel configs that can route incoming messages for a person channel platform."
-  def list_incoming_routing_configs_for_platform(platform) when is_binary(platform) do
-    platform
-    |> list_person_channel_configs()
-    |> Enum.filter(&(&1.enabled and incoming_routing_config?(&1, platform)))
-  end
-
-  def list_incoming_routing_configs_for_platform(_platform), do: []
-
   @doc "Communication connectors available for Person links, including disabled entries."
   @spec list_person_channel_configs(String.t(), pos_integer() | nil) :: [%__MODULE__{}]
   def list_person_channel_configs(platform, config_id \\ nil)
@@ -389,13 +380,8 @@ defmodule Zaq.Engine.ChannelConfig do
   def list_person_channel_configs(_, _), do: []
 
   @doc "Communication configuration targets, including disabled connectors and receiving scopes."
-  def list_person_channel_targets(platform \\ nil, config_id \\ nil) do
-    configs =
-      if is_nil(platform),
-        do: management_configs(config_id),
-        else: list_person_channel_configs(platform, config_id)
-
-    Enum.map(configs, fn config ->
+  def list_person_channel_targets do
+    Enum.map(management_configs(nil), fn config ->
       routing = Bridge.incoming_routing(config)
 
       %{
@@ -464,14 +450,6 @@ defmodule Zaq.Engine.ChannelConfig do
   def resolve_person_channel_connector(_, _), do: {:error, :connector_mismatch}
 
   @doc "Whether a communication connector can receive this platform, independently of enabled state."
-  @spec incoming_routing_config?(%__MODULE__{}, String.t()) :: boolean()
-  def incoming_routing_config?(%__MODULE__{kind: "retrieval"} = config, platform) do
-    person_channel_config_for_platform?(config, platform) and
-      Bridge.incoming_routing(config).incoming?
-  end
-
-  def incoming_routing_config?(_, _), do: false
-
   defp person_channel_config_for_platform?(config, platform) do
     (Bridge.provider_to_bridge_key(config.provider) || config.provider) |> to_string() == platform
   end

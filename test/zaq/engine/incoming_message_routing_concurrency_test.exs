@@ -4,8 +4,8 @@ defmodule Zaq.Engine.IncomingMessageRoutingConcurrencyTest do
   import Ecto.Query
   alias Ecto.Adapters.SQL.Sandbox
   alias Zaq.Agent.ConfiguredAgent
-  alias Zaq.Engine.{IncomingMessageRouting, IncomingMessageRoutingRule}
-  alias Zaq.Repo
+  alias Zaq.Engine.{IncomingMessageRouting, IncomingMessageRoutingRule, RoutingRuleSettings}
+  alias Zaq.{Event, Repo}
   alias Zaq.System, as: ZaqSystem
   alias Zaq.SystemConfigFixtures
 
@@ -71,13 +71,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingConcurrencyTest do
             %{rows: [[pid]]} = Repo.query!("SELECT pg_backend_pid()")
             send(owner, {:bootstrap_connection, pid})
 
-            IncomingMessageRouting.apply_rule_commands([
-              %{
-                routing_mode: :agent,
-                configured_agent_id: agent.id,
-                write_mode: :insert_if_absent
-              }
-            ])
+            initialize_fallback(agent)
           end)
         end)
 
@@ -111,9 +105,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingConcurrencyTest do
 
             receive do
               :go ->
-                IncomingMessageRouting.apply_rule_commands([
-                  %{routing_mode: :none, write_mode: :insert_if_absent}
-                ])
+                initialize_fallback(agent)
             after
               5_000 -> flunk("bootstrap writer was not released")
             end
@@ -145,6 +137,14 @@ defmodule Zaq.Engine.IncomingMessageRoutingConcurrencyTest do
 
       assert IncomingMessageRouting.get_rule(%{}).configured_agent_id == agent.id
     end)
+  end
+
+  defp initialize_fallback(agent) do
+    Event.new(%{operation: :insert_if_absent, configured_agent_id: agent.id}, :engine,
+      actor: %{kind: :system, subject: "user-portal-provisioner"},
+      opts: [confidential: true]
+    )
+    |> RoutingRuleSettings.write()
   end
 
   defp route_attrs(:none, _agent), do: %{routing_mode: :none}

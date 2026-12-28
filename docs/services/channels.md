@@ -1124,7 +1124,6 @@ All cross-service calls are overridable via Application env:
 | Key                                 | Default                            |
 | ----------------------------------- | ---------------------------------- |
 | `:chat_bridge_node_router_module`   | `Zaq.NodeRouter`                   |
-| `:chat_bridge_router_module`        | `Zaq.Channels.CommunicationBridge` |
 | `:chat_bridge_accounts_module`      | `Zaq.Accounts`                     |
 | `:chat_bridge_permissions_module`   | `Zaq.Accounts.Permissions`         |
 | `:pipeline_hooks_module`            | `Zaq.Hooks`                        |

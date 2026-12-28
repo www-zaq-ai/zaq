@@ -4,6 +4,7 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
   import Zaq.AccountsFixtures
 
   alias Zaq.Accounts.{People, Person}
+  alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Contracts.Record
   alias Zaq.Engine.{Api, ChannelConfig, IncomingMessageRouting, RoutingRuleSettings}
@@ -13,6 +14,11 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
   alias Zaq.Engine.Workflows.Workflow
   alias Zaq.Event
   alias Zaq.Permissions
+  alias Zaq.SystemConfigFixtures
+
+  defmodule ExpiredRoutingConfig do
+    def get(:zaq, :incoming_routing_condition_timeout_ms, _default), do: 0
+  end
 
   setup do
     user =
@@ -174,13 +180,29 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     refute Repo.get_by(Workflow, managed_by: :incoming_routing)
   end
 
-  test "legacy bootstrap leaves a custom list without a fallback alone", %{actor: actor} do
+  test "portal initialization leaves a custom list without a fallback alone", %{actor: actor} do
     assert {:ok, %{rules: [rule]}} = replace(actor, %{}, revision(%{}), [builder("is_dm")])
 
+    credential = SystemConfigFixtures.ai_credential_fixture()
+
+    agent =
+      Repo.insert!(%ConfiguredAgent{
+        name: "Portal bootstrap agent",
+        job: "Answer",
+        model: "gpt-4.1-mini",
+        credential_id: credential.id,
+        conversation_enabled: true,
+        active: true
+      })
+
+    event =
+      Event.new(%{operation: :insert_if_absent, configured_agent_id: agent.id}, :engine,
+        actor: %{kind: :system, subject: "user-portal-provisioner"},
+        opts: [confidential: true]
+      )
+
     assert {:ok, %{results: [%{status: "noop"}]}} =
-             IncomingMessageRouting.apply_rule_commands([
-               %{routing_mode: "none", write_mode: "insert_if_absent"}
-             ])
+             RoutingRuleSettings.write(event)
 
     assert IncomingMessageRouting.list_rules(%{}) == [rule]
     assert IncomingMessageRouting.get_rule(%{}) == nil
@@ -191,10 +213,13 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
              replace(actor, %{}, revision(%{}), [builder("is_dm"), always()])
 
     for mode <- [:clear, :none] do
-      assert {:error, :authored_routing_fallback} =
-               IncomingMessageRouting.apply_rule_commands([%{routing_mode: mode}],
-                 raw_errors: true
-               )
+      event =
+        Event.new(%{operation: :upsert_fallback, rules: [%{routing_mode: mode}]}, :engine,
+          actor: actor,
+          opts: [confidential: true]
+        )
+
+      assert {:error, ":authored_routing_fallback"} = RoutingRuleSettings.write(event)
     end
 
     assert IncomingMessageRouting.list_rules(%{}) == [condition, fallback]
@@ -276,7 +301,7 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert {:error, :timeout} =
              IncomingMessageRouting.resolve(
                incoming,
-               Keyword.put(opts, :routing_deadline, System.monotonic_time(:millisecond) - 1)
+               Keyword.put(opts, :config, ExpiredRoutingConfig)
              )
 
     assert %{mode: :none, rule: nil, source: :no_matching_rule} =

@@ -190,6 +190,7 @@ defmodule Zaq.Engine.RoutingConditionWorkflowTest do
         ] do
       assert {:ok, workflow} = RoutingConditionWorkflow.create_managed("Parity", params)
       assert {:ok, validated} = validate(workflow)
+      assert {:ok, draft, draft_validation} = RoutingConditionWorkflow.prepare_builder(params)
       definition_count = Repo.aggregate(Workflow, :count)
 
       for {facts, expected} <- [
@@ -198,7 +199,13 @@ defmodule Zaq.Engine.RoutingConditionWorkflowTest do
             {%{}, false}
           ] do
         assert {:ok, ^expected} =
-                 RoutingConditionWorkflow.preview_builder(params, facts, deadline())
+                 RoutingConditionWorkflow.evaluate(
+                   draft,
+                   draft_validation,
+                   facts,
+                   nil,
+                   deadline()
+                 )
 
         assert {:ok, ^expected} =
                  RoutingConditionWorkflow.evaluate(workflow, validated, facts, nil, deadline())

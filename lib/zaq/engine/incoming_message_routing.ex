@@ -6,8 +6,8 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   Channel bridges may provide routing facts, but they must not resolve the final
   destination outside this context.
 
-  Clearing a scoped rule preserves inheritance. If no eligible configured agent
-  or explicit rule matches, routing resolves to `:none` (workflow-only).
+  Clearing a scoped rule preserves inheritance. When no rule matches, chat
+  eligibility decides whether to route to workflows or remain silent.
   """
 
   import Ecto.Query
@@ -20,9 +20,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   alias Zaq.Engine.RoutingConditionWorkflow
   alias Zaq.Engine.RoutingWorkflowReferences
   alias Zaq.Engine.Workflows.Workflow
-  alias Zaq.MapUtils
   alias Zaq.Repo
-  alias Zaq.Utils.ParseUtils
 
   @type source ::
           :incoming
@@ -179,103 +177,32 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     end
   end
 
-  @doc """
-  Applies routing commands in order. `write_mode: "insert_if_absent"` inserts
-  without updating a concurrent winner; omitted/`"upsert"` keeps normal writes.
-  Insert-only clear commands are invalid. Existing rules return a `"noop"` result.
-  """
-  def apply_rule_commands(rules, opts \\ [])
-
-  def apply_rule_commands(rules, opts) when is_list(rules) do
-    rules
-    |> Enum.reduce_while({:ok, []}, fn rule, {:ok, acc} ->
-      case apply_rule_command(rule, opts) do
-        {:ok, result} -> {:cont, {:ok, [result | acc]}}
-        {:error, reason} -> {:halt, {:error, reason}}
+  @doc "Applies normalized fallback changes atomically, in request order."
+  def apply_fallbacks(commands) do
+    RoutingWorkflowReferences.transact(fn ->
+      with {:ok, results} <- Enum.reduce_while(commands, {:ok, []}, &persist_fallback_command/2) do
+        {:ok, %{results: Enum.reverse(results), count: length(results)}}
       end
     end)
-    |> case do
-      {:ok, results} ->
-        results = Enum.reverse(results)
-        {:ok, %{results: results, count: length(results)}}
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  defp persist_fallback_command({scope, destination}, {:ok, results}) do
+    case persist_fallback(scope, destination) do
+      {:ok, result} -> {:cont, {:ok, [result | results]}}
+      {:error, _} = error -> {:halt, error}
     end
   end
 
-  def apply_rule_commands(_rules, _opts), do: {:error, "rules must be a list"}
+  @doc "Inserts the portal's global fallback only if the scope has no rules."
+  def initialize_global_fallback(agent_id) do
+    attrs = %{routing_mode: :agent, configured_agent_id: agent_id}
 
-  defp apply_rule_command(rule, opts) when is_map(rule) do
-    with {:ok, scope} <- command_scope_attrs(rule),
-         {:ok, mode} <- command_routing_mode(rule),
-         {:ok, write_mode} <- command_write_mode(rule, mode) do
-      case write_mode do
-        :upsert ->
-          persist_rule_command(scope, mode, rule, opts)
-
-        :insert_if_absent ->
-          persist_rule_command(scope, mode, rule, Keyword.put(opts, :on_conflict, :nothing))
-      end
+    with {:ok, result} <- persist_route(%{}, attrs, :nothing) do
+      {:ok, %{results: [result], count: 1}}
     end
   end
 
-  defp apply_rule_command(_rule, _opts), do: {:error, "each rule must be a map"}
-
-  defp command_write_mode(rule, mode) do
-    case MapUtils.fetch(rule, :write_mode) do
-      value when value in [nil, :upsert, "upsert"] ->
-        {:ok, :upsert}
-
-      value when value in [:insert_if_absent, "insert_if_absent"] and mode != :clear ->
-        {:ok, :insert_if_absent}
-
-      value ->
-        {:error, "invalid write_mode #{inspect(value)} for #{mode} routing"}
-    end
-  end
-
-  defp command_scope_attrs(rule) do
-    scope =
-      @scope_keys
-      |> Enum.reduce(%{}, fn key, acc ->
-        value = MapUtils.fetch(rule, key)
-
-        case normalize_command_scope_value(key, value) do
-          nil -> acc
-          normalized -> Map.put(acc, key, normalized)
-        end
-      end)
-
-    if Map.has_key?(scope, :topic_id) and not Map.has_key?(scope, :channel_config_id) do
-      {:error, "channel_config_id is required for topic rules"}
-    else
-      {:ok, scope}
-    end
-  end
-
-  defp normalize_command_scope_value(:topic_id, value) when is_binary(value) do
-    value
-    |> String.trim()
-    |> case do
-      "" -> nil
-      topic -> topic
-    end
-  end
-
-  defp normalize_command_scope_value(:topic_id, _value), do: nil
-  defp normalize_command_scope_value(_key, value), do: ParseUtils.parse_optional_int(value)
-
-  defp command_routing_mode(rule) do
-    case MapUtils.fetch(rule, :routing_mode) || MapUtils.fetch(rule, :mode) do
-      mode when mode in [:agent, "agent"] -> {:ok, :agent}
-      mode when mode in [:none, "none"] -> {:ok, :none}
-      mode when mode in [:default, "default", :clear, "clear", nil, ""] -> {:ok, :clear}
-      other -> {:error, "invalid routing_mode #{inspect(other)}"}
-    end
-  end
-
-  defp persist_rule_command(scope, :clear, _rule, opts) do
+  defp persist_fallback(scope, %{routing_mode: :clear}) do
     case delete_rule(scope) do
       {:ok, nil} ->
         {:ok, %{status: "noop", rule: nil}}
@@ -284,31 +211,13 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         {:ok, %{status: "deleted", rule: rule_payload(rule)}}
 
       {:error, reason} ->
-        {:error, format_command_error(reason, opts)}
+        {:error, json_safe_error(reason)}
     end
   end
 
-  defp persist_rule_command(scope, :none, _rule, opts) do
-    persist_route(scope, %{routing_mode: :none}, opts)
-  end
+  defp persist_fallback(scope, destination), do: persist_route(scope, destination, :update)
 
-  defp persist_rule_command(scope, :agent, rule, opts) do
-    case ParseUtils.parse_optional_int(MapUtils.fetch(rule, :configured_agent_id)) do
-      nil ->
-        {:error, "configured_agent_id is required for agent routing"}
-
-      configured_agent_id ->
-        persist_route(
-          scope,
-          %{routing_mode: :agent, configured_agent_id: configured_agent_id},
-          opts
-        )
-    end
-  end
-
-  defp persist_route(scope, attrs, opts) do
-    policy = Keyword.get(opts, :on_conflict, :update)
-
+  defp persist_route(scope, attrs, policy) do
     case upsert_rule(scope, attrs, on_conflict: policy) do
       {:ok, %IncomingMessageRoutingRule{id: nil}} ->
         case get_rule(scope) || List.first(list_rules(scope)) do
@@ -321,7 +230,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         {:ok, %{status: status, rule: rule_payload(rule)}}
 
       {:error, reason} ->
-        {:error, format_command_error(reason, opts)}
+        {:error, json_safe_error(reason)}
     end
   end
 
@@ -335,14 +244,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
       routing_mode: to_string(rule.routing_mode),
       configured_agent_id: rule.configured_agent_id
     }
-  end
-
-  defp format_command_error(reason, opts) do
-    if Keyword.get(opts, :raw_errors, false) do
-      reason
-    else
-      json_safe_error(reason)
-    end
   end
 
   defp json_safe_error(%Changeset{} = changeset),
@@ -472,14 +373,14 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     inherited = Enum.reject(current, &(Map.take(&1, @scope_keys) == local_scope))
 
     drafts =
-      for {%{rule: rule, attrs: attrs, condition: {mode, selection}}, index} <-
+      for {%{rule: rule, attrs: attrs, condition: {mode, _}, prepared: prepared}, index} <-
             Enum.with_index(commands, 1) do
         draft = struct!(rule, Map.merge(scope, Map.put(attrs, :condition_mode, mode)))
-        {%{draft | id: rule.id || {:draft, index}}, selection}
+        {%{draft | id: rule.id || {:draft, index}}, prepared}
       end
 
     {inherited ++ Enum.map(drafts, &elem(&1, 0)),
-     Map.new(drafts, fn {rule, selection} -> {rule.id, selection} end)}
+     Map.new(drafts, fn {rule, prepared} -> {rule.id, prepared} end)}
   end
 
   defp evaluation_context(facts, opts) do
@@ -490,7 +391,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
       facts: facts,
       chat?: opts[:chat_eligibility] == true,
       actor: opts[:routing_actor],
-      deadline: opts[:routing_deadline] || now + timeout,
+      deadline: now + timeout,
       authorized?: opts[:authorized?],
       explain?: false,
       checked: [],
@@ -560,47 +461,51 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   defp rule_condition(%{condition_mode: :legacy}, %{chat?: true}), do: default_condition()
 
   defp rule_condition(%{condition_mode: :workflow} = rule, context) do
-    case Map.get(context.selections, rule.id) do
-      {:build, params} -> {:build, params}
-      {:link, id} -> {:preview_workflow, id}
-      _ -> {rule.id, rule.condition_workflow_id}
-    end
+    Map.get(context.selections, rule.id) || {rule.id, rule.condition_workflow_id}
   end
 
   defp rule_condition(_rule, _context), do: :always
 
   defp match_condition(:always, _context, cache), do: {{:ok, true}, cache}
 
-  defp match_condition({:build, params}, context, cache) do
-    {RoutingConditionWorkflow.preview_builder(params, context.facts, context.deadline), cache}
+  defp match_condition({:draft, workflow, validated}, context, cache) do
+    {RoutingConditionWorkflow.evaluate(workflow, validated, context.facts, nil, context.deadline),
+     cache}
   end
 
-  defp match_condition({source, workflow_id}, context, cache) do
-    key = if source == :preview_workflow, do: {:new_link, workflow_id}, else: workflow_id
-
-    case Map.fetch(cache, key) do
-      {:ok, result} ->
-        {result, cache}
-
-      :error ->
-        result = evaluate_condition(source, workflow_id, context)
-        {result, Map.put(cache, key, result)}
-    end
-  end
-
-  defp evaluate_condition(:preview_workflow, id, context) do
-    case RoutingWorkflowReferences.prepare_link(id, context.authorized?) do
-      {:ok, workflow, validated} ->
+  defp match_condition({:link, workflow, validated}, context, cache) do
+    cached_condition(cache, {:preview_workflow, workflow.id}, fn ->
+      with {:ok, current} <-
+             RoutingWorkflowReferences.current_preview_link(
+               workflow,
+               validated,
+               context.authorized?
+             ) do
         RoutingConditionWorkflow.evaluate(
-          workflow,
+          current,
           validated,
           context.facts,
           nil,
           context.deadline
         )
+      end
+    end)
+  end
 
-      {:error, _} ->
-        {:error, :condition_workflow_unavailable}
+  defp match_condition({source, workflow_id}, context, cache) do
+    cached_condition(cache, workflow_id, fn ->
+      evaluate_condition(source, workflow_id, context)
+    end)
+  end
+
+  defp cached_condition(cache, key, evaluate) do
+    case Map.fetch(cache, key) do
+      {:ok, result} ->
+        {result, cache}
+
+      :error ->
+        result = evaluate.()
+        {result, Map.put(cache, key, result)}
     end
   end
 
@@ -697,16 +602,11 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     context = incoming.routing_context
 
     IncomingMessageRoutingRule
-    |> maybe_person_query(person_id)
+    |> maybe_scope_query(:person_id, person_id)
     |> maybe_scope_query(:channel_config_id, context.channel_config_id)
     |> maybe_scope_query(:retrieval_channel_id, context.retrieval_channel_id)
     |> maybe_scope_query(:topic_id, context.topic_id)
   end
-
-  defp maybe_person_query(query, nil), do: where(query, [r], is_nil(r.person_id))
-
-  defp maybe_person_query(query, person_id),
-    do: where(query, [r], is_nil(r.person_id) or r.person_id == ^person_id)
 
   defp maybe_scope_query(query, field, nil), do: where(query, [r], is_nil(field(r, ^field)))
 

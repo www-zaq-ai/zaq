@@ -6,6 +6,7 @@ defmodule Zaq.Channels.ChatEligibilityParityTest do
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Engine.Workflows.WorkflowRun
+  alias Zaq.TestSupport.RoutingTimeoutConfig
 
   defmodule RootAdapter do
     def fetch_message("room", "root", _opts), do: {:ok, %{"user_id" => "bot"}}
@@ -144,8 +145,7 @@ defmodule Zaq.Channels.ChatEligibilityParityTest do
     stub(Zaq.NodeRouterMock, :dispatch, fn event ->
       assert_chat_ingress(event)
 
-      opts =
-        Keyword.put(event.opts, :routing_deadline, System.monotonic_time(:millisecond) + 2_000)
+      opts = Keyword.put(event.opts, :config, RoutingTimeoutConfig)
 
       facts = Zaq.Engine.Messages.Incoming.routing_facts(event.request)
       resolution = IncomingMessageRouting.resolve(event.request, opts)

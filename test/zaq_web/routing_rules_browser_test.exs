@@ -217,7 +217,7 @@ defmodule ZaqWeb.RoutingRulesBrowserTest do
     assert {:ok, %{count: 2}} =
              request
              |> Event.new(:engine, actor: actor, opts: [confidential: true])
-             |> RoutingRuleSettings.save()
+             |> RoutingRuleSettings.write()
   end
 
   defp assert_stage("retrieval-cleared", fixture) do

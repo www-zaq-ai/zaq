@@ -2,8 +2,8 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
   @moduledoc """
   Tracks routing's direct, composed, and implicit workflow dependencies.
 
-  Rule writes must use the same transaction as reference changes. `:default`
-  identifies the implicit chat policy without creating a visible rule row.
+  Rule writes must use the same transaction as reference changes. Migrations own
+  the implicit chat policy, which runtime lookups address as `:default`.
   Routing is the sole consumer of the workflow boolean lock for these
   definitions. A pre-existing lock with no routing reference is never adopted.
   """
@@ -24,6 +24,7 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
   @type source :: pos_integer() | :default
 
   @doc "Loads the locked definitions belonging to this routing reference."
+  @spec locked_workflows(source()) :: %{String.t() => Workflow.t()}
   def locked_workflows(source) do
     source
     |> reference_query()
@@ -66,6 +67,28 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     end
   end
 
+  @doc "Rechecks a prepared external link's availability without rebuilding its graph."
+  def current_preview_link(workflow, validated, authorized?) do
+    definitions =
+      from(w in Workflow,
+        where: w.id in ^validated.workflow_ids and w.status == "active" and is_nil(w.managed_by)
+      )
+      |> Repo.all()
+      |> Map.new(&{&1.id, &1})
+
+    locked_ids = for {id, %{locked: true}} <- definitions, do: id
+
+    with true <- map_size(definitions) == length(validated.workflow_ids),
+         true <- Enum.all?(validated.workflow_ids, &(authorized?.(&1) == true)),
+         %Workflow{} = current <- Map.get(definitions, workflow.id),
+         true <- Workflows.serialize_steps(current) == Workflows.serialize_steps(workflow),
+         :ok <- check_lock_ownership(locked_ids, &owned_workflow_ids/1) do
+      {:ok, current}
+    else
+      _ -> {:error, :condition_workflow_unavailable}
+    end
+  end
+
   @doc "Checks an existing rule's workflow without creating or changing references."
   def validate_kept_link(workflow, authorized?) do
     validate_link_candidate(
@@ -104,17 +127,17 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     :ok
   end
 
-  @doc "Validates and records the graph used by a saved rule or the implicit default."
-  @spec attach(source(), String.t(), (String.t() -> boolean()), keyword()) ::
+  @doc "Validates and records the graph used by a saved rule."
+  @spec attach(pos_integer(), String.t(), (String.t() -> boolean()), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def attach(source, workflow_id, authorized?, opts \\ []) do
+  def attach(rule_id, workflow_id, authorized?, opts \\ []) when is_integer(rule_id) do
     new_link? = opts[:new_link] == true
 
     transact(fn ->
-      previous = ids(source)
+      previous = ids(rule_id)
 
       with {:ok, workflow_id} <- cast_workflow_id(workflow_id),
-           :ok <- ensure_rule_target(source, workflow_id),
+           :ok <- ensure_rule_target(rule_id, workflow_id),
            {:ok, initial} <-
              validate_candidate(
                Repo.get(Workflow, workflow_id),
@@ -133,7 +156,7 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
            :ok <- same_graph(initial, verified),
            :ok <- check_lock_ownership(verified.locked_workflow_ids, &owned_workflow_ids/1),
            :ok <- lock_references(verified.workflow_ids, workflows),
-           :ok <- replace_refs(source, verified.workflow_ids),
+           :ok <- replace_refs(rule_id, verified.workflow_ids),
            :ok <- release_refs(previous -- verified.workflow_ids, workflows) do
         {:ok, verified}
       end
@@ -141,23 +164,21 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
   end
 
   @doc "Removes or clears a rule and releases dependencies that were only used by that rule."
-  @spec detach(source(), (-> {:ok, term()} | {:error, term()})) ::
+  @spec detach(pos_integer(), (-> {:ok, term()} | {:error, term()})) ::
           {:ok, term()} | {:error, term()}
-  def detach(source, update_rule) do
+  def detach(rule_id, update_rule) when is_integer(rule_id) do
     transact(fn ->
-      previous = ids(source)
+      previous = ids(rule_id)
       workflows = lock_definitions(previous)
 
-      with :ok <- replace_refs(source, []),
+      with :ok <- replace_refs(rule_id, []),
            {:ok, result} <- update_rule.(),
-           :ok <- ensure_cleared(source),
+           :ok <- ensure_cleared(rule_id),
            :ok <- release_refs(previous, workflows) do
         {:ok, result}
       end
     end)
   end
-
-  defp ensure_rule_target(:default, _workflow_id), do: :ok
 
   defp ensure_rule_target(rule_id, workflow_id) do
     case Repo.get(IncomingMessageRoutingRule, rule_id) do
@@ -165,8 +186,6 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
       _ -> {:error, :condition_rule_changed}
     end
   end
-
-  defp ensure_cleared(:default), do: :ok
 
   defp ensure_cleared(rule_id) do
     case Repo.get(IncomingMessageRoutingRule, rule_id) do
@@ -258,9 +277,8 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     source |> reference_query() |> select([ref], ref.workflow_id) |> Repo.all()
   end
 
-  defp replace_refs(source, workflow_ids) do
-    Repo.delete_all(reference_query(source))
-    rule_id = if source == :default, do: nil, else: source
+  defp replace_refs(rule_id, workflow_ids) do
+    Repo.delete_all(reference_query(rule_id))
     Repo.insert_all(__MODULE__, Enum.map(workflow_ids, &%{rule_id: rule_id, workflow_id: &1}))
     :ok
   end

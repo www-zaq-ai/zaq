@@ -262,8 +262,8 @@ defmodule Zaq.Engine.Notifications.EmailThreadingTest do
     assert {:ok, %{status: :skipped}} = notify(person, "Disabled")
     refute_received {:smtp, _, _}
 
-    assert [%{incoming?: false}] = ChannelConfig.list_person_channel_targets("email", sender.id)
-    assert ChannelConfig.list_incoming_routing_configs_for_platform("email") == []
+    assert %{platform: "email", incoming?: false, config: %{enabled: false}} =
+             Enum.find(ChannelConfig.list_person_channel_targets(), &(&1.config.id == sender.id))
 
     assert {:error, :invalid_request} =
              PeopleGateway.dispatch(:update_channel, %{

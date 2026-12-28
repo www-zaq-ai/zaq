@@ -20,25 +20,72 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
   @condition "Zaq.Agent.Tools.Workflow.Condition"
   @params %{"conditions" => [%{"key" => "is_dm", "value" => true}]}
 
-  test "an implicit default keeps a shared composed dependency locked until the last reference" do
+  test "an implicit default keeps a shared composed dependency locked after a rule is deleted" do
     child = workflow([condition()])
-    first = workflow([reference(child)])
-    second = workflow([reference(child)])
-    rule = rule(second)
+    root = workflow([reference(child)])
+    rule = rule(root)
 
-    assert {:ok, _} = RoutingWorkflowReferences.attach(:default, first.id, fn _ -> true end)
-    assert {:ok, _} = RoutingWorkflowReferences.attach(rule.id, second.id, fn _ -> true end)
+    assert {:ok, child} = Workflows.lock_workflow(child)
+    Repo.insert!(%RoutingWorkflowReferences{workflow_id: child.id})
+
+    assert {:ok, _} = RoutingWorkflowReferences.attach(rule.id, root.id, fn _ -> true end)
     assert Repo.reload!(child).locked
-    assert Repo.reload!(first).locked
-    assert Repo.reload!(second).locked
+    assert Repo.reload!(root).locked
 
     assert {:ok, _} = RoutingWorkflowReferences.detach(rule.id, fn -> Repo.delete(rule) end)
     assert Repo.reload!(child).locked
+    refute Repo.reload!(root).locked
+    assert Map.has_key?(RoutingWorkflowReferences.locked_workflows(:default), child.id)
+  end
+
+  test "deleting the last saved rule releases a shared composed dependency" do
+    child = workflow([condition()])
+    first = workflow([reference(child)])
+    second = workflow([reference(child)])
+    first_rule = rule(first)
+    second_rule = rule(second, 2)
+
+    assert {:ok, _} = RoutingWorkflowReferences.attach(first_rule.id, first.id, fn _ -> true end)
+
+    assert {:ok, _} =
+             RoutingWorkflowReferences.attach(second_rule.id, second.id, fn _ -> true end)
+
+    assert Repo.reload!(child).locked
+
+    assert {:ok, _} =
+             RoutingWorkflowReferences.detach(second_rule.id, fn -> Repo.delete(second_rule) end)
+
+    assert Repo.reload!(child).locked
     refute Repo.reload!(second).locked
 
-    assert {:ok, :cleared} = RoutingWorkflowReferences.detach(:default, fn -> {:ok, :cleared} end)
+    assert {:ok, _} =
+             RoutingWorkflowReferences.detach(first_rule.id, fn -> Repo.delete(first_rule) end)
+
     refute Repo.reload!(child).locked
     refute Repo.reload!(first).locked
+  end
+
+  test "a prepared preview link must still have an available and authorized graph" do
+    child = workflow([condition()])
+    root = workflow([reference(child)])
+    allowed? = fn _ -> true end
+
+    assert {:ok, workflow, validated} = RoutingWorkflowReferences.prepare_link(root.id, allowed?)
+
+    assert {:ok, ^workflow} =
+             RoutingWorkflowReferences.current_preview_link(workflow, validated, allowed?)
+
+    assert {:error, :condition_workflow_unavailable} =
+             RoutingWorkflowReferences.current_preview_link(
+               workflow,
+               validated,
+               &(&1 != child.id)
+             )
+
+    child |> Ecto.Changeset.change(status: "archived") |> Repo.update!()
+
+    assert {:error, :condition_workflow_unavailable} =
+             RoutingWorkflowReferences.current_preview_link(workflow, validated, allowed?)
   end
 
   test "reassignment disposes only the detached routing-managed workflow" do
@@ -170,12 +217,12 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
   defp workflow(nodes),
     do: Repo.insert!(%Workflow{name: "Eligibility", status: "active", nodes: nodes})
 
-  defp rule(workflow) do
+  defp rule(workflow, position \\ 1) do
     Repo.insert!(%IncomingMessageRoutingRule{
       routing_mode: :none,
       condition_mode: :workflow,
       condition_workflow_id: workflow.id,
-      position: 1
+      position: position
     })
   end
 

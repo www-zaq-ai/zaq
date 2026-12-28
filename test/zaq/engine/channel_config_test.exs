@@ -484,8 +484,8 @@ defmodule Zaq.Engine.ChannelConfigTest do
     assert ChannelConfig.list_enabled_by_kind(:retrieval, nil) == []
   end
 
-  test "list_incoming_routing_configs_for_platform/1 maps email to enabled imap config only" do
-    assert {:ok, _smtp} =
+  test "person channel targets list SMTP as sending-only and IMAP as receiving" do
+    assert {:ok, smtp} =
              ChannelConfig.upsert_by_provider("email:smtp", %{
                name: "Email SMTP",
                kind: "retrieval",
@@ -495,10 +495,13 @@ defmodule Zaq.Engine.ChannelConfigTest do
 
     imap = upsert_imap_config(enabled: true, mailbox: "INBOX")
 
-    result = ChannelConfig.list_incoming_routing_configs_for_platform("email")
+    targets = Map.new(ChannelConfig.list_person_channel_targets(), &{&1.config.id, &1})
 
-    assert Enum.map(result, & &1.id) == [imap.id]
-    assert Enum.map(result, & &1.provider) == ["email:imap"]
+    assert %{platform: "email", incoming?: false, topics: [], retrieval_channels: []} =
+             Map.fetch!(targets, smtp.id)
+
+    assert %{platform: "email", incoming?: true, topics: ["INBOX"], config: %{enabled: true}} =
+             Map.fetch!(targets, imap.id)
   end
 
   test "get_by_provider/1 ignores disabled configs" do

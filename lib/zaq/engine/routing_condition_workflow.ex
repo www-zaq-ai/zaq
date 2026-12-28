@@ -51,14 +51,6 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
     end
   end
 
-  @doc "Evaluates an unsaved condition through the ephemeral runner without persisting it."
-  def preview_builder(params, facts, deadline) do
-    with {:ok, _remaining} <- remaining_budget(deadline),
-         {:ok, workflow, validated} <- prepare_builder(params) do
-      evaluate(workflow, validated, facts, nil, deadline)
-    end
-  end
-
   @doc "Validates an unsaved builder definition and prepares its ephemeral execution snapshot."
   def prepare_builder(params) do
     with {:ok, definition} <- managed_definition("Incoming routing condition", params),
@@ -173,8 +165,10 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
     with {:ok, definitions, _remaining} <-
            collect(workflow, lookup, authorized?, %{}, MapSet.new(), @max_graph_size),
          {:ok, graph} <-
-           Composition.expand(definitions[workflow.id].graph, &fetch_snapshot(definitions, &1)),
-         :ok <- Composition.validate(graph, fn _ -> {:error, :condition_workflow_not_found} end),
+           Composition.expand_and_validate(
+             definitions[workflow.id].graph,
+             &fetch_snapshot(definitions, &1)
+           ),
          :ok <- validate_graph(graph) do
       {:ok,
        %{

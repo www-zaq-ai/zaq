@@ -17,17 +17,14 @@ defmodule Zaq.Engine.Actions.RemoveRetrievalChannel do
   @impl Jido.Action
   def run(%{event: %Event{} = event}, _context), do: {:ok, %{result: remove(event)}}
 
-  defp remove(%Event{actor: %{provider: "bo"} = actor, opts: opts, request: request}) do
+  defp remove(%Event{actor: actor, opts: opts, request: request}) do
     with true <- opts[:confidential] == true,
-         {:ok, %{role: %{name: role}}} when role in ["admin", "super_admin"] <-
-           BOActor.current_user(actor) do
+         {:ok, _user} <- BOActor.current_admin(actor) do
       remove_scoped_channel(request)
     else
       _ -> {:error, :unauthorized}
     end
   end
-
-  defp remove(_event), do: {:error, :unauthorized}
 
   defp remove_scoped_channel(%{channel_config_id: config_id, retrieval_channel_id: channel_id})
        when config_id in 1..9_223_372_036_854_775_807 and

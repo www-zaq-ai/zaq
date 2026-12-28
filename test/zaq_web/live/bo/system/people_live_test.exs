@@ -817,7 +817,9 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     assert render(view) =~ channel_identifier
   end
 
-  test "person routing saves independently of the person form", %{conn: conn} do
+  test "editing a person ignores a stale routing selector and preserves the saved rule", %{
+    conn: conn
+  } do
     person = person_fixture(%{"full_name" => "Routed Person"})
     agent = create_conversation_agent(true, "people-global")
 

@@ -735,11 +735,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
         "ssl" => "true",
         "username" => "zaq@example.com",
         "password" => "secret",
-        "mailbox_agent_ids" => %{
-          "" => to_string(enabled_agent.id),
-          "INBOX" => "__none__",
-          "Support" => to_string(enabled_agent.id)
-        },
         "selected_mailboxes" => ["INBOX", "Support"],
         "mark_as_read" => "true",
         "poll_interval" => "30000",

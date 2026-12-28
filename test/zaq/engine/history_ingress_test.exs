@@ -762,6 +762,7 @@ defmodule Zaq.Engine.HistoryIngressTest do
     save =
       Event.new(
         %{
+          operation: :replace_scope,
           scope: scope,
           revision: RoutingRuleSettings.revision(scope, []),
           rules: [rule, %{routing_mode: :none, condition: :always}]
@@ -771,7 +772,7 @@ defmodule Zaq.Engine.HistoryIngressTest do
         opts: [confidential: true]
       )
 
-    assert {:ok, %{rules: [voice_rule, _fallback]}} = RoutingRuleSettings.save(save)
+    assert {:ok, %{rules: [voice_rule, _fallback]}} = RoutingRuleSettings.write(save)
 
     incoming =
       telegram_incoming(config, %{

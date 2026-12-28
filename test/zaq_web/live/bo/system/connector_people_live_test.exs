@@ -53,8 +53,11 @@ defmodule ZaqWeb.Live.BO.System.ConnectorPeopleLiveTest do
     refute has_element?(view, "#person-channel-routing")
     :telemetry.detach(handler)
 
-    assert Enum.map(ChannelConfig.list_incoming_routing_configs_for_platform("discord"), & &1.id) ==
-             [other.id]
+    targets = Map.new(ChannelConfig.list_person_channel_targets(), &{&1.config.id, &1})
+    assert %{platform: "discord", config: %{enabled: false}} = Map.fetch!(targets, first.id)
+
+    assert %{platform: "discord", incoming?: true, config: %{enabled: true}} =
+             Map.fetch!(targets, other.id)
 
     forged =
       Map.put(attrs, "rules", %{"one" => %{"channel_config_id" => other.id, "choice" => "none"}})

@@ -9,6 +9,7 @@ defmodule Zaq.Engine.IncomingMessageRouterTest do
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.SystemConfigFixtures
+  alias Zaq.TestSupport.RoutingTimeoutConfig
 
   defmodule StubConversations do
     def admit_incoming(_incoming) do
@@ -361,7 +362,13 @@ defmodule Zaq.Engine.IncomingMessageRouterTest do
 
     test "unaddressed chat is silent but addressed chat can emit a workflow-only event" do
       {:ok, _} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
-      opts = [node_router: RecordingNodeRouter, chat_eligibility: true, confidential: true]
+
+      opts = [
+        node_router: RecordingNodeRouter,
+        chat_eligibility: true,
+        confidential: true,
+        config: RoutingTimeoutConfig
+      ]
 
       ambient = incoming(%{routing_context: %{chat_evidence: %{is_dm: false}}})
       assert %{response: :ok, next_hop: nil, assigns: assigns} = route(ambient, opts)
@@ -393,7 +400,8 @@ defmodule Zaq.Engine.IncomingMessageRouterTest do
         :node_router,
         :conversations_module,
         :chat_eligibility,
-        :confidential
+        :confidential,
+        :config
       ])
       |> Keyword.put(:action, :route_incoming_message)
       |> Keyword.put(:identity_resolver, RejectingIdentityResolver)

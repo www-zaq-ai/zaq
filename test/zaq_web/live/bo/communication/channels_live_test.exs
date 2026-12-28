@@ -1627,7 +1627,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
         kind: :data_source,
         changeset: base_changeset,
         configs: [config],
-        provider_default_agent_id: nil,
         retrieval_channels: [],
         form: nil,
         modal_errors: [],
@@ -1700,9 +1699,9 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     assert ChannelsLive.credential_auth_kind_from_changeset(nil) == "oauth2"
   end
 
-  test "sets provider default agent with valid conversation-enabled agent", %{conn: conn} do
+  test "saves an Always connector rule for a conversation-enabled agent", %{conn: conn} do
     config = insert_channel_config(%{})
-    agent = create_conversation_agent(true, "valid-for-default")
+    agent = create_conversation_agent(true, "connector-fallback")
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/mattermost")
 
@@ -1787,7 +1786,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
         kind: :data_source,
         changeset: changeset,
         configs: [],
-        provider_default_agent_id: nil,
         retrieval_channels: [],
         form: Phoenix.Component.to_form(changeset, as: :form),
         modal_errors: [],
@@ -1852,7 +1850,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
         kind: :data_source,
         changeset: changeset,
         configs: [],
-        provider_default_agent_id: nil,
         retrieval_channels: [],
         form: Phoenix.Component.to_form(changeset, as: :form),
         modal_errors: [],
@@ -1959,7 +1956,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
         kind: :data_source,
         changeset: changeset,
         configs: [],
-        provider_default_agent_id: nil,
         retrieval_channels: [],
         form: Phoenix.Component.to_form(changeset, as: :form),
         modal_errors: [],
@@ -2348,7 +2344,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
         kind: :data_source,
         changeset: changeset,
         configs: [],
-        provider_default_agent_id: nil,
         retrieval_channels: [],
         form: Phoenix.Component.to_form(changeset, as: :form),
         modal_errors: [],

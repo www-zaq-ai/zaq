@@ -568,33 +568,14 @@ defmodule Zaq.Engine.Api do
     do: %{event | response: {:error, :invalid_request}}
 
   def handle_event(%Event{} = event, :preview_incoming_message_routing, _context) do
-    response =
-      case Jido.Exec.run(PreviewIncomingRouting, %{event: event}, %{},
-             max_retries: 0,
-             log_level: :emergency,
-             telemetry: :silent
-           ) do
-        {:ok, %{result: result}} -> result
-        {:error, _reason} -> {:error, :routing_preview_failed}
-      end
-
-    %{event | response: response}
+    run_routing_action(event, PreviewIncomingRouting, :routing_preview_failed, [])
   end
 
   def handle_event(%Event{} = event, :remove_retrieval_channel, _context) do
     # Keep deletion in the dispatch process so it can join an existing transaction.
-    response =
-      case Jido.Exec.run(RemoveRetrievalChannel, %{event: event}, %{},
-             timeout: 0,
-             max_retries: 0,
-             log_level: :emergency,
-             telemetry: :silent
-           ) do
-        {:ok, %{result: result}} -> result
-        {:error, _reason} -> {:error, :retrieval_channel_removal_failed}
-      end
-
-    %{event | response: response}
+    run_routing_action(event, RemoveRetrievalChannel, :retrieval_channel_removal_failed,
+      timeout: 0
+    )
   end
 
   def handle_event(%Event{} = event, :invoke, _context),
@@ -1696,6 +1677,18 @@ defmodule Zaq.Engine.Api do
 
   defp confidential_email_settings_event?(%Event{actor: actor, opts: opts}) do
     Keyword.get(opts, :confidential) == true and match?({:ok, _}, BOActor.current_user(actor))
+  end
+
+  defp run_routing_action(event, action, error, opts) do
+    opts = [max_retries: 0, log_level: :emergency, telemetry: :silent] ++ opts
+
+    response =
+      case Jido.Exec.run(action, %{event: event}, %{}, opts) do
+        {:ok, %{result: result}} -> result
+        {:error, _reason} -> {:error, error}
+      end
+
+    %{event | response: response}
   end
 
   defp device_request(%{op: :start, credential_id: id, attrs: attrs}, opts)

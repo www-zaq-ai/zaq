@@ -121,17 +121,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     def dispatch(event), do: %{event | response: :unexpected}
   end
 
-  defmodule StubRouter do
-    def deliver(%Outgoing{} = outgoing) do
-      (Process.whereis(:bridge_test_observer) || self())
-      |> then(&send(&1, {:router_deliver, outgoing}))
-
-      :ok
-    end
-  end
-
   defmodule StubNodeRouter do
     alias Zaq.Engine.Messages.Outgoing
+    alias Zaq.TestSupport.RoutingTimeoutConfig
 
     def dispatch(event) do
       response =
@@ -152,6 +144,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
             }
 
           :deliver_outgoing ->
+            send(self(), :unexpected_delivery_dispatch)
             :ok
 
           _ ->
@@ -163,7 +156,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     def route_disposition(%{request: incoming, opts: opts}) do
       assert opts[:chat_eligibility] == true and opts[:confidential] == true
-      opts = Keyword.put(opts, :routing_deadline, System.monotonic_time(:millisecond) + 2_000)
+      opts = Keyword.put(opts, :config, RoutingTimeoutConfig)
       IncomingMessageRouting.resolve(incoming, opts).mode
     end
   end
@@ -655,7 +648,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
   setup do
     Application.put_env(:zaq, :pipeline_hooks_module, StubHooks)
-    Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
     Application.put_env(:zaq, :chat_bridge_accounts_module, StubAccounts)
     Application.put_env(:zaq, :chat_bridge_permissions_module, StubPermissions)
     Application.put_env(:zaq, :communication_bridge_identity_resolver, UnresolvedIdentityResolver)
@@ -666,7 +658,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     on_exit(fn ->
       Application.delete_env(:zaq, :pipeline_hooks_module)
-      Application.delete_env(:zaq, :chat_bridge_router_module)
       Application.delete_env(:zaq, :chat_bridge_accounts_module)
       Application.delete_env(:zaq, :chat_bridge_permissions_module)
       Application.delete_env(:zaq, :communication_bridge_identity_resolver)
@@ -1162,14 +1153,21 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       on_exit(fn -> :telemetry.detach(telemetry_ref) end)
 
+      Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
+
       for router <- [StubNodeRouter, NilPipeline, OkTuplePipeline] do
-        Application.put_env(:zaq, :chat_bridge_node_router_module, router)
+        stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+          send(self(), {:routing_dispatch, event.opts[:action]})
+          router.dispatch(event)
+        end)
+
         assert {:ok, _, _} = process_mattermost_message(@config, telegram_reply())
 
         assert_received {[:zaq, :chat_bridge, :message, :processed], ^telemetry_ref, %{count: 1},
                          %{provider: :mattermost}}
 
-        refute_received {:router_deliver, _}
+        assert_received {:routing_dispatch, :route_incoming_message}
+        refute_received {:routing_dispatch, _}
       end
     end
 
@@ -1220,7 +1218,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       {mcp_child_spec, mcp_endpoint} = mcp_timeout_server(self())
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealRunPipelineNodeRouter)
 
       {child_spec, endpoint} =
@@ -1338,8 +1335,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       {mcp_child_spec, mcp_endpoint} = mcp_server(self(), timeout_ms: 0, tool_name: "lookup_tool")
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealAllActionsNodeRouter)
       Application.delete_env(:zaq, :pipeline_hooks_module)
 
@@ -1485,8 +1480,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       {mcp_child_spec, mcp_endpoint} = mcp_server(self(), timeout_ms: 0, tool_name: "lookup_tool")
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealAllActionsNodeRouter)
       Application.delete_env(:zaq, :pipeline_hooks_module)
 
@@ -1628,8 +1621,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           configured_agent_id: agent.id
         })
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       Application.put_env(
@@ -1655,8 +1646,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "channel assignment wins over provider and global defaults in NodeRouter dispatch" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
@@ -1708,8 +1697,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "falls back to provider default when channel assignment agent is inactive" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
@@ -1754,8 +1741,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "falls back to provider default when channel assignment is conversation-disabled" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
@@ -1800,8 +1785,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "routes to none when no explicit or inherited configured agent is available" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
@@ -1835,8 +1818,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "channel assignment populates routing context without agent dispatch in Channels" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
@@ -3438,13 +3419,14 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:pipeline_run, "follow-up question", _opts}
       refute_received {:reply_received, _}
       refute_received {:pipeline_run, _, _}
-      refute_received {:router_deliver, _}
+      refute_received :unexpected_delivery_dispatch
 
       process_telegram_reply(incoming, config)
 
       assert_received {:pipeline_run, "follow-up question", _opts}
       refute_received {:pipeline_run, _, _}
       refute_received {:reply_received, _}
+      refute_received :unexpected_delivery_dispatch
     end
 
     test "subscribed Mattermost DMs route once after the hook" do
@@ -3478,7 +3460,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert event.opts[:action] == :route_incoming_message
       refute_received {:reply_received, _}
       refute_received {:routing_request, _}
-      refute_received {:router_deliver, _}
     end
   end
 
