@@ -30,6 +30,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
       assign(socket,
         declarative_licensing?: enabled?,
         licensing_requests: %{},
+        licensing_catalog_context: nil,
         licensing_history_recovery: nil,
         licensing_access: :unavailable,
         licensing_user: nil,
@@ -45,14 +46,19 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
   @doc "Reconciles installed contributions after catalog or authorization changes."
   def refresh(socket, server) do
     actor = Client.actor(socket.assigns.current_user, socket.assigns.licensing_ui_session)
-    {access, requests, history_recovery} = requests(actor, socket.assigns.licensing_hosts)
 
-    for {id, request} <- requests, socket.assigns.licensing_requests[id] == request do
-      send_update(Host, id: id, catalog_changed: server)
+    {access, context, requests, history_recovery} =
+      requests(actor, socket.assigns.licensing_hosts)
+
+    if context != socket.assigns.licensing_catalog_context do
+      for {id, request} <- requests, socket.assigns.licensing_requests[id] == request do
+        send_update(Host, id: id, catalog_changed: server)
+      end
     end
 
     assign(socket,
       licensing_access: access,
+      licensing_catalog_context: context,
       licensing_requests: requests,
       licensing_history_recovery: history_recovery,
       licensing_user: receipt_user(socket, access, server)
@@ -68,7 +74,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
 
   defp requests(actor, hosts) do
     case Client.request(%{operation: :catalog}, actor, nil) do
-      {:ok, _context, catalog} ->
+      {:ok, context, catalog} ->
         requests =
           for {id, slot} <- hosts,
               {:ok, request} <- [Placements.contribution(catalog, @provider, slot)],
@@ -76,13 +82,13 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
             {id, request}
           end
 
-        {:available, requests, history_recovery(catalog, requests)}
+        {:available, context, requests, history_recovery(catalog, requests)}
 
       {:error, :unauthorized} ->
-        {:restricted, %{}, nil}
+        {:restricted, nil, %{}, nil}
 
       _unavailable ->
-        {:unavailable, %{}, nil}
+        {:unavailable, nil, %{}, nil}
     end
   end
 

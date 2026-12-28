@@ -33,6 +33,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     Table
   }
 
+  alias ZaqWeb.Components.ExtensionUI.HostTokens
   alias ZaqWeb.Components.{IconRegistry, MasterDetailLayout}
   alias ZaqWeb.Helpers.DateFormat
 
@@ -64,6 +65,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   attr :blocked, :boolean, default: false
   attr :spent, :any, default: nil
   attr :timezone, :string, default: nil
+  attr :host_links?, :boolean, default: false
   attr :uploads, :map, default: %{}
   attr :secret_revision, :integer, default: 0
   attr :field_errors, :map, default: %{}
@@ -83,6 +85,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         :blocked,
         :spent,
         :timezone,
+        :host_links?,
         :uploads,
         :secret_revision,
         :field_errors,
@@ -130,6 +133,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       {"zaq.display.heading", 1} => &heading/1,
       {"zaq.display.badge", 1} => &badge/1,
       {"zaq.display.notice", 1} => &notice/1,
+      {"zaq.inline.host-link", 1} => &host_link/1,
+      {"zaq.inline.host-value", 1} => &host_value/1,
       {"zaq.display.icon", 1} => &display_icon/1,
       {"zaq.display.divider", 1} => &divider/1,
       {"zaq.field.text", 1} => &text_field(&1, "text"),
@@ -576,12 +581,50 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     ~H"""
     <.feedback_banner
       id={@dom_id}
-      kind={notice_tone(@node.content.tone)}
-      message={@node.content.text}
+      kind={banner_tone(@node.content.tone)}
+      title={@node.content.label}
       auto_dismiss={false}
       dismissible={false}
-    />
+    >
+      {@node.content.text}<.notice_body
+        :for={id <- children(@node, "body")}
+        context={@context}
+        node_id={id}
+      />
+      <:actions :if={children(@node, "actions") != []}>
+        <.region name="actions" node={@node} context={@context} />
+      </:actions>
+    </.feedback_banner>
     """
+  end
+
+  defp notice_body(%{context: context, node_id: id} = assigns) do
+    case Map.fetch!(context.view.graph.nodes, id).node do
+      %{renderer_key: "zaq.display.text", content: %{text: text}} ->
+        assigns = assign(assigns, :text, text)
+        ~H"{@text}"
+
+      _token ->
+        render_node(assigns)
+    end
+  end
+
+  defp host_link(%{node: %{content: %{value: %{value: {:string_value, key}}}}} = assigns) do
+    assigns = assign(assigns, :destination, HostTokens.link(key, assigns.context.host_links?))
+
+    ~H"""
+    <.nav_link :if={@destination} id={@dom_id} destination={@destination}>
+      {@node.content.label}
+    </.nav_link>
+    <span :if={!@destination}>{@node.content.label}</span>
+    """
+  end
+
+  defp host_value(
+         %{node: %{content: %{value: %{value: {:string_value, key}}} = content}} = assigns
+       ) do
+    assigns = assign(assigns, :value, HostTokens.value(key) || content.label)
+    ~H"{@value}"
   end
 
   defp display_icon(assigns) do
@@ -1108,6 +1151,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   defp badge_tone(:WARNING), do: :warning
   defp badge_tone(:ERROR), do: :danger
   defp badge_tone(_tone), do: :neutral
+
+  defp banner_tone(:INFO), do: :notice
+  defp banner_tone(:NEUTRAL), do: :neutral
+  defp banner_tone(tone), do: notice_tone(tone)
 
   defp notice_tone(:WARNING), do: :warning
   defp notice_tone(:ERROR), do: :error

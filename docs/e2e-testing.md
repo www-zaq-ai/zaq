@@ -231,9 +231,12 @@ The suite covers Inventory navigation and focus return, protected settings
 validation, effective and inactive licensing views, repeat Upload and signed
 Fetch, snapshot recovery, and authorization loss. It checks both routes with
 no configured Gateway and with a configured peer stopped, then verifies restored
-licensing content after reconnect. It uses
-synthetic licenses and a loopback Portal for Fetch. It does not reset a shared
-E2E database or expose test-only HTTP routes.
+licensing content after reconnect. It also checks that a connected, unenrolled
+Gateway displays one notice with a native enrollment link and no license
+controls. After the Gateway reads a signed test binding, the open Add-ons page
+replaces the notice with Upload, Fetch, and empty history. The suite uses a
+loopback Portal for Fetch. It does not reset a shared E2E database or expose
+test-only HTTP routes.
 
 ### Channel history execution journey (isolated, no reset)
 

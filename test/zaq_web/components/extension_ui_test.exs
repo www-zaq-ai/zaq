@@ -282,6 +282,98 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(addons, "#addons-extension-content button", "Fetch licenses")
   end
 
+  test "Add-ons renders a Gateway setup contribution and replaces it on catalog invalidation", %{
+    conn: conn
+  } do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    slot = %UiVersionedKey{key: "addons.content", version: 1}
+    offers = %UiDiscover{slots: [slot], renderer_offers: Renderer.offers()}
+    notice = %UiDeclaration{id: "setup", role: :DECLARATION_ROLE_CONTRIBUTION, slot: slot}
+
+    manifest = %UiManifest{
+      manifest_revision: "setup",
+      selected_renderers: Enum.filter(offers.renderer_offers, &(&1.version == 1)),
+      providers: [%UiProvider{provider_id: @licensing, declarations: [notice]}]
+    }
+
+    {_runtime, gateway} =
+      start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, Extension)
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id,
+                    %{
+                      operation: {:render, %{target: %{destination: {:contribution_id, "setup"}}}}
+                    }},
+                   2_000
+
+    view = %UiView{
+      manifest_revision: "setup",
+      view_revision: "setup-view",
+      view_handle: "setup-handle",
+      root_node_id: 1,
+      nodes: [
+        %UiNode{
+          node_id: 1,
+          renderer_key: "zaq.display.notice",
+          content: %UiContent{
+            label: "Gateway enrollment required",
+            text: "Complete enrollment with the ZAQ Portal.",
+            tone: :INFO
+          },
+          regions: [%UiRegion{name: "actions", child_ids: [2]}]
+        },
+        %UiNode{
+          node_id: 2,
+          renderer_key: "zaq.inline.host-link",
+          content: %UiContent{
+            label: "Go to Gateway enrollment",
+            value: %UiValue{value: {:string_value, "gateway.enrollment"}}
+          }
+        }
+      ]
+    }
+
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, view}})
+    render_async(addons, 2_000)
+    assert has_element?(addons, "[role=status] strong", "Gateway enrollment required")
+    assert has_element?(addons, ~s(a[href="/bo/gateway-enrollment"]), "Go to Gateway enrollment")
+    refute has_element?(addons, "#addons-extension-intro input")
+    refute has_element?(addons, "#addons-extension-content button")
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: "enrolled-change",
+      payload: {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "enrolled"}}
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, discover_id, %{operation: {:discover, _}}},
+                   2_000
+
+    [provider] = manifest.providers
+    provider = %{provider | declarations: [%{notice | id: "content"}]}
+    next = %{manifest | manifest_revision: "enrolled", providers: [provider]}
+    push_peer_reply(gateway, discover_id, %UiReply{outcome: {:manifest, next}})
+
+    assert_receive {:gateway_ui_request, ^gateway, content_id,
+                    %{
+                      operation:
+                        {:render, %{target: %{destination: {:contribution_id, "content"}}}}
+                    }},
+                   2_000
+
+    push_peer_reply(gateway, content_id, %UiReply{
+      outcome: {:view, %{licensing_mutation_view() | manifest_revision: "enrolled"}}
+    })
+
+    render_async(addons, 2_000)
+    assert has_element?(addons, "#addons-extension-content button", "Fetch licenses")
+    refute has_element?(addons, "#addons-extension-content a", "Go to Gateway enrollment")
+  end
+
   @tag :ui_inventory_fixture
   test "renders actual Gateway regions, pagination, drawers and same-provider named links", %{
     conn: conn
@@ -998,6 +1090,64 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(addons, "#gateway-licenses")
   end
 
+  @tag :ui_licensing_fixture
+  test "a reachable, unenrolled Gateway contributes one native Add-ons notice", %{conn: conn} do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    start_peer(Renderer.offers(), :licensing, Extension, seed?: false)
+
+    user = super_admin_fixture(%{must_change_password: false})
+    session = %{user_id: user.id, bo_session_nonce: user.bo_session_nonce}
+    {:ok, addons, _html} = conn |> init_test_session(session) |> live("/bo/addons")
+    html = render_async(addons, 2_000)
+
+    assert [["Gateway enrollment required"]] = Regex.scan(~r/Gateway enrollment required/, html)
+
+    assert has_element?(
+             addons,
+             ~s(#addons-extension-content a[href="/bo/gateway-enrollment"]),
+             "Go to Gateway enrollment"
+           )
+
+    refute has_element?(addons, "#addons-gateway-connection, #addons-extension-intro input")
+
+    refute has_element?(
+             addons,
+             "#addons-extension-content button, #addons-extension-content table"
+           )
+
+    refute html =~ "Gateway content is temporarily unavailable."
+
+    staff = staff_fixture(%{must_change_password: false})
+    session = %{user_id: staff.id, bo_session_nonce: staff.bo_session_nonce}
+    {:ok, restricted, _html} = conn |> init_test_session(session) |> live("/bo/addons")
+
+    refute render_async(restricted, 2_000) =~ "Gateway enrollment required"
+
+    refute has_element?(
+             restricted,
+             ~s(#addons-extension-content a[href="/bo/gateway-enrollment"])
+           )
+  end
+
+  @tag :ui_licensing_fixture
+  test "an unreadable Gateway enrollment record is not an enrollment prompt", %{conn: conn} do
+    enable_licensing_rehearsal()
+    suspend_default_extension()
+    write_gateway_setting("portal_enrollment_v1", "{}")
+    start_peer(Renderer.offers(), :licensing, Extension, seed?: false)
+
+    user = super_admin_fixture(%{must_change_password: false})
+    session = %{user_id: user.id, bo_session_nonce: user.bo_session_nonce}
+    {:ok, addons, _html} = conn |> init_test_session(session) |> live("/bo/addons")
+    html = render_async(addons, 2_000)
+
+    assert html =~ "Gateway enrollment status unavailable"
+    refute html =~ "Gateway enrollment required"
+    refute has_element?(addons, "#addons-extension-content a")
+    refute has_element?(addons, "#addons-gateway-connection")
+  end
+
   test "staged cold boot without a configured Gateway leaves Add-ons public and Dashboard basic",
        %{
          conn: conn
@@ -1357,6 +1507,36 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         flow: :unconfigured,
         username: browser_admin().username
       })
+    end
+
+    @tag :real_browser
+    @tag browser_engine: engine
+    @tag timeout: 240_000
+    test "#{engine}: enrollment replaces the Add-ons notice with management controls" do
+      enable_licensing_rehearsal()
+      suspend_default_extension()
+
+      {_server, _gateway, root} =
+        start_peer(Renderer.offers(), :licensing_fetch, Extension,
+          seed?: false,
+          portal_mode: "valid"
+        )
+
+      HistoryBrowser.run!(
+        %{
+          runner: @browser_runner,
+          engine: unquote(engine),
+          flow: :enrollment,
+          username: browser_admin().username
+        },
+        fn "verified-enrollment-binding", state ->
+          # The signed test binding stands in for Portal completing enrollment.
+          seed_peer(:licensing_fetch, root)
+          {%{}, state}
+        end
+      )
+
+      assert encrypted_licensing_rows() == %{}
     end
 
     @tag :real_browser

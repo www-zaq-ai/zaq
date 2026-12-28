@@ -18,6 +18,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   alias ZaqWeb.Components.{BOModal, Drawer}
   alias ZaqWeb.Components.DesignSystem.{Button, OutcomeList}
   alias ZaqWeb.Components.ExtensionUI.{Client, PageRoute, Renderer, Submission, Uploads}
+  alias ZaqWeb.Live.BO.AI.BOActor
 
   @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
   def watch_catalog(socket, component_ids) do
@@ -125,6 +126,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
     {:ok,
      assign(socket,
+       host_links?: BOActor.super_admin?(user),
        timezone: Map.get(assigns, :timezone),
        navigation: navigation,
        embedded?: Map.get(assigns, :embedded?, false),
@@ -187,6 +189,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           ordinary_edits={@main.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
+          host_links?={@host_links?}
           card_id={@card_id}
           card_link={@card_link}
         >
@@ -229,6 +232,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           ordinary_edits={@drawer.ordinary_edits}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
+          host_links?={@host_links?}
         />
       </Drawer.drawer>
       <.confirmation_dialog

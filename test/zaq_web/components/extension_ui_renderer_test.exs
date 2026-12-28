@@ -26,6 +26,60 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
   alias Zaq.Engine.Extension.UI.{Catalog, View}
   alias ZaqWeb.Components.ExtensionUI.{Renderer, Submission}
 
+  test "a provider can compose a notice with host values and an authorized native action" do
+    root = %UiNode{
+      node_id: 1,
+      renderer_key: "zaq.display.notice",
+      content: %UiContent{label: "Finish setup", tone: :INFO},
+      regions: [body([2, 3]), %UiRegion{name: "actions", child_ids: [4, 5]}]
+    }
+
+    nodes = [
+      root,
+      display(2, %UiContent{text: "Finish setup in "}),
+      host_token(3, "value", "product.name"),
+      host_token(4, "link", "gateway.enrollment", "Open native setup"),
+      host_token(5, "link", "unregistered.route", "Unavailable destination")
+    ]
+
+    assert {:ok, view} =
+             View.validate(wire(nodes), catalog(Renderer.offers()), "inventory", :read_only, [])
+
+    dom = html(view, host_links?: true)
+    assert text(dom, ".zaq-feedback-title") == "Finish setup"
+    assert text(dom, ".zaq-feedback-body > div:first-of-type") =~ ~r/Finish setup in\s+ZAQ/
+    assert text(dom, ~s(a[href="/bo/gateway-enrollment"])) == "Open native setup"
+    assert Enum.count(LazyHTML.query(dom, "a")) == 1
+    assert text(dom, ".zaq-feedback-actions span") =~ "Unavailable destination"
+
+    assert Enum.empty?(LazyHTML.query(html(view), "a"))
+  end
+
+  property "native link tokens cannot carry URLs or page parameters" do
+    catalog = catalog(Renderer.offers())
+
+    check all(suffix <- string(:alphanumeric, min_length: 1)) do
+      root = %UiNode{
+        node_id: 1,
+        renderer_key: "zaq.display.notice",
+        content: %UiContent{text: "Finish setup", tone: :INFO},
+        regions: [%UiRegion{name: "actions", child_ids: [2]}]
+      }
+
+      for key <- ["https://zaq.example/#{suffix}", "gateway.enrollment?next=#{suffix}"] do
+        token = host_token(2, "link", key, "Open setup")
+
+        assert {:error, :invalid_content} =
+                 View.validate(wire([root, token]), catalog, "inventory", :editable, [])
+      end
+
+      misplaced = host_token(1, "link", "gateway.enrollment", "Open setup")
+
+      assert {:error, :invalid_composition} =
+               View.validate(wire([misplaced]), catalog, "inventory", :editable, [])
+    end
+  end
+
   property "named regions preserve order and escape content under different native wrappers" do
     catalog = catalog(Renderer.offers())
 
@@ -323,16 +377,17 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
     assert Enum.all?(other, &(&1.version == 1))
   end
 
-  test "advertises all 55 native offers, including the 18 additive profiles at version one" do
+  test "advertises all 57 native offers, including the 20 additive profiles at version one" do
     expected = ~w(
       button.disabled button.ghost button.read-select button.read-selected
       display.datetime-seconds display.heading-minor display.heading-secondary display.metric-value
       display.result-ref field.file-picker form.inline-file group.card-muted group.key-value-stacked
-      group.master-detail group.receipted group.summary-card group.upsell-card table.compact
+      group.master-detail group.receipted group.summary-card group.upsell-card inline.host-link
+      inline.host-value table.compact
     )
 
     offers = Renderer.offers()
-    assert length(offers) == 55
+    assert length(offers) == 57
 
     for key <- expected do
       assert %UiVersionedKey{key: "zaq.#{key}", version: 1} in offers
@@ -558,4 +613,12 @@ defmodule ZaqWeb.Components.ExtensionUIRendererTest do
 
   defp display(id, content),
     do: %UiNode{node_id: id, renderer_key: "zaq.display.text", content: content}
+
+  defp host_token(id, kind, key, label \\ nil) do
+    %UiNode{
+      node_id: id,
+      renderer_key: "zaq.inline.host-#{kind}",
+      content: %UiContent{label: label, value: %UiValue{value: {:string_value, key}}}
+    }
+  end
 end

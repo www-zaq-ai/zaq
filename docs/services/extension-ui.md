@@ -109,6 +109,22 @@ records, regions and children that renderer accepts. Nested nodes stay
 subject to the restrictions of their enclosing view and regions. Adding a
 renderer that reuses the existing records requires registry and renderer
 support, with no change to the protobuf. Renderer selection grants no access.
+
+`zaq.display.notice` takes an optional title (`UiContent.label`), an optional
+tone, and either plain `text` or an ordered `body` of up to 16 inline text and
+host-token nodes. Its optional `actions` region holds up to two host links.
+`zaq.inline.host-link` and `zaq.inline.host-value` carry a bounded namespaced
+key in `UiContent.value.string_value`. Links require a plain label; values
+may include a fallback label. ZAQ resolves its own resources after view
+authorization. An unknown link renders as text; an unknown value uses the
+fallback label when supplied. For example, `gateway.enrollment` resolves to
+the native super-admin enrollment route. Messages do not parse templates,
+markup, or provider-supplied native URLs.
+
+Providers can replace declarations to reflect installation state. Gateway
+uses the existing manifest invalidation to publish a new revision. Each
+revision remains independently validated and scoped to the current stream.
+
 The [joint contract decision][profiles] records the initial profiles and
 validation rules. `Zaq.Engine.Extension.UI.Registry` holds the host profiles.
 The catalog validator checks declarations against the host offers, and the view

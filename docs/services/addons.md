@@ -32,6 +32,12 @@ is unreachable, Add-ons shows the connection status and lets an operator
 check it again. Upload, history, and Dashboard licensing data only appear
 through their respective authorized Gateway contributions.
 
+When the reachable Gateway verifies that enrollment is incomplete, it offers
+a single notice in place of Upload, Fetch and history. The enrollment link
+opens the native Back Office route. Once enrollment is verified, Gateway
+updates the catalog and Add-ons mounts the licensing controls. Failure to
+verify enrollment is reported separately from incomplete enrollment.
+
 This setting is for rehearsal ahead of the coordinated cutover.
 
 See the [extension UI contract](extension-ui.md) for placement, authorization

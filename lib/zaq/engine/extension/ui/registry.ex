@@ -33,7 +33,13 @@ defmodule Zaq.Engine.Extension.UI.Registry do
     "zaq.display.text" => %{kind: :display, content: :scalar},
     "zaq.display.heading" => %{kind: :display, content: :text},
     "zaq.display.badge" => %{kind: :display, content: :badge},
-    "zaq.display.notice" => %{kind: :display, content: :notice},
+    "zaq.display.notice" => %{
+      kind: :display,
+      content: :banner,
+      regions: %{"body" => {:optional, 1, 16}, "actions" => {:optional, 1, 2}}
+    },
+    "zaq.inline.host-link" => %{kind: :host_link, content: :host_link},
+    "zaq.inline.host-value" => %{kind: :host_value, content: :host_value},
     "zaq.display.icon" => %{kind: :display, content: :icon},
     "zaq.display.divider" => %{kind: :display},
     "zaq.field.text" => Map.merge(@field, %{binding: :text}),

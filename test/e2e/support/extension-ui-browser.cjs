@@ -138,6 +138,39 @@ async function unconfiguredJourney(page) {
   await expectNoLicensingControls(page);
 }
 
+async function enrollmentJourney(page, checkpoint) {
+  await gotoBackOfficeLive(page, "/bo/addons");
+  const content = page.locator(history);
+  const notice = content.getByText("Gateway enrollment required", { exact: true });
+  await expect(notice).toBeVisible();
+  await expect(page.locator("#addons-gateway-connection")).toHaveCount(0);
+  await expectNoLicensingControls(page);
+
+  const enrollment = await page.context().newPage();
+  try {
+    await gotoBackOfficeLive(enrollment, "/bo/addons");
+    const link = enrollment.getByRole("link", { name: "Go to Gateway enrollment" });
+    await expect(link).toHaveAttribute("href", "/bo/gateway-enrollment");
+    await link.click();
+    await expect(enrollment).toHaveURL(/\/bo\/gateway-enrollment$/);
+    const prepare = enrollment.getByRole("button", { name: "Prepare identity" });
+    await expect(prepare).toBeEnabled();
+
+    await checkpoint("verified-enrollment-binding");
+    await prepare.click();
+    await expect(enrollment.locator("#gateway-enrollment-progress")).toContainText("Enrolled");
+
+    await expect(notice).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Go to Gateway enrollment" })).toHaveCount(0);
+    await expect(page.locator(intro).getByLabel("Select .zaqlic file")).toBeEnabled();
+    await expect(page.locator(intro).getByRole("button", { name: "Upload license" })).toBeDisabled();
+    await expect(content.getByRole("button", { name: "Fetch licenses" })).toBeEnabled();
+    await expect(content.getByText("No licenses in this snapshot.")).toBeVisible();
+  } finally {
+    await enrollment.close();
+  }
+}
+
 async function combinedJourney(page, files, checkpoint) {
   await inventoryNavigation(page);
   await gotoBackOfficeLive(page, "/bo/addons");
@@ -321,6 +354,9 @@ async function main() {
     switch (opts.flow) {
       case "unconfigured":
         await unconfiguredJourney(page);
+        break;
+      case "enrollment":
+        await enrollmentJourney(page, checkpoint);
         break;
       case "combined":
         await combinedJourney(page, opts, checkpoint);

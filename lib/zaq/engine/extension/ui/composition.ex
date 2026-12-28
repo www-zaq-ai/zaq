@@ -45,6 +45,11 @@ defmodule Zaq.Engine.Extension.UI.Composition do
 
   @doc "Carries layout restrictions into children and marks native table descendants read-only."
   @spec child_context(ViewGraph.entry(), String.t(), non_neg_integer(), map()) :: map()
+  def child_context(%{node: %{renderer_key: "zaq.display.notice"}}, name, _index, context) do
+    region = if name == "actions", do: :notice_action, else: :notice_body
+    %{context | region: region, read_only?: true}
+  end
+
   def child_context(%{profile: %{kind: :table_row}}, "cells", _index, context),
     do: %{context | region: table_cell_region(context.region)}
 
@@ -106,7 +111,9 @@ defmodule Zaq.Engine.Extension.UI.Composition do
         :inert_button,
         :metric,
         :result_ref,
-        :file_picker
+        :file_picker,
+        :host_link,
+        :host_value
       ]
 
   defp allowed_in_region?(entry, region)
@@ -188,6 +195,18 @@ defmodule Zaq.Engine.Extension.UI.Composition do
   defp allowed_in_region?(entry, :file_submit), do: secondary_submit?(entry, :FORM_FILE)
   defp allowed_in_region?(entry, :metric), do: entry.profile.kind == :metric
   defp allowed_in_region?(entry, :result_ref), do: entry.profile.kind == :result_ref
+  defp allowed_in_region?(entry, :notice_action), do: entry.profile.kind == :host_link
+
+  defp allowed_in_region?(entry, :notice_body) do
+    case entry.node do
+      %{renderer_key: "zaq.display.text", content: %{text: text, label: nil, value: nil}} ->
+        is_binary(text)
+
+      _other ->
+        entry.profile.kind in [:host_link, :host_value]
+    end
+  end
+
   defp allowed_in_region?(_entry, :forbidden), do: false
 
   defp ordinary_display?(entry),
@@ -225,6 +244,12 @@ defmodule Zaq.Engine.Extension.UI.Composition do
 
   defp valid_children?(%{profile: %{kind: :stacked_values}, node: node}, _graph),
     do: length(node.regions) == 1
+
+  defp valid_children?(%{node: %{renderer_key: "zaq.display.notice"} = node}, _graph) do
+    has_text? = not is_nil(node.content && node.content.text)
+    has_body? = children(node, "body") != []
+    has_text? != has_body?
+  end
 
   defp valid_children?(%{profile: %{kind: :receipted}, node: node}, graph),
     do: node.node_id == graph.root_id

@@ -31,6 +31,21 @@ defmodule Zaq.Engine.Extension.UI.Content do
       Fields.only?(content, [:text, :tone]) and Value.label?(content.text) and
         (is_nil(content.tone) or content.tone in @tones)
 
+  defp valid?(%UiContent{} = content, :banner, _icons),
+    do:
+      Fields.only?(content, [:label, :text, :tone]) and optional_plain?(content.label) and
+        (is_nil(content.text) or Value.label?(content.text)) and
+        (is_nil(content.tone) or content.tone in @tones)
+
+  defp valid?(%UiContent{value: %UiValue{value: {:string_value, key}}} = content, profile, _)
+       when profile in [:host_link, :host_value] do
+    Fields.only?(content, [:label, :value]) and
+      Value.identifier?(key) and Regex.match?(~r/\A[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*\z/, key) and
+      if profile == :host_link,
+        do: Value.plain?(content.label),
+        else: optional_plain?(content.label)
+  end
+
   defp valid?(%UiContent{} = content, :icon, icons),
     do:
       Fields.only?(content, [:label, :icon_key]) and Value.label?(content.label) and

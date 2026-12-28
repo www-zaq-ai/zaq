@@ -494,6 +494,25 @@ pre.zaq-file-preview-body {
   flex: 1;
   min-width: 0;
 }
+.zaq-feedback-title {
+  display: block;
+}
+.zaq-feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--zaq-scale-8);
+  margin-top: var(--zaq-scale-8);
+}
+.zaq-feedback-context {
+  background: var(--zaq-surface-color-raised);
+  border: var(--zaq-border-color-default) solid var(--zaq-border-thickness-default);
+}
+.zaq-feedback-context--info {
+  background: var(--zaq-surface-color-accent);
+}
+.zaq-feedback-body .zaq-link {
+  display: inline-flex;
+}
 
 .zaq-feedback-dismiss {
   margin-left: auto;
