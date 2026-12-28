@@ -47,6 +47,9 @@ defmodule Zaq.Engine.IncomingMessageRoutingRule do
     condition_mode condition_workflow_id position
   )a
 
+  @doc "Maximum number of saved rules at one exact scope, including its fallback."
+  def scope_limit, do: 100
+
   @doc false
   def changeset(rule, attrs) do
     rule

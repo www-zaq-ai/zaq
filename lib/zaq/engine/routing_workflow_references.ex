@@ -35,6 +35,52 @@ defmodule Zaq.Engine.RoutingWorkflowReferences do
     |> Map.new(&{&1.id, &1})
   end
 
+  @doc "Reads candidates and their locked workflow definitions in one database statement."
+  def candidate_snapshot(candidates, include_default?) do
+    candidate_ids = select(candidates, [rule], rule.id)
+
+    references =
+      from(ref in __MODULE__,
+        where:
+          ref.rule_id in subquery(candidate_ids) or (^include_default? and is_nil(ref.rule_id))
+      )
+
+    from(rule in subquery(candidates),
+      full_join: ref in subquery(references),
+      on: ref.rule_id == rule.id,
+      left_join: workflow in Workflow,
+      on: workflow.id == ref.workflow_id and workflow.locked == true,
+      select: {rule, ref.rule_id, workflow}
+    )
+    |> Repo.all()
+    |> Enum.reduce({%{}, %{}}, &collect_candidate/2)
+    |> then(fn {rules, definitions} -> {Map.values(rules), definitions} end)
+  end
+
+  defp collect_candidate({rule, rule_id, workflow}, {rules, definitions}) do
+    rules =
+      case rule do
+        %{id: id} when not is_nil(id) -> Map.put(rules, id, rule)
+        _ -> rules
+      end
+
+    definitions =
+      case workflow do
+        %Workflow{id: id} when not is_nil(id) ->
+          Map.update(
+            definitions,
+            rule_id || :default,
+            %{id => workflow},
+            &Map.put(&1, id, workflow)
+          )
+
+        _ ->
+          definitions
+      end
+
+    {rules, definitions}
+  end
+
   @doc "Returns the IDs routing already owns among the supplied workflow definitions."
   def owned_workflow_ids([]), do: MapSet.new()
 

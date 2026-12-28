@@ -20,6 +20,13 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     def get(:zaq, :incoming_routing_condition_timeout_ms, _default), do: 0
   end
 
+  defmodule EditingAgentLookup do
+    def get_conversation_enabled_agent(id) do
+      Process.delete(__MODULE__).()
+      Zaq.Agent.get_conversation_enabled_agent(id)
+    end
+  end
+
   setup do
     user =
       user_fixture(%{role: role_fixture(%{name: "super_admin"}), must_change_password: false})
@@ -277,6 +284,104 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
     assert [_] = IncomingMessageRouting.list_rules(other_scope)
   end
 
+  for {other_count, result} <- [{49, :fits}, {50, :overflows}] do
+    test "person merge #{result} with #{50 + other_count} conditions and one retained fallback",
+         %{actor: actor} do
+      survivor = Repo.insert!(%Person{full_name: "Survivor"})
+      other = Repo.insert!(%Person{full_name: "Other"})
+      connector = insert_connector("mattermost")
+
+      for person <- [survivor, other] do
+        assert {:ok, _} =
+                 People.add_channel(%{
+                   "person_id" => person.id,
+                   "platform" => "mattermost",
+                   "channel_identifier" => "scope-#{person.id}",
+                   "channel_config_id" => connector.id
+                 })
+      end
+
+      survivor_scope = %{person_id: survivor.id, channel_config_id: connector.id}
+      other_scope = %{person_id: other.id, channel_config_id: connector.id}
+      separate_scope = %{person_id: other.id}
+      workflow = condition_workflow("Shared merge condition")
+      condition = link(workflow)
+
+      assert {:ok, _} =
+               replace(
+                 actor,
+                 survivor_scope,
+                 revision(survivor_scope),
+                 List.duplicate(condition, 50) ++ [always()]
+               )
+
+      assert {:ok, _} =
+               replace(
+                 actor,
+                 other_scope,
+                 revision(other_scope),
+                 List.duplicate(condition, unquote(other_count))
+               )
+
+      assert {:ok, _} = replace(actor, separate_scope, revision(separate_scope), [condition])
+
+      before =
+        Enum.map(
+          [survivor_scope, other_scope, separate_scope],
+          &IncomingMessageRouting.list_rules/1
+        )
+
+      merged = People.merge_persons(survivor, [other])
+
+      case unquote(result) do
+        :fits ->
+          assert {:ok, _} = merged
+
+          assert [%{count: 100}, %{count: 1}] =
+                   IncomingMessageRouting.count_rules([survivor_scope, %{person_id: survivor.id}])
+
+        :overflows ->
+          assert {:error, {:routing_rule_limit_exceeded, scope}} = merged
+          assert Map.take(scope, Map.keys(survivor_scope)) == survivor_scope
+          assert Repo.get!(Person, survivor.id).full_name == "Survivor"
+          assert Repo.get!(Person, other.id).full_name == "Other"
+
+          assert Enum.map(
+                   [survivor_scope, other_scope, separate_scope],
+                   &IncomingMessageRouting.list_rules/1
+                 ) == before
+      end
+    end
+  end
+
+  test "fallback writes can fill the last slot, replace or clear, but cannot exceed capacity",
+       %{actor: actor} do
+    workflow = condition_workflow("Shared capacity condition")
+    condition = link(workflow)
+    rules = List.duplicate(condition, 99)
+    assert {:ok, _} = replace(actor, %{}, revision(%{}), rules)
+
+    put_fallback = fn mode ->
+      Event.new(%{operation: :upsert_fallback, rules: [%{routing_mode: mode}]}, :engine,
+        actor: actor,
+        opts: [confidential: true]
+      )
+      |> Api.handle_event(:upsert_incoming_message_routing_rules, %{})
+      |> Map.fetch!(:response)
+    end
+
+    assert {:ok, %{results: [%{status: "upserted"}]}} = put_fallback.(:none)
+    assert [%{count: 100}] = IncomingMessageRouting.count_rules([%{}])
+    assert {:ok, %{results: [%{status: "upserted"}]}} = put_fallback.(:none)
+    assert {:ok, %{results: [%{status: "deleted"}]}} = put_fallback.(:clear)
+
+    assert {:ok, _} = replace(actor, %{}, revision(%{}), rules ++ [condition])
+    assert {:error, error} = put_fallback.(:none)
+    assert error =~ "routing_rule_limit_exceeded"
+    assert [%{count: 100}] = IncomingMessageRouting.count_rules([%{}])
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
   test "a conditional rule can match ambient chat before the compatibility fallback", %{
     actor: actor
   } do
@@ -306,6 +411,24 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
 
     assert %{mode: :none, rule: nil, source: :no_matching_rule} =
              IncomingMessageRouting.resolve(%{incoming | attachments: []})
+  end
+
+  test "routing uses the selected managed condition when its rule is removed during agent lookup",
+       %{actor: actor} do
+    assert_rule_survives_concurrent_edit(actor, builder("is_dm"), fn rule ->
+      refute Repo.get(Workflow, rule.condition_workflow_id)
+    end)
+  end
+
+  test "routing uses captured composed dependencies when the last reference is removed",
+       %{actor: actor} do
+    child = condition_workflow("Routing dependency")
+    root = composed_workflow("Routing root", child)
+
+    assert_rule_survives_concurrent_edit(actor, link(root), fn _rule ->
+      assert {:ok, _} = Workflows.delete_workflow(root)
+      assert {:ok, _} = Workflows.delete_workflow(child)
+    end)
   end
 
   test "counts only local rules and reads exact-scope drafts without returning workflow internals",
@@ -622,6 +745,53 @@ defmodule Zaq.Engine.RoutingRuleSettingsTest do
 
   defp revision(scope),
     do: RoutingRuleSettings.revision(scope, IncomingMessageRouting.list_rules(scope))
+
+  defp assert_rule_survives_concurrent_edit(actor, condition, after_delete) do
+    credential = SystemConfigFixtures.ai_credential_fixture()
+
+    agent =
+      Repo.insert!(%ConfiguredAgent{
+        name: "Routing snapshot agent",
+        job: "Answer",
+        model: "gpt-4.1-mini",
+        credential_id: credential.id,
+        conversation_enabled: true,
+        active: true
+      })
+
+    condition =
+      condition
+      |> Map.new(fn {key, value} -> {to_string(key), value} end)
+      |> Map.merge(%{"routing_mode" => "agent", "configured_agent_id" => agent.id})
+
+    assert {:ok, %{rules: [rule, _fallback], revision: revision}} =
+             replace(actor, %{}, revision(%{}), [condition, always()])
+
+    incoming =
+      Incoming.new(%{
+        content: "direct message",
+        provider: :mattermost,
+        channel_id: "room",
+        routing_context: %{chat_evidence: %{is_dm: true}}
+      })
+
+    opts = [config: Zaq.TestSupport.RoutingTimeoutConfig]
+
+    {decision, queries} =
+      Zaq.QueryRecorder.capture(fn -> IncomingMessageRouting.resolve(incoming, opts) end)
+
+    assert %{mode: :agent, rule: ^rule} = decision
+    assert [_read] = Enum.filter(queries, &String.contains?(&1.query, ~s("workflows")))
+
+    Process.put(EditingAgentLookup, fn ->
+      assert {:ok, %{count: 1}} = replace(actor, %{}, revision, [always()])
+      after_delete.(rule)
+    end)
+
+    opts = Keyword.put(opts, :agent_module, EditingAgentLookup)
+    assert %{mode: :agent, rule: ^rule} = IncomingMessageRouting.resolve(incoming, opts)
+    assert %{mode: :none, rule: %{position: nil}} = IncomingMessageRouting.resolve(incoming, opts)
+  end
 
   defp insert_connector(provider, settings \\ %{}) do
     Repo.insert!(%ChannelConfig{

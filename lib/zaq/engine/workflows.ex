@@ -852,7 +852,15 @@ defmodule Zaq.Engine.Workflows do
     insert_run(workflow, source_event, opts, nil)
   end
 
-  defp insert_run(workflow, source_event, opts, reserved_id) do
+  @doc false
+  def create_ephemeral_run_from_definitions(%Workflow{} = workflow, source_event, definitions)
+      when is_map(definitions) do
+    resolve = fn id -> serialize_workflow_ref(Map.get(definitions, id), id) end
+    opts = [mode: :ephemeral, audit_destination: :none]
+    insert_run(workflow, source_event, opts, nil, resolve)
+  end
+
+  defp insert_run(workflow, source_event, opts, reserved_id, resolve \\ &resolve_workflow_ref/1) do
     mode = Keyword.get(opts, :mode, :persisted)
 
     with {:ok, destination} <- Execution.audit_destination(mode, opts),
@@ -860,7 +868,7 @@ defmodule Zaq.Engine.Workflows do
       changeset =
         WorkflowRun.changeset(%WorkflowRun{audit_destination: destination}, %{
           workflow_id: workflow.id,
-          steps_snapshot: build_run_snapshot(workflow),
+          steps_snapshot: build_run_snapshot(workflow, resolve),
           settings_snapshot: workflow.settings,
           source_event: source_event,
           status: "pending"
@@ -916,27 +924,25 @@ defmodule Zaq.Engine.Workflows do
   # inline (D1/D2: resolved fresh per run, frozen into this snapshot for the run's
   # lifetime). Best-effort: on a composition error the raw snapshot is kept so the
   # build error surfaces at start time rather than blocking run creation.
-  defp build_run_snapshot(%Workflow{} = workflow) do
+  defp build_run_snapshot(%Workflow{} = workflow, resolve) do
     raw = serialize_steps(workflow)
 
-    case Composition.expand(raw, &resolve_workflow_ref/1) do
+    case Composition.expand(raw, resolve) do
       {:ok, flat} -> flat
       {:error, _reason} -> raw
     end
   end
 
   defp resolve_workflow_ref(id) do
-    case Repo.get(Workflow, id) do
-      nil ->
-        {:error, {:workflow_ref_not_found, id}}
-
-      %Workflow{managed_by: owner} when not is_nil(owner) ->
-        {:error, {:managed_workflow_reference, id}}
-
-      %Workflow{} = workflow ->
-        {:ok, serialize_steps(workflow)}
-    end
+    serialize_workflow_ref(Repo.get(Workflow, id), id)
   end
+
+  defp serialize_workflow_ref(nil, id), do: {:error, {:workflow_ref_not_found, id}}
+
+  defp serialize_workflow_ref(%Workflow{managed_by: owner}, id) when not is_nil(owner),
+    do: {:error, {:managed_workflow_reference, id}}
+
+  defp serialize_workflow_ref(%Workflow{} = workflow, _id), do: {:ok, serialize_steps(workflow)}
 
   # Save-time composition validation (D5): rejects dangling references, single
   # root/leaf violations, reference cycles, and any composition whose flattened

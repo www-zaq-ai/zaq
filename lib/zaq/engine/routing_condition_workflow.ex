@@ -181,29 +181,38 @@ defmodule Zaq.Engine.RoutingConditionWorkflow do
   end
 
   @doc "Evaluates the validated graph using the remainder of an absolute monotonic routing deadline."
-  @spec evaluate(Workflow.t(), map(), map(), map() | nil, integer()) ::
+  @spec evaluate(Workflow.t(), map(), map(), map() | nil, integer(), map() | nil) ::
           {:ok, boolean()} | {:error, atom()}
+  def evaluate(workflow, validation, facts, actor, deadline, definitions \\ nil)
+
   def evaluate(
         %Workflow{id: id} = workflow,
         %{workflow_id: id, snapshot: snapshot},
         facts,
         actor,
-        deadline
+        deadline,
+        definitions
       )
       when is_map(facts) and is_integer(deadline) do
     with {:ok, _remaining} <- remaining_budget(deadline),
          {:ok, actor} <- validate_actor(actor) do
       source = Event.new(%{}, :engine, actor: actor, assigns: %{"input" => routing_input(facts)})
 
-      case Workflows.create_run(workflow, source, %{}, mode: :ephemeral, audit_destination: :none) do
+      case create_condition_run(workflow, source, definitions) do
         {:ok, run} -> start_validated_run(run, snapshot, deadline)
         {:error, _} -> {:error, :condition_workflow_unavailable}
       end
     end
   end
 
-  def evaluate(_workflow, _validation, _facts, _actor, _deadline),
+  def evaluate(_workflow, _validation, _facts, _actor, _deadline, _definitions),
     do: {:error, :condition_workflow_changed}
+
+  defp create_condition_run(workflow, source, nil),
+    do: Workflows.create_run(workflow, source, %{}, mode: :ephemeral, audit_destination: :none)
+
+  defp create_condition_run(workflow, source, definitions),
+    do: Workflows.create_ephemeral_run_from_definitions(workflow, source, definitions)
 
   defp validate_actor(nil), do: {:ok, nil}
   defp validate_actor(actor), do: ExecutionActor.validate(actor)

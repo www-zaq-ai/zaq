@@ -119,8 +119,23 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp upsert_scope_rule(scope, attrs, opts, _policy) do
-    with {:ok, rule} <- legacy_fallback(scope) do
-      upsert_rule(rule || %IncomingMessageRoutingRule{}, Map.merge(scope, attrs), opts)
+    case legacy_fallback(scope) do
+      {:ok, nil} -> insert_fallback(scope, attrs, opts)
+      {:ok, rule} -> upsert_rule(rule, Map.merge(scope, attrs), opts)
+      {:error, _} = error -> error
+    end
+  end
+
+  defp insert_fallback(scope, attrs, opts) do
+    count =
+      IncomingMessageRoutingRule
+      |> exact_scope_query(scope)
+      |> Repo.aggregate(:count)
+
+    if count < IncomingMessageRoutingRule.scope_limit() do
+      upsert_rule(%IncomingMessageRoutingRule{}, Map.merge(scope, attrs), opts)
+    else
+      {:error, {:routing_rule_limit_exceeded, full_scope(scope)}}
     end
   end
 
@@ -331,11 +346,12 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   defp conditional_resolution(incoming, agent_module, opts) do
     context = evaluation_context(Incoming.routing_facts(incoming), opts)
 
-    incoming
-    |> candidate_rules_query()
-    |> Repo.all()
+    {rules, definitions} =
+      RoutingWorkflowReferences.candidate_snapshot(candidate_rules_query(incoming), context.chat?)
+
+    rules
     |> sort_candidates(incoming)
-    |> match_candidates(agent_module, context, %{})
+    |> match_candidates(agent_module, %{context | definitions: definitions}, %{})
     |> elem(0)
   end
 
@@ -394,6 +410,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
       deadline: now + timeout,
       authorized?: opts[:authorized?],
       explain?: false,
+      definitions: nil,
       checked: [],
       selections: %{}
     }
@@ -510,7 +527,12 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp evaluate_condition(source, workflow_id, context) do
-    workflows = RoutingWorkflowReferences.locked_workflows(source)
+    workflows =
+      case context.definitions do
+        nil -> RoutingWorkflowReferences.locked_workflows(source)
+        definitions -> Map.get(definitions, source, %{})
+      end
+
     authorized? = fn id -> allowed_in_preview?(Map.get(workflows, id), context) end
 
     with %Workflow{} = workflow <- find_condition(workflows, workflow_id),
@@ -525,7 +547,8 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         validated,
         context.facts,
         context.actor,
-        context.deadline
+        context.deadline,
+        if(context.definitions, do: workflows)
       )
     else
       nil -> {:error, :condition_workflow_unavailable}

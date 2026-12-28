@@ -128,7 +128,7 @@ defmodule ZaqWeb.Components.RoutingRules do
             phx-value-id={index}
           >Edit</Button.button>
           <Button.button
-            :if={rule.condition.mode in [:builder, :workflow]}
+            :if={rule.condition.mode in [:builder, :workflow] and length(@draft) < @rule_limit}
             variant={:tertiary}
             phx-click="duplicate_rule"
             phx-target={@myself}
@@ -158,7 +158,7 @@ defmodule ZaqWeb.Components.RoutingRules do
         </li>
       </ol>
       <Button.button
-        :if={length(@draft) < 100}
+        :if={length(@draft) < @rule_limit}
         variant={:secondary}
         phx-click="new_rule"
         phx-target={@myself}
@@ -396,13 +396,14 @@ defmodule ZaqWeb.Components.RoutingRules do
   def handle_event("duplicate_rule", %{"id" => index}, socket) do
     {:noreply,
      with_rule(socket, index, fn rule, index ->
-       if rule.condition.mode in [:builder, :workflow] and length(socket.assigns.draft) < 100,
-         do:
-           assign_draft(
-             socket,
-             List.insert_at(socket.assigns.draft, index + 1, %{rule | id: nil})
-           ),
-         else: socket
+       if rule.condition.mode in [:builder, :workflow] and
+            length(socket.assigns.draft) < socket.assigns.rule_limit,
+          do:
+            assign_draft(
+              socket,
+              List.insert_at(socket.assigns.draft, index + 1, %{rule | id: nil})
+            ),
+          else: socket
      end)}
   end
 
@@ -438,8 +439,9 @@ defmodule ZaqWeb.Components.RoutingRules do
       Enum.count(draft, &(not conditional?(&1))) > 1 ->
         {:noreply, assign(socket, error: error_message(:invalid_routing_order))}
 
-      length(draft) > 100 ->
-        {:noreply, assign(socket, error: "This scope already has 100 rules.")}
+      length(draft) > socket.assigns.rule_limit ->
+        {:noreply,
+         assign(socket, error: "This scope already has #{socket.assigns.rule_limit} rules.")}
 
       true ->
         draft = Enum.sort_by(draft, &(not conditional?(&1)))
@@ -571,6 +573,7 @@ defmodule ZaqWeb.Components.RoutingRules do
       {:ok, data} ->
         assign(socket,
           count: data.count,
+          rule_limit: data.rule_limit,
           draft: data.rules,
           original_conditions: Map.new(data.rules, &{&1.id, &1.condition}),
           agents: data.agents,

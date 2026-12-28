@@ -29,6 +29,13 @@ defmodule Zaq.Engine.HistoryIngressTest do
     def fire(event), do: event
   end
 
+  defmodule RoutingEditDuringAgentLookup do
+    def get_conversation_enabled_agent(id) do
+      Process.delete(__MODULE__).()
+      Zaq.Agent.get_conversation_enabled_agent(id)
+    end
+  end
+
   defmodule EmailIngressRouter do
     alias Zaq.Engine.Api
 
@@ -726,21 +733,7 @@ defmodule Zaq.Engine.HistoryIngressTest do
   test "captionless Telegram voice is captured, authorized for the routed agent and deduplicated" do
     config = connector("telegram")
     author("Voice sender", "telegram", "456", config.id)
-    credential = SystemConfigFixtures.ai_credential_fixture()
-
-    agent =
-      %ConfiguredAgent{}
-      |> ConfiguredAgent.changeset(%{
-        name: "Voice destination",
-        job: "Handle routed messages",
-        model: "gpt-4.1-mini",
-        credential_id: credential.id,
-        strategy: "react",
-        conversation_enabled: true,
-        active: true
-      })
-      |> Repo.insert!()
-
+    agent = insert_routing_agent("Voice destination")
     user = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
     scope = %{channel_config_id: config.id}
 
@@ -911,6 +904,22 @@ defmodule Zaq.Engine.HistoryIngressTest do
     transcript_id
   end
 
+  defp insert_routing_agent(name) do
+    credential = SystemConfigFixtures.ai_credential_fixture()
+
+    %ConfiguredAgent{}
+    |> ConfiguredAgent.changeset(%{
+      name: name,
+      job: "Handle routed messages",
+      model: "gpt-4.1-mini",
+      credential_id: credential.id,
+      strategy: "react",
+      conversation_enabled: true,
+      active: true
+    })
+    |> Repo.insert!()
+  end
+
   defp connector(provider) do
     if provider == "email:imap" do
       %ChannelConfig{}
@@ -1025,6 +1034,71 @@ defmodule Zaq.Engine.HistoryIngressTest do
     assert name == event.name
     assert result.assigns["incoming_message_routing"]["mode"] == "silent"
     assert Repo.aggregate(Message, :count) == 1
+  end
+
+  test "a routing edit after capture keeps one history message and one agent handoff" do
+    config = connector("mattermost")
+    author("Alex", "mattermost", "alex-1", config.id)
+    agent = insert_routing_agent("Routing snapshot destination")
+    admin = AccountsFixtures.super_admin_fixture(%{must_change_password: false})
+    scope = %{channel_config_id: config.id}
+
+    rule = %{
+      routing_mode: :agent,
+      configured_agent_id: agent.id,
+      condition: %{
+        mode: :builder,
+        params: %{"conditions" => [%{"key" => "has_text", "value" => true}]}
+      }
+    }
+
+    event =
+      Event.new(
+        %{
+          operation: :replace_scope,
+          scope: scope,
+          revision: RoutingRuleSettings.revision(scope, []),
+          rules: [rule]
+        },
+        :engine,
+        actor: %{provider: "bo", user_id: admin.id},
+        opts: [confidential: true]
+      )
+
+    assert {:ok, %{rules: [saved], revision: revision}} = RoutingRuleSettings.write(event)
+
+    Process.put(RoutingEditDuringAgentLookup, fn ->
+      assert Repo.aggregate(Message, :count) == 1
+      request = %{event.request | rules: [], revision: revision}
+      assert {:ok, %{count: 0}} = RoutingRuleSettings.write(%{event | request: request})
+    end)
+
+    incoming =
+      Incoming.new(%{
+        content: "Route this message",
+        channel_id: "room-1",
+        provider: :mattermost,
+        author_id: "alex-1",
+        message_id: "snapshot-race",
+        routing_context: %{channel_config_id: config.id, conversation_type: :room}
+      })
+
+    routed =
+      Event.new(incoming, :engine,
+        opts: [
+          action: :route_incoming_message,
+          agent_module: RoutingEditDuringAgentLookup,
+          config: Zaq.TestSupport.RoutingTimeoutConfig
+        ]
+      )
+      |> Api.handle_event(:route_incoming_message, %{})
+
+    assert %{destination: :agent} = routed.next_hop
+    assert routed.assigns["incoming_message_routing"]["rule_id"] == saved.id
+    assert routed.assigns["agent_selection"]["agent_id"] == agent.id
+    assert [message] = Repo.all(Message)
+    assert routed.assigns["conversation_binding"]["user_message_id"] == message.id
+    assert Repo.aggregate(TranscriptMessage, :count) == 1
   end
 
   test "addressed Engine routing captures before resolving a response" do

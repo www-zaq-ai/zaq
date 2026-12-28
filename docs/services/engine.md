@@ -2045,6 +2045,9 @@ The resolver checks each candidate in scope and position order. A non-match
 continues evaluation; a match can request an agent or emit the workflow-only
 event. A chat message with no matching rule and a false default decision is
 captured silently. A condition error stops routing after applicable capture.
+Runtime resolution reads rules and their locked workflow definitions in one
+database statement. A concurrent edit takes effect on later resolutions; the
+current evaluation uses the captured definitions, including composed workflows.
 
 Routing tracks each saved rule's direct and transitive workflow references,
 including the implicit chat policy, before changing a workflow lock. Rule
@@ -2056,6 +2059,9 @@ Removing a retrieval channel or deleting a Person releases the affected
 references in the deletion transaction.
 Person merges preserve each ordered condition and keep the survivor's rules
 first; two scopes with competing authored fallbacks cannot be merged.
+Each exact scope holds at most 100 rules, including a retained fallback.
+Person merges and fallback inserts that would exceed this limit are rejected
+atomically. Existing fallbacks can still be updated or cleared at capacity.
 
 Routing writes require an explicit operation; malformed or ambiguous
 operations are rejected before any write.

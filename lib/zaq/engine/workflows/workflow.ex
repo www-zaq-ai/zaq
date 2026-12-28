@@ -49,7 +49,10 @@ defmodule Zaq.Engine.Workflows.Workflow do
   def statuses, do: @statuses
 
   @doc "Returns whether the definition may leave persisted run history."
-  def persisted_run_allowed?(%__MODULE__{managed_by: :incoming_routing_default}), do: false
+  def persisted_run_allowed?(%__MODULE__{managed_by: owner})
+      when owner in [:incoming_routing, :incoming_routing_default],
+      do: false
+
   def persisted_run_allowed?(%__MODULE__{}), do: true
 
   def changeset(workflow, attrs) do

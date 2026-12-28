@@ -29,7 +29,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
 
   @rule_keys ~w(id routing_mode configured_agent_id condition)a
   @destination_keys [:routing_mode, :configured_agent_id]
-  @max_rules 100
+  @max_rules IncomingMessageRoutingRule.scope_limit()
 
   defp authorize(%Event{actor: actor, opts: opts}) do
     with true <- opts[:confidential] == true,
@@ -296,6 +296,7 @@ defmodule Zaq.Engine.RoutingRuleSettings do
          scope: scope,
          revision: revision(scope, rules),
          count: length(rules),
+         rule_limit: @max_rules,
          rules:
            serialize_rules(
              rules,

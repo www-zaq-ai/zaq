@@ -410,8 +410,18 @@ defmodule Zaq.Accounts.PersonMerger do
     |> Enum.flat_map(fn {_key, ordered} -> merge_routing_scope(survivor_id, ordered) end)
   end
 
-  defp merge_routing_scope(survivor_id, ordered) do
+  defp merge_routing_scope(survivor_id, [first | _] = ordered) do
     {conditions, fallbacks} = Enum.split_with(ordered, &is_integer(&1.position))
+    fallback = fallback_result(survivor_id, fallbacks)
+
+    if length(conditions) + length(fallback) > IncomingMessageRoutingRule.scope_limit() do
+      scope =
+        first
+        |> Map.take(IncomingMessageRouting.scope_keys())
+        |> Map.put(:person_id, survivor_id)
+
+      Repo.rollback({:routing_rule_limit_exceeded, scope})
+    end
 
     ordered_conditions =
       conditions
@@ -420,7 +430,7 @@ defmodule Zaq.Accounts.PersonMerger do
         {rule, %{person_id: survivor_id, position: position}, []}
       end)
 
-    ordered_conditions ++ fallback_result(survivor_id, fallbacks)
+    ordered_conditions ++ fallback
   end
 
   defp fallback_result(_survivor_id, []), do: []

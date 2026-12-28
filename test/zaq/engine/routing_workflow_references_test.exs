@@ -108,6 +108,48 @@ defmodule Zaq.Engine.RoutingWorkflowReferencesTest do
     assert Repo.reload!(external).locked
   end
 
+  test "routing-owned workflows run ephemerally and leave no stored history on cleanup" do
+    {:ok, workflow} = RoutingConditionWorkflow.create_managed("Generated", @params)
+    rule = rule(workflow)
+    assert {:ok, _} = RoutingWorkflowReferences.attach(rule.id, workflow.id, fn _ -> true end)
+    event = Event.new(%{}, :engine)
+
+    assert {:error, :workflow_ephemeral_only} = Workflows.create_run(workflow, event)
+    assert {:error, :workflow_ephemeral_only} = Workflows.create_and_start_run(workflow, event)
+
+    assert {:error, :workflow_ephemeral_only} =
+             Workflows.create_run(workflow, event, %{},
+               mode: :ephemeral,
+               audit_destination: :database
+             )
+
+    assert {:ok, validated} =
+             RoutingConditionWorkflow.validate(workflow, fn _ -> nil end, fn _ -> true end)
+
+    deadline = System.monotonic_time(:millisecond) + 2_000
+
+    assert {:ok, result} =
+             RoutingConditionWorkflow.evaluate(workflow, validated, %{}, nil, deadline)
+
+    assert is_boolean(result)
+    assert Workflows.list_runs(workflow.id) == []
+
+    assert {:ok, _} = IncomingMessageRouting.delete_saved_rule(rule)
+    refute Repo.get(Workflow, workflow.id)
+  end
+
+  test "independently authored routing workflows still allow persisted runs" do
+    Mox.stub(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event -> event end)
+    workflow = workflow([condition()])
+    rule = rule(workflow)
+    assert {:ok, _} = RoutingWorkflowReferences.attach(rule.id, workflow.id, fn _ -> true end)
+
+    assert {:ok, run} = Workflows.create_run(Repo.reload!(workflow), Event.new(%{}, :engine))
+    assert {:ok, _} = IncomingMessageRouting.delete_saved_rule(rule)
+    refute Repo.reload!(workflow).locked
+    assert Workflows.get_run!(run.id).workflow_id == workflow.id
+  end
+
   test "an unowned lock or a denied dependency cannot become a routing reference" do
     child = workflow([condition()])
     root = workflow([reference(child)])
