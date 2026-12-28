@@ -1,5 +1,6 @@
 defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
   use Zaq.DataCase, async: false
+  use ExUnitProperties
 
   import ExUnit.CaptureLog
 
@@ -164,6 +165,29 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     assert_receive {:DOWN, ^ref, :process, ^session, :normal}
     refute Process.alive?(storage_opts[:pid])
     assert {:error, :pairing_expired} = authenticate(:status, opts, %{session: session})
+  end
+
+  test "configured data-source providers do not accept linked-device commands", %{opts: opts} do
+    assert {:error, :unsupported} = authenticate(:begin, opts, %{provider: "google_drive"})
+  end
+
+  property "request fields cannot supply trusted pairing ownership", %{opts: opts} do
+    assert {:ok, %{session: session}} = authenticate(:begin, opts)
+    assert_receive {:whatsapp_connection, _config, _relay}
+    wrong_attempt = Keyword.put(opts, :attempt, make_ref())
+
+    check all(
+            op <- member_of([:status, :retry, :cancel]),
+            owner_key <- member_of([:owner, :pairing_owner, "owner", "pairing_owner"]),
+            attempt_key <- member_of([:attempt, :pairing_attempt, "attempt", "pairing_attempt"]),
+            max_runs: 16
+          ) do
+      params = %{owner_key => opts[:owner], attempt_key => opts[:attempt], session: session}
+
+      assert {:error, :invalid_request} = authenticate(op, wrong_attempt, params)
+    end
+
+    assert {:ok, %{phase: :cancelled}} = authenticate(:cancel, opts, %{session: session})
   end
 
   defp authenticate(operation, opts, extra \\ %{}) do

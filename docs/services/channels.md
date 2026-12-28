@@ -1011,6 +1011,16 @@ does not change target meaning. Legacy connector overrides are preserved by defa
 while bridges needing option-aware connector behavior can override the additive
 callbacks. CommunicationBridge routes targets/options without owning those contracts.
 
+The optional `Bridge.auth_handshake/2` callback supports saved connector
+configuration and provisional authentication. `DataSourceBridge.auth_handshake/2`
+keeps the configured entry point. Its callback receives the saved runtime config
+and the original params. The confidential linked-device Action checks that the
+current BO user is a super admin and passes the provider and trusted owner/attempt
+tuple separately from the request. The Channels registry's
+`ingress_mode: :linked_device` selects provisional authentication.
+JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`. WhatsApp
+pairing uses temporary in-memory storage. Engine Connect owns OAuth grants.
+
 Shared routing helpers pass normalized incoming envelopes to Engine admission.
 Engine persists the prompt before Agent execution and finalizes the outcome before
 delivery; bridges do not write whole exchanges.

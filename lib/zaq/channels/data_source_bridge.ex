@@ -57,7 +57,6 @@ defmodule Zaq.Channels.DataSourceBridge do
   alias Zaq.Events.Helper
   alias Zaq.Events.TrustedContext
 
-  @callback auth_handshake(map(), map()) :: {:ok, term()} | {:error, term()}
   @callback list_resources(map(), map()) :: {:ok, RecordPage.t()} | {:error, term()}
   @callback download_resource(map(), map(), map()) :: {:ok, term()} | {:error, term()}
   @callback setup_listener(map(), map()) :: {:ok, term()} | {:error, term()}
@@ -118,8 +117,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   # optional makes the behaviour say what the dispatcher already does, and lets a narrow
   # bridge (`Zaq.Channels.DiskBridge`) still get compile-time checking on the callbacks it
   # does implement.
-  @optional_callbacks auth_handshake: 2,
-                      list_resources: 2,
+  @optional_callbacks list_resources: 2,
                       download_resource: 3,
                       setup_listener: 2,
                       teardown_listener: 2,
@@ -211,11 +209,7 @@ defmodule Zaq.Channels.DataSourceBridge do
   @doc "Runs provider auth handshake through the configured DataSource bridge."
   @spec auth_handshake(atom() | String.t(), map()) :: {:ok, term()} | {:error, term()}
   def auth_handshake(provider, params \\ %{}) when is_map(params) do
-    with {:ok, bridge} <- Bridge.resolve_bridge(provider),
-         {:ok, config} <- Bridge.fetch_channel_config(provider),
-         true <- supports_callback?(bridge, :auth_handshake, 2) || {:error, :unsupported} do
-      bridge.auth_handshake(config, params)
-    end
+    Bridge.auth_handshake({:configured, provider}, params)
   end
 
   @doc "Lists provider resources through the configured DataSource bridge."

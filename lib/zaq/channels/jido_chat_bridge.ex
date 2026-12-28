@@ -218,8 +218,8 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
-  @impl true
-  def authenticate(provider, %{op: :begin} = request, {_, owner_pid, _} = owner) do
+  @impl Bridge
+  def auth_handshake({:provisional, provider, {_, owner_pid, _} = owner}, %{op: :begin} = request) do
     with {:ok, adapter} <- adapter_for(provider) do
       Adapter.authenticate(adapter, request, owner,
         supervisor: BridgeSupervisor,
@@ -232,14 +232,15 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
-  def authenticate(provider, %{op: op, session: _} = request, owner)
+  def auth_handshake({:provisional, provider, owner}, %{op: op, session: _} = request)
       when op in [:status, :retry, :cancel] do
     with {:ok, adapter} <- adapter_for(provider) do
       Adapter.authenticate(adapter, request, owner, [])
     end
   end
 
-  def authenticate(_provider, _request, _owner), do: {:error, :invalid_request}
+  def auth_handshake(config, _request) when is_map(config), do: {:error, :unsupported}
+  def auth_handshake(_context, _request), do: {:error, :invalid_request}
 
   @doc false
   def reject_pairing_handoff(_context, _request), do: {:error, :confirmation_unavailable}

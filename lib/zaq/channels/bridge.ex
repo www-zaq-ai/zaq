@@ -23,10 +23,14 @@ defmodule Zaq.Channels.Bridge do
   @imap_provider "email:imap"
 
   @type runtime_target :: map() | {:provider, atom() | String.t()}
+  @type provisional_auth_context ::
+          {:provisional, atom() | String.t(), {pos_integer(), pid(), reference()}}
 
   @callback to_internal(map(), map()) :: Incoming.t() | {:error, term()}
   @callback capability_snapshot(map()) :: {:ok, map()} | {:error, term()}
 
+  @callback auth_handshake(map() | provisional_auth_context(), map()) ::
+              {:ok, term()} | {:error, term()}
   @callback start_runtime(runtime_target()) :: :ok | {:error, term()}
   @callback start_runtime(runtime_target(), keyword()) :: :ok | {:error, term()}
   @callback stop_runtime(map()) :: :ok | {:error, term()}
@@ -40,13 +44,12 @@ defmodule Zaq.Channels.Bridge do
   @callback runtime_supervisor_module() :: module()
   @callback runtime_bridge_id(runtime_target()) :: String.t()
   @callback test_connection(map(), String.t()) :: {:ok, term()} | {:error, term()}
-  @callback authenticate(atom() | String.t(), map(), {pos_integer(), pid(), reference()}) ::
-              {:ok, map()} | {:error, term()}
   @callback before_incoming(map(), map(), keyword(), module()) ::
               {:ok, {map(), map(), keyword()}} | {:error, term()}
   @callback after_incoming(map(), map(), keyword(), term(), module()) :: term()
 
-  @optional_callbacks start_runtime: 1,
+  @optional_callbacks auth_handshake: 2,
+                      start_runtime: 1,
                       start_runtime: 2,
                       stop_runtime: 1,
                       sync_runtime: 2,
@@ -60,7 +63,6 @@ defmodule Zaq.Channels.Bridge do
                       before_incoming: 4,
                       after_incoming: 5,
                       test_connection: 2,
-                      authenticate: 3,
                       capability_snapshot: 1
 
   @webhook_capability_keys [
@@ -363,6 +365,54 @@ defmodule Zaq.Channels.Bridge do
     case bridge_for(provider, opts) do
       nil -> {:error, {:no_bridge, provider}}
       bridge -> {:ok, bridge}
+    end
+  end
+
+  @doc """
+  Runs a provider authentication handshake.
+
+  Configured callers pass `{:configured, provider}`. The bridge receives the
+  saved runtime config and the original params.
+
+  Authorized provisional callers pass `{:provisional, provider, owner}`, where
+  `owner` is the trusted `{user_id, owner_pid, attempt_ref}` tuple. Providers
+  with `ingress_mode: :linked_device` can receive this context before a
+  connector has been saved.
+  """
+  @spec auth_handshake({:configured, atom() | String.t()} | provisional_auth_context(), map()) ::
+          {:ok, term()} | {:error, term()}
+  def auth_handshake({:configured, provider}, params) when is_map(params) do
+    with {:ok, bridge} <- resolve_bridge(provider),
+         {:ok, config} <- fetch_channel_config(provider) do
+      dispatch_auth_handshake(bridge, provider, :configured, config, params)
+    end
+  end
+
+  def auth_handshake(
+        {:provisional, provider, {user_id, owner_pid, attempt_ref}} = context,
+        params
+      )
+      when is_integer(user_id) and user_id > 0 and is_pid(owner_pid) and
+             is_reference(attempt_ref) and is_map(params) do
+    with {:ok, bridge} <- resolve_bridge(provider) do
+      dispatch_auth_handshake(bridge, provider, :provisional, context, params)
+    end
+  end
+
+  def auth_handshake(_context, _params), do: {:error, :invalid_request}
+
+  defp dispatch_auth_handshake(bridge, provider, mode, context, params) do
+    provider_mode =
+      if Access.get(provider_config(provider), :ingress_mode) == :linked_device do
+        :provisional
+      else
+        :configured
+      end
+
+    if provider_mode == mode and bridge_supports?(bridge, :auth_handshake, 2) do
+      bridge.auth_handshake(context, params)
+    else
+      {:error, :unsupported}
     end
   end
 

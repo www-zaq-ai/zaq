@@ -8,7 +8,7 @@ defmodule Zaq.Channels.Actions.AuthenticateLinkedDevice do
     output_schema: Zoi.object(%{result: Zoi.any()})
 
   alias Zaq.Accounts.BOActor
-  alias Zaq.Channels.CommunicationBridge
+  alias Zaq.Channels.Bridge
 
   @impl true
   def run(
@@ -34,13 +34,13 @@ defmodule Zaq.Channels.Actions.AuthenticateLinkedDevice do
 
   defp authenticate(%{op: :begin, provider: provider} = request, owner)
        when is_binary(provider) and map_size(request) == 2 do
-    CommunicationBridge.authenticate(provider, %{op: :begin}, owner)
+    Bridge.auth_handshake({:provisional, provider, owner}, %{op: :begin})
   end
 
   defp authenticate(%{op: op, provider: provider, session: session} = request, owner)
        when op in [:status, :retry, :cancel] and is_binary(provider) and is_pid(session) and
               map_size(request) == 3 do
-    CommunicationBridge.authenticate(provider, %{op: op, session: session}, owner)
+    Bridge.auth_handshake({:provisional, provider, owner}, %{op: op, session: session})
   end
 
   defp authenticate(_request, _owner), do: {:error, :invalid_request}
