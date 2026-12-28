@@ -1,0 +1,259 @@
+defmodule Zaq.Engine.Extension.ProviderExchange do
+  @moduledoc """
+  Originates bounded Action calls on a negotiated managed stream.
+
+  A local timeout or caller exit releases the waiter, but not the wire
+  correlation. Late terminal replies still have to be validated and receipted.
+  """
+
+  alias Zaq.Engine.Extension.{ActionJson, Protocol, ProviderCatalog, ProviderSchema}
+
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    ActionFailure,
+    ActionReceipt,
+    ActionReply,
+    ActionRequest,
+    ExecuteAction,
+    ExternalActionContext,
+    Relayed
+  }
+
+  @small_reply_bytes 512
+  @max_sequence 18_446_744_073_709_551_615
+  @failure_codes ~w(INVALID_ARGUMENT UNKNOWN_ACTION PERMISSION_DENIED RESOURCE_EXHAUSTED
+                    DEADLINE_EXCEEDED ACTION_FAILED RESULT_NOT_SERIALIZABLE RESULT_TOO_LARGE
+                    UNAVAILABLE INTERNAL)a
+  defstruct limits: nil,
+            catalog: %ProviderCatalog{},
+            pending: %{},
+            receipts: :queue.new(),
+            sequence: 0,
+            slots: 0,
+            bytes: 0
+
+  @doc "Shares outbound reservations across managed successors and draining predecessors."
+  def usage(%__MODULE__{} = exchange),
+    do: {map_size(exchange.pending), exchange.slots, exchange.bytes}
+
+  @doc "Whether all outstanding requests and pending receipts have been drained."
+  def settled?(exchange),
+    do: map_size(exchange.pending) == 0 and :queue.is_empty(exchange.receipts)
+
+  @doc "Resolves the current contract and admits exactly one fresh invocation."
+  def dispatch(
+        exchange,
+        target,
+        args,
+        context,
+        deadline,
+        from,
+        %{generation: generation, limit: envelope_limit, other_usage: other_usage, mode: mode}
+      ) do
+    with {:ok, entry} <- resolve(exchange.catalog, target),
+         true <-
+           match?(%ExternalActionContext{}, context) and
+             ExternalActionContext.encode(context) |> byte_size() <= 4_096,
+         true <- ProviderSchema.valid?(entry.input_schema, args),
+         {:ok, timeout} <- remaining(exchange.limits, deadline),
+         {:ok, reservation} <- reserve(exchange, mode, other_usage),
+         {:ok, args} <- ActionJson.encode(args, exchange.limits.max_json_depth, envelope_limit),
+         {:ok, frame} <-
+           request(
+             exchange.catalog.revision,
+             target.key,
+             args,
+             context,
+             mode,
+             timeout,
+             envelope_limit
+           ) do
+      id = frame.request_id
+      timer = Process.send_after(self(), {:provider_deadline, generation, id}, timeout)
+
+      entry = %{
+        schema: entry.output_schema,
+        relay?: false,
+        reservation: reservation,
+        mode: mode,
+        from: from,
+        deadline: System.monotonic_time(:millisecond) + timeout,
+        timer: timer
+      }
+
+      {:ok, frame,
+       %{
+         exchange
+         | pending: Map.put(exchange.pending, id, entry),
+           slots: exchange.slots + elem(reservation, 0),
+           bytes: exchange.bytes + elem(reservation, 1)
+       }}
+    else
+      false -> {:error, :invalid_argument}
+      :error -> {:error, :invalid_argument}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Accepts a reply for the originating stream and queues its exact receipt."
+  def receive_reply(exchange, id, %ActionReply{sequence: sequence, outcome: outcome}, bytes, at) do
+    with true <- sequence == exchange.sequence + 1 and sequence <= @max_sequence,
+         {:ok, call} <- Map.fetch(exchange.pending, id),
+         {:ok, settled, result, reservation} <- result(exchange.limits, call, outcome, bytes) do
+      receipt =
+        Protocol.provider_frame(id, :provider_action_receipt, %ActionReceipt{sequence: sequence})
+
+      exchange = %{
+        exchange
+        | sequence: sequence,
+          receipts: :queue.in({receipt, reservation}, exchange.receipts)
+      }
+
+      {:ok, accept_reply(exchange, id, call, settled, result, at)}
+    else
+      _ -> {:error, :invalid_envelope}
+    end
+  end
+
+  defp accept_reply(exchange, id, call, true, result, at) do
+    finish(call, if(at >= call.deadline, do: {:error, :outcome_unknown}, else: result))
+    %{exchange | pending: Map.delete(exchange.pending, id)}
+  end
+
+  defp accept_reply(exchange, id, call, false, _result, _at),
+    do: put_in(exchange.pending[id], %{call | relay?: true})
+
+  @doc "Hands the next receipt to the stream writer and releases the corresponding reservation."
+  def take_receipt(exchange) do
+    case :queue.out(exchange.receipts) do
+      {{:value, {frame, {slots, bytes}}}, receipts} ->
+        {frame,
+         %{
+           exchange
+           | receipts: receipts,
+             slots: exchange.slots - slots,
+             bytes: exchange.bytes - bytes
+         }}
+
+      {:empty, _} ->
+        {nil, exchange}
+    end
+  end
+
+  @doc "Reports local timeout without losing the outstanding reply and reservation."
+  def expire(exchange, id) do
+    case Map.fetch(exchange.pending, id) do
+      {:ok, %{from: from} = call} when not is_nil(from) ->
+        finish(call, {:error, :outcome_unknown})
+        put_in(exchange.pending[id], %{call | from: nil, timer: nil})
+
+      _ ->
+        exchange
+    end
+  end
+
+  @doc "Discards all correlation on disconnect. An admitted Action may have run."
+  def disconnect(exchange) do
+    for {_id, call} <- exchange.pending, do: finish(call, {:error, :outcome_unknown})
+    %__MODULE__{}
+  end
+
+  defp resolve(catalog, %{key: key, version: version, contract: contract}) do
+    case Map.fetch(catalog.entries, key) do
+      {:ok, %{version: ^version} = entry} ->
+        if ProviderCatalog.contract(entry) == contract,
+          do: {:ok, entry},
+          else: {:error, :unavailable}
+
+      _ ->
+        {:error, :unavailable}
+    end
+  end
+
+  defp resolve(_, _), do: {:error, :invalid_argument}
+
+  defp remaining(nil, _deadline), do: {:error, :unavailable}
+
+  defp remaining(limits, deadline) do
+    timeout = min(limits.max_timeout_ms, deadline - System.monotonic_time(:millisecond))
+    if timeout > 0, do: {:ok, timeout}, else: {:error, :deadline_exceeded}
+  end
+
+  defp reserve(exchange, mode, {other_calls, other_slots, other_bytes})
+       when mode in [:SYNC, :ASYNC] do
+    limits = exchange.limits
+
+    {slots, bytes} =
+      if mode == :SYNC,
+        do: {1, limits.max_reply_envelope_bytes},
+        else: {2, limits.max_reply_envelope_bytes + @small_reply_bytes}
+
+    if map_size(exchange.pending) + other_calls < limits.max_concurrent and
+         exchange.slots + other_slots + slots <= limits.max_unreceipted_replies and
+         exchange.bytes + other_bytes + bytes <= limits.max_unreceipted_bytes do
+      {:ok, {slots, bytes}}
+    else
+      {:error, :busy}
+    end
+  end
+
+  defp reserve(_, _, _), do: {:error, :invalid_argument}
+
+  defp request(revision, key, args, context, mode, timeout, limit) do
+    request = %ActionRequest{
+      timeout_ms: timeout,
+      provider_catalog_revision: revision,
+      operation:
+        {:execute, %ExecuteAction{key: key, arguments_json: args, mode: mode, context: context}}
+    }
+
+    frame = Protocol.provider_frame(Ecto.UUID.generate(), :provider_action_request, request)
+
+    if IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= limit,
+      do: {:ok, frame},
+      else: {:error, :too_large}
+  end
+
+  defp result(_limits, %{mode: :ASYNC, relay?: false}, {:relayed, %Relayed{}}, bytes)
+       when bytes <= @small_reply_bytes,
+       do: {:ok, false, nil, {1, @small_reply_bytes}}
+
+  defp result(limits, %{mode: mode, relay?: relay?, schema: schema}, {:result_json, json}, bytes)
+       when (mode == :SYNC or relay?) and bytes <= limits.max_reply_envelope_bytes do
+    with {:ok, value} <- ActionJson.decode_object(json, limits.max_json_depth),
+         true <- ProviderSchema.valid?(schema, value) do
+      {:ok, true, {:ok, value}, {1, limits.max_reply_envelope_bytes}}
+    end
+  end
+
+  defp result(limits, call, {:failure, %ActionFailure{} = failure}, bytes)
+       when bytes <= @small_reply_bytes do
+    if valid_failure?(failure) and valid_effects?(call, failure.effects_may_have_occurred) do
+      reason = if failure.effects_may_have_occurred, do: :outcome_unknown, else: failure.code
+
+      reservation =
+        if call.mode == :ASYNC and not call.relay?,
+          do: call.reservation,
+          else: {1, limits.max_reply_envelope_bytes}
+
+      {:ok, true, {:error, reason}, reservation}
+    end
+  end
+
+  defp result(_, _, _, _), do: :error
+
+  defp valid_failure?(failure),
+    do:
+      failure.code in @failure_codes and is_nil(failure.http_not_dispatched_reason) and
+        byte_size(failure.safe_message) <= 256 and String.valid?(failure.safe_message)
+
+  defp valid_effects?(%{relay?: true}, effects?), do: effects?
+  defp valid_effects?(%{mode: :ASYNC}, effects?), do: not effects?
+  defp valid_effects?(_call, _effects?), do: true
+
+  defp finish(%{from: nil}, _result), do: :ok
+
+  defp finish(%{from: from, timer: timer}, result) do
+    Process.cancel_timer(timer)
+    GenServer.reply(from, result)
+  end
+end

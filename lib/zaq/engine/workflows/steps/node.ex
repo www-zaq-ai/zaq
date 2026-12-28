@@ -143,7 +143,7 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   # the action contract does not apply to them. Every other action/agent module
   # must satisfy the contract at save time.
   defp translator_or_contract_error(mod) do
-    if function_exported?(mod, :enrich, 2) do
+    if is_atom(mod) and function_exported?(mod, :enrich, 2) do
       nil
     else
       case Action.validate(mod) do
@@ -179,6 +179,7 @@ defmodule Zaq.Engine.Workflows.Step.Node do
     module = get_field(changeset, :module)
 
     with {:ok, mod} <- resolve_node_module(module),
+         true <- is_atom(mod),
          true <- function_exported?(mod, :validate, 1),
          {:error, reason} <- mod.validate(node_attrs(changeset)) do
       add_error(changeset, :params, node_validation_message(reason))

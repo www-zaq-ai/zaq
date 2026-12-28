@@ -9,4 +9,5 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ExecuteAction do
   field(:key, 1, type: :string)
   field(:arguments_json, 2, type: :bytes, json_name: "argumentsJson")
   field(:mode, 3, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ExecuteAction.Mode, enum: true)
+  field(:context, 4, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ExternalActionContext)
 end

@@ -1,11 +1,11 @@
 defmodule Zaq.Agent.Tools.Registry do
   @moduledoc """
-  Whitelisted tool registry for BO-managed custom agents.
-
-  This module is intentionally code-configured so runtime declarations cannot
-  execute arbitrary modules.
+  Tool registry for BO-managed custom agents. Native tools are code-defined;
+  granted runtime entries are merged at request time.
   """
 
+  alias Jido.AI.ToolRegistry
+  alias Zaq.ActionCatalog
   alias Zaq.Agent.ProviderModels
 
   @type descriptor :: %{
@@ -483,13 +483,69 @@ defmodule Zaq.Agent.Tools.Registry do
   def keys, do: Enum.map(@tools, & &1.key)
 
   @spec valid_tool_key?(String.t()) :: boolean()
-  def valid_tool_key?(tool_key) when is_binary(tool_key),
-    do: Enum.any?(@tools, &(&1.key == tool_key))
+  def valid_tool_key?(key) when is_binary(key),
+    do: native_tool_key?(key) or match?({:ok, _}, ActionCatalog.resolve_reference(key))
 
   def valid_tool_key?(_), do: false
 
+  @doc "Whether a key belongs to the code-defined tool registry."
+  def native_tool_key?(key), do: Enum.any?(@tools, &(&1.key == key))
+
+  @doc "Resolves a native key or catalog key/alias to its canonical key and executable Action."
+  def resolve_action(key) when is_binary(key) do
+    case Enum.find(@tools, &(&1.key == key)) do
+      %{module: module} -> {:ok, key, module}
+      nil -> lookup_entry(key)
+    end
+  end
+
+  def resolve_action(key), do: {:error, {:unknown_action, key}}
+
+  defp lookup_entry(key) do
+    case ActionCatalog.entries([key]) do
+      [entry] -> {:ok, entry.id, entry}
+      _ -> {:error, {:unknown_action, key}}
+    end
+  end
+
+  @doc "Resolves available catalog entries only for the supplied grant keys."
+  def resolve_entries(keys) do
+    keys |> Enum.filter(&ActionCatalog.reference?/1) |> ActionCatalog.entries()
+  end
+
+  @doc "Merges current catalog grants with the tools already configured for a request."
+  def request_tools(server, keys, opts) do
+    case resolve_entries(keys) do
+      [] ->
+        {:ok, opts}
+
+      entries ->
+        with {:ok, base} <- request_base_tools(server, opts),
+             {:ok, tools} <- ToolRegistry.new(base),
+             {:ok, tools} <- merge_entries(tools, entries) do
+          {:ok, Keyword.put(opts, :tools, tools)}
+        end
+    end
+  end
+
+  defp request_base_tools(server, opts) do
+    case Keyword.fetch(opts, :tools) do
+      {:ok, tools} -> {:ok, tools}
+      :error -> Jido.AI.list_tools(server)
+    end
+  end
+
+  defp merge_entries(tools, entries) do
+    Enum.reduce_while(entries, {:ok, tools}, fn entry, {:ok, tools} ->
+      case ToolRegistry.register(tools, entry) do
+        {:ok, tools} -> {:cont, {:ok, tools}}
+        {:error, _} = error -> {:halt, error}
+      end
+    end)
+  end
+
   @doc """
-  Returns the subset of `keys` that are no longer registered in `@tools`.
+  Returns the subset of `keys` that are no longer registered.
 
   Useful for detecting saved tool references that became stale after a tool was removed
   from the registry.
@@ -504,10 +560,15 @@ defmodule Zaq.Agent.Tools.Registry do
     by_key = Map.new(@tools, &{&1.key, &1.module})
 
     {modules, unknown} =
-      Enum.reduce(tool_keys, {[], []}, fn key, {mods, missing} ->
+      tool_keys
+      |> Enum.reject(&ActionCatalog.reference?/1)
+      |> Enum.reduce({[], []}, fn key, {mods, missing} ->
         case Map.fetch(by_key, key) do
-          {:ok, module} -> {[module | mods], missing}
-          :error -> {mods, [key | missing]}
+          {:ok, module} ->
+            {[module | mods], missing}
+
+          :error ->
+            {mods, [key | missing]}
         end
       end)
 

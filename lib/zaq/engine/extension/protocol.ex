@@ -24,6 +24,8 @@ defmodule Zaq.Engine.Extension.Protocol do
   @ui "ui.v1"
   @ui_envelope_floor 65_536
   @ui_envelope_ceiling 262_144
+  @action_providers "actions.providers.v1"
+  @provider_envelope_floor 65_536
   @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover, @enrollment]
 
   @doc "The local encoded-envelope ceiling, also enforced by the gRPC frame limit."
@@ -32,14 +34,14 @@ defmodule Zaq.Engine.Extension.Protocol do
     do: Application.get_env(:grpc, :max_message_length, GrpcConfig.default_max_message_bytes())
 
   @doc "Offers supported versions and capabilities; no operation is enabled before negotiation."
-  @spec hello(String.t(), struct() | nil) :: ZaqEnvelope.t()
-  def hello(id, replacement \\ nil) do
+  @spec hello(String.t(), struct() | nil, boolean()) :: ZaqEnvelope.t()
+  def hello(id, replacement \\ nil, providers? \\ false) do
     envelope(
       id,
       {:hello,
        %ZaqHello{
          supported_versions: [@version],
-         capabilities: offered_capabilities(),
+         capabilities: offered_capabilities(providers?),
          max_envelope_bytes: max_envelope_bytes(),
          action_limits: ActionProtocol.offer(max_envelope_bytes()),
          replacement: replacement
@@ -48,23 +50,49 @@ defmodule Zaq.Engine.Extension.Protocol do
   end
 
   @doc "Validates the gateway's correlated negotiation response and selects the smaller byte limit."
-  @spec negotiate(GatewayEnvelope.t(), String.t()) :: {:ok, pos_integer()} | {:error, atom()}
+  @spec negotiate(GatewayEnvelope.t(), String.t(), boolean()) ::
+          {:ok, pos_integer()} | {:error, atom()}
+  def negotiate(frame, id, providers? \\ false)
+
   def negotiate(
         %GatewayEnvelope{
           request_id: id,
           protocol_version: @version,
           payload: {:hello, %GatewayHello{selected_version: @version} = hello}
         },
-        id
+        id,
+        providers?
       ) do
-    if "health.v1" in hello.capabilities and hello.max_envelope_bytes >= 1_024 do
-      {:ok, min(hello.max_envelope_bytes, max_envelope_bytes())}
-    else
-      {:error, :incompatible_protocol}
+    limit = min(hello.max_envelope_bytes, max_envelope_bytes())
+
+    cond do
+      "health.v1" not in hello.capabilities or limit < 1_024 ->
+        {:error, :incompatible_protocol}
+
+      providers?(hello) and
+          (not providers? or limit < @provider_envelope_floor or
+             "actions.v1" not in hello.capabilities or
+             Enum.count(hello.capabilities, &(&1 == @action_providers)) != 1) ->
+        {:error, :invalid_envelope}
+
+      true ->
+        {:ok, limit}
     end
   end
 
-  def negotiate(_frame, _id), do: {:error, :incompatible_protocol}
+  def negotiate(_frame, _id, _providers?), do: {:error, :incompatible_protocol}
+
+  @doc "Whether the peer selected the outbound Action provider capability."
+  def providers?(%GatewayHello{capabilities: capabilities}), do: @action_providers in capabilities
+
+  @doc "Validates credit limits for the independent reverse direction."
+  def provider_limits(hello, limits) do
+    cond do
+      not providers?(hello) -> {:ok, nil}
+      limits.max_unreceipted_bytes <= 4_194_304 -> {:ok, limits}
+      true -> {:error, :invalid_envelope}
+    end
+  end
 
   @doc "Checks whether the peer selected best-effort Action interruption."
   def execution_timeout?(%GatewayHello{capabilities: capabilities}) do
@@ -100,12 +128,21 @@ defmodule Zaq.Engine.Extension.Protocol do
 
   def ui_frame_limit(limit), do: min(limit, @ui_envelope_ceiling)
 
-  defp offered_capabilities do
+  defp offered_capabilities(providers?) do
     limit = max_envelope_bytes()
     enrollment = if limit >= @enrollment_envelope_floor, do: [@manual, @closure_auto], else: []
     ui = if limit >= @ui_envelope_floor, do: [@ui], else: []
-    @capabilities ++ enrollment ++ ui
+
+    providers =
+      if providers? and limit >= @provider_envelope_floor, do: [@action_providers], else: []
+
+    @capabilities ++ enrollment ++ ui ++ providers
   end
+
+  @doc "Wraps a message in the negotiated outbound Action exchange."
+  def provider_frame(id, kind, message)
+      when kind in [:provider_action_request, :provider_action_receipt],
+      do: envelope(id, {kind, message})
 
   @doc "Wraps a typed enrollment request on the current negotiated stream."
   def enrollment_request(id, request), do: envelope(id, {:enrollment_request, request})

@@ -25,6 +25,8 @@ message ZaqEnvelope {
     HealthRequest health_request = 11;
     ProtocolError error = 12;
     ActionReply action_reply = 20;
+    ActionRequest provider_action_request = 22;
+    ActionReceipt provider_action_receipt = 23;
     HandoverPair handover_ready = 30;
     HandoverPair handover_cutover_ack = 31;
     HandoverPair handover_drained = 32;
@@ -45,6 +47,8 @@ message GatewayEnvelope {
     ProtocolError error = 12;
     ActionRequest action_request = 20;
     ActionReceipt action_receipt = 21;
+    ActionReply provider_action_reply = 22;
+    GatewayActionCatalog gateway_action_catalog = 24;
     TlsRotation tls_rotation = 30;
     HandoverPair handover_commit = 31;
     HandoverPair handover_drained = 32;
@@ -426,6 +430,8 @@ message ActionRequest {
   // Requires actions.execution-timeout.v1. Applies only to Execute. Ask ZAQ
   // to interrupt execution at the deadline; effects may still occur.
   bool interrupt_on_timeout = 2;
+  // Required and positive only for ZAQ-originated provider Execute.
+  optional uint64 provider_catalog_revision = 3;
   oneof operation {
     ListActions list = 10;
     DescribeAction describe = 11;
@@ -449,6 +455,56 @@ message ExecuteAction {
   string key = 1;
   bytes arguments_json = 2;
   Mode mode = 3;
+  // Required (even empty) only for ZAQ-originated provider Execute.
+  ExternalActionContext context = 4;
+}
+
+message ExternalActionContext {
+  enum ActorType {
+    ACTOR_TYPE_UNSPECIFIED = 0;
+    ACTOR_TYPE_PERSON = 1;
+    ACTOR_TYPE_BO_USER = 2;
+    ACTOR_TYPE_CHANNEL_SUBJECT = 3;
+    ACTOR_TYPE_ANONYMOUS = 4;
+    ACTOR_TYPE_SYSTEM = 5;
+  }
+  enum ExecutionSource {
+    EXECUTION_SOURCE_UNSPECIFIED = 0;
+    EXECUTION_SOURCE_AGENT = 1;
+    EXECUTION_SOURCE_WORKFLOW = 2;
+    EXECUTION_SOURCE_SCHEDULE = 3;
+    EXECUTION_SOURCE_BACK_OFFICE = 4;
+    EXECUTION_SOURCE_SYSTEM = 5;
+  }
+  ActorType actor_type = 1;
+  optional string actor_id = 2;
+  optional string configured_agent_id = 3;
+  ExecutionSource execution_source = 4;
+  optional string request_id = 5;
+  optional string run_id = 6;
+  optional string tool_call_id = 7;
+  repeated string tool_invocation_path = 8;
+  optional string conversation_id = 9;
+  optional string execution_id = 10;
+  optional string user_message_id = 11;
+  optional string channel_provider = 12;
+  optional string channel_config_id = 13;
+  optional string channel_id = 14;
+  optional string thread_id = 15;
+  optional string message_id = 16;
+  optional bool is_dm = 17;
+  optional string workflow_id = 18;
+  optional string workflow_run_id = 19;
+  optional string workflow_step_id = 20;
+  optional string workflow_step_name = 21;
+  optional uint32 workflow_step_index = 22;
+  optional string schedule_id = 23;
+}
+
+// Complete snapshot for one active managed stream. Empty actions withdraws all.
+message GatewayActionCatalog {
+  uint64 revision = 1;
+  repeated ActionDescription actions = 2;
 }
 
 message ActionMetadata {

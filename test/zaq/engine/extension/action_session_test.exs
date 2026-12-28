@@ -133,6 +133,7 @@ defmodule Zaq.Engine.Extension.ActionSessionTest do
       probe_timeout_ms: 5_000,
       first_probe: false,
       response_clock: fn -> 123_000 end,
+      provider: %Zaq.Engine.Extension.ProviderExchange{},
       actions: session
     }
 

@@ -8,7 +8,15 @@ defmodule Zaq.Engine.Extension.Actions do
   alias Jido.Exec.Propagation
   alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Agent.Tools.General.HttpRequest
-  alias Zaq.Engine.Extension.{ActionJson, ConfidentialLogLevel, HttpCredentials, Invocation}
+
+  alias Zaq.Engine.Extension.{
+    ActionJson,
+    ConfidentialLogLevel,
+    HttpCredentials,
+    Invocation,
+    ProviderActions
+  }
+
   alias Zaq.Engine.Extension.HttpCredentials.Contract, as: HttpCredentialContract
 
   alias Zaq.System.Actions.{
@@ -98,8 +106,7 @@ defmodule Zaq.Engine.Extension.Actions do
   @spec handle_event(Event.t()) :: Event.t()
   def handle_event(%Event{request: %Invocation{} = invocation, opts: opts} = event) do
     if opts[:confidential] == true do
-      invocation
-      |> execute()
+      execute(invocation, action_origin(event))
       |> Event.new(:engine,
         trace_id: event.trace_id,
         assigns: event.assigns,
@@ -128,11 +135,13 @@ defmodule Zaq.Engine.Extension.Actions do
 
   @doc "Executes an admitted operation with ZAQ-owned service permissions and safe failure messages."
   @spec execute(Invocation.t()) :: {atom(), term()}
-  def execute(%Invocation{} = invocation) do
+  def execute(%Invocation{} = invocation), do: execute(invocation, nil)
+
+  defp execute(%Invocation{} = invocation, origin) do
     original_level = ConfidentialLogLevel.attach(:none)
 
     try do
-      perform(invocation)
+      perform(invocation, origin)
     rescue
       _ -> failure(:INTERNAL, invocation.operation == :execute)
     catch
@@ -142,13 +151,21 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
+  defp action_origin(%Event{
+         request: %{operation: :execute, key: "workflow.schedule_action"},
+         assigns: %{extension_owner: runtime, extension_generation: generation}
+       }),
+       do: {runtime, generation}
+
+  defp action_origin(_event), do: nil
+
   @doc false
   @spec failure(atom(), boolean()) :: {:failure, ActionFailure.t()}
   def failure(code, effects_may_have_occurred \\ false) do
     {:failure, %ActionFailure{code: code, effects_may_have_occurred: effects_may_have_occurred}}
   end
 
-  defp perform(%Invocation{operation: :list} = invocation) do
+  defp perform(%Invocation{operation: :list} = invocation, _origin) do
     size = if invocation.page_size == 0, do: 50, else: invocation.page_size
 
     if size in 1..100 and byte_size(invocation.page_token) <= 256 and
@@ -166,7 +183,7 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
-  defp perform(%Invocation{operation: :describe, key: key} = invocation) do
+  defp perform(%Invocation{operation: :describe, key: key} = invocation, _origin) do
     with {:ok, descriptor} <- lookup(key),
          {:ok, input} <- export_schema(descriptor.module.schema(), invocation),
          {:ok, output} <- output_schema(descriptor.module, invocation) do
@@ -183,19 +200,36 @@ defmodule Zaq.Engine.Extension.Actions do
     end
   end
 
-  defp perform(%Invocation{operation: :execute} = invocation) do
+  defp perform(%Invocation{operation: :execute} = invocation, origin) do
     with {:ok, descriptor} <- lookup(invocation.key),
          {:ok, params} <-
            ActionJson.decode_object(invocation.arguments_json, invocation.max_json_depth),
          {:ok, _validated} <- validate_input(descriptor, params),
+         {:ok, params, context} <- prepare_execution(descriptor.module, params, origin),
          {:ok, timeout} <- execution_timeout(invocation.execution_deadline_ms) do
-      execute_action(descriptor.module, params, invocation, timeout)
+      execute_action(descriptor.module, params, invocation, timeout, context)
     else
       :unknown -> failure(:UNKNOWN_ACTION)
       :execution_deadline_exceeded -> failure(:DEADLINE_EXCEEDED)
+      {:error, :action_not_authorized} -> failure(:PERMISSION_DENIED)
       _ -> failure(:INVALID_ARGUMENT)
     end
   end
+
+  defp prepare_execution(
+         module,
+         %{"schedule_id" => id, "action_key" => key, "params" => args} = params,
+         {_, _} = origin
+       )
+       when is_binary(id) and byte_size(id) <= 128 do
+    with {:ok, owner, ref} <- ProviderActions.schedule_target(origin, key, args) do
+      actor = %{kind: :system, subject: owner}
+      {:ok, %{params | "action_key" => ref}, Map.put(action_context(module), :actor, actor)}
+    end
+  end
+
+  defp prepare_execution(module, params, nil), do: {:ok, params, action_context(module)}
+  defp prepare_execution(_module, _params, _origin), do: {:error, :invalid_argument}
 
   defp validate_input(%{module: module, strict_input?: true}, params) do
     with {:ok, normalized} <- ActionContract.normalize(module, params) do
@@ -213,7 +247,7 @@ defmodule Zaq.Engine.Extension.Actions do
     if remaining > 0, do: {:ok, remaining}, else: :execution_deadline_exceeded
   end
 
-  defp execute_action(module, params, invocation, timeout) do
+  defp execute_action(module, params, invocation, timeout, context) do
     opts = [max_retries: 0, timeout: timeout, telemetry: :silent, trace_payload: false]
 
     opts =
@@ -225,7 +259,7 @@ defmodule Zaq.Engine.Extension.Actions do
         opts
       end
 
-    case ActionContract.execute(module, params, action_context(module), opts) do
+    case ActionContract.execute(module, params, context, opts) do
       {:ok, value} ->
         case ActionJson.encode(value, invocation.max_json_depth, invocation.max_result_bytes) do
           {:ok, json} -> {:result_json, json}

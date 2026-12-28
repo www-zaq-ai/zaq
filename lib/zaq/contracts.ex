@@ -10,6 +10,7 @@ defmodule Zaq.Contracts do
       CredentialMutation,
       DocumentSelection,
       EmbeddedChunks,
+      ExternalAction,
       MessageTimestamp,
       Record,
       Record.Provenance,

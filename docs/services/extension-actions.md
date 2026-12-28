@@ -53,6 +53,67 @@ Binary bodies require an Action-defined Base64 representation. HTTP statuses,
 including non-2xx, belong to the HTTP Action result, not the transport error code.
 Schema export is descriptive; it does not promise semantic version compatibility.
 
+## Gateway-provided Actions
+
+The optional `actions.providers.v1` capability lets the authenticated Gateway
+publish Action declarations and execute ZAQ-originated calls. It requires
+`actions.v1`, a managed stream, and an envelope limit of at least 64 KiB.
+ZAQ advertises it only when `ZAQ_EXTENSION_ACTION_TRUST_EPOCH` is set to a
+canonical lowercase UUIDv4. Gateways that do not select it keep their existing
+behavior.
+
+The epoch identifies one operator-approved Gateway trust deployment for the
+ZAQ database. Use the same value on all Engine nodes and retain it across
+restarts and credential rotation. Before replacing the trusted deployment,
+disable the capability on all Engine nodes, change the deployment, and
+configure a new epoch. Reauthorize any grants, workflow references or
+schedules for the new deployment. The managed channel cannot detect a change
+of trust domain that an operator makes in place.
+
+Gateway publishes complete, increasing catalog revisions only on the active
+stream. An empty revision withdraws the catalog. Entries declare a
+`gateway.*` key, version and bounded local JSON object schemas. The complete
+catalog envelope is capped at 64 KiB and 64 entries, with up to 8 KiB per
+schema. The schema profile accepts closed objects, arrays, primitive types
+and string enums. It does not evaluate references, defaults or coercions.
+
+The confidential Engine `:external_action` event supports a `:browse`
+request for current super admins. It returns the local references that can
+be granted in `enabled_tool_keys`, saved in a workflow Action node's `module`
+field, or scheduled by an authorized user. Workflow `params` contain only
+business arguments.
+When scheduling, an authorized agent can also use the business key or its
+model-facing alias; ZAQ resolves it to the pinned reference before storage.
+References pin the trust epoch, provider key, version and structural
+contract; install a new grant if any of them changes. Workflow invocations
+require a current super-admin actor. Configured agents need an explicit
+grant and a current execution actor. The tool registry merges available
+grants with the request's native tools. Disconnect or catalog withdrawal
+removes the unavailable entries from the next request. The model sees each
+entry's business schema and alias; Jido carries the routing reference in
+trusted context to the shared `ExternalAction` callback. These entries are
+not exported by the inbound `actions.v1` catalog.
+
+An outbound Execute carries the current catalog revision and a separate,
+ZAQ-projected context. Even empty context must be present. ZAQ projects the
+trusted identity and invocation data already present at the execution
+boundary; unavailable channel and parent-workflow details are omitted. Existing
+Gateway-originated executions must omit both fields. The provider direction
+has its own correlation, sequence and receipt credits. After dispatch,
+transport loss or a timeout leaves the result unknown; ZAQ does not replay
+the invocation. Agent requests containing external Actions disable tool
+retries for that request. A resumed workflow does not redispatch an
+already-started external step.
+
+Gateway can use `workflow.schedule_action` on the same stream to schedule
+one of its currently declared keys. ZAQ stores the exact local reference
+and owner, encrypts the stored business arguments using the system
+configuration encryption key, and checks the owner and target at execution.
+Gateway schedules are capped at 64 pending jobs per trust epoch. Gateway may replace its own pending job by
+schedule ID. It cannot replace a BO user's job or schedule a native
+Action through this service identity. External schedules have one
+execution attempt; reconcile an uncertain outcome before scheduling again.
+
 ## Gateway configuration and settings
 
 These Actions use the existing `actions.v1` capability. Discover them by key or

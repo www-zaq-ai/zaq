@@ -241,7 +241,8 @@ defmodule Zaq.Agent.Api do
     %{event | response: Agent.list_active_agents()}
   end
 
-  def handle_event(%Event{} = event, :authorize_scheduled_action, _context) do
+  def handle_event(%Event{} = event, action, _context)
+      when action in [:authorize_scheduled_action, :authorize_registered_action] do
     response =
       case event do
         %Event{actor: %{configured_agent_id: id}, request: %{action_key: key}} ->

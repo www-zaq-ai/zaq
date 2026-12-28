@@ -32,6 +32,8 @@ extension_settings =
 
 config :zaq, Zaq.Engine.Extension.Client, extension_settings
 
+config :zaq, :extension_action_trust_epoch, System.get_env("ZAQ_EXTENSION_ACTION_TRUST_EPOCH")
+
 llm_pool_size =
   System.get_env("REQ_LLM_POOL_SIZE") || System.get_env("REQ_LLM_POOL_COUNT") || "50"
 

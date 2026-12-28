@@ -60,7 +60,8 @@ defmodule Zaq.Agent.Factory do
     TokenBudget
   }
 
-  alias Zaq.Agent.Tools.Registry
+  alias Jido.AI.ToolAdapter
+  alias Zaq.Agent.Tools.{ActionContract, Registry}
   alias Zaq.Event
   alias Zaq.Identity.{ActorNormalizer, ExecutionActor}
 
@@ -131,22 +132,55 @@ defmodule Zaq.Agent.Factory do
   end
 
   @impl true
-  def on_before_cmd(agent, {:ai_react_start, _params} = action) do
+  def on_before_cmd(agent, {:ai_react_start, params} = action) do
     # Jido builds worker budgets from strategy config, not ask options. Resolve
     # from the live registry so hot-added/removed tools affect the next run only.
     config = Jido.AI.get_strategy_config(agent)
     default_timeout = Keyword.fetch!(strategy_opts(), :tool_timeout_ms)
-    timeout = max(tool_timeout_ms(config.tools) || default_timeout, default_timeout)
+    tools = request_tool_list(params, config.tools)
+    timeout = max(tool_timeout_ms(tools) || default_timeout, default_timeout)
 
     agent =
       StrategyState.update(agent, fn state ->
-        put_in(state, [:config, :tool_timeout_ms], timeout)
+        state
+        |> put_in([:config, :tool_timeout_ms], timeout)
+        |> apply_request_retry_policy(tools)
       end)
 
     super(agent, action)
   end
 
   def on_before_cmd(agent, action), do: super(agent, action)
+
+  @impl true
+  def on_after_cmd(agent, {:ai_react_start, _params} = action, directives) do
+    agent =
+      StrategyState.update(agent, fn state ->
+        case Map.pop(state, :original_tool_retries) do
+          {nil, state} -> state
+          {retries, state} -> put_in(state, [:config, :tool_max_retries], retries)
+        end
+      end)
+
+    super(agent, action, directives)
+  end
+
+  def on_after_cmd(agent, action, directives), do: super(agent, action, directives)
+
+  defp request_tool_list(%{tools: tools}, _default) when is_map(tools), do: Map.values(tools)
+  defp request_tool_list(%{tools: tools}, _default) when is_list(tools), do: tools
+  defp request_tool_list(_params, default), do: default
+
+  # The pinned ReAct runtime applies its retry budget per request, not per tool.
+  defp apply_request_retry_policy(state, tools) do
+    if Enum.any?(tools, &ActionContract.single_attempt?/1) do
+      state
+      |> Map.put(:original_tool_retries, state.config.tool_max_retries)
+      |> put_in([:config, :tool_max_retries], 0)
+    else
+      state
+    end
+  end
 
   @impl Jido.AI.ToolInterceptor
   def before_tool_call(tool_call, context) do
@@ -371,6 +405,12 @@ defmodule Zaq.Agent.Factory do
          {:ok, skill_integration} <- skill_runtime_integration(skills),
          {:ok, config} <- server_runtime_config(server, configured_agent),
          :ok <- ensure_native_skill_tools_registered(server, skill_integration),
+         {:ok, opts} <-
+           Registry.request_tools(
+             server,
+             configured_agent.enabled_tool_keys || [],
+             opts
+           ),
          prompt <- runtime_system_prompt(configured_agent, skill_integration),
          :ok <- ensure_system_prompt(server, prompt) do
       ask_opts =
@@ -519,15 +559,23 @@ defmodule Zaq.Agent.Factory do
   using the live registered tools. Removing the last declaring tool restores the
   inherited strategy default; ask options do not configure execution budgets.
   """
-  @spec tool_timeout_ms([module()]) :: pos_integer() | nil
+  @spec tool_timeout_ms([ToolAdapter.tool()]) :: pos_integer() | nil
   def tool_timeout_ms(tools) when is_list(tools) do
     tools
-    |> Enum.filter(&(Code.ensure_loaded?(&1) and function_exported?(&1, :tool_timeout_ms, 0)))
-    |> Enum.map(& &1.tool_timeout_ms())
-    |> case do
-      [] -> nil
-      values -> Enum.max(values)
-    end
+    |> Enum.flat_map(&tool_timeouts/1)
+    |> Enum.max(fn -> nil end)
+  end
+
+  defp tool_timeouts(%Jido.Action.Catalog.Entry{timeout: timeout})
+       when timeout > 0 and is_integer(timeout),
+       do: [timeout]
+
+  defp tool_timeouts(tool) do
+    module = ToolAdapter.action_module(tool)
+
+    if Code.ensure_loaded?(module) and function_exported?(module, :tool_timeout_ms, 0),
+      do: [module.tool_timeout_ms()],
+      else: []
   end
 
   @doc """

@@ -156,9 +156,11 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
 
   defp build_node(type, module, params, name, index, run_id, context)
        when type in ["action", "agent"] do
-    with {:ok, mod} <- resolve_module(module),
-         :ok <- Action.validate(mod) do
-      {:ok, %{node: build_action_node(mod, atomize_keys(params), name, index, run_id, context)}}
+    with {:ok, action} <- Action.resolve(module),
+         :ok <- Action.validate(action),
+         :ok <- require_run(action, run_id) do
+      {mod, params, context} = action_invocation(action, params, context)
+      {:ok, %{node: build_action_node(mod, params, name, index, run_id, context)}}
     end
   end
 
@@ -171,13 +173,16 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
   defp build_node(type, _module, _params, _name, _index, _run_id, _context),
     do: {:error, {:unknown_node_type, type}}
 
-  # Module resolution is shared with save-time validation (`Step.Node.changeset`)
-  # via `Action.resolve/1` — one source of truth. For a *persisted* workflow the
-  # module is guaranteed to resolve and satisfy the contract at save time, so
-  # the resolution + `Action.validate/1` calls in `build_node/6` are now defensive
-  # backstops that only fire on **code drift** (a module removed or made
-  # non-conforming after the workflow was saved).
-  defp resolve_module(module_string), do: Action.resolve(module_string)
+  @doc "Prepares Action arguments and binds a catalog entry outside the mapped facts."
+  def action_invocation(%Jido.Action.Catalog.Entry{} = entry, params, context),
+    do: {entry.module, params, Map.put(context, :action_entry, entry)}
+
+  def action_invocation(mod, params, context), do: {mod, atomize_keys(params), context}
+
+  defp require_run(%Jido.Action.Catalog.Entry{}, run_id) when not is_binary(run_id),
+    do: {:error, :catalog_action_requires_workflow_run}
+
+  defp require_run(_action, _run_id), do: :ok
 
   @doc """
   Wraps an action module in a Runic `ActionNode`. With a binary `run_id` the node is

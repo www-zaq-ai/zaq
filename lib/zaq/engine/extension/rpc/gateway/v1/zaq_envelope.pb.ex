@@ -25,6 +25,18 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ZaqEnvelope do
     oneof: 0
   )
 
+  field(:provider_action_request, 22,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionRequest,
+    json_name: "providerActionRequest",
+    oneof: 0
+  )
+
+  field(:provider_action_receipt, 23,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionReceipt,
+    json_name: "providerActionReceipt",
+    oneof: 0
+  )
+
   field(:handover_ready, 30,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.HandoverPair,
     json_name: "handoverReady",

@@ -2,12 +2,15 @@ defmodule Zaq.Engine.ActionSchedules do
   @moduledoc """
   Engine-owned scheduler for one-off action execution backed by Oban.
 
-  Schedules are tracked under the requesting Back Office user. Only that user
-  can replace a pending schedule with the same `schedule_id`.
+  A pending schedule can only be replaced by its owner. User schedules are
+  tracked under the requesting Back Office user. Catalog entries can also
+  authorize a service principal to schedule them directly.
   """
 
   import Ecto.Query
 
+  alias Jido.Action.Catalog.Entry
+  alias Jido.AI.ToolAdapter
   alias Oban.Job
   alias Zaq.Accounts.BOActor
   alias Zaq.Accounts.People
@@ -19,8 +22,11 @@ defmodule Zaq.Engine.ActionSchedules do
   alias Zaq.NodeRouter
   alias Zaq.Oban.JobTracking
   alias Zaq.Repo
+  alias Zaq.System.SecretConfig
 
   @queue :scheduled_actions
+  @service_pending_limit 64
+  @max_confidential_params_bytes 262_144
 
   @type attrs :: %{
           required(:schedule_id) => String.t(),
@@ -42,27 +48,64 @@ defmodule Zaq.Engine.ActionSchedules do
          {:ok, action_key} <- fetch_non_empty_string(attrs, :action_key),
          {:ok, params} <- fetch_params(attrs),
          {:ok, scheduled_at} <- fetch_utc_future_datetime(attrs),
-         {:ok, module, actor} <- authorize_action(action_key, actor),
-         {:ok, validated_params} <- validate_action_params(module, params) do
-      args = %{
-        schedule_id: schedule_id,
-        action_key: action_key,
-        params: validated_params,
-        actor: Map.replace_lazy(actor, :person, &Map.take(&1, [:id]))
-      }
+         {:ok, key, action, actor} <- authorized_target(action_key, actor),
+         {:ok, validated_params} <- validate_action_params(action, params),
+         {:ok, stored_params} <- stored_params(action, validated_params) do
+      args = Map.merge(stored_params, %{schedule_id: schedule_id, action_key: key})
+      attempts = if ActionContract.single_attempt?(action), do: 1, else: 3
 
-      store_schedule(schedule_id, args, scheduled_at, actor.user_id)
+      store_schedule(args, scheduled_at, actor, attempts)
     end
   end
 
   def schedule_action(_attrs, _actor), do: {:error, :invalid_params}
 
+  defp stored_params(action, params) do
+    if ActionContract.confidential?(action) do
+      with {:ok, json} <- Jason.encode(params, maps: :strict),
+           true <- byte_size(json) <= @max_confidential_params_bytes,
+           {:ok, encrypted} <- SecretConfig.encrypt(json) do
+        {:ok, %{encrypted_params: encrypted}}
+      else
+        _ -> {:error, :confidential_action_params_unavailable}
+      end
+    else
+      {:ok, %{params: params}}
+    end
+  end
+
   @doc "Resolves a target and checks current agent grants and requester identity."
   def authorize_action(action_key, actor) do
-    with {:ok, module} <- resolve_action(action_key),
-         {:ok, actor} <- current_actor(actor),
-         :ok <- authorize_grant(action_key, actor) do
-      {:ok, module, actor}
+    with {:ok, _key, action, actor} <- authorized_target(action_key, actor) do
+      {:ok, action, actor}
+    end
+  end
+
+  defp authorized_target(action_key, actor) do
+    with {:ok, key, action} <- Registry.resolve_action(action_key),
+         {:ok, actor} <- authorize_owner(key, action, actor) do
+      {:ok, key, action, actor}
+    end
+  end
+
+  defp authorize_owner(key, action, actor) do
+    case ExecutionActor.validate(actor) do
+      {:ok, actor} -> check_owner(key, action, actor)
+      {:error, _} -> {:error, :action_not_authorized}
+    end
+  end
+
+  defp check_owner(
+         key,
+         %Entry{id: key, metadata: %{schedule_owner: owner}},
+         %{kind: :system, subject: owner} = actor
+       ),
+       do: {:ok, actor}
+
+  defp check_owner(key, _action, actor) do
+    with {:ok, actor} <- current_actor(actor),
+         :ok <- authorize_grant(key, actor) do
+      {:ok, actor}
     end
   end
 
@@ -78,8 +121,7 @@ defmodule Zaq.Engine.ActionSchedules do
   end
 
   defp current_actor(actor) do
-    with {:ok, %{user_id: user_id, configured_agent_id: agent_id} = actor} <-
-           ExecutionActor.validate(actor),
+    with %{user_id: user_id, configured_agent_id: agent_id} <- actor,
          true <- user_id in 1..9_223_372_036_854_775_807,
          true <- agent_id in 1..9_223_372_036_854_775_807,
          {:ok, _user} <- BOActor.current_user(actor),
@@ -100,64 +142,93 @@ defmodule Zaq.Engine.ActionSchedules do
 
   defp refresh_person(actor), do: {:ok, actor}
 
-  defp resolve_action(action_key) when is_binary(action_key) do
-    case Enum.find(Registry.tools(), &(&1.key == action_key)) do
-      %{module: module} -> {:ok, module}
-      nil -> {:error, {:unknown_action, action_key}}
-    end
-  end
-
-  defp resolve_action(action_key), do: {:error, {:unknown_action, action_key}}
-
   @doc """
   Normalizes and validates params against an action's declared input schema.
 
   Delegates to `Zaq.Agent.Tools.ActionContract.validate/2` without executing the action.
   """
-  @spec validate_action_params(module(), map()) :: {:ok, map()} | {:error, term()}
-  def validate_action_params(module, params) when is_map(params),
-    do: ActionContract.validate(module, params)
+  @spec validate_action_params(ToolAdapter.tool(), map()) :: {:ok, map()} | {:error, term()}
+  def validate_action_params(action, params) when is_map(params),
+    do: ActionContract.validate(action, params)
 
-  defp store_schedule(schedule_id, args, scheduled_at, owner_id) do
+  defp store_schedule(args, scheduled_at, actor, attempts) do
+    {owner_id, service_owner, args} = job_owner(actor, args)
+
     Repo.transaction(fn ->
       # A row lock alone cannot serialize concurrent inserts when the schedule is new.
-      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
-        "scheduled_action:" <> schedule_id
-      ])
+      lock_key =
+        if service_owner,
+          do: "service_scheduled_actions:" <> service_owner,
+          else: "scheduled_action:" <> args.schedule_id
 
-      result =
-        case lock_pending_schedule(schedule_id) do
-          nil ->
-            args
-            |> Worker.new(
-              queue: @queue,
-              scheduled_at: scheduled_at,
-              meta: %{"step" => "scheduled_action"}
-            )
-            |> JobTracking.insert_root(owner_id, true)
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lock_key])
+      pending = lock_pending_schedule(args.schedule_id, service_owner)
 
-          %Job{meta: %{"owner_id" => ^owner_id}} = job ->
-            job
-            |> Ecto.Changeset.change(args: args, scheduled_at: scheduled_at)
-            |> Repo.update()
-
-          %Job{} ->
-            {:error, :schedule_not_owned}
-        end
-
-      case result do
+      case upsert_schedule(pending, args, scheduled_at, {owner_id, service_owner}, attempts) do
         {:ok, job} -> job
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
   end
 
-  defp lock_pending_schedule(schedule_id) do
+  defp job_owner(%{kind: :system, subject: owner}, args), do: {nil, owner, args}
+
+  defp job_owner(%{user_id: owner_id} = actor, args) do
+    {owner_id, nil, Map.put(args, :actor, Map.replace_lazy(actor, :person, &Map.take(&1, [:id])))}
+  end
+
+  defp upsert_schedule(nil, args, scheduled_at, {owner_id, service_owner}, attempts) do
+    with :ok <- service_capacity(service_owner) do
+      meta = %{"step" => "scheduled_action"}
+      meta = if service_owner, do: Map.put(meta, "provider_owner", service_owner), else: meta
+
+      args
+      |> Worker.new(
+        queue: @queue,
+        scheduled_at: scheduled_at,
+        meta: meta,
+        max_attempts: attempts
+      )
+      |> JobTracking.insert_root(owner_id, true)
+    end
+  end
+
+  defp upsert_schedule(
+         %Job{meta: %{"owner_id" => owner_id}} = job,
+         args,
+         scheduled_at,
+         {owner_id, _service_owner},
+         attempts
+       ) do
+    job
+    |> Ecto.Changeset.change(args: args, scheduled_at: scheduled_at, max_attempts: attempts)
+    |> Repo.update()
+  end
+
+  defp upsert_schedule(%Job{}, _args, _scheduled_at, _owner, _attempts),
+    do: {:error, :schedule_not_owned}
+
+  defp service_capacity(nil), do: :ok
+
+  defp service_capacity(owner) do
+    if Repo.aggregate(pending_schedules(owner), :count) < @service_pending_limit,
+      do: :ok,
+      else: {:error, :schedule_limit}
+  end
+
+  defp pending_schedules(provider_owner) do
     from(j in Job,
-      where: j.worker == ^inspect(Worker) and j.queue == ^to_string(@queue),
-      where: j.state == "scheduled",
+      where:
+        j.worker == ^inspect(Worker) and j.queue == ^to_string(@queue) and
+          j.state == "scheduled",
+      where: fragment("COALESCE(?->>'provider_owner', '') = ?", j.meta, ^(provider_owner || "")),
+      where: fragment("?->>'step' = 'scheduled_action'", j.meta)
+    )
+  end
+
+  defp lock_pending_schedule(schedule_id, provider_owner) do
+    from(j in pending_schedules(provider_owner),
       where: fragment("?->>'schedule_id' = ?", j.args, ^schedule_id),
-      where: fragment("?->>'step' = 'scheduled_action'", j.meta),
       lock: "FOR UPDATE"
     )
     |> Repo.one()

@@ -10,33 +10,24 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.ActionSchedules
+  alias Zaq.System.SecretConfig
 
   @impl Oban.Worker
-  def perform(%Oban.Job{
-        args: %{
-          "schedule_id" => schedule_id,
-          "action_key" => action_key,
-          "params" => params,
-          "actor" => actor
-        }
+  def perform(%Oban.Job{args: %{"schedule_id" => schedule_id, "action_key" => key} = args} = job) do
+    with {:ok, actor} <- job_actor(job),
+         {:ok, action, actor} <- ActionSchedules.authorize_action(key, actor),
+         {:ok, params} <- restore_params(args, ActionContract.confidential?(action)) do
+      ActionContract.execute(action, params, %{
+        actor: actor,
+        schedule_id: schedule_id,
+        scheduled_action?: true
       })
-      when is_map(params) do
-    case ActionSchedules.authorize_action(action_key, actor) do
-      {:ok, module, actor} ->
-        ActionContract.execute(module, params, %{
-          actor: actor,
-          schedule_id: schedule_id,
-          scheduled_action?: true
-        })
-
-      {:error, :action_not_authorized} = error ->
-        {:cancel, error}
-
-      {:error, {:unknown_action, _}} = error ->
-        {:cancel, error}
-
-      {:error, _} = error ->
-        error
+    else
+      :invalid_job -> {:cancel, {:error, {:invalid_params, schedule_id}}}
+      {:error, :action_not_authorized} = error -> {:cancel, error}
+      {:error, {:unknown_action, _}} = error -> {:cancel, error}
+      {:error, :invalid_confidential_params} = error -> {:cancel, error}
+      {:error, _} = error -> error
     end
   end
 
@@ -44,4 +35,24 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
     do: {:cancel, {:error, {:invalid_params, schedule_id}}}
 
   def perform(%Oban.Job{}), do: {:cancel, {:error, {:invalid_params, nil}}}
+
+  defp job_actor(%Oban.Job{meta: %{"provider_owner" => owner}}) when is_binary(owner),
+    do: {:ok, %{kind: :system, subject: owner}}
+
+  defp job_actor(%Oban.Job{args: %{"actor" => actor}}), do: {:ok, actor}
+  defp job_actor(_job), do: :invalid_job
+
+  defp restore_params(%{"params" => params}, false) when is_map(params), do: {:ok, params}
+
+  defp restore_params(%{"encrypted_params" => ciphertext}, true) when is_binary(ciphertext) do
+    with {:ok, json} <- SecretConfig.decrypt_strict(ciphertext),
+         {:ok, params} when is_map(params) <- Jason.decode(json) do
+      {:ok, params}
+    else
+      _ -> {:error, :invalid_confidential_params}
+    end
+  end
+
+  defp restore_params(_args, true), do: {:error, :invalid_confidential_params}
+  defp restore_params(_args, false), do: :invalid_job
 end

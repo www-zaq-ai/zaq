@@ -9,6 +9,7 @@ defmodule Zaq.Agent do
         [
           Zaq.Accounts.People,
           Zaq.Accounts.Person,
+          Zaq.ActionCatalog,
           Zaq.Channels.EventNames,
           Zaq.Channels.Events,
           Zaq.ConnectorConfig.LiveUpdates,

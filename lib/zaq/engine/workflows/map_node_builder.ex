@@ -157,10 +157,11 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     mapping = Map.get(bnode, "mapping") || %{}
 
     if type in ["action", "agent"] do
-      with {:ok, mod} <- Action.resolve(Map.get(bnode, "module")),
-           :ok <- Action.validate(mod),
+      with {:ok, action} <- Action.resolve(Map.get(bnode, "module")),
+           :ok <- Action.validate(action),
            :ok <- validate_body_mapping(map_name, bname, mapping) do
-        base = bparams |> DagBuilder.atomize_keys() |> Map.put(:__map_strategy__, strategy)
+        {mod, args, context} = DagBuilder.action_invocation(action, bparams, context)
+        base = Map.put(args, :__map_strategy__, strategy)
 
         params =
           Map.merge(base, %{

@@ -257,7 +257,7 @@ defmodule Zaq.Agent.Skill do
     newly_unknown =
       keys
       |> Enum.uniq()
-      |> Enum.reject(&(Registry.valid_tool_key?(&1) or &1 in original_keys))
+      |> Enum.reject(&(Registry.native_tool_key?(&1) or &1 in original_keys))
 
     if newly_unknown == [] do
       changeset

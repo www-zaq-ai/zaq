@@ -1141,19 +1141,41 @@ defmodule Zaq.Engine.Workflows do
   Creates a step run row with `status: running` before a step executes.
   This is the crash-safe cursor — on node restart, the agent queries these rows
   to resume from the correct step.
+
+  A `:single_attempt` step claims its run and step name atomically. An existing
+  claim returns `{:error, :outcome_unknown}` without creating another attempt.
   """
   @spec create_step_run(WorkflowRun.t(), map(), keyword()) ::
-          {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
-  def create_step_run(%WorkflowRun{} = run, attrs, _opts \\ []) do
+          {:ok, StepRun.t()} | {:error, Ecto.Changeset.t() | :outcome_unknown}
+  def create_step_run(%WorkflowRun{} = run, attrs, opts \\ []) do
     attrs =
       attrs
       |> Map.put(:workflow_run_id, run.id)
       |> Map.put_new(:started_at, DateTime.utc_now(:second))
 
-    %StepRun{}
-    |> StepRun.changeset(attrs)
-    |> Repo.insert()
+    changeset = StepRun.changeset(%StepRun{}, attrs)
+
+    if opts[:single_attempt] do
+      claim_step_run(changeset, run.id, attrs.step_name)
+    else
+      Repo.insert(changeset)
+    end
     |> broadcast_step()
+  end
+
+  defp claim_step_run(changeset, run_id, step_name) do
+    Repo.transaction(fn ->
+      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+        "workflow_step:#{run_id}:#{step_name}"
+      ])
+
+      if get_step_run_by_name(run_id, step_name), do: Repo.rollback(:outcome_unknown)
+
+      case Repo.insert(changeset) do
+        {:ok, step} -> step
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
   end
 
   @doc """

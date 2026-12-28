@@ -56,6 +56,10 @@ defmodule Zaq.Engine.Extension.ActionProtocol do
           {:ok, Invocation.t(), :SYNC | :ASYNC} | {:error, atom()}
   def invocation(request, limits, execution_timeout? \\ false)
 
+  def invocation(%ActionRequest{provider_catalog_revision: revision}, _limits, _interrupt?)
+      when not is_nil(revision),
+      do: {:error, :INVALID_ARGUMENT}
+
   def invocation(%ActionRequest{timeout_ms: timeout} = request, limits, execution_timeout?) do
     if timeout in 1..limits.max_timeout_ms and valid_interruption?(request, execution_timeout?) do
       operation(request.operation, limits)
@@ -82,6 +86,9 @@ defmodule Zaq.Engine.Extension.ActionProtocol do
          max_json_depth: limits.max_json_depth,
          max_result_bytes: limits.max_reply_envelope_bytes
        }, :SYNC}
+
+  defp operation({:execute, %{context: context}}, _limits) when not is_nil(context),
+    do: {:error, :INVALID_ARGUMENT}
 
   defp operation({:execute, %{mode: mode} = execute}, limits) when mode in [:SYNC, :ASYNC],
     do:

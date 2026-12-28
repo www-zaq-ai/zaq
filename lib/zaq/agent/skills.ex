@@ -86,7 +86,7 @@ defmodule Zaq.Agent.Skills do
     skill_keys =
       skills
       |> Enum.flat_map(&provided_tool_keys/1)
-      |> Enum.filter(&Registry.valid_tool_key?/1)
+      |> Enum.filter(&Registry.native_tool_key?/1)
 
     Enum.uniq((agent.enabled_tool_keys || []) ++ skill_keys)
   end
