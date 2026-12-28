@@ -5,6 +5,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   import ExUnit.CaptureLog
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
+  import Zaq.TimezoneTestHelpers, only: [stub_system_timezone: 1]
 
   alias Zaq.Accounts
   alias Zaq.Engine.Extension
@@ -225,10 +226,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#validation [role=status]", "Changes applied.")
   end
 
-  test "staged Add-ons keeps an authorized mutation receipt while rediscovering its catalog", %{
+  test "Add-ons keeps an authorized mutation receipt while rediscovering its catalog", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     {runtime, gateway, manifest} = start_controlled_licensing_peer()
     user = super_admin_fixture(%{must_change_password: false})
@@ -282,10 +282,50 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(addons, "#addons-extension-content button", "Fetch licenses")
   end
 
+  test "an empty Fetch receipt refreshes Add-ons history without replaying the mutation", %{
+    conn: conn
+  } do
+    suspend_default_extension()
+    {_runtime, gateway, _manifest} = start_controlled_licensing_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    {:ok, addons, _html} = live(conn, "/bo/addons")
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, licensing_mutation_view()}})
+    render_async(addons, 2_000)
+
+    addons |> element("#addons-extension-content button", "Fetch licenses") |> render_click()
+    assert_receive {:gateway_ui_request, ^gateway, interaction_id, %{operation: {:interact, _}}}
+
+    push_peer_reply(gateway, interaction_id, %UiReply{
+      mutation_status: :MUTATION_STATUS_UNCHANGED,
+      outcome: {:ack, true}
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, new_id, %{operation: {:render, _}}}, 2_000
+    refreshed = %{licensing_mutation_view() | view_revision: "refreshed"}
+    push_peer_reply(gateway, new_id, %UiReply{outcome: {:view, refreshed}})
+    render_async(addons, 2_000)
+
+    assert has_element?(
+             addons,
+             "#addons-extension-content [role=status]",
+             "No changes were applied."
+           )
+
+    assert has_element?(
+             addons,
+             "#addons-extension-content button:not([disabled])",
+             "Fetch licenses"
+           )
+
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:interact, _}}}
+  end
+
   test "Add-ons renders a Gateway setup contribution and replaces it on catalog invalidation", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     slot = %UiVersionedKey{key: "addons.content", version: 1}
     offers = %UiDiscover{slots: [slot], renderer_offers: Renderer.offers()}
@@ -962,10 +1002,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   @tag :ui_licensing_parallel_fixture
-  test "staged Add-ons and Dashboard use the same Gateway provider and retain native content", %{
+  test "Add-ons and Dashboard use the same Gateway provider and retain native content", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
+    stub_system_timezone("GMT+05:30")
     {_server, _gateway, root} = start_named_peer(:licensing)
 
     user = super_admin_fixture(%{must_change_password: false})
@@ -989,10 +1029,27 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     selector = "#addons-extension-intro form"
     filename = "initial.zaqlic"
+    content = File.read!(Path.join(root, filename))
+
+    rejected =
+      file_input(addons, selector, upload_input_name(addons, selector), [
+        %{name: "legacy.zaq-license", content: content}
+      ])
+
+    assert {:error, _} = render_upload(rejected, "legacy.zaq-license")
+
+    assert has_element?(
+             addons,
+             "#addons-extension-intro [role=alert]",
+             "Choose a file with the requested extension."
+           )
+
+    assert encrypted_licensing_rows() == %{}
+    addons |> element("#addons-extension-intro button", "Remove file") |> render_click()
 
     upload =
       file_input(addons, selector, upload_input_name(addons, selector), [
-        %{name: filename, content: File.read!(Path.join(root, filename))}
+        %{name: filename, content: content}
       ])
 
     assert render_upload(upload, filename) =~ filename
@@ -1017,6 +1074,23 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(addons, "#addons-extension-content button[aria-pressed=true]")
     refute has_element?(addons, "#addons-extension-content [role=dialog]")
 
+    [_, claims, _] = String.split(content, ".")
+
+    %{"not_before" => starts, "expires_at" => expires} =
+      claims |> Base.url_decode64!(padding: false) |> Jason.decode!()
+
+    [starts, expires] =
+      for seconds <- [starts, expires] do
+        seconds
+        |> DateTime.from_unix!()
+        |> DateTime.add(19_800, :second)
+        |> Calendar.strftime("%Y-%m-%d %H:%M:%S")
+      end
+
+    assert has_element?(addons, "#addons-extension-content table td", expires)
+    assert has_element?(addons, "#addons-extension-content dd", starts)
+    assert has_element?(addons, "#addons-extension-content dd", expires)
+
     {:ok, dashboard, _html} = live(conn, "/bo/dashboard")
     render_async(dashboard, 2_000)
 
@@ -1040,6 +1114,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
            )
 
     assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']", "View Add-ons")
+    assert has_element?(dashboard, "#dashboard-addons-card #dashboard-extension-health")
 
     staff = staff_fixture()
     assert {:ok, _} = Accounts.update_user(user, %{role_id: staff.role_id})
@@ -1060,10 +1135,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   @tag :ui_inventory_fixture
-  test "staged licensing does not mount a different provider or fall back to legacy", %{
+  test "licensing placements do not mount an unrelated provider or recreate controls", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
     start_named_inventory()
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
@@ -1081,18 +1155,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(dashboard, "#dashboard-addons-card", "Gateway connected")
     refute has_element?(dashboard, "#dashboard-addons-card", "Running in basic mode")
     assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']")
-
-    Application.put_env(:zaq, :gateway_ui_licensing, false)
-    {:ok, legacy, _html} = live(conn, "/bo/addons")
-    render_async(legacy, 2_000)
-    assert has_element?(legacy, "#gateway-licenses")
-    refute has_element?(legacy, "#addons-extension-content")
-    refute has_element?(addons, "#gateway-licenses")
   end
 
   @tag :ui_licensing_fixture
   test "a reachable, unenrolled Gateway contributes one native Add-ons notice", %{conn: conn} do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     start_peer(Renderer.offers(), :licensing, Extension, seed?: false)
 
@@ -1132,7 +1198,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   @tag :ui_licensing_fixture
   test "an unreadable Gateway enrollment record is not an enrollment prompt", %{conn: conn} do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     write_gateway_setting("portal_enrollment_v1", "{}")
     start_peer(Renderer.offers(), :licensing, Extension, seed?: false)
@@ -1148,11 +1213,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(addons, "#addons-gateway-connection")
   end
 
-  test "staged cold boot without a configured Gateway leaves Add-ons public and Dashboard basic",
+  test "cold boot without a configured Gateway leaves Add-ons public and Dashboard basic",
        %{
          conn: conn
        } do
-    enable_licensing_rehearsal()
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
 
@@ -1176,10 +1240,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(dashboard, "#dashboard-addons-card a[href='/bo/addons']", "View Add-ons")
   end
 
-  test "a configured stopped Gateway shows only connection recovery on staged Add-ons", %{
+  test "a configured stopped Gateway shows only connection recovery in Add-ons", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     {server, gateway, _manifest} = start_controlled_licensing_peer()
     ExtensionGateway.stop(gateway)
@@ -1212,8 +1275,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         {"addons.intro.actions", "#addons-extension-intro", "#addons-extension-content"},
         {"addons.content", "#addons-extension-content", "#addons-extension-intro"}
       ] do
-    test "staged Add-ons renders #{slot} independently", %{conn: conn} do
-      enable_licensing_rehearsal()
+    test "Add-ons renders #{slot} independently", %{conn: conn} do
       suspend_default_extension()
       {_server, gateway, _manifest} = start_controlled_licensing_peer(unquote(slot))
       user = super_admin_fixture(%{must_change_password: false})
@@ -1234,7 +1296,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   test "a Dashboard-only licensing contribution leaves Add-ons public", %{conn: conn} do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     {_server, gateway, _manifest} = start_controlled_licensing_peer("dashboard.addons")
     user = super_admin_fixture(%{must_change_password: false})
@@ -1396,7 +1457,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   end
 
   defp start_fetch_surface(conn, mode) do
-    enable_licensing_rehearsal()
     suspend_default_extension()
     start_peer(Renderer.offers(), :licensing_fetch, Extension, portal_mode: mode)
 
@@ -1415,17 +1475,10 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     render_async(view, 2_000)
   end
 
-  defp enable_licensing_rehearsal do
-    previous = Application.fetch_env!(:zaq, :gateway_ui_licensing)
-    Application.put_env(:zaq, :gateway_ui_licensing, true)
-    on_exit(fn -> Application.put_env(:zaq, :gateway_ui_licensing, previous) end)
-  end
-
   @tag :ui_licensing_restart
   test "Gateway restart retains the effective license and staged renewal in ZAQ storage", %{
     conn: conn
   } do
-    enable_licensing_rehearsal()
     {_server, gateway, root} = start_named_peer(:licensing)
     user = super_admin_fixture(%{must_change_password: false})
     conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
@@ -1498,9 +1551,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     @tag :real_browser
     @tag browser_engine: engine
     @tag timeout: 180_000
-    test "#{engine}: a staged installation without Gateway stays in basic mode" do
-      enable_licensing_rehearsal()
-
+    test "#{engine}: an installation without Gateway stays in basic mode" do
       HistoryBrowser.run!(%{
         runner: @browser_runner,
         engine: unquote(engine),
@@ -1513,7 +1564,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     @tag browser_engine: engine
     @tag timeout: 240_000
     test "#{engine}: enrollment replaces the Add-ons notice with management controls" do
-      enable_licensing_rehearsal()
       suspend_default_extension()
 
       {_server, _gateway, root} =
@@ -1543,7 +1593,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     @tag browser_engine: engine
     @tag timeout: 240_000
     test "#{engine}: native licensing and Inventory across navigation, role loss and reconnect" do
-      enable_licensing_rehearsal()
       {_server, gateway, root} = start_named_peer(:combined)
       admin = browser_admin()
       staff = staff_fixture()
@@ -1584,7 +1633,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     @tag browser_engine: engine
     @tag timeout: 180_000
     test "#{engine}: signed Fetch repeats through fresh controls with ordered results" do
-      enable_licensing_rehearsal()
       suspend_default_extension()
       start_peer(Renderer.offers(), :licensing_fetch, Extension, portal_mode: "valid")
       admin = browser_admin()
@@ -1683,7 +1731,6 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     @tag browser_engine: engine
     @tag timeout: 240_000
     test "#{engine}: inactive history pages and stale recovery require an explicit selection" do
-      enable_licensing_rehearsal()
       {_server, _gateway, root} = start_named_peer(:licensing_history)
       admin = browser_admin()
 

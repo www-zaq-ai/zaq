@@ -6,9 +6,7 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
 
   alias ZaqWeb.Components.DesignSystem.{Button, CardShell}
   alias ZaqWeb.Components.ExtensionUI.Host
-  alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.{ExtensionHealthPolling, ExtensionLicensing}
-  alias ZaqWeb.Live.BO.System.LicenseComponent
 
   @addon_examples [
     %{
@@ -48,19 +46,14 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
       |> assign(
         current_path: ~p"/bo/addons",
         addon_examples: @addon_examples,
-        busy_licensing_hosts: MapSet.new(),
-        manage_licenses?: BOActor.super_admin?(socket.assigns.current_user)
+        busy_licensing_hosts: MapSet.new()
       )
       |> ExtensionLicensing.attach([
         {"addons-extension-intro", "addons.intro.actions"},
         {"addons-extension-content", "addons.content"}
       ])
 
-    {:ok,
-     if(socket.assigns.declarative_licensing?,
-       do: ExtensionHealthPolling.attach(socket),
-       else: socket
-     )}
+    {:ok, ExtensionHealthPolling.attach(socket)}
   end
 
   @impl true
@@ -92,11 +85,10 @@ defmodule ZaqWeb.Live.BO.System.AddonsLive do
   def handle_event("check-gateway-connection", _params, socket) do
     {:noreply,
      if(
-       socket.assigns.declarative_licensing? and
-         ExtensionLicensing.fallback(
-           socket.assigns.extension_health,
-           socket.assigns.licensing_access
-         ) == :disconnected,
+       ExtensionLicensing.fallback(
+         socket.assigns.extension_health,
+         socket.assigns.licensing_access
+       ) == :disconnected,
        do: ExtensionHealthPolling.refresh(socket),
        else: socket
      )}

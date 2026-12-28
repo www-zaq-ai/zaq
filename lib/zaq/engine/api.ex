@@ -101,17 +101,13 @@ defmodule Zaq.Engine.Api do
     %{event | response: JobTracking.status(id, event.actor, opts)}
   end
 
-  def handle_event(%Event{} = event, action, _context)
-      when action in [:extension_enrollment, :extension_licensing] do
+  def handle_event(%Event{} = event, :extension_enrollment, _context) do
     response =
       with true <- Keyword.get(event.opts, :confidential) == true,
            {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(event.actor) do
         case event.request do
-          %{operation: operation} = request when action == :extension_enrollment ->
-            Extension.enrollment(operation, request, event.opts)
-
           %{operation: operation} = request ->
-            Extension.licensing(operation, request, event.opts)
+            Extension.enrollment(operation, request, event.opts)
 
           _ ->
             {:error, :invalid_argument}

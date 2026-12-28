@@ -5,17 +5,7 @@
   current_path={@current_path}
 >
   <div class="space-y-8">
-    <.live_component
-      :let={license_upload}
-      :if={@manage_licenses? and not @declarative_licensing?}
-      module={LicenseComponent}
-      id="gateway-licenses"
-      operator_id={@current_user.id}
-    >
-      <.addons_intro>{license_upload}</.addons_intro>
-    </.live_component>
-    <.addons_intro :if={not @manage_licenses? and not @declarative_licensing?} />
-    <div :if={@declarative_licensing?} class="space-y-4">
+    <div class="space-y-4">
       <% disconnected? =
         ExtensionLicensing.fallback(@extension_health, @licensing_access) == :disconnected %>
       <.addons_intro show_actions={not is_nil(@licensing_requests["addons-extension-intro"])}>

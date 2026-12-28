@@ -15,96 +15,40 @@
       aria-labelledby="dashboard-addons-heading"
     >
       <h2 id="dashboard-addons-heading" class="zaq-text-caption font-mono uppercase">Add-ons</h2>
-      <%= cond do %>
-        <% @declarative_licensing? -> %>
-          <.live_component
-            module={Host}
-            id="dashboard-extension-addons"
-            request={@licensing_requests["dashboard-extension-addons"]}
-            current_user={@licensing_user}
-            embedded?
-            card_id="dashboard-addons-card"
-            card_link={
-              %{
-                href: ~p"/bo/addons",
-                label: gettext("View Add-ons"),
-                summary_testid: "addon-summary-cta",
-                upsell_testid: "addon-upsell-cta"
-              }
-            }
-          >
-            <:card_status><.extension_health health={@extension_health} /></:card_status>
-            <:empty_card :let={status}>
-              <% {title, message} =
-                extension_addon_copy(
-                  ExtensionLicensing.fallback(@extension_health, @licensing_access),
-                  status
-                ) %>
-              <AddonUpsellCard.addon_upsell_card
-                id="dashboard-addons-card"
-                title={title}
-                message={message}
-                link_href={~p"/bo/addons"}
-              >
-                <:icon><.icon name="hero-exclamation-triangle" class="zaq-icon-md" /></:icon>
-                <:status><.extension_health health={@extension_health} /></:status>
-              </AddonUpsellCard.addon_upsell_card>
-            </:empty_card>
-          </.live_component>
-        <% is_map(@addon_summary) -> %>
-          <% days = days_left(@addon_summary.expires_at) %>
-          <CardShell.card_shell id="dashboard-addons-card" class="space-y-4">
-            <div class="flex items-center gap-3">
-              <span
-                aria-hidden="true"
-                class="grid size-9 shrink-0 place-items-center rounded-lg"
-                style="background: var(--zaq-surface-color-success); color: var(--zaq-text-color-body-success);"
-              >
-                <.icon name="hero-check-circle" class="zaq-icon-md" />
-              </span>
-              <div class="min-w-0">
-                <p class="zaq-text-body-sm font-mono font-bold">Active Gateway license</p>
-                <p class="zaq-text-caption break-all font-mono">{@addon_summary.id}</p>
-              </div>
-            </div>
-            <dl
-              class="space-y-2 border-t pt-3 font-mono zaq-text-caption"
-              style="border-color: var(--zaq-border-color-default);"
-            >
-              <div class="flex justify-between gap-2">
-                <dt>Entitlements</dt>
-                <dd>{@addon_summary.count}</dd>
-              </div>
-              <div class="flex justify-between gap-2">
-                <dt>Days Left</dt>
-                <dd class="font-bold" style={"color: #{expiry_color(days)};"}>{days}</dd>
-              </div>
-            </dl>
-            <.extension_health health={@extension_health} />
-            <.link
-              href={~p"/bo/addons"}
-              class="block text-center font-mono zaq-text-caption hover:underline"
-              style="color: var(--zaq-text-color-body-accent);"
-              data-testid="addon-summary-cta"
-            >
-              View Add-ons
-            </.link>
-          </CardShell.card_shell>
-        <% true -> %>
-          <% {title, message} = addon_card_copy(@addon_summary, @extension_health) %>
+      <.live_component
+        module={Host}
+        id="dashboard-extension-addons"
+        request={@licensing_requests["dashboard-extension-addons"]}
+        current_user={@licensing_user}
+        embedded?
+        card_id="dashboard-addons-card"
+        card_link={
+          %{
+            href: ~p"/bo/addons",
+            label: gettext("View Add-ons"),
+            summary_testid: "addon-summary-cta",
+            upsell_testid: "addon-upsell-cta"
+          }
+        }
+      >
+        <:card_status><.extension_health health={@extension_health} /></:card_status>
+        <:empty_card :let={status}>
+          <% {title, message} =
+            extension_addon_copy(
+              ExtensionLicensing.fallback(@extension_health, @licensing_access),
+              status
+            ) %>
           <AddonUpsellCard.addon_upsell_card
+            id="dashboard-addons-card"
             title={title}
             message={message}
             link_href={~p"/bo/addons"}
           >
-            <:icon>
-              <.icon name="hero-exclamation-triangle" class="zaq-icon-md" />
-            </:icon>
-            <:status>
-              <.extension_health health={@extension_health} />
-            </:status>
+            <:icon><.icon name="hero-exclamation-triangle" class="zaq-icon-md" /></:icon>
+            <:status><.extension_health health={@extension_health} /></:status>
           </AddonUpsellCard.addon_upsell_card>
-      <% end %>
+        </:empty_card>
+      </.live_component>
     </section>
   </div>
 </ZaqWeb.Components.BOLayout.bo_layout>

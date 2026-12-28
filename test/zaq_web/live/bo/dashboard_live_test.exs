@@ -8,16 +8,7 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
   alias Zaq.Accounts
   alias Zaq.Accounts.User
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.ActionProtocol
   alias Zaq.Engine.Extension.Health
-
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
-    GatewayHello,
-    LicenseDetail,
-    LicenseEntitlement,
-    LicensePage,
-    LicenseSummary
-  }
 
   alias Zaq.Event
   alias Zaq.ExtensionGateway
@@ -393,78 +384,22 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
       assert has_element?(view, "#header-settings-license-link[href='/bo/addons']")
     end
 
-    test "shows the effective Gateway license summary and keeps health inside the card",
-         %{conn: conn} do
-      gateway = start_licensing_gateway()
-      {:ok, view, _html} = live(super_admin_conn(conn), ~p"/bo/dashboard")
-      now = System.os_time(:second)
-
-      active = %LicenseSummary{
-        license_id: Ecto.UUID.generate(),
-        state: :ACTIVE,
-        not_before: now - 86_400,
-        expires_at: now + 46 * 86_400 - 60,
-        effective: true
-      }
-
-      upcoming = %{active | license_id: Ecto.UUID.generate(), state: :SCHEDULED, effective: false}
-
-      assert_receive {:gateway_license_request, ^gateway, call, %{operation: {:list, _}}}, 2_000
-
-      ExtensionGateway.reply_to_license(
-        gateway,
-        call,
-        {:list, %LicensePage{snapshot: "snapshot", items: [upcoming], next_cursor: "next"}}
-      )
-
-      assert_receive {:gateway_license_request, ^gateway, call,
-                      %{operation: {:list, %{snapshot: "snapshot", cursor: "next"}}}},
-                     2_000
-
-      ExtensionGateway.reply_to_license(
-        gateway,
-        call,
-        {:list, %LicensePage{snapshot: "snapshot", items: [active]}}
-      )
-
-      assert_receive {:gateway_license_request, ^gateway, call,
-                      %{operation: {:inspect, %{snapshot: "snapshot", license_id: id}}}},
-                     2_000
-
-      assert id == active.license_id
-
-      detail = %LicenseDetail{
-        snapshot: "snapshot",
-        item: active,
-        entitlements: %{"gateway.offline" => %LicenseEntitlement{version: 1}}
-      }
-
-      ExtensionGateway.reply_to_license(gateway, call, {:inspect, detail})
-      assert render_async(view) =~ "Active Gateway license"
-      assert has_element?(view, "#dashboard-addons-card", id)
-      assert has_element?(view, "#dashboard-addons-card dt", "Entitlements")
-      assert has_element?(view, "#dashboard-addons-card dd", "1")
-      assert has_element?(view, "#dashboard-addons-card dd[style*='body-warning']", "45")
-      assert has_element?(view, "#dashboard-addons-card #dashboard-extension-health")
-      assert has_element?(view, "[data-testid='addon-summary-cta'][href='/bo/addons']")
-    end
-
     test "a configured Gateway does not reveal license details to a non-super-admin", %{
       conn: conn
     } do
-      gateway = start_licensing_gateway()
+      gateway = start_extension_health_fixture()
       {:ok, view, _html} = live(conn, ~p"/bo/dashboard")
 
       assert render_async(view) =~ "License details are available to super admins."
-      refute has_element?(view, "#dashboard-addons-card")
-      refute_receive {:gateway_license_request, ^gateway, _, _}
+      refute has_element?(view, "#dashboard-addons-card", "Active Gateway license")
+      refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}
     end
 
     test "an available Gateway without licensing is not shown as having no add-ons", %{conn: conn} do
       start_extension_health_fixture()
       {:ok, view, _html} = live(super_admin_conn(conn), ~p"/bo/dashboard")
 
-      assert render_async(view) =~ "License status unavailable"
+      assert render_async(view) =~ "Gateway connected"
       refute has_element?(view, "[data-testid='dashboard-addons-section']", "No Add-ons")
       assert has_element?(view, "[data-testid='addon-upsell-cta'][href='/bo/addons']")
     end
@@ -809,17 +744,6 @@ defmodule ZaqWeb.Live.BO.DashboardLiveTest do
 
   defp set_portal_consent(user, consent) do
     Repo.update_all(from(u in User, where: u.id == ^user.id), set: [portal_consent: consent])
-  end
-
-  defp start_licensing_gateway do
-    hello = %GatewayHello{
-      selected_version: 1,
-      capabilities: ~w(health.v1 actions.v1 actions.execution-timeout.v1 licensing.v1),
-      max_envelope_bytes: 262_144,
-      action_limits: ActionProtocol.offer(262_144)
-    }
-
-    start_extension_health_fixture(hello: {:hello, hello})
   end
 
   defp super_admin_conn(conn) do

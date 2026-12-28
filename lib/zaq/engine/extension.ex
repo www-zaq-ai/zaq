@@ -17,7 +17,6 @@ defmodule Zaq.Engine.Extension do
     Credentials,
     Enrollment,
     Health,
-    Licensing,
     Protocol,
     Reader,
     Writer
@@ -66,19 +65,6 @@ defmodule Zaq.Engine.Extension do
   catch
     :exit, {:noproc, _} -> {:error, :unavailable}
     :exit, _ -> {:error, :outcome_unknown}
-  end
-
-  @doc "Sends one licensing request for a caller authorized by the Engine API."
-  @spec licensing(atom(), map(), keyword()) :: {:ok, map() | list()} | {:error, atom()}
-  def licensing(operation, params, opts \\ []) do
-    with {:ok, request} <- Licensing.request(operation, params) do
-      timeout = Licensing.timeout_ms(operation)
-      deadline = System.monotonic_time(:millisecond) + timeout
-      GenServer.call(runtime(opts), {:licensing, deadline, request}, timeout + 1_000)
-    end
-  catch
-    :exit, {:noproc, _} -> {:error, :unavailable}
-    :exit, _ -> Licensing.lost_result(operation)
   end
 
   @doc "Returns the active UI generation and invalidation revision for the Engine adapter."
@@ -158,8 +144,6 @@ defmodule Zaq.Engine.Extension do
       enrollment: nil,
       enrollment_supported: false,
       enrollment_features: [],
-      licensing: nil,
-      licensing_features: [],
       ui: %Exchange{},
       ui_catalog: CatalogCache.new(opts[:ui_catalog]),
       ui_scopes: %{},
@@ -234,28 +218,6 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
-  def handle_call({:licensing, deadline, %{operation: {kind, _}} = request}, from, state) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-    required = if kind == :fetch, do: :fetch, else: :base
-
-    cond do
-      state.phase != :ready or state.role != :active or remaining <= 0 ->
-        {:reply, {:error, :unavailable}, state}
-
-      required not in state.licensing_features ->
-        {:reply, {:error, :unsupported}, state}
-
-      control_busy?(state, :licensing) ->
-        {:reply, {:error, :busy}, state}
-
-      true ->
-        id = Ecto.UUID.generate()
-        timeout = min(remaining, Keyword.get(state.opts, :licensing_timeout_ms, remaining))
-        frame = Protocol.license_request(id, %{request | timeout_ms: timeout})
-        dispatch_control(:licensing, frame, from, timeout, Licensing.correlation(request), state)
-    end
-  end
-
   def handle_call(:ui_context, _from, state), do: {:reply, ui_context_for(state), state}
   def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
 
@@ -327,7 +289,6 @@ defmodule Zaq.Engine.Extension do
       role: stream.role,
       health: stream.health.status,
       enrollment_in_flight: not is_nil(stream.enrollment),
-      licensing_in_flight: not is_nil(stream.licensing),
       pending_actions: map_size(stream.actions.requests),
       queued_replies:
         Enum.count(stream.actions.replies, fn {_sequence, reply} -> reply.frame != nil end)
@@ -491,7 +452,6 @@ defmodule Zaq.Engine.Extension do
            managed: managed,
            enrollment_supported: Protocol.enrollment?(hello),
            enrollment_features: enrollment_features,
-           licensing_features: Protocol.licensing_features(hello, action_limits, limit),
            ui: %Exchange{limit: Protocol.ui_limit(hello, limit)}
        }}
     else
@@ -905,8 +865,6 @@ defmodule Zaq.Engine.Extension do
         enrollment: nil,
         enrollment_supported: false,
         enrollment_features: [],
-        licensing: nil,
-        licensing_features: [],
         ui: %Exchange{},
         ui_catalog: CatalogCache.reset(state.ui_catalog),
         ui_scopes: %{},
@@ -1017,7 +975,6 @@ defmodule Zaq.Engine.Extension do
          writing: false,
          control: nil,
          enrollment: nil,
-         licensing: nil,
          ui: %{pending: pending},
          actions: actions
        })
@@ -1143,26 +1100,6 @@ defmodule Zaq.Engine.Extension do
          %GatewayEnvelope{payload: {:enrollment_reply, _}},
          _received_at,
          %{enrollment_supported: true} = state
-       ),
-       do: {:reply, :continue, state}
-
-  defp receive_frame(
-         %GatewayEnvelope{request_id: id, payload: {:license_reply, reply}},
-         received_at,
-         %{licensing: %{id: id, operation: operation, deadline: deadline}} = state
-       ) do
-    if received_at <= deadline do
-      result = Licensing.reply(reply, operation, state.licensing_features)
-      {:reply, :continue, finish_control(state, :licensing, result)}
-    else
-      {:reply, :continue, lose_control(state, :licensing)}
-    end
-  end
-
-  defp receive_frame(
-         %GatewayEnvelope{payload: {:license_reply, _}},
-         _received_at,
-         %{licensing_features: [:base | _]} = state
        ),
        do: {:reply, :continue, state}
 
@@ -1293,7 +1230,6 @@ defmodule Zaq.Engine.Extension do
 
     state
     |> lose_control(:enrollment)
-    |> lose_control(:licensing)
     |> cancel_deadline()
     |> put_health({:error, reason})
     |> Map.merge(%{
@@ -1304,7 +1240,6 @@ defmodule Zaq.Engine.Extension do
       actions: ActionSession.configure(state.actions, nil, nil),
       enrollment_supported: false,
       enrollment_features: [],
-      licensing_features: [],
       ui: Exchange.disconnect(state.ui),
       ui_catalog: CatalogCache.reset(state.ui_catalog),
       ui_scopes: Scopes.clear(state.ui_scopes),
@@ -1322,9 +1257,6 @@ defmodule Zaq.Engine.Extension do
 
   defp lose_control(state, :enrollment),
     do: finish_control(state, :enrollment, {:error, :outcome_unknown})
-
-  defp lose_control(%{licensing: %{operation: {kind, _}}} = state, :licensing),
-    do: finish_control(state, :licensing, Licensing.lost_result(kind))
 
   defp finish_control(state, control, result) do
     %{timer: timer, from: from} = Map.fetch!(state, control)

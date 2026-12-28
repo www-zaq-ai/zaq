@@ -88,34 +88,6 @@ defmodule Zaq.Engine.ExtensionApiTest do
     assert {:error, :unauthorized} = read.(request, :extension_health, actor, true)
   end
 
-  test "license operations require a fresh super admin identity and a confidential event" do
-    admin = super_admin_fixture(%{must_change_password: false})
-    user = user_fixture(%{must_change_password: false})
-
-    for {actor, confidential?} <- [
-          {%{user_id: admin.id}, false},
-          {%{user_id: user.id, skip_permissions: true}, true},
-          {%{person_id: nil}, true}
-        ],
-        operation <- [:list, :inspect, :upload, :fetch] do
-      event =
-        Event.new(%{operation: operation}, :engine,
-          actor: actor,
-          opts: [action: :extension_licensing, confidential: confidential?]
-        )
-
-      assert %{response: {:error, :unauthorized}, request: nil} = NodeRouter.dispatch(event)
-    end
-
-    event =
-      Event.new(%{operation: :activate}, :engine,
-        actor: %{user_id: admin.id},
-        opts: [action: :extension_licensing, confidential: true]
-      )
-
-    assert %{response: {:error, :invalid_argument}, request: nil} = NodeRouter.dispatch(event)
-  end
-
   test "UI catalog and direct render require a current super admin and a trusted BO session" do
     admin = super_admin_fixture(%{must_change_password: false})
     user = user_fixture(%{must_change_password: false})

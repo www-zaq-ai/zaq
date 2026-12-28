@@ -279,36 +279,28 @@ mix test test/tooling/extension_proto_test.exs --include protobuf
 #### Back Office UI Extension
 
 The [UI Extension wire contract](extension-ui.md) negotiates `ui.v1` on
-`Connect`. Enable [declarative licensing](addons.md#declarative-licensing-rehearsal)
-on both peers together.
+`Connect`. [Gateway licensing](addons.md#gateway-licensing) uses this contract.
 
 #### Back Office Gateway licensing
 
 The **Gateway licenses** section under **Settings → Add-ons** is available to
 super admins. It uses the
-confidential `:extension_licensing` Engine Event on the active authenticated
+confidential `:extension_ui` Engine Event on the active authenticated
 stream. The Gateway verifies uploaded `.zaqlic` bytes and owns activation,
 authorization, history and the effective entitlement decision. The page lists
 loaded licenses and inspects a selected snapshot without changing it.
 
-- `licensing.v1` enables Upload, List and Inspect. It requires `actions.v1`,
-  `actions.execution-timeout.v1` and at least 65,536 bytes for both the
-  negotiated envelope and complete Action reply.
-- `licensing.fetch.v1` also requires the base capability and at least 98,304
-  bytes in both limits. A peer should select it only when Gateway-to-Portal
-  retrieval is ready. The Gateway uses `general.http_request` to retrieve
-  applicable files; ZAQ does not own the signed Portal exchanges.
-- Upload sends at most 32,768 exact bytes. List returns up to 20 summaries;
-  subsequent pages and Inspect refer to the same Gateway-issued snapshot.
-  A stale snapshot requires a fresh List. Inspect preserves typed entitlement
-  values and displays each compatibility result reported by Gateway. Older
-  Gateways that omit compatibility display **Not reported**. Compatibility
-  and the declared `required` flag do not determine the license state or
-  effective rights in ZAQ.
-- List and Inspect have a 10-second budget, Upload 30 seconds, and Fetch 35
-  seconds (including transport around the Gateway's 30-second retrieval
-  budget). When a sent mutation loses its reply, the UI reloads history and
-  reports uncertainty; reconnect never resends the command.
+- Gateway needs managed Actions with execution timeouts for licensing.
+  The negotiated envelope and complete Action reply must each allow
+  65,536 bytes for licensing and 98,304 bytes for Fetch. Fetch also needs
+  Portal delivery trust. Gateway uses `general.http_request` for signed
+  Portal retrieval.
+- Upload sends at most 32,768 exact bytes. Gateway displays up to 20 history
+  rows per page. Next and inline selection refer to the same Gateway snapshot;
+  a stale read can recover with a fresh first page. Entitlement values and
+  compatibility results are informational in ZAQ.
+- When a sent mutation loses its reply, the UI reports uncertainty and
+  reconciles by reading. Reconnect never resends the command.
 
 The Gateway's opaque license settings use encrypted reads and writes in its
 [private settings namespace](extension-actions.md#gateway-owned-settings),

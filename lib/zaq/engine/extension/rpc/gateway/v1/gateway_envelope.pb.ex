@@ -61,12 +61,6 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
     oneof: 0
   )
 
-  field(:license_reply, 41,
-    type: Zaq.Engine.Extension.Rpc.Gateway.V1.LicenseReply,
-    json_name: "licenseReply",
-    oneof: 0
-  )
-
   field(:ui_reply, 42,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiReply,
     json_name: "uiReply",

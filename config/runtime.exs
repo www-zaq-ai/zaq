@@ -57,8 +57,6 @@ config :req_llm,
     }
   ]
 
-config :zaq, gateway_ui_licensing: System.get_env("ZAQ_GATEWAY_UI_LICENSING", "false") == "true"
-
 if config_env() == :prod do
   config :zaq, ZaqWeb.Endpoint, http: [port: String.to_integer(System.get_env("PORT", "4000"))]
 

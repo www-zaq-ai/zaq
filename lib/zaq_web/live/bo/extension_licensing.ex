@@ -1,7 +1,6 @@
 defmodule ZaqWeb.Live.BO.ExtensionLicensing do
   @moduledoc """
-  Mounts Gateway licensing contributions for the paired Add-ons and Dashboard
-  rollout. A mounted page uses one licensing path for its lifetime.
+  Mounts Gateway licensing contributions in Add-ons and Dashboard.
   """
 
   import Phoenix.Component
@@ -22,25 +21,20 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
 
   def fallback(%{status: :healthy}, _access), do: :connected
 
-  @doc "Selects the staged path and resolves the declared requests for the given hosts."
+  @doc "Subscribes to catalog changes and resolves the declared requests for the given hosts."
   def attach(socket, hosts) do
-    enabled? = Application.get_env(:zaq, :gateway_ui_licensing, false)
-
-    socket =
-      assign(socket,
-        declarative_licensing?: enabled?,
-        licensing_requests: %{},
-        licensing_catalog_context: nil,
-        licensing_history_recovery: nil,
-        licensing_access: :unavailable,
-        licensing_user: nil,
-        licensing_hosts: hosts,
-        licensing_ui_session: Ecto.UUID.generate()
-      )
-
-    if enabled?,
-      do: socket |> put_private(:extension_catalog_listener, true) |> refresh(nil),
-      else: socket
+    socket
+    |> assign(
+      licensing_requests: %{},
+      licensing_catalog_context: nil,
+      licensing_history_recovery: nil,
+      licensing_access: :unavailable,
+      licensing_user: nil,
+      licensing_hosts: hosts,
+      licensing_ui_session: Ecto.UUID.generate()
+    )
+    |> put_private(:extension_catalog_listener, true)
+    |> refresh(nil)
   end
 
   @doc "Reconciles installed contributions after catalog or authorization changes."

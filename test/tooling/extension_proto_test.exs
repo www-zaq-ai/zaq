@@ -29,7 +29,7 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
   } do
     assert :ok = ExtensionProto.run(opts)
     original = contents(output)
-    assert map_size(original) == 101
+    assert map_size(original) == 81
     assert :ok = ExtensionProto.run(Keyword.put(opts, :check, true))
     assert :ok = ExtensionProto.run(opts)
     assert contents(output) == original
@@ -71,6 +71,11 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
     assert status == 0, output
     assert %FileDescriptorSet{file: [file]} = path |> File.read!() |> FileDescriptorSet.decode()
     messages = Map.new(file.message_type, &{&1.name, &1})
+
+    assert_reserved(messages, "ZaqEnvelope", [{41, "license_request"}])
+    assert_reserved(messages, "GatewayEnvelope", [{41, "license_reply"}])
+    refute Map.has_key?(messages, "LicenseRequest")
+    refute Map.has_key?(messages, "LicenseReply")
 
     assert_reserved(messages, "UiProvider", [
       {2, "contributions"},

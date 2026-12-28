@@ -4,7 +4,7 @@ The shared protobuf in [`priv/proto/gateway.proto`](../../priv/proto/gateway.pro
 defines the frozen 24-message UI contract for the authenticated Gateway `Connect`
 stream. The transport offers and selects `ui.v1` exactly, using the existing
 protocol 1 carriers; a renderer version does not select a wire contract.
-For licensing, enable the [paired staging settings](addons.md#declarative-licensing-rehearsal).
+See [Gateway licensing](addons.md#gateway-licensing) for its configuration.
 
 ## What ZAQ and Gateway own
 
@@ -91,7 +91,7 @@ A slot may opt into one fresh render with locally supplied typed arguments
 after Gateway rejects a stale read. The stale handle is discarded, and the
 fresh render is not retried. If a dispatched mutation loses its outcome, the
 host reports uncertainty and reconciles by reading. It never submits again
-automatically or switches to the old protocol after an error.
+automatically.
 License activation and scheduling remain Gateway responsibilities and do
 not depend on a BO view.
 
@@ -200,6 +200,7 @@ Mirror the jointly reviewed Gateway schema byte-for-byte, then use the
 `test/support/extension_gateway/ui-wire-24.json` contains the current Gateway
 vectors. `ui-zaq-wire-24.json` contains the matching reciprocal vectors.
 Both peers test unknown envelope tags and truncated invalidations directly.
+Carrier 41 and the former licensing field names are reserved in both envelopes.
 Retired tags cannot supply a required field in the current contract. Codecs can
 differ in their handling of unknown fields, so cross-peer checks compare the
 recognized data in those cases.
