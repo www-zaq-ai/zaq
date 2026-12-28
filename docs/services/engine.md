@@ -278,9 +278,9 @@ mix test test/tooling/extension_proto_test.exs --include protobuf
 
 #### Back Office UI Extension
 
-The [UI Extension wire contract](extension-ui.md) stages a declarative
-UI capability on `Connect`. The staged protobuf and fixtures do not
-enable it or replace the current licensing exchange.
+The [UI Extension wire contract](extension-ui.md) negotiates `ui.v1` on
+`Connect`. Enable [declarative licensing](addons.md#declarative-licensing-rehearsal)
+on both peers together.
 
 #### Back Office Gateway licensing
 

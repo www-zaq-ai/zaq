@@ -2,9 +2,9 @@
 
 The shared protobuf in [`priv/proto/gateway.proto`](../../priv/proto/gateway.proto)
 defines the frozen 24-message UI contract for the authenticated Gateway `Connect`
-stream. The transport offers and selects `ui.v2` exactly, using the existing
+stream. The transport offers and selects `ui.v1` exactly, using the existing
 protocol 1 carriers; a renderer version does not select a wire contract.
-Back Office still uses the dedicated licensing path.
+For licensing, enable the [paired staging settings](addons.md#declarative-licensing-rehearsal).
 
 ## What ZAQ and Gateway own
 
@@ -183,9 +183,7 @@ Mirror the jointly reviewed Gateway schema byte-for-byte, then use the
 [pinned protobuf generator](engine.md#wire-contract-and-generated-bindings) for Elixir.
 `test/support/extension_gateway/ui-wire-24.json` contains the current Gateway
 vectors. `ui-zaq-wire-24.json` contains the matching reciprocal vectors.
-ZAQ still tests the draft-1 carrier and malformed frames in `ui-v1-wire.json`.
-The [pinned Gateway handoff](https://gl.eweev.com/eweev/zaq/commercial_gateway/-/work_items/3#note_238928)
-preserves the earlier staging corpora with their original schemas.
+Both peers test unknown envelope tags and truncated invalidations directly.
 Retired tags cannot supply a required field in the current contract. Codecs can
 differ in their handling of unknown fields, so cross-peer checks compare the
 recognized data in those cases.

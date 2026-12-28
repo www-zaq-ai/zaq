@@ -69,8 +69,7 @@ message GatewayHello {
   ManagedTlsHello managed_tls = 5;
 }
 
-// Inactive 24-message candidate. Require a distinct negotiated dialect (ui.v2)
-// before use. Renderer versions are independent of the wire dialect.
+// Negotiate ui.v1 on Connect. Renderer versions are independent of the wire dialect.
 message UiRequest {
   uint32 timeout_ms = 1;
   oneof operation {

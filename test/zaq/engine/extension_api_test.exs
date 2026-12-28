@@ -158,7 +158,7 @@ defmodule Zaq.Engine.ExtensionApiTest do
           {:hello,
            %GatewayHello{
              selected_version: 1,
-             capabilities: ~w(health.v1 ui.v2),
+             capabilities: ~w(health.v1 ui.v1),
              max_envelope_bytes: 65_536
            }}
       )

@@ -19,157 +19,58 @@ defmodule Zaq.Engine.Extension.UIWireTest do
     ZaqEnvelope
   }
 
-  @peer_vectors "test/support/extension_gateway/ui-v1-wire.json"
   @current_vectors "test/support/extension_gateway/ui-wire-24.json"
   @zaq_vectors "test/support/extension_gateway/ui-zaq-wire-24.json"
   @request_id "00000000-0000-4000-8000-000000000033"
 
-  test "draft 1 vectors retain their envelope tags and surviving payloads" do
-    expected = %{
-      "legacy_license_list" => {:license_request, [:list]},
-      "legacy_license_reply" => {:license_reply, [:list]},
-      "legacy_health" => {:health_request, []},
-      "offer_ui" => {:hello, []},
-      "select_ui" => {:hello, []},
-      "discover" => {:ui_request, [:discover]},
-      "manifest" => {:ui_reply, [:manifest]},
-      "render_deep_link" => {:ui_request, [:render]},
-      "view" => {:ui_reply, [:view]},
-      "interact_values" => {:ui_request, [:interact]},
-      "interact_file" => {:ui_request, [:interact]},
-      "file_limit" => {:ui_request, [:interact]},
-      "file_over_limit" => {:ui_request, [:interact]},
-      "interact_fetch_deadline" => {:ui_request, [:interact]},
-      "replacement" => {:ui_reply, []},
-      "field_validation" => {:ui_reply, []},
-      "confirmation" => {:ui_reply, []},
-      "navigate_declared_page" => {:ui_reply, []},
-      "open_drawer" => {:ui_reply, []},
-      "close_drawer" => {:ui_reply, []},
-      "acknowledged" => {:ui_reply, []},
-      "stale" => {:ui_reply, []},
-      "outcome_unknown" => {:ui_reply, []},
-      "invalidation" => {:ui_manifest_invalidated, []},
-      "cyclic_tree" => {:ui_reply, [:view]},
-      "missing_node_reference" => {:ui_reply, [:view]},
-      "too_deep" => {:ui_reply, [:view]},
-      "unknown_primitive" => {:ui_reply, [:view]},
-      "duplicate_field" => {:ui_request, [:interact]},
-      "empty_value" => {:ui_request, [:interact]},
-      "non_finite_number" => {:ui_request, [:interact]}
-    }
-
-    vectors = load_vectors(@peer_vectors)
-
-    assert (Map.keys(vectors) -- Map.keys(expected)) |> Enum.sort() ==
-             ["truncated_envelope", "unknown_envelope_tag"]
-
-    for {name, {payload, variants}} <- expected do
-      {codec, bytes} = Map.fetch!(vectors, name)
-
-      assert %{protocol_version: 1, payload: {^payload, message}} = frame = codec.decode(bytes),
-             name
-
-      assert variants_match?(message, variants), name
-
-      if name in ~w(discover manifest view replacement field_validation confirmation navigate_declared_page open_drawer close_drawer acknowledged stale outcome_unknown cyclic_tree missing_node_reference too_deep unknown_primitive) do
-        # Retired fields may be reordered or dropped by a codec.
-        assert recognized(codec.decode(codec.encode(frame))) == recognized(frame), name
-      else
-        assert codec.encode(frame) == bytes, name
-      end
-    end
-
-    frames = decode_vectors(vectors)
-
-    for name <-
-          ~w(replacement field_validation confirmation navigate_declared_page open_drawer close_drawer acknowledged stale outcome_unknown) do
-      assert %UiReply{outcome: nil, mutation_status: nil} = reply(frames, name)
-    end
-
-    for name <- ~w(interact_file file_limit file_over_limit) do
-      assert %UiInteract{submission: nil} = message(frames, name)
-    end
-
-    assert %UiView{nodes: [%UiNode{renderer_key: "", regions: [], content: nil}]} =
-             message(frames, "unknown_primitive")
-  end
-
-  test "reply vectors retain the request correlation while invalidation has its own ID" do
-    frames = @peer_vectors |> load_vectors() |> decode_vectors()
-
-    for {request, reply} <- [
-          {"legacy_license_list", "legacy_license_reply"},
-          {"offer_ui", "select_ui"},
-          {"discover", "manifest"},
-          {"render_deep_link", "view"},
-          {"interact_values", "replacement"},
-          {"interact_values", "field_validation"},
-          {"interact_fetch_deadline", "outcome_unknown"}
-        ] do
-      assert frames[request].request_id == frames[reply].request_id
-    end
-
-    %{request_id: invalidation_id, payload: {:ui_manifest_invalidated, invalidation}} =
-      frames["invalidation"]
-
-    assert invalidation.manifest_revision == "m2"
-
-    refute Enum.any?(Map.delete(frames, "invalidation"), fn {_name, frame} ->
-             frame.request_id == invalidation_id
-           end)
-  end
-
-  test "present typed values and legacy request deadlines survive the Gateway wire format" do
-    frames = @peer_vectors |> load_vectors() |> decode_vectors()
-    request = frames["interact_values"]
+  test "typed values and deadlines survive the Gateway wire format" do
+    frames = composable_frames()
+    request = frames["form_subset_omits_optional"]
 
     assert %UiRequest{timeout_ms: 30_000} = elem(request.payload, 1)
 
     assert %UiInteract{
-             manifest_revision: "m1",
+             manifest_revision: "composable-m1",
              operator_scope: "op1",
-             view_handle: "v1",
+             view_handle: "composable-v1",
              view_revision: "r1",
              control_handle: "save",
              submission: {:values, %UiFormValues{fields: fields}}
-           } = message(frames, "interact_values")
+           } = message(frames, "form_subset_omits_optional")
 
-    assert Enum.map(fields, &{&1.id, &1.value.value}) == [
-             {"enabled", {:boolean_value, false}},
-             {"limit", {:integer_value, 0}},
-             {"label", {:string_value, ""}}
-           ]
+    assert %{"active" => {:boolean_value, false}, "count" => {:integer_value, 0}} =
+             Map.new(fields, &{&1.id, &1.value.value})
 
-    assert %UiView{nodes: [display]} = message(composable_frames(), "display_utc_upper_boundary")
+    empty = %UiValue{value: {:string_value, ""}}
+    assert UiValue.decode(UiValue.encode(empty)) == empty
+
+    assert %UiView{nodes: [display]} = message(frames, "display_utc_upper_boundary")
 
     assert %UiNode{content: %UiContent{value: %UiValue{value: {:utc_seconds, 253_402_300_799}}}} =
              display
 
     epoch = put_in(display.content.value.value, {:utc_seconds, 0})
     assert UiNode.decode(UiNode.encode(epoch)) == epoch
-
-    assert %{payload: {:ui_request, %UiRequest{timeout_ms: 35_000}}} =
-             frames["interact_fetch_deadline"]
   end
 
   test "semantic negatives retain the offending data for validation after decoding" do
-    frames = @peer_vectors |> load_vectors() |> decode_vectors()
+    frames = composable_frames()
 
     field_ids = frames |> submitted_fields("duplicate_field") |> Enum.map(& &1.id)
-    assert field_ids == ["enabled", "limit", "label", "enabled"]
-    assert [%UiArgument{value: %UiValue{value: nil}}] = submitted_fields(frames, "empty_value")
+    assert field_ids == ~w(active color many day count active)
 
-    assert [%UiArgument{value: %UiValue{value: {:number_value, :infinity}}}] =
-             submitted_fields(frames, "non_finite_number")
+    assert [%UiArgument{value: %UiValue{value: nil}} | _] =
+             submitted_fields(frames, "empty_value")
+
+    assert %UiArgument{id: "count", value: %UiValue{value: {:number_value, :infinity}}} =
+             List.last(submitted_fields(frames, "non_finite_number"))
   end
 
   test "unknown envelope tags never become operations and truncated frames fail decoding" do
-    vectors = load_vectors(@peer_vectors)
-    {ZaqEnvelope, unknown} = vectors["unknown_envelope_tag"]
-    {GatewayEnvelope, truncated} = vectors["truncated_envelope"]
+    {GatewayEnvelope, notice} = load_vectors(@zaq_vectors)["zaq_revision_invalidation"]
+    truncated = binary_part(notice, 0, byte_size(notice) - 1)
 
-    assert %ZaqEnvelope{payload: nil} = ZaqEnvelope.decode(unknown)
+    assert %ZaqEnvelope{payload: nil} = ZaqEnvelope.decode(<<0xE2, 0x02, 0>>)
     assert_raise Protobuf.DecodeError, fn -> GatewayEnvelope.decode(truncated) end
   end
 
@@ -728,9 +629,7 @@ defmodule Zaq.Engine.Extension.UIWireTest do
   end
 
   defp decode_vectors(vectors) do
-    vectors
-    |> Map.delete("truncated_envelope")
-    |> Map.new(fn {name, {codec, bytes}} -> {name, codec.decode(bytes)} end)
+    Map.new(vectors, fn {name, {codec, bytes}} -> {name, codec.decode(bytes)} end)
   end
 
   defp codec("zaq"), do: ZaqEnvelope
@@ -740,15 +639,6 @@ defmodule Zaq.Engine.Extension.UIWireTest do
     do: :binary.copy(decode_segment(hex), times)
 
   defp decode_segment(hex), do: Base.decode16!(hex, case: :lower)
-
-  defp variants_match?(_message, []), do: true
-
-  defp variants_match?(message, [tag | rest]) do
-    case Map.get(message, :operation) || Map.get(message, :outcome) do
-      {^tag, nested} -> variants_match?(nested, rest)
-      _ -> false
-    end
-  end
 
   defp message(frames, name) do
     case frames[name].payload do

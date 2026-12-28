@@ -14,9 +14,11 @@ accepted in Back Office. Existing files in `priv/licenses` are not read.
 
 ## Declarative licensing rehearsal
 
-Set `ZAQ_GATEWAY_UI_LICENSING=true` on a staging BO node paired with a Gateway
-that advertises the licensing contributions in `ui.v2`. The setting selects
-the declarative path for both Add-ons and Dashboard; its default is `false`.
+Gateway registers its licensing UI automatically when license issuer and
+Portal binding trust are configured. Set `ZAQ_GATEWAY_UI_LICENSING=true`
+on the paired BO node to use the declarative path for Add-ons and Dashboard.
+Restart both with builds that negotiate `ui.v1`. A stream that selects
+`ui.v1` does not offer the dedicated licensing exchange.
 Add-ons mounts the provider's single-file picker and three-column history.
 Details open inline. On a normal load, the current license is selected if it
 appears on the displayed page. If a snapshot-bound read expires, history

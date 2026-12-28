@@ -34,7 +34,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
   @ui_hello {:hello,
              %GatewayHello{
                selected_version: 1,
-               capabilities: ~w(health.v1 actions.v1 ui.v2),
+               capabilities: ~w(health.v1 actions.v1 ui.v1),
                max_envelope_bytes: 300_000,
                action_limits: ActionProtocol.offer(300_000)
              }}

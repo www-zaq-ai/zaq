@@ -25,7 +25,7 @@ defmodule Zaq.Engine.Extension.Protocol do
   @licensing_fetch "licensing.fetch.v1"
   @licensing_envelope_floor 65_536
   @fetch_envelope_floor 98_304
-  @ui "ui.v2"
+  @ui "ui.v1"
   @ui_envelope_floor 65_536
   @ui_envelope_ceiling 262_144
   @capabilities ["health.v1", "actions.v1", @execution_timeout, @handover, @enrollment]
