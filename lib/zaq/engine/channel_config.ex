@@ -449,7 +449,6 @@ defmodule Zaq.Engine.ChannelConfig do
 
   def resolve_person_channel_connector(_, _), do: {:error, :connector_mismatch}
 
-  @doc "Whether a communication connector can receive this platform, independently of enabled state."
   defp person_channel_config_for_platform?(config, platform) do
     (Bridge.provider_to_bridge_key(config.provider) || config.provider) |> to_string() == platform
   end

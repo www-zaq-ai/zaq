@@ -2,8 +2,8 @@ defmodule Zaq.Engine.Workflows.RuntimeParityTest do
   use ExUnit.Case, async: true, group: :workflow_peers
 
   import Ecto.Query
+  import Zaq.TestSupport.EngineRuntimeCase
 
-  alias Ecto.Adapters.Postgres
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Audit.History
   alias Zaq.Engine.Workflows.Step.Run, as: StepRun
@@ -11,36 +11,12 @@ defmodule Zaq.Engine.Workflows.RuntimeParityTest do
   alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
   alias Zaq.Repo
-  alias Zaq.TestSupport.{WorkflowControlPeer, WorkflowRuntimePeer}
+  alias Zaq.TestSupport.WorkflowRuntimePeer
 
   @moduletag timeout: 60_000
 
   setup_all do
-    config =
-      Keyword.merge(Repo.config(),
-        database: "zaq_workflow_runtime_#{Ecto.UUID.generate()}",
-        pool: DBConnection.ConnectionPool,
-        pool_size: 6
-      )
-
-    :ok = Postgres.storage_up(config)
-    on_exit(fn -> :ok = Postgres.storage_down(config) end)
-
-    paths = Enum.flat_map(:code.get_path(), &[~c"-pa", &1])
-
-    {:ok, peer, _node} =
-      :peer.start_link(%{
-        connection: :standard_io,
-        args: [~c"+S", ~c"2:2", ~c"+sbwt", ~c"none" | paths]
-      })
-
-    Process.unlink(peer)
-    on_exit(fn -> :peer.stop(peer) end)
-    :ok = remote(peer, WorkflowRuntimePeer, :migrate, [config])
-    :ok = remote(peer, WorkflowControlPeer, :start_full_engine, [config, [sandbox: false]])
-
-    observer = start_supervised!({Repo, Keyword.put(config, :name, nil)})
-    %{peer: peer, observer: observer}
+    setup_runtime([Workflows])
   end
 
   setup %{peer: peer, observer: observer} do
@@ -76,6 +52,42 @@ defmodule Zaq.Engine.Workflows.RuntimeParityTest do
     test "#{mode} concurrent approval accepts one decision and resumes once", %{peer: peer} do
       remote(peer, WorkflowRuntimePeer, :concurrent_approvals, [@mode])
     end
+  end
+
+  test "an unexpected driver termination interrupts the run and leaves the caller alive", %{
+    peer: peer
+  } do
+    remote(peer, WorkflowRuntimePeer, :unexpected_driver_termination)
+  end
+
+  test "losing the synchronous caller stops and interrupts an active attempt", %{peer: peer} do
+    remote(peer, WorkflowRuntimePeer, :caller_termination)
+  end
+
+  test "a deadline stops a blocked step and returns only after durable settlement", %{peer: peer} do
+    remote(peer, WorkflowRuntimePeer, :durable_deadline)
+  end
+
+  test "async execution keeps its budget after the caller gets an acknowledgement", %{peer: peer} do
+    remote(peer, WorkflowRuntimePeer, :async_deadline)
+  end
+
+  test "a combined call uses the deadline for the run it creates", %{peer: peer} do
+    {workflow_id, pending_id} = remote(peer, WorkflowRuntimePeer, :combined_deadline)
+
+    assert [%{status: "failed", log_summary: %{"reason" => "execution_timeout"}}] =
+             Enum.reject(Workflows.list_runs(workflow_id), &(&1.id == pending_id))
+
+    assert Workflows.get_run!(pending_id).status == "pending"
+  end
+
+  test "an expired combined invocation settles the inserted run before any step starts", %{
+    peer: peer
+  } do
+    run_id = remote(peer, WorkflowRuntimePeer, :deadline_before_claim)
+
+    assert %{status: "failed", execution_attempt: nil} = Workflows.get_run!(run_id)
+    assert Workflows.list_step_runs(run_id) == []
   end
 
   test "a stopped durable attempt cannot write while a resumed attempt is running", %{peer: peer} do
@@ -290,6 +302,4 @@ defmodule Zaq.Engine.Workflows.RuntimeParityTest do
         await_blocked_writer(deadline)
     end
   end
-
-  defp remote(peer, mod, fun, args \\ []), do: :peer.call(peer, mod, fun, args, 40_000)
 end
