@@ -53,6 +53,7 @@ defmodule Zaq.Channels.JidoChatBridge do
   alias Zaq.Engine.Messages.{ConversationIdentity, Incoming, Outgoing}
   import Zaq.Engine.Messages, only: [is_present_message_id: 1]
   alias Zaq.Event
+  alias Zaq.MapUtils
   alias Zaq.NodeRouter
   alias Zaq.Types.EncryptedString
 
@@ -857,15 +858,14 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <- function_exported?(adapter, :get_user, 2) || {:error, :unsupported},
          {:ok, opts} <- AdapterOptions.delivery(provider, adapter, details),
          {:ok, user} <- adapter.get_user(author_id, opts) do
-      {:ok,
-       %{
-         "email" => Map.get(user, :email) || Map.get(user, "email"),
-         "display_name" =>
-           Map.get(user, :display_name) || Map.get(user, "display_name") ||
-             Map.get(user, :full_name) || Map.get(user, "full_name"),
-         "username" => Map.get(user, :username) || Map.get(user, "username"),
-         "phone" => Map.get(user, :phone) || Map.get(user, "phone")
-       }}
+      profile = %{
+        "email" => MapUtils.fetch(user, :email),
+        "display_name" => MapUtils.fetch(user, :display_name) || MapUtils.fetch(user, :full_name),
+        "username" => MapUtils.fetch(user, :username),
+        "phone" => MapUtils.fetch(user, :phone)
+      }
+
+      {:ok, Map.reject(profile, fn {_key, value} -> is_nil(value) end)}
     end
   end
 

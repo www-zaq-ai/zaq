@@ -6,12 +6,13 @@ defmodule Zaq.Channels.JidoChatBridge.Incoming do
   configuration. Integrations interpret transport facts only; Engine owns history.
   """
 
-  alias Zaq.Channels.JidoChatBridge.Incoming.{Discord, Mattermost, Telegram}
+  alias Zaq.Channels.JidoChatBridge.Incoming.{Discord, Mattermost, Telegram, WhatsApp}
 
   @integrations %{
     "discord" => Discord,
     "mattermost" => Mattermost,
-    "telegram" => Telegram
+    "telegram" => Telegram,
+    "whatsapp" => WhatsApp
   }
 
   @doc "Resolves the local normalization integration for an installed adapter."
