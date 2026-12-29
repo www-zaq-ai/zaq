@@ -14,7 +14,7 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"schedule_id" => schedule_id, "action_key" => key} = args} = job) do
-    with {:ok, actor} <- job_actor(job),
+    with {:ok, actor} <- restore_actor(job),
          {:ok, action, actor} <- ActionSchedules.authorize_action(key, actor),
          {:ok, params} <- restore_params(args, ActionContract.confidential?(action)) do
       ActionContract.execute(action, params, %{
@@ -23,11 +23,20 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
         scheduled_action?: true
       })
     else
-      :invalid_job -> {:cancel, {:error, {:invalid_params, schedule_id}}}
-      {:error, :action_not_authorized} = error -> {:cancel, error}
-      {:error, {:unknown_action, _}} = error -> {:cancel, error}
-      {:error, :invalid_confidential_params} = error -> {:cancel, error}
-      {:error, _} = error -> error
+      :invalid_job ->
+        {:cancel, {:error, {:invalid_params, schedule_id}}}
+
+      {:error, :invalid_confidential_params} = error ->
+        {:cancel, error}
+
+      {:error, :action_not_authorized} = error ->
+        {:cancel, error}
+
+      {:error, {:unknown_action, _}} = error ->
+        {:cancel, error}
+
+      {:error, _} = error ->
+        error
     end
   end
 
@@ -36,11 +45,18 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   def perform(%Oban.Job{}), do: {:cancel, {:error, {:invalid_params, nil}}}
 
-  defp job_actor(%Oban.Job{meta: %{"provider_owner" => owner}}) when is_binary(owner),
+  defp restore_actor(%Oban.Job{meta: %{"provider_owner" => owner}}) when is_binary(owner),
     do: {:ok, %{kind: :system, subject: owner}}
 
-  defp job_actor(%Oban.Job{args: %{"actor" => actor}}), do: {:ok, actor}
-  defp job_actor(_job), do: :invalid_job
+  defp restore_actor(%Oban.Job{args: %{"actor" => actor, "params" => params}})
+       when is_map(params),
+       do: {:ok, actor}
+
+  defp restore_actor(%Oban.Job{args: %{"actor" => actor, "encrypted_params" => params}})
+       when is_binary(params),
+       do: {:ok, actor}
+
+  defp restore_actor(_job), do: :invalid_job
 
   defp restore_params(%{"params" => params}, false) when is_map(params), do: {:ok, params}
 

@@ -25,6 +25,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
                     UNAVAILABLE INTERNAL)a
   defstruct limits: nil,
             catalog: %ProviderCatalog{},
+            waiting: :queue.new(),
             pending: %{},
             receipts: :queue.new(),
             sequence: 0,
@@ -37,18 +38,52 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   @doc "Whether all outstanding requests and pending receipts have been drained."
   def settled?(exchange),
-    do: map_size(exchange.pending) == 0 and :queue.is_empty(exchange.receipts)
+    do:
+      map_size(exchange.pending) == 0 and :queue.is_empty(exchange.receipts) and
+        :queue.is_empty(exchange.waiting)
 
-  @doc "Resolves the current contract and admits exactly one fresh invocation."
-  def dispatch(
-        exchange,
-        target,
-        args,
-        context,
-        deadline,
-        from,
-        %{generation: generation, limit: envelope_limit, other_usage: other_usage, mode: mode}
-      ) do
+  @doc "Waits for the stream writer without reserving a request ID or admitting a wire call."
+  def enqueue(%{limits: nil}, _, _), do: {:error, :unavailable}
+
+  def enqueue(%{limits: limits} = exchange, request, from) do
+    if :queue.len(exchange.waiting) + map_size(exchange.pending) < limits.max_concurrent do
+      {:ok, %{exchange | waiting: :queue.in({request, from}, exchange.waiting)}}
+    else
+      {:error, :busy}
+    end
+  end
+
+  @doc "Checks the current catalog and deadline when the writer is available."
+  def take_request(exchange, wire) do
+    case :queue.out(exchange.waiting) do
+      {:empty, _} ->
+        {nil, exchange}
+
+      {{:value, {request, from}}, waiting} ->
+        admit(%{exchange | waiting: waiting}, request, from, wire)
+    end
+  end
+
+  defp admit(exchange, request, {caller, _} = from, wire) do
+    with true <- Process.alive?(caller),
+         {:ok, frame, next} <- dispatch(exchange, request, from, wire) do
+      {frame, next}
+    else
+      false ->
+        take_request(exchange, wire)
+
+      {:error, _} = error ->
+        GenServer.reply(from, error)
+        take_request(exchange, wire)
+    end
+  end
+
+  defp dispatch(
+         exchange,
+         {target, args, context, mode, deadline},
+         from,
+         %{generation: generation, limit: envelope_limit, other_usage: other_usage}
+       ) do
     with {:ok, entry} <- resolve(exchange.catalog, target),
          true <-
            match?(%ExternalActionContext{}, context) and
@@ -153,6 +188,9 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   @doc "Discards all correlation on disconnect. An admitted Action may have run."
   def disconnect(exchange) do
+    for {_, from} <- :queue.to_list(exchange.waiting),
+        do: GenServer.reply(from, {:error, :unavailable})
+
     for {_id, call} <- exchange.pending, do: finish(call, {:error, :outcome_unknown})
     %__MODULE__{}
   end

@@ -77,10 +77,10 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
 
   Plain `%{"from", "to"}`-only edges work exactly as before (no EdgeStep injected).
 
-  Module resolution uses `Module.concat/1` guarded by `Code.ensure_loaded/1` — never
-  `String.to_atom/1`.
+  `Action.resolve/1` resolves native modules and exact catalog references.
   """
 
+  alias Jido.Action.Catalog.Entry
   alias Jido.Runic.ActionNode
   alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.EdgeCondition
@@ -156,10 +156,7 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
 
   defp build_node(type, module, params, name, index, run_id, context)
        when type in ["action", "agent"] do
-    with {:ok, action} <- Action.resolve(module),
-         :ok <- Action.validate(action),
-         :ok <- require_run(action, run_id) do
-      {mod, params, context} = action_invocation(action, params, context)
+    with {:ok, mod, params, context} <- bind_action(module, params, run_id, context) do
       {:ok, %{node: build_action_node(mod, params, name, index, run_id, context)}}
     end
   end
@@ -173,16 +170,22 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
   defp build_node(type, _module, _params, _name, _index, _run_id, _context),
     do: {:error, {:unknown_node_type, type}}
 
-  @doc "Prepares Action arguments and binds a catalog entry outside the mapped facts."
-  def action_invocation(%Jido.Action.Catalog.Entry{} = entry, params, context),
-    do: {entry.module, params, Map.put(context, :action_entry, entry)}
+  @doc "Resolves regular and mapped steps, keeping catalog bindings outside business facts."
+  def bind_action(ref, params, run_id, context) do
+    with {:ok, action} <- Action.resolve(ref),
+         :ok <- Action.validate(action) do
+      case action do
+        %Entry{module: module} when is_binary(run_id) ->
+          {:ok, module, params, Map.put(context, :action_entry, action)}
 
-  def action_invocation(mod, params, context), do: {mod, atomize_keys(params), context}
+        %Entry{} ->
+          {:error, :catalog_action_requires_workflow_run}
 
-  defp require_run(%Jido.Action.Catalog.Entry{}, run_id) when not is_binary(run_id),
-    do: {:error, :catalog_action_requires_workflow_run}
-
-  defp require_run(_action, _run_id), do: :ok
+        module ->
+          {:ok, module, atomize_keys(params), Map.delete(context, :action_entry)}
+      end
+    end
+  end
 
   @doc """
   Wraps an action module in a Runic `ActionNode`. With a binary `run_id` the node is
@@ -457,9 +460,7 @@ defmodule Zaq.Engine.Workflows.DagBuilder do
   def node_atom(name) when is_atom(name), do: name
 
   @doc """
-  Atomizes a node-params map's string keys to existing atoms (leaving keys that have
-  no existing atom untouched). Shared with `MapNodeBuilder` so inline body-node
-  params are atomized the same way.
+  Atomizes a node-params map's string keys to existing atoms when all keys are known.
   """
   def atomize_keys(map) when is_map(map) do
     Map.new(map, fn

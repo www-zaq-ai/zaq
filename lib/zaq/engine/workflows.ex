@@ -1142,8 +1142,8 @@ defmodule Zaq.Engine.Workflows do
   This is the crash-safe cursor — on node restart, the agent queries these rows
   to resume from the correct step.
 
-  A `:single_attempt` step claims its run and step name atomically. An existing
-  claim returns `{:error, :outcome_unknown}` without creating another attempt.
+  With `:single_attempt`, an existing row for the same run and step prevents
+  another execution and returns `{:error, :outcome_unknown}`.
   """
   @spec create_step_run(WorkflowRun.t(), map(), keyword()) ::
           {:ok, StepRun.t()} | {:error, Ecto.Changeset.t() | :outcome_unknown}
@@ -1169,7 +1169,11 @@ defmodule Zaq.Engine.Workflows do
         "workflow_step:#{run_id}:#{step_name}"
       ])
 
-      if get_step_run_by_name(run_id, step_name), do: Repo.rollback(:outcome_unknown)
+      claimed =
+        from step in StepRun,
+          where: step.workflow_run_id == ^run_id and step.step_name == ^step_name
+
+      if Repo.exists?(claimed), do: Repo.rollback(:outcome_unknown)
 
       case Repo.insert(changeset) do
         {:ok, step} -> step

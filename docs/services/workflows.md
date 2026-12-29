@@ -276,7 +276,7 @@ diagnostics cannot be recovered from an old step by reloading it.
 4. On `{:error, reason}` → update to `"failed"` with `errors` map.
 5. If the action raises → mark the row `"failed"` and re-raise the original exception.
 
-`StepRunner` owns the step timeout and map retry policy. The inner `Jido.Exec` call disables Jido's default timeout and retries.
+`StepRunner` owns map retries and disables Jido retries. It enforces step timeouts with a workflow task unless the Action declares a catalog timeout. In that case, `ActionContract.prepare/4` selects the shorter positive limit and `Jido.Exec` enforces it.
 
 `Steps.EdgeStep` is NOT wrapped by `StepRunner` — it is infrastructure — but it writes its own idempotent guard row per edge (same create-then-update cursor, guarded by `get_step_run_by_name/2` so a Jido retry never double-writes):
 
@@ -530,7 +530,7 @@ The prepared DAG is built once (by `ensure_prepared_dag/1`) from `run.steps_snap
 
 **3. `StepRunner` wrapper keys must be stripped before delegating.**
 
-`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` from params before calling `Jido.Exec`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
+`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` and the persisted `"timeout_ms"` key from params before calling `Jido.Exec`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
 
 **4. The HITL signal is a return value, not an exception.**
 

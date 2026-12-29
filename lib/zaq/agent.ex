@@ -164,7 +164,7 @@ defmodule Zaq.Agent do
   @spec authorize_registered_tool(term(), term()) :: :ok | {:error, :action_not_authorized}
   def authorize_registered_tool(agent_id, tool_key)
       when is_integer(agent_id) and agent_id in 1..9_223_372_036_854_775_807 do
-    with true <- Registry.valid_tool_key?(tool_key),
+    with true <- Registry.native_tool_key?(tool_key) or Zaq.ActionCatalog.reference?(tool_key),
          {:ok, agent} <- get_active_agent(agent_id),
          true <- tool_key in Skills.provisioned_tool_keys(agent, Skills.enabled_for_agent(agent)) do
       :ok

@@ -8,8 +8,14 @@ defmodule Zaq.Engine.Extension.ProviderActions do
   alias Zaq.Accounts.{BOActor, People}
   alias Zaq.Contracts.ExternalAction, as: Contract
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.{ExternalActionContext, ProviderCatalog, ProviderSchema}
-  alias Zaq.Engine.Workflows.Actions.ExternalAction
+
+  alias Zaq.Engine.Extension.{
+    ExternalAction,
+    ExternalActionContext,
+    ProviderCatalog,
+    ProviderSchema
+  }
+
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.NodeRouter
@@ -80,8 +86,8 @@ defmodule Zaq.Engine.Extension.ProviderActions do
        )
        when is_map(params) and is_map(lineage) and is_map(provenance) do
     with {:ok, actor} <- ExecutionActor.validate(actor),
-         :ok <- authorize(source, reference, actor),
          {:ok, owner, entry} <- lookup(reference),
+         :ok <- authorize(source, reference, actor, owner),
          {:ok, context} <- ExternalActionContext.project(actor, source, lineage, provenance) do
       target = %{
         owner: owner,
@@ -96,9 +102,10 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
   defp request(_, _actor), do: {:error, :invalid_argument}
 
-  defp authorize(:agent, reference, actor) do
-    with true <- Contract.reference?(reference),
-         true <- current_actor?(actor) do
+  defp authorize(:schedule, _reference, %{kind: :system, subject: owner}, owner), do: :ok
+
+  defp authorize(source, reference, actor, _owner) when source in [:agent, :schedule] do
+    if current_actor?(actor) do
       %{response: response} =
         Event.new(%{action_key: reference}, :agent,
           actor: actor,
@@ -108,38 +115,18 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
       response
     else
+      {:error, :action_not_authorized}
+    end
+  end
+
+  defp authorize(:workflow, _reference, actor, _owner) do
+    case BOActor.current_user(actor) do
+      {:ok, %{role: %{name: "super_admin"}}} -> :ok
       _ -> {:error, :action_not_authorized}
     end
   end
 
-  defp authorize(:workflow, reference, actor) do
-    with true <- Contract.reference?(reference),
-         {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(actor) do
-      :ok
-    else
-      _ -> {:error, :action_not_authorized}
-    end
-  end
-
-  defp authorize(:schedule, reference, %{kind: :system, subject: owner}) do
-    case Extension.provider_catalog() do
-      {:ok, ^owner, entries} ->
-        authorize_provider_reference(owner, reference, entries)
-
-      _ ->
-        {:error, :unavailable}
-    end
-  end
-
-  defp authorize(:schedule, reference, actor), do: authorize(:agent, reference, actor)
-
-  defp authorize(_source, _reference, _actor), do: {:error, :action_not_authorized}
-
-  defp authorize_provider_reference(owner, id, entries) do
-    if Enum.any?(entries, fn {key, entry} -> reference(owner, key, entry) == id end),
-      do: :ok,
-      else: {:error, :action_not_authorized}
-  end
+  defp authorize(_source, _reference, _actor, _owner), do: {:error, :action_not_authorized}
 
   defp current_actor?(%{person: %{id: id}}),
     do: not is_nil(People.get_active_literal_person(id))
@@ -162,7 +149,7 @@ defmodule Zaq.Engine.Extension.ProviderActions do
   end
 
   defp reference(owner, key, entry),
-    do: Contract.reference(owner, key, entry.version, ProviderCatalog.contract(entry))
+    do: ProviderCatalog.reference(owner, key, entry.version, ProviderCatalog.contract(entry))
 
   defp tool(reference, entry, owner) do
     Entry.from_module!(ExternalAction,

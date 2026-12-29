@@ -679,6 +679,8 @@ defmodule ZaqWeb.Live.BO.System.GatewayEnrollmentLiveTest do
     {:ok, view, _html} = live(conn, "/bo/gateway-enrollment")
     assert_receive {:"$gen_call", health, :snapshot}
     GenServer.reply(health, %Health{status: :healthy})
+    assert_receive {:"$gen_call", sidebar, :ui_catalog}
+    GenServer.reply(sidebar, {:error, :unavailable})
     assert_receive {:"$gen_call", from, {:enrollment, _deadline, %{operation: {:status, _}}}}
     GenServer.reply(from, {:error, :outcome_unknown})
     assert render_async(view) =~ "Status could not be read. Check status again."

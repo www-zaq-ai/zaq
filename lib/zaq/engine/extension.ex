@@ -293,32 +293,19 @@ defmodule Zaq.Engine.Extension do
   def handle_call(
         {:provider_execute, %{owner: owner} = target, params, context, mode, deadline},
         from,
-        %{phase: :ready, role: :active, writing: false, provider_epoch: owner} = state
+        %{phase: :ready, role: :active, provider_epoch: owner} = state
       )
       when not is_nil(owner) do
-    usage =
-      if state.alternate, do: ProviderExchange.usage(state.alternate.provider), else: {0, 0, 0}
+    request = {target, params, context, mode, deadline}
 
-    wire = %{
-      generation: state.generation,
-      limit: state.max_envelope_bytes,
-      other_usage: usage,
-      mode: mode
-    }
-
-    case ProviderExchange.dispatch(state.provider, target, params, context, deadline, from, wire) do
-      {:ok, frame, exchange} ->
-        send(state.writer.pid, {:write, frame})
-        {:noreply, %{state | provider: exchange, writing: true}}
-
-      {:error, _} = error ->
-        {:reply, error, state}
+    case ProviderExchange.enqueue(state.provider, request, from) do
+      {:ok, provider} -> {:noreply, pump_actions(%{state | provider: provider})}
+      {:error, _} = error -> {:reply, error, state}
     end
   end
 
   def handle_call({:provider_execute, _target, _params, _context, _mode, _deadline}, _from, state) do
-    reason = if state.phase == :ready and state.writing, do: :busy, else: :unavailable
-    {:reply, {:error, reason}, state}
+    {:reply, {:error, :unavailable}, state}
   end
 
   def handle_call({:ui_scope, operation}, {caller, _tag}, state) do
@@ -1336,7 +1323,7 @@ defmodule Zaq.Engine.Extension do
   defp pump_actions(%{phase: :ready, writing: false} = state) do
     case ProviderExchange.take_receipt(state.provider) do
       {nil, _provider} ->
-        pump_inbound_actions(state)
+        pump_provider_calls(state)
 
       {frame, provider} ->
         send(state.writer.pid, {:write, frame})
@@ -1345,6 +1332,24 @@ defmodule Zaq.Engine.Extension do
   end
 
   defp pump_actions(state), do: state
+
+  defp pump_provider_calls(%{provider: %{limits: nil}} = state), do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(state) do
+    usage =
+      if state[:alternate], do: ProviderExchange.usage(state.alternate.provider), else: {0, 0, 0}
+
+    wire = %{generation: state.generation, limit: state.max_envelope_bytes, other_usage: usage}
+
+    case ProviderExchange.take_request(state.provider, wire) do
+      {nil, provider} ->
+        pump_inbound_actions(%{state | provider: provider})
+
+      {frame, provider} ->
+        send(state.writer.pid, {:write, frame})
+        %{state | provider: provider, writing: true}
+    end
+  end
 
   defp pump_inbound_actions(state) do
     case ActionSession.take_next(state.actions) do

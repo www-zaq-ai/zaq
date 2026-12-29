@@ -32,6 +32,12 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
 
   def replace(_previous, _catalog), do: {:error, :invalid_envelope}
 
+  @doc "Pins a Gateway declaration across reconnects within its operator-bound trust epoch."
+  def reference(owner, key, version, contract) do
+    identity = :erlang.term_to_binary({owner, key, version, contract}, [:deterministic])
+    "external-action:" <> Base.encode16(:crypto.hash(:sha256, identity), case: :lower)
+  end
+
   @doc "Returns the exact structural contract used to pin authorized targets."
   def contract(entry),
     do:

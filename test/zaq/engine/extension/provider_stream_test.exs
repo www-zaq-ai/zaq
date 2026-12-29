@@ -9,11 +9,10 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
   alias Jido.Tools.Basic.Increment
   alias Zaq.Agent.{Factory, ServerManager}
   alias Zaq.Agent.Tools.{ActionContract, Registry}
-  alias Zaq.Contracts.ExternalAction
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ActionSchedules.Worker
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.{ActionProtocol, ProviderCatalog}
+  alias Zaq.Engine.Extension.{ActionProtocol, ProviderCatalog, ProviderExchange}
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.StepRunner
   alias Zaq.Event
@@ -152,6 +151,34 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     assert {:ok, @epoch, %{}} = Extension.provider_catalog(server: runtime)
   end
 
+  test "calls waiting for the writer are bounded and rechecked before dispatch", ctx do
+    advertise(ctx.gateway, 1, [declaration()])
+    target = target(ctx.runtime)
+    {:ok, _, entries} = Extension.provider_catalog(server: ctx.runtime)
+    limits = %{ActionProtocol.offer(262_144) | max_concurrent: 1}
+    catalog = %ProviderCatalog{revision: 1, entries: entries}
+    exchange = %ProviderExchange{catalog: catalog, limits: limits}
+    wire = %{generation: make_ref(), limit: 262_144, other_usage: {0, 0, 0}}
+    now = System.monotonic_time(:millisecond)
+    request = {target, %{}, %ExternalActionContext{}, :SYNC, now + 5_000}
+    from = {self(), make_ref()}
+
+    assert {:ok, queued} = ProviderExchange.enqueue(exchange, request, from)
+    assert {:error, :busy} = ProviderExchange.enqueue(queued, request, from)
+    refute ProviderExchange.settled?(queued)
+
+    assert {nil, drained} =
+             ProviderExchange.take_request(%{queued | catalog: %ProviderCatalog{}}, wire)
+
+    assert_receive {_, {:error, :unavailable}}
+    assert ProviderExchange.settled?(drained)
+
+    assert {:ok, queued} = ProviderExchange.enqueue(exchange, put_elem(request, 4, now), from)
+    assert {nil, drained} = ProviderExchange.take_request(queued, wire)
+    assert_receive {_, {:error, :deadline_exceeded}}
+    assert ProviderExchange.settled?(drained)
+  end
+
   test "an invalid catalog withdraws the directory without partially registering entries", ctx do
     %{gateway: gateway, runtime: runtime} = ctx
     advertise(gateway, 1, [declaration()])
@@ -255,6 +282,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute Map.has_key?(job.args, "params")
     push(gateway, id, {:action_receipt, %ActionReceipt{sequence: 1}})
 
+    job = due_job(job)
     task = Task.async(fn -> Worker.perform(job) end)
 
     assert_receive {:gateway_provider_frame, ^gateway,
@@ -287,12 +315,63 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     assert {:ok, %{"ok" => true}} = Task.await(task)
   end
 
+  test "a stored schedule cannot resolve an alias or follow a new catalog version", ctx do
+    declaration = declaration()
+    key = declaration.metadata.key
+    advertise(ctx.gateway, 1, [declaration])
+    target(ctx.runtime)
+
+    actor = %{kind: :system, subject: @epoch}
+
+    attrs = %{
+      schedule_id: "pinned",
+      action_key: key,
+      params: %{},
+      scheduled_at: DateTime.add(DateTime.utc_now(), 3_600)
+    }
+
+    assert {:error, :action_not_authorized} =
+             ActionSchedules.schedule_action(attrs, %{actor | subject: Ecto.UUID.generate()})
+
+    assert {:ok, job} = ActionSchedules.schedule_action(attrs, actor)
+    job = Repo.get!(Oban.Job, job.id)
+    reference = job.args["action_key"]
+    refute reference == key
+
+    assert {:cancel, {:error, {:unknown_action, ^key}}} =
+             Worker.perform(%{job | args: Map.put(job.args, "action_key", key)})
+
+    advertise(ctx.gateway, 2, [%{declaration | metadata: %{declaration.metadata | version: "2"}}])
+
+    await(fn ->
+      case ActionContract.resolve(key, :registered) do
+        {:ok, new_reference, _entry} when new_reference != reference -> :updated
+        _ -> nil
+      end
+    end)
+
+    assert {:cancel, {:error, {:unknown_action, ^reference}}} = Worker.perform(job)
+    gateway = ctx.gateway
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  defp due_job(job) do
+    job
+    |> Ecto.Changeset.change(
+      scheduled_at: DateTime.add(DateTime.utc_now(), -1),
+      state: "executing",
+      attempt: 1
+    )
+    |> Repo.update!()
+    |> Repo.reload!()
+  end
+
   test "a configured agent executes the granted catalog entry and revocation prevents dispatch",
        ctx do
     %{runtime: runtime, gateway: gateway} = ctx
     advertise(gateway, 1, [declaration()])
     target = target(runtime)
-    reference = ExternalAction.reference(@epoch, target.key, target.version, target.contract)
+    reference = ProviderCatalog.reference(@epoch, target.key, target.version, target.contract)
     agent = scheduling_agent_fixture([reference])
     actor = scheduling_actor(agent)
     assert [entry] = Registry.resolve_entries(agent.enabled_tool_keys)
@@ -385,6 +464,27 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  test "explicit request tools cannot gain another grant or substitute an untrusted entry",
+       %{gateway: gateway, runtime: runtime} do
+    advertise(gateway, 1, [declaration()])
+    target(runtime)
+    assert {:ok, ref, entry} = ActionContract.resolve("gateway.test.read", :registered)
+
+    for selection <- [[], [Increment], [entry], %{entry.name => entry}] do
+      assert {:ok, [tools: ^selection]} = Registry.request_tools(nil, [ref], tools: selection)
+    end
+
+    assert {:error, :action_not_authorized} = Registry.request_tools(nil, [], tools: [entry])
+
+    assert {:error, :action_not_authorized} =
+             Registry.request_tools(nil, [ref], tools: [%{entry | metadata: %{}}])
+
+    assert {:error, {:tool_name_collision, _}} =
+             Registry.request_tools(nil, [ref],
+               tools: [Increment, %{entry | name: Increment.name()}]
+             )
+  end
+
   test "Factory resolves distinct entries using the same Action and keeps native tools on withdrawal",
        %{gateway: gateway, runtime: runtime} do
     read = declaration()
@@ -401,8 +501,11 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
 
     advertise(gateway, 1, [read, write])
     target(runtime)
-    assert {:ok, read_key, read_entry} = Registry.resolve_action("gateway.test.read")
-    assert {:ok, write_key, write_entry} = Registry.resolve_action("gateway.test.write")
+    assert {:ok, read_key, read_entry} = ActionContract.resolve("gateway.test.read", :registered)
+
+    assert {:ok, write_key, write_entry} =
+             ActionContract.resolve("gateway.test.write", :registered)
+
     assert read_entry.module == write_entry.module
     refute read_key == write_key
 
@@ -489,11 +592,83 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  for translator <- [Zaq.Agent.Tools.Workflow.Iterate, Zaq.Agent.Tools.Workflow.Batch] do
+    @translator translator
+    test "#{inspect(translator)} binds a declared business field without interning its name",
+         ctx do
+      field = "business_#{System.unique_integer([:positive])}"
+      schema = declare_schema(%{field => %{"type" => "boolean"}})
+      advertise(ctx.gateway, 1, [%{declaration() | input_schema_json: schema}])
+      target(ctx.runtime)
+      assert {:ok, ref, _} = ActionContract.resolve("gateway.test.read", :registered)
+      user = super_admin_fixture(%{must_change_password: false})
+      actor = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
+      stub(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event -> event end)
+
+      body = %{"type" => "action", "name" => "read", "module" => ref, "params" => %{}}
+
+      loop = %{
+        "type" => "action",
+        "name" => "loop",
+        "module" => inspect(@translator),
+        "index" => 1,
+        "params" => %{"delivery" => "item", "process" => [body]}
+      }
+
+      assert {:error, :catalog_action_requires_workflow_run} =
+               Workflows.DagBuilder.build(%{"nodes" => [loop], "edges" => []})
+
+      {:ok, workflow} =
+        Workflows.create_workflow(%{
+          name: "Mapped catalog action",
+          status: "draft",
+          nodes: [
+            %{
+              "type" => "action",
+              "name" => "source",
+              "module" => "Zaq.Engine.Workflows.Test.CaptureValue",
+              "params" => %{"value" => [false]},
+              "index" => 0
+            },
+            loop
+          ],
+          edges: [%{from: "source", to: "loop", mapping: %{"items" => "source.captured"}}]
+        })
+
+      {:ok, run} = Workflows.create_run(workflow, Event.new(%{}, :engine, actor: actor))
+      task = Task.async(fn -> Workflows.start_run(run) end)
+      gateway = ctx.gateway
+
+      assert_receive {:gateway_provider_frame, ^gateway,
+                      %{
+                        request_id: id,
+                        payload:
+                          {:provider_action_request,
+                           %ActionRequest{operation: {:execute, execute}}}
+                      }},
+                     3_000
+
+      assert Jason.decode!(execute.arguments_json) == %{field => false}
+      assert execute.context.workflow_step_name == "loop/read[0]"
+
+      push(
+        gateway,
+        id,
+        {:provider_action_reply,
+         %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+      )
+
+      assert {:ok, %{status: "completed"}} = Task.await(task)
+      assert Workflows.get_step_run_by_name(run.id, "loop/read[0]").input == %{}
+      assert_raise ArgumentError, fn -> String.to_existing_atom(field) end
+    end
+  end
+
   test "a workflow binds its snapshotted target and sends persisted step provenance", ctx do
     %{runtime: runtime, gateway: gateway} = ctx
     advertise(gateway, 1, [declaration()])
     target = target(runtime)
-    reference = ExternalAction.reference(@epoch, target.key, target.version, target.contract)
+    reference = ProviderCatalog.reference(@epoch, target.key, target.version, target.contract)
     user = super_admin_fixture(%{must_change_password: false})
     actor = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
 

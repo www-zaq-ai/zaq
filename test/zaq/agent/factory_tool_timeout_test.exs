@@ -2,10 +2,35 @@ defmodule Zaq.Agent.FactoryToolTimeoutTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Jido.Action.Catalog.Entry
   alias Jido.Agent.Strategy.State
   alias Zaq.Agent.Factory
   alias Zaq.Agent.Tools.SearchKnowledgeBase
   alias Zaq.Agent.Tools.Web.Browsing
+
+  test "a single-attempt catalog entry does not change the native worker budget or retries" do
+    entry =
+      Entry.from_module!(Browsing,
+        id: "catalog:read",
+        name: "catalog_read",
+        input_schema: %{"type" => "object", "properties" => %{}},
+        timeout: 180_000,
+        metadata: %{single_attempt: true}
+      )
+
+    agent = Factory.new(state: %{model: "openai:gpt-4.1-mini"})
+    {agent, _} = Factory.cmd(agent, {:ai_react_register_tool, %{tool_module: Browsing}})
+    retries = Jido.AI.get_strategy_config(agent).tool_max_retries
+    assert retries > 0
+
+    {started, _} =
+      Factory.cmd(agent, {:ai_react_start, %{query: "hello", tools: [Browsing, entry]}})
+
+    config = State.get(started).pending_worker_start.config
+    assert config.tools[entry.name] == entry
+    assert config.tool_exec.timeout_ms == Browsing.tool_timeout_ms()
+    assert config.tool_exec.max_retries == retries
+  end
 
   test "the effective worker config receives the declared budget" do
     agent = Factory.new(state: %{model: "openai:gpt-4.1-mini"})

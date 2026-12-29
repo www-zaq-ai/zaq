@@ -1,7 +1,7 @@
 defmodule Zaq.Agent.Tools.ActionContract do
   @moduledoc """
-  Canonical boundary for turning external (JSON, string-keyed) params into an
-  invocation of a Jido Action.
+  Resolves registered Action keys and prepares Jido instructions from external
+  (JSON, string-keyed) parameters.
 
   It owns three separate responsibilities:
 
@@ -15,7 +15,8 @@ defmodule Zaq.Agent.Tools.ActionContract do
       fields are mapped back to the matching existing atom.
     * `validate/2` - normalization plus the action's own `validate_params/1`.
       It never calls `run/2`, so it is safe for scheduling and previews.
-    * `execute/4` - normalization plus `Jido.Exec.run/4`. Jido owns validation,
+    * `prepare/4` - prepares a `Jido.Instruction` from a resolved Action.
+    * `execute/4` - preparation plus `Jido.Exec.run/1`. Jido owns execution
       defaults, timeouts, retries and output validation; this module does not
       re-validate or re-implement them. Nested invocations inherit an optional
       `:on_tool_event` callback and receive their own `:tool_call_id` and
@@ -27,17 +28,16 @@ defmodule Zaq.Agent.Tools.ActionContract do
   `Zaq.Contracts.ActionInvocation` owns the shared identity mapping;
   `Zaq.Agent.TraceEvidence` prepares metadata or artifact-bearing evidence.
 
-  The caller supplies a module or a resolved catalog entry. This module is deliberately not a
-  registry: `Zaq.Agent.Tools.Registry` stays the allowlist of actions exposed as
-  model tools / schedulable, while workflow-composable actions can use the same
-  contract without becoming tools.
+  `Zaq.Agent.Tools.Registry` owns the native tool allowlist. Resolving a key
+  does not authorize execution. Callers with an already resolved module or
+  catalog entry can prepare it directly without making it a registered tool.
 
   Errors are returned, never raised, for unloadable modules and modules that do
   not implement `validate_params/1`: `{:error, {:invalid_action, module, reason}}`.
   Validation failures are returned exactly as the action / Jido produce them.
 
-  `Zaq.Engine.Workflows.StepRunner` uses `normalize/2` before executing via
-  `run/4` so the persisted workflow step remains the root of its trace.
+  `Zaq.Engine.Workflows.StepRunner` uses `prepare/4` before executing via
+  `Jido.Exec` so the persisted workflow step remains the root of its trace.
   New actions do not need a particular schema format: all three are supported.
   """
 
@@ -47,6 +47,9 @@ defmodule Zaq.Agent.Tools.ActionContract do
   alias Jido.AI.Request.Stream, as: RequestStream
   alias Jido.AI.Runtime.Event
   alias Jido.AI.ToolAdapter
+  alias Jido.Instruction
+  alias Zaq.ActionCatalog
+  alias Zaq.Agent.Tools.Registry
   alias Zaq.Agent.TraceEvidence
   alias Zaq.Contracts.ActionInvocation
 
@@ -54,10 +57,37 @@ defmodule Zaq.Agent.Tools.ActionContract do
 
   @type error :: {:invalid_action, module(), term()}
 
-  @doc "Normalizes external params against the action's declared input schema."
-  @spec normalize(ToolAdapter.tool(), map()) :: {:ok, map()} | {:error, error()}
-  def normalize(%Entry{}, params) when is_map(params), do: {:ok, params}
+  @doc """
+  Resolves a registered Action and returns its canonical key.
 
+  `:registered` accepts live aliases. `:stored` accepts native tool keys and
+  exact catalog references so persisted invocations cannot follow an alias.
+  """
+  @spec resolve(term(), :registered | :stored) ::
+          {:ok, String.t(), ToolAdapter.tool()} | {:error, term()}
+  def resolve(key, mode) when is_binary(key) and mode in [:registered, :stored] do
+    case Registry.native_module(key) do
+      nil -> resolve_catalog(key, mode)
+      module -> {:ok, key, module}
+    end
+  end
+
+  def resolve(key, mode) when mode in [:registered, :stored], do: {:error, {:unknown_action, key}}
+
+  defp resolve_catalog(key, :registered) do
+    with {:ok, %Entry{id: id} = entry} <- ActionCatalog.resolve(key), do: {:ok, id, entry}
+  end
+
+  defp resolve_catalog(key, :stored) do
+    case ActionCatalog.resolve_reference(key) do
+      {:ok, entry} -> {:ok, key, entry}
+      :not_catalog_reference -> {:error, {:unknown_action, key}}
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc "Normalizes external params against the action's declared input schema."
+  @spec normalize(module(), map()) :: {:ok, map()} | {:error, error()}
   def normalize(module, params) when is_atom(module) and is_map(params) do
     with :ok <- ensure_loaded(module) do
       schema = module.schema()
@@ -80,10 +110,8 @@ defmodule Zaq.Agent.Tools.ActionContract do
       do: prepare.(schema, params)
 
   def validate(%Entry{} = entry, params) when is_map(params) do
-    case ReqLLM.Schema.validate(params, ToolAdapter.parameter_schema(entry)) do
-      {:ok, _validated} -> {:ok, params}
-      {:error, _} -> {:error, :invalid_argument}
-    end
+    with {:ok, _} <- ReqLLM.Schema.validate(params, ToolAdapter.parameter_schema(entry)),
+         do: {:ok, params}
   end
 
   def validate(module, params) when is_atom(module) and is_map(params) do
@@ -94,8 +122,70 @@ defmodule Zaq.Agent.Tools.ActionContract do
     end
   end
 
+  @doc "Prepares a resolved Action for `Jido.Exec.run/1`."
+  @spec prepare(ToolAdapter.tool(), map(), map(), keyword()) ::
+          {:ok, Instruction.t()} | {:error, term()}
+  def prepare(%Entry{} = entry, params, context, opts) do
+    with {:ok, params} <- validate(entry, params),
+         {:ok, params} <- normalize(entry.module, params) do
+      context =
+        context |> clear_entry_id() |> Map.put(:tool_entry_id, ToolAdapter.entry_id(entry))
+
+      {:ok,
+       %Instruction{
+         action: entry.module,
+         params: params,
+         context: context,
+         opts: entry_opts(entry, opts)
+       }}
+    end
+  end
+
+  def prepare(module, params, context, opts) when is_atom(module) do
+    with {:ok, params} <- normalize(module, params) do
+      {:ok,
+       %Instruction{action: module, params: params, context: clear_entry_id(context), opts: opts}}
+    end
+  end
+
+  @doc "Whether the Action requires confidential invocation and storage."
+  def confidential?(%Entry{metadata: %{confidential: true}}), do: true
+  def confidential?(_action), do: false
+
+  defp entry_opts(entry, opts) do
+    opts =
+      if ToolAdapter.single_attempt?(entry), do: Keyword.put(opts, :max_retries, 0), else: opts
+
+    opts =
+      case ToolAdapter.execution_timeout(entry) do
+        nil ->
+          opts
+
+        timeout ->
+          Keyword.update(opts, :timeout, timeout, fn
+            limit when is_integer(limit) and limit > 0 -> min(limit, timeout)
+            _ -> timeout
+          end)
+      end
+
+    if confidential?(entry),
+      do: Keyword.merge(opts, log_level: :emergency, telemetry: :silent),
+      else: opts
+  end
+
+  defp clear_entry_id(context) do
+    reserved = [:tool_entry_id, "tool_entry_id"]
+
+    Enum.reduce([:tool_context, "tool_context"], Map.drop(context, reserved), fn key, acc ->
+      case Map.fetch(acc, key) do
+        {:ok, nested} when is_map(nested) -> Map.put(acc, key, Map.drop(nested, reserved))
+        _ -> acc
+      end
+    end)
+  end
+
   @doc """
-  Normalizes params and runs the action through `Jido.Exec.run/4`.
+  Prepares and executes the Action through `Jido.Exec.run/1`.
 
   Returns Jido's result envelope unchanged.
 
@@ -105,7 +195,7 @@ defmodule Zaq.Agent.Tools.ActionContract do
   @spec execute(ToolAdapter.tool(), map(), map(), keyword()) :: term()
   def execute(action, params, context \\ %{}, opts \\ []) when is_map(params) do
     {trace_payload?, opts} = Keyword.pop(opts, :trace_payload, true)
-    trace_payload? = trace_payload? != false and not confidential?(action)
+    trace_payload? = trace_payload? and not confidential?(action)
 
     case invocation(context) do
       nil ->
@@ -122,40 +212,9 @@ defmodule Zaq.Agent.Tools.ActionContract do
     end
   end
 
-  @doc "Invokes an already normalized Action without adding a nested trace."
-  def run(%Entry{} = entry, params, context, opts) do
-    opts = if single_attempt?(entry), do: Keyword.put(opts, :max_retries, 0), else: opts
-
-    opts =
-      if confidential?(entry),
-        do: Keyword.merge(opts, log_level: :emergency, telemetry: :silent),
-        else: opts
-
-    with {:ok, params} <- validate(entry, params) do
-      Jido.Exec.run(entry.module, params, bind_entry(entry, context), opts)
-    end
-  end
-
-  def run(module, params, context, opts) when is_atom(module) do
-    Jido.Exec.run(module, params, context, opts)
-  end
-
-  @doc "Binds the resolved catalog identity independently of business arguments."
-  def bind_entry(%Entry{id: id}, context) do
-    context |> Map.delete("tool_entry_id") |> Map.put(:tool_entry_id, id)
-  end
-
-  @doc "Whether automatic re-execution is disabled for this Action."
-  def single_attempt?(%Entry{metadata: %{single_attempt: true}}), do: true
-  def single_attempt?(_action), do: false
-
-  @doc "Whether this Action requires confidential invocation and storage."
-  def confidential?(%Entry{metadata: %{confidential: true}}), do: true
-  def confidential?(_action), do: false
-
   defp execute_action(action, params, context, opts) do
-    with {:ok, normalized} <- normalize(action, params) do
-      run(action, normalized, context, opts)
+    with {:ok, instruction} <- prepare(action, params, context, opts) do
+      Jido.Exec.run(instruction)
     end
   end
 

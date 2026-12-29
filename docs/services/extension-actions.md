@@ -101,8 +101,8 @@ boundary; unavailable channel and parent-workflow details are omitted. Existing
 Gateway-originated executions must omit both fields. The provider direction
 has its own correlation, sequence and receipt credits. After dispatch,
 transport loss or a timeout leaves the result unknown; ZAQ does not replay
-the invocation. Agent requests containing external Actions disable tool
-retries for that request. A resumed workflow does not redispatch an
+the invocation. Jido.AI disables retries for each protected entry while
+native tools retain their retry policy. A resumed workflow does not redispatch an
 already-started external step.
 
 Gateway can use `workflow.schedule_action` on the same stream to schedule
@@ -111,8 +111,8 @@ and owner, encrypts the stored business arguments using the system
 configuration encryption key, and checks the owner and target at execution.
 Gateway schedules are capped at 64 pending jobs per trust epoch. Gateway may replace its own pending job by
 schedule ID. It cannot replace a BO user's job or schedule a native
-Action through this service identity. External schedules have one
-execution attempt; reconcile an uncertain outcome before scheduling again.
+Action through this service identity. External schedules have one execution
+attempt; reconcile an uncertain outcome before scheduling again.
 
 ## Gateway configuration and settings
 

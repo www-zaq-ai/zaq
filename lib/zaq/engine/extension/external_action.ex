@@ -1,4 +1,4 @@
-defmodule Zaq.Engine.Workflows.Actions.ExternalAction do
+defmodule Zaq.Engine.Extension.ExternalAction do
   @moduledoc """
   Shared local callback for an Action implemented by the configured Gateway.
 
