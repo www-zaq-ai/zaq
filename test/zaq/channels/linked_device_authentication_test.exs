@@ -384,6 +384,30 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     refute Repo.get_by(ChannelConfig, provider: "whatsapp")
   end
 
+  test "pairing stores the adapter's bot ID separately from the confirmed account", %{opts: opts} do
+    device = %{provider: "whatsapp", attempt_id: Ecto.UUID.generate()}
+    sink = JidoChatBridge.runtime_options(device, [])[:sink_mfa]
+    context = %{provider: device.provider, owner: {opts[:actor].user_id, self(), opts[:attempt]}}
+    account = %{external_id: "+15550001", bot_user_id: "456@lid"}
+
+    request = %{
+      op: :persist,
+      attempt_id: device.attempt_id,
+      account: account,
+      credentials: Wire.encode_records(%{{:creds, :self} => AuthUtils.init_auth_creds()})
+    }
+
+    assert {:ok, %{receipt: %{id: id}}} = Request.call(sink, context, request)
+    config = Repo.get!(ChannelConfig, id)
+    assert config.settings["account_id"] == account.external_id
+    assert ChannelConfig.jido_chat_bot_user_id(config) == account.bot_user_id
+  end
+
+  test "pairing without a bot ID does not substitute the account ID", %{opts: opts} do
+    {config, _, _} = reconnect_fixture(opts)
+    assert is_nil(ChannelConfig.jido_chat_bot_user_id(config))
+  end
+
   test "a mismatched binding cannot mark pairing files ready", %{opts: opts} do
     device = %{provider: "whatsapp", attempt_id: Ecto.UUID.generate()}
     sink = JidoChatBridge.runtime_options(device, [])[:sink_mfa]

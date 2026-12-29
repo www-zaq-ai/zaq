@@ -116,7 +116,7 @@ defmodule Zaq.Channels.JidoChatBridge do
         op: :persist,
         provider: provider,
         attempt_id: attempt,
-        account: Map.take(identity, [:external_id, :display_name])
+        account: Map.take(identity, [:external_id, :display_name, :bot_user_id])
       }
 
       with {:ok, binding} <- dispatch_key(request, actor, :connect_create_credential),

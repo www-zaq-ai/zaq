@@ -56,6 +56,15 @@ defmodule Zaq.Engine.ChannelConfig do
       "files_pending" => true
     }
 
+    settings =
+      case identity[:bot_user_id] do
+        id when is_binary(id) and id != "" ->
+          Map.put(settings, "jido_chat", %{"bot_user_id" => id})
+
+        _ ->
+          settings
+      end
+
     attrs = %{
       name: account_name(identity),
       provider: provider,
