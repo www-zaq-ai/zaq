@@ -232,11 +232,7 @@ defmodule Zaq.UserPortal.Provisioner do
 
   defp provision_global_routing(agent, opts) do
     dispatch_engine(
-      %{
-        rules: [
-          %{routing_mode: "agent", configured_agent_id: agent.id, write_mode: "insert_if_absent"}
-        ]
-      },
+      %{operation: :insert_if_absent, configured_agent_id: agent.id},
       :upsert_incoming_message_routing_rules,
       opts
     )

@@ -90,6 +90,11 @@ defmodule Zaq.UserPortal.ProvisionerTest do
       assert create_event.opts[:confidential] == true
       assert create_event.actor == %{kind: :system, subject: "user-portal-provisioner"}
 
+      assert_received {:engine_event, %Event{request: %{operation: :insert_if_absent}} = routing}
+      assert routing.opts[:action] == :upsert_incoming_message_routing_rules
+      assert routing.opts[:confidential] == true
+      assert routing.actor == create_event.actor
+
       assert {:ok, updated} =
                Provisioner.provision_with_key(%{litellm_api_key: "sk-routed-update"}, opts)
 

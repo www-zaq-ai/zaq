@@ -85,6 +85,8 @@ defmodule Zaq.Engine.HistoryIngress do
 
   def capture_resolved(%Incoming{} = incoming, person_id, kind, resolver)
       when is_integer(person_id) and person_id > 0 do
+    incoming = Incoming.normalize_content(incoming)
+
     with {:ok, ^kind} <- history_kind(incoming),
          {:ok, recipients} <- recipients(incoming, kind, resolver),
          {:ok, facts} <-

@@ -398,14 +398,21 @@ defmodule Zaq.Engine.ApiTest do
     assert result.response == event.response
   end
 
-  test "handles incoming routing rule upsert action" do
+  test "sets and clears a global fallback through the explicit write operation" do
     agent = insert_agent!()
 
     event =
       Event.new(
-        %{rules: [%{routing_mode: :agent, configured_agent_id: agent.id}]},
+        %{
+          operation: :upsert_fallback,
+          rules: [%{routing_mode: :agent, configured_agent_id: agent.id}]
+        },
         :engine,
-        opts: [action: :upsert_incoming_message_routing_rules]
+        opts: [
+          action: :upsert_incoming_message_routing_rules,
+          confidential: true,
+          skip_permissions: true
+        ]
       )
 
     assert %{response: {:ok, %{count: 1}}} =
@@ -415,6 +422,13 @@ defmodule Zaq.Engine.ApiTest do
              IncomingMessageRouting.get_rule(%{})
 
     assert configured_agent_id == agent.id
+
+    clear = %{event | request: %{operation: :upsert_fallback, rules: [%{routing_mode: :clear}]}}
+
+    assert %{response: {:ok, %{results: [%{status: "deleted"}]}}} =
+             Api.handle_event(clear, :upsert_incoming_message_routing_rules, %{})
+
+    assert IncomingMessageRouting.get_rule(%{}) == nil
   end
 
   test "returns invalid request for an incoming route with a non-Incoming request" do
@@ -427,14 +441,107 @@ defmodule Zaq.Engine.ApiTest do
     assert result == %{event | response: {:error, {:invalid_request, request}}}
   end
 
-  test "returns invalid request when incoming routing rules are missing" do
-    request = %{raw_errors: true}
+  test "rejects routing writes without an explicit operation" do
+    request = %{rules: [%{routing_mode: :none}]}
     event = Event.new(request, :engine, assigns: %{source: "routing"})
 
     result = Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
 
-    assert result.response == {:error, {:invalid_request, request}}
-    assert result == %{event | response: {:error, {:invalid_request, request}}}
+    assert result == %{event | response: {:error, :invalid_routing_request}}
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
+  test "invalid scoped routing operations cannot fall through to a global write" do
+    agent = insert_agent!()
+    rules = [%{routing_mode: :agent, configured_agent_id: agent.id}]
+
+    for operation <- [
+          %{operation: "replace_scope"},
+          %{"operation" => :replace_scope},
+          %{operation: :unknown},
+          %{:operation => :replace_scope, "operation" => :upsert_fallback},
+          %{operation: nil},
+          %{}
+        ] do
+      request = Map.merge(operation, %{scope: %{}, revision: "invalid", rules: rules})
+      event = Event.new(request, :engine)
+
+      assert %{response: {:error, _}} =
+               Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
+
+      assert IncomingMessageRouting.list_rules(%{}) == []
+    end
+  end
+
+  test "fallback writes need explicit authorization and reject malformed coordinates atomically" do
+    agent = insert_agent!()
+    rule = %{routing_mode: :agent, configured_agent_id: agent.id}
+    request = %{"operation" => "upsert_fallback", "rules" => [rule]}
+
+    dispatch = fn request, opts ->
+      request
+      |> Event.new(:engine, opts: opts)
+      |> Api.handle_event(:upsert_incoming_message_routing_rules, %{})
+      |> Map.fetch!(:response)
+    end
+
+    assert {:error, :unauthorized} = dispatch.(request, confidential: true)
+
+    assert {:error, :invalid_routing_scope} =
+             dispatch.(%{request | "rules" => [rule, Map.put(rule, :person_id, "invalid")]},
+               confidential: true,
+               skip_permissions: true
+             )
+
+    assert {:error, :invalid_routing_request} =
+             dispatch.(Map.put(request, "scope", %{}), confidential: true, skip_permissions: true)
+
+    assert IncomingMessageRouting.list_rules(%{}) == []
+
+    assert {:ok, %{results: [%{status: "upserted"}]}} =
+             dispatch.(request, confidential: true, skip_permissions: true)
+
+    assert %{configured_agent_id: id} = IncomingMessageRouting.get_rule(%{})
+    assert id == agent.id
+  end
+
+  test "a later ineligible destination rolls back the entire fallback batch" do
+    agent =
+      insert_agent!()
+      |> Ecto.Changeset.change(conversation_enabled: false)
+      |> Repo.update!()
+
+    event =
+      Event.new(
+        %{
+          operation: :upsert_fallback,
+          rules: [
+            %{routing_mode: :none},
+            %{routing_mode: :agent, configured_agent_id: agent.id}
+          ]
+        },
+        :engine,
+        opts: [confidential: true, skip_permissions: true]
+      )
+
+    assert %{response: {:error, %{configured_agent_id: ["must be conversation-enabled"]}}} =
+             Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
+
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
+  test "only the trusted provisioner can initialize a global fallback" do
+    agent = insert_agent!()
+    request = %{operation: :insert_if_absent, configured_agent_id: agent.id}
+    event = Event.new(request, :engine, opts: [confidential: true, skip_permissions: true])
+    dispatch = &Api.handle_event(&1, :upsert_incoming_message_routing_rules, %{})
+
+    assert %{response: {:error, :unauthorized}} = dispatch.(event)
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+
+    event = %{event | actor: %{kind: :system, subject: "user-portal-provisioner"}}
+    assert %{response: {:ok, %{results: [%{status: "inserted"}]}}} = dispatch.(event)
+    assert %{response: {:ok, %{results: [%{status: "noop"}]}}} = dispatch.(event)
   end
 
   test "returns unsupported action" do
@@ -1030,7 +1137,6 @@ defmodule Zaq.Engine.ApiTest do
       {:system_config_update_http_credential_provider, %{provider: :test, attrs: :bad}},
       {:system_config_delete_http_credential_provider, %{}},
       {:system_config_save_telemetry_config, %{}},
-      {:system_config_set_global_default_agent_id, %{}},
       {:system_config_save_embedding_config, %{}},
       {:system_config_save_retrieval_config, "bad"},
       {:system_config_save_image_to_text_config, %{}},
@@ -1050,18 +1156,6 @@ defmodule Zaq.Engine.ApiTest do
       result = Api.handle_event(Event.new(request, :engine), action, nil)
       assert result.response == {:error, {:invalid_request, request}}
     end)
-  end
-
-  test "sets and persists a valid global default agent id" do
-    agent = insert_agent!()
-    request = %{id: agent.id}
-    event = Event.new(request, :engine, assigns: %{source: "system-config"})
-
-    result = Api.handle_event(event, :system_config_set_global_default_agent_id, nil)
-
-    assert result.response == :ok
-    assert Zaq.System.get_global_default_agent_id() == agent.id
-    assert result == %{event | response: :ok}
   end
 
   test "engine API gets and saves skill resource config" do

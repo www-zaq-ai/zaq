@@ -7,8 +7,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.GlobalTab do
   alias ZaqWeb.Components.DesignSystem.{Button, CardShell, Input}
   alias ZaqWeb.Select
 
-  attr :global_agent_options, :list, required: true
-  attr :global_default_agent_id, :any, required: true
+  attr :current_user, :map, default: nil
   attr :global_base_url, :string, required: true
   attr :global_language, :string, required: true
   attr :global_timezone, :any, required: true
@@ -70,27 +69,14 @@ defmodule ZaqWeb.Live.BO.System.SystemConfig.GlobalTab do
           </div>
 
           <div>
-            <label
-              for="global-default-agent-select-trigger"
-              class="zaq-field-label-uppercase block mb-2"
-            >
-              Global Default Agent
-            </label>
-            <form
-              phx-submit="save_global_default_agent"
-              class="flex flex-col sm:flex-row sm:items-center gap-2"
-            >
-              <Select.select
-                id="global-default-agent-select"
-                name="global_default_agent_id"
-                class="w-full max-w-md min-w-0"
-                value={@global_default_agent_id || ""}
-                options={[{"Unconfigured", ""}, {"None", "none"} | @global_agent_options]}
-              />
-              <Button.button type="submit" variant={:secondary}>
-                Save
-              </Button.button>
-            </form>
+            <.live_component
+              :if={@current_user}
+              module={ZaqWeb.Components.RoutingRules}
+              id="global-incoming-routing"
+              label="Global incoming routing"
+              scope={%{}}
+              current_user={@current_user}
+            />
           </div>
 
           <div>

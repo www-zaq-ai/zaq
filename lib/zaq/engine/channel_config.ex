@@ -13,13 +13,9 @@ defmodule Zaq.Engine.ChannelConfig do
   import Ecto.Query
   require Logger
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.Bridge
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.ConnectorConfig.{LiveUpdates, Settings, WidgetSettings}
-  alias Zaq.Engine.IncomingMessageRouting
-  alias Zaq.Event
-  alias Zaq.NodeRouter
   alias Zaq.Storage.VolumeConfig
   alias Zaq.Types.EncryptedString
   alias Zaq.Utils.ParseUtils
@@ -371,15 +367,6 @@ defmodule Zaq.Engine.ChannelConfig do
     |> Zaq.Repo.all()
   end
 
-  @doc "Returns enabled receiving channel configs that can route incoming messages for a person channel platform."
-  def list_incoming_routing_configs_for_platform(platform) when is_binary(platform) do
-    platform
-    |> list_person_channel_configs()
-    |> Enum.filter(&(&1.enabled and incoming_routing_config?(&1, platform)))
-  end
-
-  def list_incoming_routing_configs_for_platform(_platform), do: []
-
   @doc "Communication connectors available for Person links, including disabled entries."
   @spec list_person_channel_configs(String.t(), pos_integer() | nil) :: [%__MODULE__{}]
   def list_person_channel_configs(platform, config_id \\ nil)
@@ -393,13 +380,8 @@ defmodule Zaq.Engine.ChannelConfig do
   def list_person_channel_configs(_, _), do: []
 
   @doc "Communication configuration targets, including disabled connectors and receiving scopes."
-  def list_person_channel_targets(platform \\ nil, config_id \\ nil) do
-    configs =
-      if is_nil(platform),
-        do: management_configs(config_id),
-        else: list_person_channel_configs(platform, config_id)
-
-    Enum.map(configs, fn config ->
+  def list_person_channel_targets do
+    Enum.map(management_configs(nil), fn config ->
       routing = Bridge.incoming_routing(config)
 
       %{
@@ -466,15 +448,6 @@ defmodule Zaq.Engine.ChannelConfig do
   end
 
   def resolve_person_channel_connector(_, _), do: {:error, :connector_mismatch}
-
-  @doc "Whether a communication connector can receive this platform, independently of enabled state."
-  @spec incoming_routing_config?(%__MODULE__{}, String.t()) :: boolean()
-  def incoming_routing_config?(%__MODULE__{kind: "retrieval"} = config, platform) do
-    person_channel_config_for_platform?(config, platform) and
-      Bridge.incoming_routing(config).incoming?
-  end
-
-  def incoming_routing_config?(_, _), do: false
 
   defp person_channel_config_for_platform?(config, platform) do
     (Bridge.provider_to_bridge_key(config.provider) || config.provider) |> to_string() == platform
@@ -701,60 +674,4 @@ defmodule Zaq.Engine.ChannelConfig do
 
   @doc "Returns selected mailboxes for email:imap config."
   defdelegate imap_selected_mailboxes(config), to: Settings
-
-  @doc "Returns provider-level default configured agent id from the routing-rule table."
-  def get_provider_default_agent_id(config) do
-    config
-    |> get_provider_agent_choice()
-    |> agent_choice_id()
-  end
-
-  defp agent_choice_id(nil), do: nil
-  defp agent_choice_id(choice) when is_integer(choice), do: choice
-
-  defp agent_choice_id(choice) do
-    if choice == AgentRouting.none_value(), do: nil, else: choice
-  end
-
-  @doc "Returns provider-level agent routing choice, including NONE when configured."
-  def get_provider_agent_choice(%__MODULE__{id: id}) when is_integer(id) do
-    case IncomingMessageRouting.get_rule(%{channel_config_id: id}) do
-      %{routing_mode: :none} -> AgentRouting.none_value()
-      %{routing_mode: :agent, configured_agent_id: configured_agent_id} -> configured_agent_id
-      _ -> nil
-    end
-  end
-
-  def get_provider_agent_choice(_config), do: nil
-
-  @doc "Sets or clears provider-level default configured agent id in settings."
-  def set_provider_default_agent_id(%__MODULE__{} = config, agent_id) do
-    rule =
-      cond do
-        agent_id in [AgentRouting.none_value(), "none", :none] ->
-          %{channel_config_id: config.id, routing_mode: :none}
-
-        is_nil(ParseUtils.parse_optional_int(agent_id)) ->
-          %{channel_config_id: config.id, routing_mode: :clear}
-
-        true ->
-          %{
-            channel_config_id: config.id,
-            routing_mode: :agent,
-            configured_agent_id: ParseUtils.parse_optional_int(agent_id)
-          }
-      end
-
-    case dispatch_incoming_routing_rules([rule]) do
-      {:ok, _result} -> {:ok, config}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp dispatch_incoming_routing_rules(rules) do
-    %{rules: rules, raw_errors: true}
-    |> Event.new(:engine, opts: [action: :upsert_incoming_message_routing_rules])
-    |> NodeRouter.dispatch()
-    |> Map.get(:response)
-  end
 end

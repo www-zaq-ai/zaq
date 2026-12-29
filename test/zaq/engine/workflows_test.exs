@@ -3,8 +3,8 @@ defmodule Zaq.Engine.WorkflowsTest do
 
   import Ecto.Query
 
-  alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.Trigger
+  alias Zaq.Engine.{RoutingWorkflowReferences, Workflows}
+  alias Zaq.Engine.Workflows.{Trigger, Workflow}
   alias Zaq.Repo
 
   setup do
@@ -309,6 +309,22 @@ defmodule Zaq.Engine.WorkflowsTest do
   # --- list_workflows_with_run_counts_and_triggers/0 ---
 
   describe "list_workflows_with_run_counts_and_triggers/0" do
+    setup do
+      seeded_default =
+        from(workflow in Workflow, where: workflow.managed_by == :incoming_routing_default)
+
+      seeded_ids = from(workflow in seeded_default, select: workflow.id)
+
+      Repo.delete_all(
+        from(ref in RoutingWorkflowReferences,
+          where: is_nil(ref.rule_id) and ref.workflow_id in subquery(seeded_ids)
+        )
+      )
+
+      Repo.delete_all(seeded_default)
+      :ok
+    end
+
     test "returns empty list when no workflows exist" do
       assert [] = Workflows.list_workflows_with_run_counts_and_triggers()
     end

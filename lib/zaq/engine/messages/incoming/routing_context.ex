@@ -15,11 +15,22 @@ defmodule Zaq.Engine.Messages.Incoming.RoutingContext do
   `sender_membership` is message-local presence evidence normalized by Channels.
   It is not a complete membership snapshot or an authentication credential;
   Engine accepts it only after trusted ingress and scoped identity validation.
+
+  `chat_evidence` contains connector-scoped observations from chat ingress.
+  Unknown observations are omitted so they cannot match a condition for `false`
+  or an explicitly empty value. A quoted reply and a thread root are separate
+  observations; an adapter-reported mention does not establish a bot mention.
   """
 
   alias Zaq.Engine.Messages.Incoming.Audience
   alias Zaq.Engine.Messages.ReplyTargets
   alias Zaq.Engine.Messages.SourceIdentity
+
+  @chat_evidence_fields ~w(
+    is_dm explicit_bot_mention verified_reply_to_bot is_thread_reply
+    bot_authored_thread_root configured_pattern_match adapter_reported_mention
+    bot_identity_configured
+  )a
 
   defstruct [
     :channel_config_id,
@@ -34,6 +45,7 @@ defmodule Zaq.Engine.Messages.Incoming.RoutingContext do
     :conversation_id,
     :reply_targets,
     :display_subject,
+    chat_evidence: %{},
     attributes: %{}
   ]
 
@@ -50,6 +62,7 @@ defmodule Zaq.Engine.Messages.Incoming.RoutingContext do
           conversation_id: String.t() | nil,
           reply_targets: ReplyTargets.t() | nil,
           display_subject: String.t() | nil,
+          chat_evidence: %{optional(String.t()) => boolean()},
           attributes: map()
         }
 
@@ -69,6 +82,7 @@ defmodule Zaq.Engine.Messages.Incoming.RoutingContext do
       conversation_id: normalize_topic_id(context.conversation_id),
       reply_targets: ReplyTargets.normalize(context.reply_targets),
       display_subject: normalize_topic_id(context.display_subject),
+      chat_evidence: normalize_chat_evidence(Map.get(context, :chat_evidence)),
       attributes: normalize_attributes(context.attributes)
     }
   end
@@ -87,13 +101,31 @@ defmodule Zaq.Engine.Messages.Incoming.RoutingContext do
       conversation_id: normalize_topic_id(fetch(context, :conversation_id)),
       reply_targets: ReplyTargets.normalize(fetch(context, :reply_targets)),
       display_subject: normalize_topic_id(fetch(context, :display_subject)),
+      chat_evidence: normalize_chat_evidence(fetch(context, :chat_evidence)),
       attributes: normalize_attributes(fetch(context, :attributes))
     }
   end
 
   def normalize(_context), do: %__MODULE__{}
 
+  @doc "Returns the names of the boolean chat observations carried by this context."
+  @spec chat_evidence_fields() :: [String.t()]
+  def chat_evidence_fields, do: Enum.map(@chat_evidence_fields, &Atom.to_string/1)
+
   defp fetch(map, key), do: Map.get(map, key) || Map.get(map, Atom.to_string(key))
+
+  defp normalize_chat_evidence(evidence) when is_map(evidence) do
+    for key <- @chat_evidence_fields,
+        name = Atom.to_string(key),
+        value <- [Map.get(evidence, name, Map.get(evidence, key))],
+        is_boolean(value),
+        Map.get(evidence, key, value) == value,
+        into: %{} do
+      {name, value}
+    end
+  end
+
+  defp normalize_chat_evidence(_), do: %{}
 
   defp normalize_id(id) when is_integer(id) and id > 0, do: id
 

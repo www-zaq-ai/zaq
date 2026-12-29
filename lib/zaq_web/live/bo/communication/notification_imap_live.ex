@@ -6,7 +6,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
 
   require Logger
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.EmailBridge.ImapConfigHelpers
   alias Zaq.Engine.ChannelConfig
   alias Zaq.NodeRouter
@@ -14,7 +13,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
   alias Zaq.Types.EncryptedString
   alias ZaqWeb.ChangesetErrors
   alias ZaqWeb.Live.BO.AI.BOActor
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.Communication.EmailConnectorSelection, as: ConnectorSelection
 
   @imap_provider "email:imap"
@@ -35,11 +33,8 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
      |> assign(:capability_modal_open, false)
      |> assign(:form, to_form(changeset))
      |> assign(:imap_enabled, config.enabled)
-     |> assign(:agent_options, AgentRoutingOptions.agent_options())
      |> assign(:smtp_configs, snapshot.smtp_configs)
      |> assign(:smtp_reply_config_id, imap_smtp_config_id(channel))
-     |> assign(:provider_default_agent_value, provider_default_agent_value(channel))
-     |> assign(:mailbox_agent_assignments, mailbox_agent_assignments(channel))
      |> assign(:mailbox_assignment_targets, selected_mailboxes(config.selected_mailboxes))
      |> assign(:available_mailboxes, mailbox_options(config.selected_mailboxes, []))
      |> assign(:mailbox_status, :idle)
@@ -113,10 +108,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
        Map.get(params, "smtp_config_id", socket.assigns.smtp_reply_config_id)
      )
      |> assign(
-       :mailbox_assignment_targets,
-       selected_mailboxes(Ecto.Changeset.get_field(changeset, :selected_mailboxes, []))
-     )
-     |> assign(
        :available_mailboxes,
        mailbox_options(
          Ecto.Changeset.get_field(changeset, :selected_mailboxes, []),
@@ -149,6 +140,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
   @impl true
   def handle_event("save", %{"imap_config" => params}, socket) do
     config = current_imap_config(socket)
+    params = Map.drop(params, ["provider_default_agent_id", "mailbox_agent_ids"])
     changeset = ImapConfig.changeset(config, params)
 
     case save_imap_settings(socket, changeset) do
@@ -159,25 +151,12 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
         channel = selected_channel(socket)
         fresh_changeset = ImapConfig.changeset(fresh, %{})
 
-        case persist_imap_routing(channel, params) do
-          {:ok, _} ->
-            {:noreply,
-             socket
-             |> assign(:smtp_configs, result.snapshot.smtp_configs)
-             |> assign_persisted_imap_state(fresh, channel, fresh_changeset)
-             |> assign(:save_status, :ok)
-             |> maybe_put_runtime_pending(result.runtime)}
-
-          {:error, reason} ->
-            {:noreply,
-             socket
-             |> assign_persisted_imap_state(fresh, channel, fresh_changeset)
-             |> put_flash(
-               :error,
-               "IMAP settings saved, but routing update failed: #{inspect(reason)}"
-             )
-             |> assign(:save_status, {:error, "Settings saved; routing update failed."})}
-        end
+        {:noreply,
+         socket
+         |> assign(:smtp_configs, result.snapshot.smtp_configs)
+         |> assign_persisted_imap_state(fresh, channel, fresh_changeset)
+         |> assign(:save_status, :ok)
+         |> maybe_put_runtime_pending(result.runtime)}
 
       {:error, %Ecto.Changeset{} = cs} ->
         {:noreply,
@@ -232,7 +211,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
         {:noreply,
          socket
          |> assign(:available_mailboxes, mailbox_options(selected, mailboxes))
-         |> assign(:mailbox_assignment_targets, selected_mailboxes(selected))
          |> assign(:mailbox_status, :ok)}
 
       {:error, reason} ->
@@ -288,141 +266,10 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
     })
   end
 
-  defp persist_imap_routing(channel, raw_params) do
-    with {:ok, _} <- maybe_persist_provider_default_rule(channel, raw_params),
-         {:ok, _} <- maybe_persist_mailbox_agent_rules(channel, raw_params) do
-      {:ok, channel}
-    end
-  end
-
   defp imap_smtp_config_id(nil), do: nil
 
   defp imap_smtp_config_id(channel),
     do: get_in(channel.settings || %{}, ["imap", "smtp_config_id"])
-
-  defp provider_default_agent_value(nil), do: ""
-
-  defp provider_default_agent_value(channel),
-    do:
-      channel
-      |> ChannelConfig.get_provider_agent_choice()
-      |> AgentRouting.select_value()
-
-  defp mailbox_agent_assignments(nil), do: %{}
-
-  defp mailbox_agent_assignments(channel) do
-    mailboxes = channel.settings |> get_in(["imap", "selected_mailboxes"]) |> selected_mailboxes()
-    scopes = Enum.map(mailboxes, &%{channel_config_id: channel.id, topic_id: &1})
-
-    case dispatch_engine(:get_incoming_message_routing_rules, %{scopes: scopes}) do
-      {:ok, rules} ->
-        Map.new(rules, fn %{scope: %{topic_id: mailbox}, rule: rule} ->
-          {mailbox, mailbox_rule_value(rule)}
-        end)
-
-      _ ->
-        %{}
-    end
-    |> Enum.reject(fn {_mailbox, value} -> is_nil(value) end)
-    |> Map.new()
-  end
-
-  defp mailbox_rule_value(%{routing_mode: :none}), do: AgentRouting.none_value()
-
-  defp mailbox_rule_value(%{routing_mode: :agent, configured_agent_id: configured_agent_id}),
-    do: configured_agent_id
-
-  defp mailbox_rule_value(_rule), do: nil
-
-  def mailbox_agent_value(assignments, mailbox) when is_map(assignments) do
-    assignments
-    |> Map.get(mailbox)
-    |> AgentRouting.select_value()
-  end
-
-  def mailbox_agent_value(_assignments, _mailbox), do: ""
-
-  defp parse_mailbox_agents(mailbox_agent_ids) when is_map(mailbox_agent_ids) do
-    mailbox_agent_ids
-    |> Enum.reduce(%{}, fn {mailbox, raw_id}, acc ->
-      mailbox_key = String.trim(to_string(mailbox || ""))
-
-      case {mailbox_key, sanitize_agent_choice(raw_id)} do
-        {"", _} -> acc
-        {_, nil} -> acc
-        {key, choice} -> Map.put(acc, key, choice)
-      end
-    end)
-  end
-
-  defp parse_mailbox_agents(_), do: %{}
-
-  defp sanitize_mailbox_agents(mailbox_agents) when is_map(mailbox_agents) do
-    mailbox_agents
-    |> Enum.reduce(%{}, fn {mailbox, id}, acc ->
-      case sanitize_agent_choice(id) do
-        nil -> acc
-        valid_choice -> Map.put(acc, mailbox, valid_choice)
-      end
-    end)
-  end
-
-  defp sanitize_mailbox_agents(_), do: %{}
-
-  defp sanitize_agent_choice(raw_id) do
-    case AgentRouting.validate_choice(raw_id) do
-      {:ok, :none} -> AgentRouting.none_value()
-      {:ok, value} -> value
-      {:error, _} -> nil
-    end
-  end
-
-  defp maybe_persist_provider_default_rule(channel, %{"provider_default_agent_id" => raw_id}) do
-    case sanitize_agent_choice(raw_id) do
-      nil ->
-        upsert_incoming_routing_rule(routing_rule(%{channel_config_id: channel.id}, nil))
-
-      choice ->
-        upsert_incoming_routing_rule(routing_rule(%{channel_config_id: channel.id}, choice))
-    end
-  end
-
-  defp maybe_persist_provider_default_rule(_channel, _raw_params), do: {:ok, nil}
-
-  defp maybe_persist_mailbox_agent_rules(channel, %{"mailbox_agent_ids" => mailbox_agent_ids}) do
-    mailbox_agents =
-      mailbox_agent_ids
-      |> parse_mailbox_agents()
-      |> sanitize_mailbox_agents()
-
-    selected = channel.settings |> get_in(["imap", "selected_mailboxes"]) |> selected_mailboxes()
-
-    rules =
-      Enum.map(selected, fn mailbox ->
-        scope = %{channel_config_id: channel.id, topic_id: mailbox}
-        routing_rule(scope, Map.get(mailbox_agents, mailbox))
-      end)
-
-    upsert_incoming_routing_rules(rules)
-  end
-
-  defp maybe_persist_mailbox_agent_rules(_channel, _raw_params), do: {:ok, []}
-
-  defp routing_rule(scope, nil), do: Map.put(scope, :routing_mode, :clear)
-
-  defp routing_rule(scope, configured_agent_id) do
-    if configured_agent_id in [:none, "none"] or configured_agent_id == AgentRouting.none_value() do
-      Map.put(scope, :routing_mode, :none)
-    else
-      Map.merge(scope, %{routing_mode: :agent, configured_agent_id: configured_agent_id})
-    end
-  end
-
-  defp upsert_incoming_routing_rule(rule),
-    do: upsert_incoming_routing_rules([rule])
-
-  defp upsert_incoming_routing_rules(rules),
-    do: dispatch_engine(:upsert_incoming_message_routing_rules, %{rules: rules})
 
   defp selected_mailboxes(value), do: ImapConfig.normalize_mailboxes(value)
 
@@ -546,19 +393,10 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLive do
     |> Map.get(:response)
   end
 
-  defp dispatch_engine(action, request) do
-    node_router = node_router_module()
-
-    node_router.dispatch(Zaq.Event.new(request, :engine, opts: [action: action]))
-    |> Map.get(:response)
-  end
-
   defp assign_persisted_imap_state(socket, fresh, channel, fresh_changeset) do
     socket
     |> assign(:imap_enabled, fresh.enabled)
     |> assign(:smtp_reply_config_id, imap_smtp_config_id(channel))
-    |> assign(:provider_default_agent_value, provider_default_agent_value(channel))
-    |> assign(:mailbox_agent_assignments, mailbox_agent_assignments(channel))
     |> assign(:mailbox_assignment_targets, selected_mailboxes(fresh.selected_mailboxes))
     |> assign(:form, to_form(fresh_changeset))
     |> assign(

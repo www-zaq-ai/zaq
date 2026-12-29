@@ -4,7 +4,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   use ZaqWeb, :live_view
   on_mount {ZaqWeb.Live.BO.Communication.ServiceGate, [:channels]}
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
   alias Zaq.ConnectorConfig.WidgetSettings
   alias Zaq.Event
@@ -12,7 +11,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
   alias ZaqWeb.Components.LiveUpdateSettings
   alias ZaqWeb.Helpers.DateFormat
   alias ZaqWeb.Live.BO.AI.BOActor
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
 
   @health_refresh_ms 15_000
@@ -41,7 +39,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
       |> assign(:changed_settings, MapSet.new())
       |> assign(:health_timer, nil)
       |> assign(:form, to_form(default_params(), as: :widget))
-      |> assign(:agent_options, agent_options(socket))
 
     {:ok, reload(socket, nil)}
   end
@@ -132,38 +129,37 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
      |> assign(:form, to_form(params, as: :widget))}
   end
 
+  def handle_event("save", %{"widget" => params}, socket)
+      when is_map_key(params, "agent_id") or is_map_key(params, "rules") do
+    {:noreply, failure(socket, :invalid_request)}
+  end
+
   def handle_event("save", %{"widget" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
 
     socket =
       assign(socket, :form, to_form(Map.merge(socket.assigns.form.params, params), as: :widget))
 
-    case widget_routing_params(params, socket) do
-      {:ok, params} ->
-        params = preserve_legacy_settings(params, socket)
+    params = preserve_legacy_settings(params, socket)
 
-        params =
-          if socket.assigns.selected,
-            do: Map.put(params, "live_updates", socket.assigns.live_update_policy),
-            else: params
+    params =
+      if socket.assigns.selected,
+        do: Map.put(params, "live_updates", socket.assigns.live_update_policy),
+        else: params
 
-        params =
-          if Map.has_key?(params, "allowed_domains"),
-            do: Map.update!(params, "allowed_domains", &split_origins/1),
-            else: params
+    params =
+      if Map.has_key?(params, "allowed_domains"),
+        do: Map.update!(params, "allowed_domains", &split_origins/1),
+        else: params
 
-        request = %{
-          op: :save,
-          id: selected_id(socket),
-          revision: revision(socket),
-          params: params
-        }
+    request = %{
+      op: :save,
+      id: selected_id(socket),
+      revision: revision(socket),
+      params: params
+    }
 
-        {:noreply, save_configuration(socket, request, "Configuration saved.")}
-
-      {:error, reason} ->
-        {:noreply, failure(socket, reason)}
-    end
+    {:noreply, save_configuration(socket, request, "Configuration saved.")}
   end
 
   def handle_event("toggle_enabled", %{"id" => id}, socket) do
@@ -405,7 +401,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     Map.merge(WidgetSettings.defaults(), %{
       "name" => "",
       "allowed_domains" => "",
-      "rules" => routing_form(nil, ""),
       "enabled" => false
     })
   end
@@ -416,7 +411,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     %{
       "name" => selected.name,
       "allowed_domains" => Enum.join(selected.allowed_domains, "\n"),
-      "rules" => routing_form(selected, selected.agent_id),
       "enabled" => selected.enabled,
       "identity_issuer" => selected.identity_issuer || "",
       "identity_audience" => selected.identity_audience || "",
@@ -461,69 +455,11 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
 
   defp unscoped_error_messages(errors) do
     rendered_fields =
-      ~w(name allowed_domains agent_id identity_issuer identity_audience same_site enabled)
+      ~w(name allowed_domains identity_issuer identity_audience same_site enabled)
 
     errors
     |> Enum.reject(fn {field, _messages} -> to_string(field) in rendered_fields end)
     |> Enum.flat_map(fn {_field, messages} -> List.wrap(messages) end)
-  end
-
-  defp routing_scope(nil), do: %{}
-  defp routing_scope(selected), do: %{channel_config_id: selected.id}
-
-  defp routing_form(selected, choice) do
-    scope = routing_scope(selected)
-    fields = Map.new(scope, fn {key, value} -> {to_string(key), to_string(value)} end)
-    %{AgentRoutingOptions.rule_key(scope) => Map.put(fields, "choice", choice)}
-  end
-
-  defp routing_value(form, selected),
-    do:
-      get_in(form.params, [
-        "rules",
-        AgentRoutingOptions.rule_key(routing_scope(selected)),
-        "choice"
-      ]) || ""
-
-  # The shared form describes canonical scopes; this screen manages exactly one
-  # connector. Do not let browser fields choose a Person, topic or another widget.
-  defp widget_routing_params(%{"rules" => _, "agent_id" => _}, _socket),
-    do: {:error, :invalid_request}
-
-  defp widget_routing_params(%{"rules" => fields} = params, socket) do
-    with {:ok, [rule]} <- AgentRoutingOptions.form_rules(fields),
-         true <-
-           Map.drop(rule, [:routing_mode, :configured_agent_id]) ==
-             routing_scope(socket.assigns.selected) do
-      {:ok, params |> Map.delete("rules") |> Map.put("agent_id", routing_choice(rule))}
-    else
-      _ -> {:error, :invalid_request}
-    end
-  end
-
-  defp widget_routing_params(params, _socket), do: {:ok, params}
-
-  defp routing_choice(%{routing_mode: :clear}), do: AgentRouting.select_value(nil)
-  defp routing_choice(%{routing_mode: :none}), do: AgentRouting.select_value(:none)
-  defp routing_choice(%{configured_agent_id: id}), do: AgentRouting.select_value(id)
-
-  defp agent_options(socket) do
-    agents =
-      case dispatch(socket, :agent, :system_config_agent_list_active_agents, %{}) do
-        agents when is_list(agents) ->
-          Enum.filter(agents, &Map.get(&1, :conversation_enabled, false))
-
-        _ ->
-          []
-      end
-
-    agents
-    |> AgentRoutingOptions.agent_options()
-    |> List.keyreplace(
-      AgentRouting.none_value(),
-      1,
-      {"NONE — do not route to an agent", AgentRouting.none_value()}
-    )
   end
 
   defp settings(socket, request),
@@ -582,7 +518,6 @@ defmodule ZaqWeb.Live.BO.Communication.WebWidgetLive do
     do: "Generate an authentication key before enabling this widget."
 
   defp error_message(:invalid_request), do: "Invalid configuration request."
-  defp error_message(:invalid_agent), do: "Choose a conversation-enabled agent."
   defp error_message(:connector_not_found), do: "Configuration not found or archived."
 
   defp error_message(:key_already_exists),

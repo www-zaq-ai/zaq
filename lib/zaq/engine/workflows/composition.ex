@@ -92,8 +92,20 @@ defmodule Zaq.Engine.Workflows.Composition do
   """
   @spec validate(snapshot, resolver) :: :ok | {:error, term()}
   def validate(snapshot, resolver) do
+    with {:ok, _flat} <- expand_and_validate(snapshot, resolver), do: :ok
+  end
+
+  @doc "Expands the workflow and returns its flat graph if it is runnable."
+  @spec expand_and_validate(snapshot, resolver) :: {:ok, snapshot} | {:error, term()}
+  def expand_and_validate(snapshot, resolver) do
     with {:ok, flat} <- expand(snapshot, resolver),
-         :ok <- check_duplicate_names(flat),
+         :ok <- validate_expanded(flat) do
+      {:ok, flat}
+    end
+  end
+
+  defp validate_expanded(flat) do
+    with :ok <- check_duplicate_names(flat),
          :ok <- check_edge_endpoints(flat),
          :ok <- check_acyclic(flat),
          :ok <- check_convergence(flat) do

@@ -594,7 +594,7 @@ defmodule Zaq.Engine.Workflows do
   """
   @spec create_workflow(map(), keyword()) :: {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
   def create_workflow(attrs, _opts \\ []) do
-    case %Workflow{} |> Workflow.changeset(attrs) |> validate_composition() |> Repo.insert() do
+    case insert_workflow(%Workflow{}, attrs) do
       {:ok, workflow} = result ->
         node_router().dispatch(
           Zaq.Event.new(%{action: "workflow.created", workflow_id: workflow.id}, :engine,
@@ -607,6 +607,17 @@ defmodule Zaq.Engine.Workflows do
       error ->
         error
     end
+  end
+
+  @doc "Creates an application-managed definition without broadcasting a workflow-created event."
+  @spec create_managed_workflow(map(), :incoming_routing) ::
+          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
+  def create_managed_workflow(attrs, :incoming_routing) do
+    insert_workflow(%Workflow{managed_by: :incoming_routing}, attrs)
+  end
+
+  defp insert_workflow(workflow, attrs) do
+    workflow |> Workflow.changeset(attrs) |> validate_composition() |> Repo.insert()
   end
 
   @doc "Updates an unlocked workflow using its current database state."
@@ -841,14 +852,23 @@ defmodule Zaq.Engine.Workflows do
     insert_run(workflow, source_event, opts, nil)
   end
 
-  defp insert_run(workflow, source_event, opts, reserved_id) do
+  @doc false
+  def create_ephemeral_run_from_definitions(%Workflow{} = workflow, source_event, definitions)
+      when is_map(definitions) do
+    resolve = fn id -> serialize_workflow_ref(Map.get(definitions, id), id) end
+    opts = [mode: :ephemeral, audit_destination: :none]
+    insert_run(workflow, source_event, opts, nil, resolve)
+  end
+
+  defp insert_run(workflow, source_event, opts, reserved_id, resolve \\ &resolve_workflow_ref/1) do
     mode = Keyword.get(opts, :mode, :persisted)
 
-    with {:ok, destination} <- Execution.audit_destination(mode, opts) do
+    with {:ok, destination} <- Execution.audit_destination(mode, opts),
+         :ok <- check_run_storage(workflow, mode, destination) do
       changeset =
         WorkflowRun.changeset(%WorkflowRun{audit_destination: destination}, %{
           workflow_id: workflow.id,
-          steps_snapshot: build_run_snapshot(workflow),
+          steps_snapshot: build_run_snapshot(workflow, resolve),
           settings_snapshot: workflow.settings,
           source_event: source_event,
           status: "pending"
@@ -857,6 +877,14 @@ defmodule Zaq.Engine.Workflows do
       create_run_with_mode(changeset, mode, opts, reserved_id)
     end
   end
+
+  defp check_run_storage(workflow, mode, audit) when mode == :persisted or audit == "database" do
+    if Workflow.persisted_run_allowed?(workflow),
+      do: :ok,
+      else: {:error, :workflow_ephemeral_only}
+  end
+
+  defp check_run_storage(_workflow, _mode, _audit), do: :ok
 
   defp create_run_with_mode(changeset, :persisted, _opts, reserved_id)
        when is_binary(reserved_id) do
@@ -896,21 +924,25 @@ defmodule Zaq.Engine.Workflows do
   # inline (D1/D2: resolved fresh per run, frozen into this snapshot for the run's
   # lifetime). Best-effort: on a composition error the raw snapshot is kept so the
   # build error surfaces at start time rather than blocking run creation.
-  defp build_run_snapshot(%Workflow{} = workflow) do
+  defp build_run_snapshot(%Workflow{} = workflow, resolve) do
     raw = serialize_steps(workflow)
 
-    case Composition.expand(raw, &resolve_workflow_ref/1) do
+    case Composition.expand(raw, resolve) do
       {:ok, flat} -> flat
       {:error, _reason} -> raw
     end
   end
 
   defp resolve_workflow_ref(id) do
-    case Repo.get(Workflow, id) do
-      nil -> {:error, {:workflow_ref_not_found, id}}
-      %Workflow{} = workflow -> {:ok, serialize_steps(workflow)}
-    end
+    serialize_workflow_ref(Repo.get(Workflow, id), id)
   end
+
+  defp serialize_workflow_ref(nil, id), do: {:error, {:workflow_ref_not_found, id}}
+
+  defp serialize_workflow_ref(%Workflow{managed_by: owner}, id) when not is_nil(owner),
+    do: {:error, {:managed_workflow_reference, id}}
+
+  defp serialize_workflow_ref(%Workflow{} = workflow, _id), do: {:ok, serialize_steps(workflow)}
 
   # Save-time composition validation (D5): rejects dangling references, single
   # root/leaf violations, reference cycles, and any composition whose flattened
@@ -959,7 +991,9 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  defp serialize_steps(%Workflow{nodes: nodes, edges: edges}) do
+  @doc "Serializes the authored graph without resolving referenced workflows or loading triggers."
+  @spec serialize_steps(Workflow.t()) :: Composition.snapshot()
+  def serialize_steps(%Workflow{nodes: nodes, edges: edges}) do
     %{
       "nodes" =>
         Enum.map(nodes || [], fn n ->
@@ -1966,8 +2000,14 @@ defmodule Zaq.Engine.Workflows do
   `opts` accepts `position: integer` (default 0) for ordering.
   """
   @spec assign_workflow_to_trigger(Trigger.t(), Workflow.t(), keyword()) ::
-          {:ok, map()} | {:error, Ecto.Changeset.t()}
-  def assign_workflow_to_trigger(%Trigger{} = trigger, %Workflow{} = workflow, opts \\ []) do
+          {:ok, map()} | {:error, :managed_workflow | Ecto.Changeset.t()}
+  def assign_workflow_to_trigger(trigger, workflow, opts \\ [])
+
+  def assign_workflow_to_trigger(%Trigger{}, %Workflow{managed_by: owner}, _opts)
+      when not is_nil(owner),
+      do: {:error, :managed_workflow}
+
+  def assign_workflow_to_trigger(%Trigger{} = trigger, %Workflow{} = workflow, opts) do
     position = Keyword.get(opts, :position, 0)
     now = DateTime.utc_now() |> DateTime.truncate(:second)
     {:ok, id} = Ecto.UUID.dump(Ecto.UUID.generate())

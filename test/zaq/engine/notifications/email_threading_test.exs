@@ -17,7 +17,6 @@ defmodule Zaq.Engine.Notifications.EmailThreadingTest do
   import Zaq.CommunicationFixtures
 
   alias Zaq.Accounts.{People, Person, PersonChannel, PersonIdentities}
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Conversations
@@ -263,14 +262,14 @@ defmodule Zaq.Engine.Notifications.EmailThreadingTest do
     assert {:ok, %{status: :skipped}} = notify(person, "Disabled")
     refute_received {:smtp, _, _}
 
-    assert [%{incoming?: false}] = ChannelConfig.list_person_channel_targets("email", sender.id)
-    assert ChannelConfig.list_incoming_routing_configs_for_platform("email") == []
+    assert %{platform: "email", incoming?: false, config: %{enabled: false}} =
+             Enum.find(ChannelConfig.list_person_channel_targets(), &(&1.config.id == sender.id))
 
-    assert {:error, _} =
+    assert {:error, :invalid_request} =
              PeopleGateway.dispatch(:update_channel, %{
                id: first.id,
                attrs: %{},
-               rules: [AgentRouting.rule_attrs(%{channel_config_id: sender.id}, :none)]
+               rules: [%{channel_config_id: sender.id, routing_mode: :none}]
              })
 
     assert IncomingMessageRouting.get_rule(%{person_id: person.id, channel_config_id: sender.id}) ==

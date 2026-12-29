@@ -87,7 +87,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
         conditions:
           Zoi.list(Zoi.map(),
             description:
-              ~s|Comparisons with "key" and "value", or nested groups with "match" and a non-empty "conditions" array. The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
+              ~s|Comparisons with "key" and "value", or nested groups with "match" and a non-empty "conditions" array. The optional "op" defaults to "eq". Supported ops: eq, neq, gt, lt, gte, lte, not_empty, empty, in, contains. Use contains for a scalar member of a list-valued fact. For "type" of "date" or "datetime", "value" may be an ISO8601 string, "today", "now", or a relative map such as %{"from" => "now", "days" => -7}. Defaults to an empty list.|
           )
           |> Zoi.optional(),
         match:
@@ -381,6 +381,7 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   defp op_phrase(:gte), do: "must be at least"
   defp op_phrase(:lte), do: "must be at most"
   defp op_phrase(:in), do: "must be one of"
+  defp op_phrase(:contains), do: "must contain"
   defp op_phrase(op), do: "must satisfy #{op}"
 
   # Date/datetime conditions read more naturally as before/after than gt/lt.
@@ -418,9 +419,15 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
   defp root_input(params),
     do: Map.drop(params, [:conditions, :on_fail, :match, "conditions", "on_fail", "match"])
 
-  # Resolve a dotted `input` reference against the run cascade. Falls back to the raw
-  # string when it does not resolve, so an unrelated literal never crashes the run
-  # (its conditions simply miss, as before).
+  # Resolve the original input or a dotted reference against the run cascade.
+  # Unresolved references retain their literal value.
+  defp resolve_reference("start", context) do
+    case FactLookup.fetch(cascade(context), "start") do
+      {:ok, value} -> value
+      :error -> "start"
+    end
+  end
+
   defp resolve_reference(ref, context) do
     case FactLookup.fetch(%{__cascade__: cascade(context)}, ref) do
       {:ok, value} -> value
@@ -467,14 +474,15 @@ defmodule Zaq.Agent.Tools.Workflow.Condition do
 
   defp comparison_value(condition, eval_map, op) do
     case FactLookup.fetch(eval_map, field(condition, :key)) do
-      {:ok, nil} when op == :neq -> fallback_value(condition)
+      {:ok, nil} when op == :neq -> fallback_value(condition, op)
       {:ok, _} = found -> found
-      :error -> fallback_value(condition)
+      :error -> fallback_value(condition, op)
     end
   end
 
-  defp fallback_value(condition) do
+  defp fallback_value(condition, op) do
     case field(condition, :default) do
+      nil when op in [:empty, :not_empty] -> {:ok, nil}
       nil -> :error
       value -> {:ok, value}
     end

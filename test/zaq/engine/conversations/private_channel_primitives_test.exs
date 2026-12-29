@@ -3,6 +3,7 @@ defmodule Zaq.Engine.Conversations.PrivateChannelPrimitivesTest do
   use ExUnitProperties
 
   alias Zaq.Channels.CommunicationBridge
+  alias Zaq.Contracts.Record
   alias Zaq.Engine.{ChannelConfig, Conversations, HistoryIngress}
   alias Zaq.Engine.ChannelHistoryUpdates
   alias Zaq.Engine.Conversations.{Conversation, ExecutionRecord, Message}
@@ -29,6 +30,27 @@ defmodule Zaq.Engine.Conversations.PrivateChannelPrimitivesTest do
     }
 
     %{config: config, scope: scope}
+  end
+
+  test "widget preparation accepts attachment-only input without bypassing admission", %{
+    config: config,
+    scope: scope
+  } do
+    assert {:ok, person} = IdentityResolver.resolve_channel_sender(scope)
+    incoming = %{input(config, scope) | content: " \n"}
+    assert {:error, :invalid_request} = Conversations.prepare_channel_input(person, incoming)
+
+    attachment = %Record{id: "image", kind: :file, mime_type: "image/png"}
+    incoming = %{incoming | attachments: [attachment]}
+
+    assert {:ok, %Incoming{content: "", attachments: [^attachment]} = prepared} =
+             Conversations.prepare_channel_input(person, incoming)
+
+    assert Repo.aggregate(ExecutionRecord, :count) == 0
+    assert {:ok, captured} = HistoryIngress.capture_resolved(prepared, person.id, :direct)
+    assert {:ok, binding} = Conversations.admit_incoming(prepared)
+    assert binding.user_message_id == captured.message_id
+    assert Repo.get!(Message, binding.user_message_id).content == ""
   end
 
   test "readiness and message resolution share connector-scoped identity without creating a chat",

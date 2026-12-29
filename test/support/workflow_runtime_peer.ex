@@ -7,30 +7,13 @@ defmodule Zaq.TestSupport.WorkflowRuntimePeer do
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
   alias Zaq.Engine.Workflows.RunRecoveryWorker
+  alias Zaq.Engine.Workflows.RunRegistry
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.Engine.Workflows.Test.{NotifyThenBlock, OkAction, SignalListener}
   alias Zaq.Event
   alias Zaq.Repo
   alias Zaq.TestSupport.WorkflowReview
-
-  def migrate(config) do
-    {:ok, _apps} = Application.ensure_all_started(:ecto_sql)
-    {:ok, _apps} = Application.ensure_all_started(:postgrex)
-    {:ok, repo} = Repo.start_link(config)
-
-    try do
-      Repo.query!("CREATE EXTENSION vector WITH SCHEMA public")
-
-      Ecto.Migrator.run(Repo, Application.app_dir(:zaq, "priv/repo/migrations"), :up,
-        all: true,
-        log: false
-      )
-
-      :ok
-    after
-      Supervisor.stop(repo)
-    end
-  end
+  alias Zaq.TestSupport.WorkflowRuntimePeer.InvocationNotifications
 
   def create_workflow do
     Workflows.create_workflow(%{
@@ -47,13 +30,20 @@ defmodule Zaq.TestSupport.WorkflowRuntimePeer do
     })
   end
 
-  def deadline(mode) do
+  def deadline(mode), do: deadline(mode, 2_000, 8_000)
+
+  def durable_deadline, do: deadline(:persisted, 750, 5_000)
+
+  defp deadline(mode, timeout_ms, wait_ms) do
     run = blocked_run(mode)
-    caller = Task.async(fn -> Workflows.start_run(run, timeout_ms: 2_000, return: :output) end)
+
+    caller =
+      Task.async(fn -> Workflows.start_run(run, timeout_ms: timeout_ms, return: :output) end)
+
     worker = await_step()
     monitor = Process.monitor(worker)
 
-    assert {:error, :timeout} = Task.await(caller, 8_000)
+    assert {:error, :timeout} = Task.await(caller, wait_ms)
     assert_receive {:DOWN, ^monitor, :process, ^worker, _reason}, 5_000
     refute Process.alive?(worker)
 
@@ -65,10 +55,88 @@ defmodule Zaq.TestSupport.WorkflowRuntimePeer do
         assert [%{status: "failed", errors: %{"reason" => "execution_timeout"}}] =
                  Workflows.list_step_runs(run.id)
 
+        assert Registry.lookup(RunRegistry, run.id) == []
+
       :ephemeral ->
         assert {:error, :execution_expired} = Execution.resolve(run.execution_reference)
         assert Workflows.get_run(run.id) == nil
     end
+  end
+
+  def unexpected_driver_termination do
+    run = blocked_run(:persisted)
+    caller = Task.async(fn -> Workflows.start_run(run, return: :output) end)
+    worker = await_step()
+    Process.exit(worker, :kill)
+
+    assert {:error, {:interrupted, %{status: "interrupted"}}} = Task.await(caller)
+    assert Workflows.get_run!(run.id).status == "interrupted"
+  end
+
+  def caller_termination do
+    run = blocked_run(:persisted)
+    run_id = run.id
+
+    InvocationNotifications.observe(fn ->
+      caller =
+        Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+          Workflows.start_run(run, return: :output)
+        end)
+
+      worker = await_step()
+      worker_ref = Process.monitor(worker)
+      assert nil == Task.shutdown(caller, :brutal_kill)
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}, 3_000
+      assert_receive {:run_updated, %{id: ^run_id, status: "interrupted"}}, 2_000
+      assert Workflows.get_run!(run_id).status == "interrupted"
+    end)
+  end
+
+  def async_deadline do
+    run = blocked_run(:persisted)
+    run_id = run.id
+
+    InvocationNotifications.observe(fn ->
+      assert :ok = Workflows.start_run_async(run, timeout_ms: 500)
+      worker = await_step()
+      worker_ref = Process.monitor(worker)
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, _reason}, 3_000
+      assert_receive {:run_updated, %{id: ^run_id, status: "failed"}}, 2_000
+      assert Workflows.get_run!(run_id).status == "failed"
+    end)
+  end
+
+  def combined_deadline do
+    pending = blocked_run(:persisted)
+    workflow = Workflows.get_workflow!(pending.workflow_id)
+
+    caller =
+      Task.async(fn ->
+        Workflows.create_and_start_run(workflow, Event.new(%{}, :engine), %{}, timeout_ms: 500)
+      end)
+
+    _worker = await_step()
+    assert {:error, :timeout} = Task.await(caller, 5_000)
+    {workflow.id, pending.id}
+  end
+
+  def deadline_before_claim do
+    pending = blocked_run(:persisted)
+    workflow = Workflows.get_workflow!(pending.workflow_id)
+
+    InvocationNotifications.observe(workflow.id, fn ->
+      caller =
+        Task.async(fn ->
+          Workflows.create_and_start_run(workflow, Event.new(%{}, :engine), %{}, timeout_ms: 750)
+        end)
+
+      assert_receive {:new_run, run_id, worker}, 3_000
+      assert Workflows.get_run!(run_id).status == "pending"
+      worker_ref = Process.monitor(worker)
+      assert {:error, :timeout} = Task.await(caller, 5_000)
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, :killed}
+      run_id
+    end)
   end
 
   def concurrent_controls(mode) do
@@ -257,6 +325,52 @@ defmodule Zaq.TestSupport.WorkflowRuntimePeer do
     for %{pid: pid} <- tasks, do: send(pid, :start)
     tasks
   end
+end
+
+defmodule Zaq.TestSupport.WorkflowRuntimePeer.InvocationNotifications do
+  @moduledoc false
+
+  alias Zaq.Engine.Workflows.Test.SignalListener
+  alias Zaq.Event
+  alias Zaq.NodeRouter
+
+  @blocked_workflow {__MODULE__, :blocked_workflow}
+
+  def observe(blocked_workflow \\ nil, fun) do
+    previous_router = Application.fetch_env(:zaq, :node_router)
+    Application.put_env(:zaq, :node_router, __MODULE__)
+    :persistent_term.put(@blocked_workflow, blocked_workflow)
+
+    try do
+      fun.()
+    after
+      :persistent_term.erase(@blocked_workflow)
+
+      case previous_router do
+        {:ok, router} -> Application.put_env(:zaq, :node_router, router)
+        :error -> Application.delete_env(:zaq, :node_router)
+      end
+    end
+  end
+
+  def dispatch(%Event{request: {:broadcast, _, {:run_created, run}}} = event) do
+    if :persistent_term.get(@blocked_workflow, nil) == run.workflow_id do
+      SignalListener.notify({:new_run, run.id, self()})
+
+      receive do
+        :continue_creation -> :ok
+      end
+    end
+
+    NodeRouter.dispatch(event)
+  end
+
+  def dispatch(%Event{request: {:broadcast, _, {:run_updated, _} = update}} = event) do
+    SignalListener.notify(update)
+    NodeRouter.dispatch(event)
+  end
+
+  def dispatch(event), do: NodeRouter.dispatch(event)
 end
 
 defmodule Zaq.TestSupport.WorkflowRuntimePeer.CountedAction do

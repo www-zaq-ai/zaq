@@ -206,6 +206,8 @@
       :if={@modal_open}
       id="widget-config-modal"
       cancel_event="close_modal"
+      escape_scope={:dialog}
+      phx-mounted={Phoenix.LiveView.JS.focus_first()}
       title={if @selected, do: "Edit #{@page_title}", else: "Add #{@page_title}"}
       max_width_class="zaq-modal--width-lg"
       body_class="space-y-6"
@@ -278,18 +280,17 @@
               hint="One exact HTTP(S) origin per line, without a trailing slash. Empty permits no embedding."
             />
           </div>
-          <AgentRoutingOptions.rule_select
-            id="widget-agent"
-            form="widget"
-            scope={routing_scope(@selected)}
-            label="Default agent"
-            default_label="Use inherited routing"
-            value={routing_value(@form, @selected)}
-            options={@agent_options}
-            errors={field_errors(@errors, "agent_id")}
-            hint="Uses connector-scoped routing. Inherited routing and NONE retain their existing behavior."
-            hint_id="widget-agent-hint"
+          <.live_component
+            :if={@selected}
+            module={ZaqWeb.Components.RoutingRules}
+            id={"widget-routing-#{@selected.id}"}
+            scope={%{channel_config_id: @selected.id}}
+            label="Widget routing"
+            current_user={@current_user}
           />
+          <p :if={is_nil(@selected)} class="zaq-field-helper">
+            Save the widget before configuring its routing rules.
+          </p>
           <ZaqWeb.Components.DesignSystem.Input.input
             id="widget-identity-issuer"
             name="widget[identity_issuer]"

@@ -445,6 +445,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowsLive do
               <.table_cell align={:right}>
                 <.table_actions>
                   <DSButton.button
+                    :if={Zaq.Engine.Workflows.Workflow.persisted_run_allowed?(workflow)}
                     variant={:secondary}
                     phx-click="run_workflow"
                     phx-value-workflow_id={workflow.id}

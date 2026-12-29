@@ -135,6 +135,26 @@ So a node's `"input"` can be a template that pulls from mapped data:
 
 ## 4. The Condition node
 
+Incoming routing has a focused Condition builder under **Manage rules**. Group
+comparisons using **All conditions (AND)** or **Any condition (OR)**, then pick
+a field, operator, and value. The field determines which operators and values
+are available. A presence test can check whether a fact is missing without
+treating an explicit `false` as missing.
+
+To route a captionless audio message, use **Has text is False** and
+**Attachment media categories Contains `audio`**, then select a destination.
+Messages with a caption do not match this rule. The destination's skills
+determine how it processes the attachment.
+
+The builder creates a routing-managed Condition workflow. To reuse an eligible
+workflow, choose **Existing workflow**; routing locks it while a rule
+references it. Choose **Always** for an unconditional fallback at the end of
+the list. Expand **Preview rules**, choose a message type, and add sample facts
+from the same field list as the builder. Omitted facts are unknown. **Run preview**
+evaluates the draft without saving it or sending a reply. See
+[Incoming message routing](../services/engine.md#incoming-message-routing) for
+scope precedence and rollout.
+
 `Zaq.Agent.Tools.Workflow.Condition` matches comparisons against an input map
 and reports the outcome as a `passed` boolean. Use it to branch inside the graph
 (combine it with edge conditions in §6). Define Condition steps in the workflow JSON.
@@ -158,7 +178,13 @@ and reports the outcome as a `passed` boolean. Use it to branch inside the graph
 
 **Condition format** — each comparison has a `"key"`, an optional `"op"` (defaults
 to `eq`), and a `"value"` unless the operator is `empty` or `not_empty`. Supported
-operators: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`.
+operators: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`,
+and `contains`. Use `in` to check a fact against a list of expected values, or
+`contains` to check whether a list-valued fact includes an expected string,
+number or boolean. `contains` does not match an empty or non-list fact.
+
+Use `input: "start"` to read the workflow's original input map in a downstream
+Condition, or use `start.<field>` in an individual comparison key.
 
 The outer `match` defaults to `"all"` (AND); use `"any"` for OR. A nested group
 has its own `"match"` and a non-empty `"conditions"` list. An empty outer AND

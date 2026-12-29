@@ -18,6 +18,7 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
   | `not_empty`| truthy and non-blank                   |
   | `empty`    | nil, `""`, `[]`, or `%{}`             |
   | `in`       | membership (`expected` must be a list) |
+  | `contains` | scalar membership in an actual list   |
 
   ## Date conditions
 
@@ -35,7 +36,7 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
   `Kernel` path. See `DateOperand` for the operand vocabulary.
   """
 
-  @ops [:eq, :neq, :gt, :lt, :gte, :lte, :not_empty, :empty, :in]
+  @ops [:eq, :neq, :gt, :lt, :gte, :lte, :not_empty, :empty, :in, :contains]
   @types ["date", "datetime"]
   @compare_ops ["eq", "neq", "gt", "lt", "gte", "lte"]
 
@@ -103,6 +104,19 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
           do: changeset,
           else: add_error(changeset, :value, "must be a list when op is in")
 
+      "contains" ->
+        case get_field(changeset, :value) do
+          value when is_binary(value) or is_number(value) or is_boolean(value) ->
+            changeset
+
+          _ ->
+            add_error(
+              changeset,
+              :value,
+              "must be a string, number or boolean when op is contains"
+            )
+        end
+
       _ ->
         changeset
     end
@@ -120,6 +134,9 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
 
       op in ["empty", "not_empty"] ->
         changeset
+
+      op == "contains" ->
+        add_error(changeset, :type, "is not supported when op is contains")
 
       match?({:ok, _}, DateOperand.resolve_expected(get_field(changeset, :value), type)) ->
         changeset
@@ -216,7 +233,8 @@ defmodule Zaq.Engine.Workflows.EdgeCondition do
       "lte" => &Kernel.<=/2,
       "not_empty" => fn actual, _expected -> not runtime_empty?(actual) end,
       "empty" => fn actual, _expected -> runtime_empty?(actual) end,
-      "in" => fn actual, expected -> actual in expected end
+      "in" => fn actual, expected -> actual in expected end,
+      "contains" => fn actual, expected -> is_list(actual) and expected in actual end
     }
   end
 

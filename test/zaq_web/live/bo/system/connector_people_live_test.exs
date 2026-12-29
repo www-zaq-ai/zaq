@@ -3,11 +3,10 @@ defmodule ZaqWeb.Live.BO.System.ConnectorPeopleLiveTest do
 
   import Phoenix.LiveViewTest
   import Zaq.AccountsFixtures
+  import ZaqWeb.RoutingRulesHelpers
   alias Zaq.Accounts.People
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Engine.{ChannelConfig, IncomingMessageRouting}
   alias Zaq.Repo
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
 
   test "connector selection scopes routing, includes disabled entries and validates without queries",
        %{conn: conn} do
@@ -51,31 +50,26 @@ defmodule ZaqWeb.Live.BO.System.ConnectorPeopleLiveTest do
     assert_received {:validation_query, _, ["ui.update_badge_enabled"]}
     refute_received {:validation_query, _, _}
     assert render(view) =~ "Disabled origin (disabled)"
-    assert has_element?(view, "#person-provider-routing-select-#{first.id}")
-    refute has_element?(view, "#person-provider-routing-select-#{other.id}")
+    refute has_element?(view, "#person-channel-routing")
     :telemetry.detach(handler)
 
-    assert Enum.map(ChannelConfig.list_incoming_routing_configs_for_platform("discord"), & &1.id) ==
-             [other.id]
+    targets = Map.new(ChannelConfig.list_person_channel_targets(), &{&1.config.id, &1})
+    assert %{platform: "discord", config: %{enabled: false}} = Map.fetch!(targets, first.id)
+
+    assert %{platform: "discord", incoming?: true, config: %{enabled: true}} =
+             Map.fetch!(targets, other.id)
 
     forged =
-      Map.put(attrs, "rules", rule_input(other.id))
+      Map.put(attrs, "rules", %{"one" => %{"channel_config_id" => other.id, "choice" => "none"}})
 
     render_submit(view, "save", %{"channel" => forged})
-    assert People.list_person_channels(person.id) == []
-
-    assert IncomingMessageRouting.get_rule(%{person_id: person.id, channel_config_id: other.id}) ==
-             nil
-
-    attrs =
-      Map.put(attrs, "rules", rule_input(first.id))
-
-    render_submit(view, "save", %{"channel" => attrs})
     assert [channel] = People.list_person_channels(person.id)
     assert channel.channel_config_id == first.id
 
-    assert %{routing_mode: :none} =
-             IncomingMessageRouting.get_rule(%{person_id: person.id, channel_config_id: first.id})
+    scope = %{person_id: person.id, channel_config_id: first.id}
+    other_scope = %{scope | channel_config_id: other.id}
+    assert IncomingMessageRouting.list_rules(scope) == []
+    assert IncomingMessageRouting.list_rules(other_scope) == []
 
     {:ok, view, _} = live(conn, ~p"/bo/people")
     render_click(view, "select_person", %{"id" => to_string(person.id)})
@@ -87,21 +81,15 @@ defmodule ZaqWeb.Live.BO.System.ConnectorPeopleLiveTest do
       "parent_id" => to_string(person.id)
     })
 
-    assert has_element?(
-             view,
-             "#person-provider-routing-select-#{first.id} input[data-select-value][value='#{AgentRouting.none_value()}']"
-           )
-
-    refute has_element?(view, "#person-provider-routing-select-#{other.id}")
-  end
-
-  defp rule_input(id) do
-    %{
-      AgentRoutingOptions.rule_key(%{channel_config_id: id}) => %{
-        "channel_config_id" => to_string(id),
-        "choice" => AgentRouting.none_value()
-      }
-    }
+    routing_id = "person-routing-#{person.id}-connector-#{first.id}"
+    assert has_element?(view, "#channel-modal-form ##{routing_id}", "0 rules")
+    refute has_element?(view, "#person-routing-#{person.id}-connector-#{other.id}")
+    editor = routing_editor(view, routing_id)
+    add_always(editor)
+    assert render_click(editor, "save_rules") =~ "Routing rules saved"
+    assert [%{routing_mode: :none}] = IncomingMessageRouting.list_rules(scope)
+    assert IncomingMessageRouting.list_rules(other_scope) == []
+    assert IncomingMessageRouting.list_rules(%{person_id: person.id}) == []
   end
 
   defp connector(name, enabled) do

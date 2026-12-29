@@ -5,12 +5,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   on_mount {ZaqWeb.Live.BO.Communication.ServiceGate, [:channels]}
 
   require Logger
-  alias Zaq.Channels.{AgentRouting, Bridge}
+  alias Zaq.Channels.Bridge
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
   alias Zaq.Channels.RetrievalChannel, as: RetChannel
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect.Credential
-  alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.Repo
@@ -22,7 +21,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   alias ZaqWeb.Components.LiveUpdateSettings
   alias ZaqWeb.Helpers.Timezone
   alias ZaqWeb.Live.BO.AI.BOActor
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
@@ -72,8 +70,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:ingress_status_loading, ingress_status_loading(configs))
      |> assign(:ingress_status_refresh_attempts, 0)
      |> assign(:ingress_status_modal, nil)
-     |> assign(:agent_options, AgentRoutingOptions.agent_options())
-     |> assign(:provider_default_agent_value, provider_default_agent_value(first_config))
      |> assign(:selected_config_id, first_config && first_config.id)
      # config modal
      |> assign(:modal, nil)
@@ -344,7 +340,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
          |> assign(:modal_errors, [])
          |> assign(:configs, configs)
          |> assign(:grants_by_config, grants_by_config(socket.assigns.kind, configs))
-         |> assign(:provider_default_agent_value, provider_default_agent_value(first_config))
          |> assign(:selected_config_id, first_config && first_config.id)
          |> assign(:retrieval_channels, load_retrieval_channels(first_config))
          |> schedule_ingress_status_refresh(configs)
@@ -439,59 +434,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       {:noreply, put_flash(socket, :error, "Archived connectors cannot be reactivated.")}
     else
       toggle_active_config(socket, previous_config)
-    end
-  end
-
-  def handle_event(
-        "set_provider_default_agent",
-        %{"config_id" => config_id, "configured_agent_id" => raw_id},
-        socket
-      ) do
-    with {:ok, id} <- ParseUtils.parse_int_strict(config_id),
-         true <- id == selected_id(socket),
-         %ChannelConfig{} = config <- Repo.get(ChannelConfig, id),
-         true <- config.provider == socket.assigns.provider,
-         {:ok, configured_agent_id} <- AgentRouting.validate_choice(raw_id),
-         {:ok, _result} <-
-           upsert_incoming_routing_rule(provider_rule(config, configured_agent_id)) do
-      configs = list_configs(socket.assigns.provider)
-      first_config = selected_config(configs, selected_id(socket))
-
-      {:noreply,
-       socket
-       |> assign(:configs, configs)
-       |> assign(:grants_by_config, grants_by_config(socket.assigns.kind, configs))
-       |> assign(:provider_default_agent_value, provider_default_agent_value(first_config))
-       |> assign(:selected_config_id, first_config && first_config.id)
-       |> schedule_ingress_status_refresh(configs)
-       |> put_flash(:info, "Provider default agent updated.")}
-    else
-      _ ->
-        {:noreply, put_flash(socket, :error, "Failed to update provider default agent.")}
-    end
-  end
-
-  def handle_event(
-        "set_retrieval_channel_agent",
-        %{"retrieval_channel_id" => id, "configured_agent_id" => raw_id},
-        socket
-      ) do
-    with {:ok, rc_id} <- ParseUtils.parse_int_strict(id),
-         %RetChannel{} = retrieval_channel <- Repo.get(RetChannel, rc_id),
-         {:ok, configured_agent_id} <- AgentRouting.validate_choice(raw_id),
-         {:ok, _updated} <-
-           upsert_incoming_routing_rule(
-             retrieval_channel_rule(retrieval_channel, configured_agent_id)
-           ) do
-      config = first_enabled_config(socket)
-
-      {:noreply,
-       socket
-       |> assign(:retrieval_channels, load_retrieval_channels(config))
-       |> put_flash(:info, "Channel agent assignment updated.")}
-    else
-      _ ->
-        {:noreply, put_flash(socket, :error, "Failed to update channel agent assignment.")}
     end
   end
 
@@ -623,7 +565,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     {:noreply,
      socket
      |> assign(:selected_config_id, config && config.id)
-     |> assign(:provider_default_agent_value, provider_default_agent_value(config))
      |> assign(:retrieval_channels, load_retrieval_channels(config))
      |> assign(:teams, [])
      |> assign(:teams_status, :idle)
@@ -737,7 +678,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("confirm_remove_channel", %{"id" => id}, socket) do
-    {:noreply, assign(socket, :confirm_remove_channel, id)}
+    {:noreply, assign(socket, :confirm_remove_channel, ParseUtils.parse_optional_int(id))}
   end
 
   def handle_event("cancel_remove_channel", _params, socket) do
@@ -745,18 +686,31 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("remove_channel", _params, socket) do
-    id = socket.assigns.confirm_remove_channel
-    rc = Repo.get!(RetChannel, id)
-    Repo.delete!(rc)
+    request = %{
+      channel_config_id: selected_id(socket),
+      retrieval_channel_id: socket.assigns.confirm_remove_channel
+    }
 
-    config = first_enabled_config(socket)
-    sync_result = sync_provider_runtime(config)
+    case EngineDispatch.dispatch(:remove_retrieval_channel, request,
+           actor: BOActor.build(socket.assigns.current_user),
+           opts: [confidential: true]
+         ) do
+      {:ok, %{channel_name: name}} ->
+        config = selected_config(socket.assigns.configs, selected_id(socket))
+        sync_result = sync_provider_runtime(config)
 
-    {:noreply,
-     socket
-     |> assign(:confirm_remove_channel, nil)
-     |> assign(:retrieval_channels, load_retrieval_channels(config))
-     |> maybe_put_runtime_sync_flash(sync_result, "#{rc.channel_name} removed.")}
+        {:noreply,
+         socket
+         |> assign(:confirm_remove_channel, nil)
+         |> assign(:retrieval_channels, load_retrieval_channels(config))
+         |> maybe_put_runtime_sync_flash(sync_result, "#{name} removed.")}
+
+      _ ->
+        {:noreply,
+         socket
+         |> assign(:confirm_remove_channel, nil)
+         |> put_flash(:error, "Could not remove this channel.")}
+    end
   end
 
   # -------------------------------------------------------------------------
@@ -908,7 +862,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      socket
      |> assign(:configs, configs)
      |> assign(:grants_by_config, grants_by_config(socket.assigns.kind, configs))
-     |> assign(:provider_default_agent_value, provider_default_agent_value(selected))
      |> assign(:selected_config_id, selected && selected.id)
      |> schedule_ingress_status_refresh(configs)
      |> maybe_put_runtime_sync_flash(
@@ -947,46 +900,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
 
   defp load_retrieval_channels(%ChannelConfig{} = config) do
     RetChannel.list_by_config(config.id)
-  end
-
-  defp provider_default_agent_value(nil), do: ""
-
-  defp provider_default_agent_value(%ChannelConfig{} = config),
-    do:
-      config
-      |> ChannelConfig.get_provider_agent_choice()
-      |> AgentRouting.select_value()
-
-  defp provider_rule(%ChannelConfig{} = config, configured_agent_id),
-    do: AgentRouting.rule_attrs(%{channel_config_id: config.id}, configured_agent_id)
-
-  defp retrieval_channel_rule(%RetChannel{} = retrieval_channel, configured_agent_id) do
-    AgentRouting.rule_attrs(
-      %{
-        channel_config_id: retrieval_channel.channel_config_id,
-        retrieval_channel_id: retrieval_channel.id
-      },
-      configured_agent_id
-    )
-  end
-
-  defp upsert_incoming_routing_rule(rule),
-    do: dispatch_engine(:upsert_incoming_message_routing_rules, %{rules: [rule]})
-
-  def retrieval_channel_agent_value(%RetChannel{} = retrieval_channel) do
-    case IncomingMessageRouting.get_rule(%{
-           channel_config_id: retrieval_channel.channel_config_id,
-           retrieval_channel_id: retrieval_channel.id
-         }) do
-      %{routing_mode: :none} ->
-        AgentRouting.none_value()
-
-      %{routing_mode: :agent, configured_agent_id: configured_agent_id} ->
-        AgentRouting.select_value(configured_agent_id)
-
-      _ ->
-        ""
-    end
   end
 
   defp fetch_and_assign_channels(socket, cfg, team_id) do
@@ -1273,7 +1186,6 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     |> assign(:confirm_delete, nil)
     |> assign(:configs, configs)
     |> assign(:grants_by_config, grants_by_config(socket.assigns.kind, configs))
-    |> assign(:provider_default_agent_value, provider_default_agent_value(first_config))
     |> assign(:selected_config_id, first_config && first_config.id)
     |> assign(:retrieval_channels, load_retrieval_channels(first_config))
     |> schedule_ingress_status_refresh(configs)

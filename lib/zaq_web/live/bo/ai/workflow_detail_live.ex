@@ -320,6 +320,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
         <%!-- Page actions --%>
         <div class="flex items-center justify-end gap-2 mb-6">
           <DSButton.button
+            :if={Zaq.Engine.Workflows.Workflow.persisted_run_allowed?(@workflow)}
             variant={:primary}
             icon="hero-play"
             phx-click="run_workflow"

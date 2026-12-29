@@ -1,7 +1,7 @@
 defmodule Zaq.Channels.CommunicationBridgeTest do
   use Zaq.DataCase, async: false
 
-  alias Zaq.Channels.{AgentRouting, Bridge, CommunicationBridge}
+  alias Zaq.Channels.{Bridge, CommunicationBridge}
   alias Zaq.Contracts.Record
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Messages.{Incoming, Outgoing}
@@ -1227,45 +1227,6 @@ defmodule Zaq.Channels.CommunicationBridgeTest do
       assert_received {:node_router_dispatch, event}
       assert event.request.person == nil
       assert event.actor == actor
-    end
-  end
-
-  describe "first_active_selection/2" do
-    test "returns first conversation-enabled candidate" do
-      candidates = [{:channel_assignment, "1"}, {:provider_default, "3"}, {:global_default, "2"}]
-
-      assert %{"agent_id" => 3, "source" => "provider_default"} =
-               AgentRouting.first_active_selection(candidates, StubAgent)
-    end
-
-    test "returns nil when no candidate resolves to conversation-enabled agent" do
-      candidates = [
-        {:channel_assignment, "abc"},
-        {:provider_default, "1"},
-        {:global_default, "2"}
-      ]
-
-      assert is_nil(AgentRouting.first_active_selection(candidates, StubAgent))
-    end
-
-    test "NONE stops fallback resolution" do
-      candidates = [
-        {:channel_assignment, AgentRouting.none_value()},
-        {:global_default, "3"}
-      ]
-
-      assert is_nil(AgentRouting.first_active_selection(candidates, StubAgent))
-      assert {:ok, :none} = AgentRouting.resolve_selection(candidates, StubAgent)
-    end
-
-    test "uses default Zaq.Agent module when not provided" do
-      candidates = [{:channel_assignment, "999"}]
-
-      # Call with 1 arg (uses default Agent module via line 243)
-      assert is_nil(AgentRouting.first_active_selection(candidates))
-
-      # Also call with explicit Zaq.Agent to exercise the default resolution path
-      assert is_nil(AgentRouting.first_active_selection(candidates, Zaq.Agent))
     end
   end
 

@@ -6,8 +6,8 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   Channel bridges may provide routing facts, but they must not resolve the final
   destination outside this context.
 
-  Clearing a scoped rule preserves inheritance. If no eligible configured agent
-  or explicit rule matches, routing resolves to `:none` (workflow-only).
+  Clearing a scoped rule preserves inheritance. When no rule matches, chat
+  eligibility decides whether to route to workflows or remain silent.
   """
 
   import Ecto.Query
@@ -17,9 +17,10 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRoutingRule
   alias Zaq.Engine.Messages.Incoming
-  alias Zaq.MapUtils
+  alias Zaq.Engine.RoutingConditionWorkflow
+  alias Zaq.Engine.RoutingWorkflowReferences
+  alias Zaq.Engine.Workflows.Workflow
   alias Zaq.Repo
-  alias Zaq.Utils.ParseUtils
 
   @type source ::
           :incoming
@@ -33,12 +34,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
           | :person_global
           | :no_matching_rule
   @scope_keys [:person_id, :channel_config_id, :retrieval_channel_id, :topic_id]
-
-  @doc "Lists persisted Person overrides for administrative presentation."
-  @spec list_person_rules(pos_integer()) :: [IncomingMessageRoutingRule.t()]
-  def list_person_rules(person_id) do
-    Repo.all(from(r in IncomingMessageRoutingRule, where: r.person_id == ^person_id))
-  end
 
   @doc "Lists routing rules that prevent deleting a configured agent."
   def agent_usage(agent_id) do
@@ -108,120 +103,121 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   def upsert_rule(scope_attrs, route_attrs, opts)
       when is_map(scope_attrs) and is_map(route_attrs) do
-    rule =
-      case Keyword.get(opts, :on_conflict, :update) do
-        :nothing -> %IncomingMessageRoutingRule{}
-        _ -> get_rule(scope_attrs) || %IncomingMessageRoutingRule{}
-      end
-
-    upsert_rule(rule, Map.merge(scope_attrs, route_attrs), opts)
+    RoutingWorkflowReferences.transact(fn ->
+      upsert_scope_rule(scope_attrs, route_attrs, opts, Keyword.get(opts, :on_conflict, :update))
+    end)
   end
 
-  @doc "Deletes the rule at the given scope, returning `{:ok, nil}` when absent."
-  def delete_rule(scope_attrs) when is_map(scope_attrs) do
-    case get_rule(scope_attrs) do
-      nil -> {:ok, nil}
-      %IncomingMessageRoutingRule{} = rule -> Repo.delete(rule)
+  defp upsert_scope_rule(scope, attrs, opts, :nothing) do
+    case list_rules(scope) do
+      [%IncomingMessageRoutingRule{position: position} | _] when not is_nil(position) ->
+        {:ok, %IncomingMessageRoutingRule{}}
+
+      _ ->
+        upsert_rule(%IncomingMessageRoutingRule{}, Map.merge(scope, attrs), opts)
     end
   end
 
-  @doc """
-  Applies routing commands in order. `write_mode: "insert_if_absent"` inserts
-  without updating a concurrent winner; omitted/`"upsert"` keeps normal writes.
-  Insert-only clear commands are invalid. Existing rules return a `"noop"` result.
-  """
-  def apply_rule_commands(rules, opts \\ [])
+  defp upsert_scope_rule(scope, attrs, opts, _policy) do
+    case legacy_fallback(scope) do
+      {:ok, nil} -> insert_fallback(scope, attrs, opts)
+      {:ok, rule} -> upsert_rule(rule, Map.merge(scope, attrs), opts)
+      {:error, _} = error -> error
+    end
+  end
 
-  def apply_rule_commands(rules, opts) when is_list(rules) do
-    rules
-    |> Enum.reduce_while({:ok, []}, fn rule, {:ok, acc} ->
-      case apply_rule_command(rule, opts) do
-        {:ok, result} -> {:cont, {:ok, [result | acc]}}
-        {:error, reason} -> {:halt, {:error, reason}}
+  defp insert_fallback(scope, attrs, opts) do
+    count =
+      IncomingMessageRoutingRule
+      |> exact_scope_query(scope)
+      |> Repo.aggregate(:count)
+
+    if count < IncomingMessageRoutingRule.scope_limit() do
+      upsert_rule(%IncomingMessageRoutingRule{}, Map.merge(scope, attrs), opts)
+    else
+      {:error, {:routing_rule_limit_exceeded, full_scope(scope)}}
+    end
+  end
+
+  @doc "Deletes the legacy fallback, returning `{:ok, nil}` when absent."
+  def delete_rule(scope_attrs) when is_map(scope_attrs) do
+    RoutingWorkflowReferences.transact(fn ->
+      case legacy_fallback(scope_attrs) do
+        {:ok, nil} -> {:ok, nil}
+        {:ok, rule} -> delete_saved_rule(rule)
+        {:error, _} = error -> error
       end
     end)
-    |> case do
-      {:ok, results} ->
-        results = Enum.reverse(results)
-        {:ok, %{results: results, count: length(results)}}
+  end
 
-      {:error, reason} ->
-        {:error, reason}
+  defp legacy_fallback(scope) do
+    case get_rule(scope) do
+      %IncomingMessageRoutingRule{condition_mode: :always} -> {:error, :authored_routing_fallback}
+      rule -> {:ok, rule}
     end
   end
 
-  def apply_rule_commands(_rules, _opts), do: {:error, "rules must be a list"}
+  @doc "Removes the selected rule and releases its condition workflow references."
+  def delete_saved_rule(%IncomingMessageRoutingRule{condition_workflow_id: nil} = rule),
+    do: Repo.delete(rule)
 
-  defp apply_rule_command(rule, opts) when is_map(rule) do
-    with {:ok, scope} <- command_scope_attrs(rule),
-         {:ok, mode} <- command_routing_mode(rule),
-         {:ok, write_mode} <- command_write_mode(rule, mode) do
-      case write_mode do
-        :upsert ->
-          persist_rule_command(scope, mode, rule, opts)
+  def delete_saved_rule(%IncomingMessageRoutingRule{} = rule),
+    do: RoutingWorkflowReferences.detach(rule.id, fn -> Repo.delete(rule) end)
 
-        :insert_if_absent ->
-          persist_rule_command(scope, mode, rule, Keyword.put(opts, :on_conflict, :nothing))
+  @doc "Clears a group's routing rules before the associated people are removed."
+  def delete_person_rules(ids) do
+    delete_matching_rules(where(IncomingMessageRoutingRule, [rule], rule.person_id in ^ids))
+  end
+
+  @doc "Removes ordinary and Person rules before their retrieval channel is deleted."
+  def delete_retrieval_channel_rules(id) do
+    delete_matching_rules(
+      where(IncomingMessageRoutingRule, [rule], rule.retrieval_channel_id == ^id)
+    )
+  end
+
+  defp delete_matching_rules(query) do
+    RoutingWorkflowReferences.transact(fn ->
+      query
+      |> order_by([rule], rule.id)
+      |> Repo.all()
+      |> Enum.reduce_while({:ok, nil}, &delete_for_group/2)
+    end)
+  end
+
+  defp delete_for_group(rule, _previous) do
+    case delete_saved_rule(rule) do
+      {:ok, _} -> {:cont, {:ok, nil}}
+      {:error, _} = error -> {:halt, error}
+    end
+  end
+
+  @doc "Applies normalized fallback changes atomically, in request order."
+  def apply_fallbacks(commands) do
+    RoutingWorkflowReferences.transact(fn ->
+      with {:ok, results} <- Enum.reduce_while(commands, {:ok, []}, &persist_fallback_command/2) do
+        {:ok, %{results: Enum.reverse(results), count: length(results)}}
       end
+    end)
+  end
+
+  defp persist_fallback_command({scope, destination}, {:ok, results}) do
+    case persist_fallback(scope, destination) do
+      {:ok, result} -> {:cont, {:ok, [result | results]}}
+      {:error, _} = error -> {:halt, error}
     end
   end
 
-  defp apply_rule_command(_rule, _opts), do: {:error, "each rule must be a map"}
+  @doc "Inserts the portal's global fallback only if the scope has no rules."
+  def initialize_global_fallback(agent_id) do
+    attrs = %{routing_mode: :agent, configured_agent_id: agent_id}
 
-  defp command_write_mode(rule, mode) do
-    case MapUtils.fetch(rule, :write_mode) do
-      value when value in [nil, :upsert, "upsert"] ->
-        {:ok, :upsert}
-
-      value when value in [:insert_if_absent, "insert_if_absent"] and mode != :clear ->
-        {:ok, :insert_if_absent}
-
-      value ->
-        {:error, "invalid write_mode #{inspect(value)} for #{mode} routing"}
+    with {:ok, result} <- persist_route(%{}, attrs, :nothing) do
+      {:ok, %{results: [result], count: 1}}
     end
   end
 
-  defp command_scope_attrs(rule) do
-    scope =
-      @scope_keys
-      |> Enum.reduce(%{}, fn key, acc ->
-        value = MapUtils.fetch(rule, key)
-
-        case normalize_command_scope_value(key, value) do
-          nil -> acc
-          normalized -> Map.put(acc, key, normalized)
-        end
-      end)
-
-    if Map.has_key?(scope, :topic_id) and not Map.has_key?(scope, :channel_config_id) do
-      {:error, "channel_config_id is required for topic rules"}
-    else
-      {:ok, scope}
-    end
-  end
-
-  defp normalize_command_scope_value(:topic_id, value) when is_binary(value) do
-    value
-    |> String.trim()
-    |> case do
-      "" -> nil
-      topic -> topic
-    end
-  end
-
-  defp normalize_command_scope_value(:topic_id, _value), do: nil
-  defp normalize_command_scope_value(_key, value), do: ParseUtils.parse_optional_int(value)
-
-  defp command_routing_mode(rule) do
-    case MapUtils.fetch(rule, :routing_mode) || MapUtils.fetch(rule, :mode) do
-      mode when mode in [:agent, "agent"] -> {:ok, :agent}
-      mode when mode in [:none, "none"] -> {:ok, :none}
-      mode when mode in [:default, "default", :clear, "clear", nil, ""] -> {:ok, :clear}
-      other -> {:error, "invalid routing_mode #{inspect(other)}"}
-    end
-  end
-
-  defp persist_rule_command(scope, :clear, _rule, opts) do
+  defp persist_fallback(scope, %{routing_mode: :clear}) do
     case delete_rule(scope) do
       {:ok, nil} ->
         {:ok, %{status: "noop", rule: nil}}
@@ -230,34 +226,16 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         {:ok, %{status: "deleted", rule: rule_payload(rule)}}
 
       {:error, reason} ->
-        {:error, format_command_error(reason, opts)}
+        {:error, json_safe_error(reason)}
     end
   end
 
-  defp persist_rule_command(scope, :none, _rule, opts) do
-    persist_route(scope, %{routing_mode: :none}, opts)
-  end
+  defp persist_fallback(scope, destination), do: persist_route(scope, destination, :update)
 
-  defp persist_rule_command(scope, :agent, rule, opts) do
-    case ParseUtils.parse_optional_int(MapUtils.fetch(rule, :configured_agent_id)) do
-      nil ->
-        {:error, "configured_agent_id is required for agent routing"}
-
-      configured_agent_id ->
-        persist_route(
-          scope,
-          %{routing_mode: :agent, configured_agent_id: configured_agent_id},
-          opts
-        )
-    end
-  end
-
-  defp persist_route(scope, attrs, opts) do
-    policy = Keyword.get(opts, :on_conflict, :update)
-
+  defp persist_route(scope, attrs, policy) do
     case upsert_rule(scope, attrs, on_conflict: policy) do
       {:ok, %IncomingMessageRoutingRule{id: nil}} ->
-        case get_rule(scope) do
+        case get_rule(scope) || List.first(list_rules(scope)) do
           nil -> {:error, :routing_conflict_retry}
           existing -> {:ok, %{status: "noop", rule: rule_payload(existing)}}
         end
@@ -267,7 +245,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         {:ok, %{status: status, rule: rule_payload(rule)}}
 
       {:error, reason} ->
-        {:error, format_command_error(reason, opts)}
+        {:error, json_safe_error(reason)}
     end
   end
 
@@ -283,14 +261,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     }
   end
 
-  defp format_command_error(reason, opts) do
-    if Keyword.get(opts, :raw_errors, false) do
-      reason
-    else
-      json_safe_error(reason)
-    end
-  end
-
   defp json_safe_error(%Changeset{} = changeset),
     do: Changeset.traverse_errors(changeset, &translate_error/1)
 
@@ -304,12 +274,61 @@ defmodule Zaq.Engine.IncomingMessageRouting do
 
   defp translate_error(message) when is_binary(message), do: message
 
-  @doc "Fetches the rule at an exact scope."
+  @doc "Fetches the fallback at an exact scope, excluding ordered condition rules."
   def get_rule(scope_attrs) when is_map(scope_attrs) do
     IncomingMessageRoutingRule
     |> exact_scope_query(scope_attrs)
+    |> where([rule], is_nil(rule.position))
     |> Repo.one()
   end
+
+  @doc "Lists rules at the exact scope, with its fallback last."
+  def list_rules(scope_attrs) when is_map(scope_attrs) do
+    IncomingMessageRoutingRule
+    |> exact_scope_query(scope_attrs)
+    |> order_by([rule], asc_nulls_last: rule.position)
+    |> Repo.all()
+  end
+
+  @doc "Counts persisted rules for each exact scope in one query."
+  def count_rules(scopes) when is_list(scopes) do
+    counts =
+      IncomingMessageRoutingRule
+      |> where(^scope_union(scopes))
+      |> group_by([rule], [
+        rule.person_id,
+        rule.channel_config_id,
+        rule.retrieval_channel_id,
+        rule.topic_id
+      ])
+      |> select([rule], {map(rule, ^@scope_keys), count(rule.id)})
+      |> Repo.all()
+      |> Map.new()
+
+    Enum.map(scopes, &%{scope: &1, count: Map.get(counts, full_scope(&1), 0)})
+  end
+
+  defp scope_union(scopes) do
+    Enum.reduce(scopes, dynamic(false), fn scope, union ->
+      exact = exact_scope_predicate(scope)
+      dynamic(^union or ^exact)
+    end)
+  end
+
+  defp full_scope(scope) do
+    Map.new(@scope_keys, fn key ->
+      {key, Map.get(scope, key) || Map.get(scope, Atom.to_string(key))}
+    end)
+  end
+
+  defp exact_scope_predicate(scope),
+    do: scope |> full_scope() |> Enum.reduce(dynamic(true), &scope_predicate/2)
+
+  defp scope_predicate({key, nil}, predicate),
+    do: dynamic([rule], ^predicate and is_nil(field(rule, ^key)))
+
+  defp scope_predicate({key, value}, predicate),
+    do: dynamic([rule], ^predicate and field(rule, ^key) == ^value)
 
   @doc "Resolves the most specific valid rule for an incoming message."
   def resolve(%Incoming{} = incoming, opts \\ []) do
@@ -320,22 +339,239 @@ defmodule Zaq.Engine.IncomingMessageRouting do
         resolution
 
       :none ->
-        persisted_rule_resolution(incoming, agent_module)
+        conditional_resolution(incoming, agent_module, opts)
     end
   end
 
-  defp persisted_rule_resolution(%Incoming{} = incoming, agent_module) do
-    incoming
-    |> candidate_rules_query()
-    |> Repo.all()
+  defp conditional_resolution(incoming, agent_module, opts) do
+    context = evaluation_context(Incoming.routing_facts(incoming), opts)
+
+    {rules, definitions} =
+      RoutingWorkflowReferences.candidate_snapshot(candidate_rules_query(incoming), context.chat?)
+
+    rules
     |> sort_candidates(incoming)
-    |> Enum.reduce_while(default_resolution(), fn rule, _fallback ->
-      case rule_resolution(rule, agent_module) do
-        {:skip, _reason} -> {:cont, default_resolution()}
-        resolution -> {:halt, resolution}
+    |> match_candidates(agent_module, %{context | definitions: definitions}, %{})
+    |> elem(0)
+  end
+
+  @doc "Explains condition evaluation without admitting, capturing, or firing an incoming message."
+  def preview(incoming, facts, scope, draft, opts) do
+    agent_module = Keyword.get(opts, :agent_module, Agent)
+    context = evaluation_context(facts, opts)
+    current = incoming |> candidate_rules_query() |> Repo.all()
+    {rules, selections} = preview_rules(current, scope, draft)
+
+    {decision, checked} =
+      rules
+      |> sort_candidates(incoming)
+      |> match_candidates(
+        agent_module,
+        Map.merge(context, %{explain?: true, selections: selections}),
+        %{}
+      )
+
+    {:ok, %{decision: describe_decision(decision), checked: Enum.reverse(checked)}}
+  end
+
+  defp describe_decision({:error, reason}), do: %{mode: :error, reason: reason}
+
+  defp describe_decision(resolution) do
+    resolution
+    |> Map.take([:mode, :source, :configured_agent_id])
+    |> Map.put(:rule_id, resolution.rule && resolution.rule.id)
+  end
+
+  defp preview_rules(current, _scope, nil), do: {current, %{}}
+
+  defp preview_rules(current, scope, commands) do
+    local_scope = full_scope(scope)
+    inherited = Enum.reject(current, &(Map.take(&1, @scope_keys) == local_scope))
+
+    drafts =
+      for {%{rule: rule, attrs: attrs, condition: {mode, _}, prepared: prepared}, index} <-
+            Enum.with_index(commands, 1) do
+        draft = struct!(rule, Map.merge(scope, Map.put(attrs, :condition_mode, mode)))
+        {%{draft | id: rule.id || {:draft, index}}, prepared}
+      end
+
+    {inherited ++ Enum.map(drafts, &elem(&1, 0)),
+     Map.new(drafts, fn {rule, prepared} -> {rule.id, prepared} end)}
+  end
+
+  defp evaluation_context(facts, opts) do
+    now = System.monotonic_time(:millisecond)
+    timeout = Zaq.Config.get(:zaq, :incoming_routing_condition_timeout_ms, 500, opts)
+
+    %{
+      facts: facts,
+      chat?: opts[:chat_eligibility] == true,
+      actor: opts[:routing_actor],
+      deadline: now + timeout,
+      authorized?: opts[:authorized?],
+      explain?: false,
+      definitions: nil,
+      checked: [],
+      selections: %{}
+    }
+  end
+
+  defp match_candidates([], _agent_module, %{chat?: false} = context, _cache),
+    do: {default_resolution(), context.checked}
+
+  defp match_candidates([], _agent_module, context, cache) do
+    case match_condition(default_condition(), context, cache) do
+      {{:ok, true}, _cache} -> {default_resolution(), context.checked}
+      {{:ok, false}, _cache} -> {%{default_resolution() | mode: :silent}, context.checked}
+      {{:error, _} = error, _cache} -> {error, context.checked}
+    end
+  end
+
+  defp match_candidates([rule | rest], agent_module, context, cache) do
+    case rule_resolution(rule, agent_module) do
+      {:skip, _reason} ->
+        match_candidates(
+          rest,
+          agent_module,
+          record_check(context, rule, :destination_unavailable),
+          cache
+        )
+
+      resolution ->
+        match_candidate(resolution, rest, agent_module, context, cache)
+    end
+  end
+
+  defp match_candidate(resolution, rest, agent_module, context, cache) do
+    case match_condition(rule_condition(resolution.rule, context), context, cache) do
+      {{:ok, true}, _cache} ->
+        {resolution, record_check(context, resolution.rule, :matched).checked}
+
+      {{:ok, false}, cache} ->
+        match_candidates(
+          rest,
+          agent_module,
+          record_check(context, resolution.rule, :non_match),
+          cache
+        )
+
+      {{:error, reason} = error, _cache} ->
+        {error, record_check(context, resolution.rule, {:condition_error, reason}).checked}
+    end
+  end
+
+  defp record_check(%{explain?: true} = context, rule, outcome) do
+    entry = %{
+      rule_id: rule.id,
+      source: source(rule),
+      outcome: outcome,
+      scope: Map.take(rule, @scope_keys)
+    }
+
+    %{context | checked: [entry | context.checked]}
+  end
+
+  defp record_check(context, _rule, _outcome), do: context
+
+  defp default_condition, do: {:default, :default}
+
+  defp rule_condition(%{condition_mode: :legacy}, %{chat?: true}), do: default_condition()
+
+  defp rule_condition(%{condition_mode: :workflow} = rule, context) do
+    Map.get(context.selections, rule.id) || {rule.id, rule.condition_workflow_id}
+  end
+
+  defp rule_condition(_rule, _context), do: :always
+
+  defp match_condition(:always, _context, cache), do: {{:ok, true}, cache}
+
+  defp match_condition({:draft, workflow, validated}, context, cache) do
+    {RoutingConditionWorkflow.evaluate(workflow, validated, context.facts, nil, context.deadline),
+     cache}
+  end
+
+  defp match_condition({:link, workflow, validated}, context, cache) do
+    cached_condition(cache, {:preview_workflow, workflow.id}, fn ->
+      with {:ok, current} <-
+             RoutingWorkflowReferences.current_preview_link(
+               workflow,
+               validated,
+               context.authorized?
+             ) do
+        RoutingConditionWorkflow.evaluate(
+          current,
+          validated,
+          context.facts,
+          nil,
+          context.deadline
+        )
       end
     end)
   end
+
+  defp match_condition({source, workflow_id}, context, cache) do
+    cached_condition(cache, workflow_id, fn ->
+      evaluate_condition(source, workflow_id, context)
+    end)
+  end
+
+  defp cached_condition(cache, key, evaluate) do
+    case Map.fetch(cache, key) do
+      {:ok, result} ->
+        {result, cache}
+
+      :error ->
+        result = evaluate.()
+        {result, Map.put(cache, key, result)}
+    end
+  end
+
+  defp evaluate_condition(source, workflow_id, context) do
+    workflows =
+      case context.definitions do
+        nil -> RoutingWorkflowReferences.locked_workflows(source)
+        definitions -> Map.get(definitions, source, %{})
+      end
+
+    authorized? = fn id -> allowed_in_preview?(Map.get(workflows, id), context) end
+
+    with %Workflow{} = workflow <- find_condition(workflows, workflow_id),
+         {:ok, validated} <-
+           RoutingConditionWorkflow.validate(
+             workflow,
+             &Map.get(workflows, &1),
+             authorized?
+           ) do
+      RoutingConditionWorkflow.evaluate(
+        workflow,
+        validated,
+        context.facts,
+        context.actor,
+        context.deadline,
+        if(context.definitions, do: workflows)
+      )
+    else
+      nil -> {:error, :condition_workflow_unavailable}
+      {:error, _} -> {:error, :condition_workflow_changed}
+    end
+  end
+
+  defp allowed_in_preview?(nil, _context), do: false
+  defp allowed_in_preview?(_workflow, %{explain?: false}), do: true
+
+  defp allowed_in_preview?(%Workflow{managed_by: owner}, _context) when not is_nil(owner),
+    do: true
+
+  defp allowed_in_preview?(workflow, context), do: context.authorized?.(workflow.id)
+
+  defp find_condition(workflows, :default) do
+    Enum.find_value(workflows, fn
+      {_id, %Workflow{managed_by: :incoming_routing_default} = workflow} -> workflow
+      _ -> nil
+    end)
+  end
+
+  defp find_condition(workflows, id), do: Map.get(workflows, id)
 
   defp transient_resolution(%Incoming{} = incoming, agent_module) do
     incoming.routing_context.attributes
@@ -381,14 +617,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
   end
 
   defp exact_scope_query(query, scope_attrs) do
-    Enum.reduce(scope_keys(), query, fn key, query ->
-      value = Map.get(scope_attrs, key) || Map.get(scope_attrs, Atom.to_string(key))
-
-      case value do
-        nil -> where(query, [r], is_nil(field(r, ^key)))
-        value -> where(query, [r], field(r, ^key) == ^value)
-      end
-    end)
+    where(query, ^exact_scope_predicate(scope_attrs))
   end
 
   defp candidate_rules_query(%Incoming{} = incoming) do
@@ -396,16 +625,11 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     context = incoming.routing_context
 
     IncomingMessageRoutingRule
-    |> maybe_person_query(person_id)
+    |> maybe_scope_query(:person_id, person_id)
     |> maybe_scope_query(:channel_config_id, context.channel_config_id)
     |> maybe_scope_query(:retrieval_channel_id, context.retrieval_channel_id)
     |> maybe_scope_query(:topic_id, context.topic_id)
   end
-
-  defp maybe_person_query(query, nil), do: where(query, [r], is_nil(r.person_id))
-
-  defp maybe_person_query(query, person_id),
-    do: where(query, [r], is_nil(r.person_id) or r.person_id == ^person_id)
 
   defp maybe_scope_query(query, field, nil), do: where(query, [r], is_nil(field(r, ^field)))
 
@@ -413,7 +637,7 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     do: where(query, [r], is_nil(field(r, ^field)) or field(r, ^field) == ^value)
 
   defp sort_candidates(rules, %Incoming{} = incoming) do
-    Enum.sort_by(rules, &precedence(&1, incoming))
+    Enum.sort_by(rules, &{precedence(&1, incoming), is_nil(&1.position), &1.position, &1.id})
   end
 
   defp precedence(%IncomingMessageRoutingRule{person_id: person_id} = rule, _incoming) do
@@ -472,5 +696,6 @@ defmodule Zaq.Engine.IncomingMessageRouting do
     %{mode: :none, source: :no_matching_rule, rule: nil, configured_agent_id: nil}
   end
 
-  defp scope_keys, do: @scope_keys
+  @doc "Returns the coordinates that identify an exact routing scope."
+  def scope_keys, do: @scope_keys
 end

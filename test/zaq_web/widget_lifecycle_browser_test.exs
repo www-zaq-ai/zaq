@@ -520,7 +520,13 @@ defmodule ZaqWeb.WidgetLifecycleBrowserTest do
 
     start_supervised!(spec)
     configured = configured_agent(endpoint)
-    :ok = Zaq.System.set_global_default_agent_id(configured.id)
+
+    {:ok, _} =
+      IncomingMessageRouting.upsert_rule(%{}, %{
+        routing_mode: :agent,
+        configured_agent_id: configured.id
+      })
+
     widget = widget(ctx, nil)
 
     HistoryBrowser.run!(

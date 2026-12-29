@@ -25,10 +25,22 @@ defmodule Zaq.Engine.IncomingMessageRouter do
   @doc "Routes an incoming-message event to its resolved destination."
   @spec route(Event.t()) :: Event.t()
   def route(%Event{request: %Incoming{} = incoming} = event) do
+    incoming = Incoming.normalize_content(incoming)
+
+    if Incoming.valid_content?(incoming) do
+      route_valid_input(event, incoming)
+    else
+      %{event | response: {:error, :invalid_input}, next_hop: nil}
+    end
+  end
+
+  def route(%Event{} = event),
+    do: %{event | response: {:error, {:invalid_request, event.request}}}
+
+  defp route_valid_input(event, incoming) do
     actor = preserve_invalid_person(event.actor, incoming.person)
     {incoming, actor} = discard_channel_person(incoming, actor)
     {incoming, person_resolved?} = resolve_person(incoming, event.opts)
-    resolution = IncomingMessageRouting.resolve(incoming, event.opts)
 
     event =
       event
@@ -36,13 +48,23 @@ defmodule Zaq.Engine.IncomingMessageRouter do
       |> Map.put(:actor, execution_actor(actor, incoming))
 
     case maybe_capture_history(event, person_resolved?) do
-      :ok -> apply_resolution(event, resolution, person_resolved?)
+      :ok -> resolve_and_apply(event, person_resolved?)
       {:error, reason} -> %{event | response: {:error, reason}, next_hop: nil}
     end
   end
 
-  def route(%Event{} = event),
-    do: %{event | response: {:error, {:invalid_request, event.request}}}
+  defp resolve_and_apply(event, person_resolved?) do
+    resolution =
+      IncomingMessageRouting.resolve(
+        event.request,
+        Keyword.put(event.opts, :routing_actor, event.actor)
+      )
+
+    case resolution do
+      {:error, reason} -> %{event | response: {:error, reason}, next_hop: nil}
+      decision -> apply_resolution(event, decision, person_resolved?)
+    end
+  end
 
   defp maybe_capture_history(
          %Event{opts: opts, request: %Incoming{} = incoming, actor: actor},
@@ -235,6 +257,11 @@ defmodule Zaq.Engine.IncomingMessageRouter do
     end
   end
 
+  defp apply_resolution(%Event{} = event, %{mode: :silent} = resolution, person_resolved?) do
+    %{event | response: :ok, next_hop: nil}
+    |> put_routing_assign(resolution, person_resolved?)
+  end
+
   defp apply_resolution(%Event{} = event, %{mode: :none} = resolution, person_resolved?) do
     event
     |> Map.put(:next_hop, nil)
@@ -244,9 +271,14 @@ defmodule Zaq.Engine.IncomingMessageRouter do
   end
 
   defp fire_terminal_event(%Event{} = event) do
-    event.opts
-    |> Keyword.get(:node_router, NodeRouter)
-    |> then(& &1.fire(event))
+    router = Keyword.get(event.opts, :node_router, NodeRouter)
+
+    opts =
+      if event.opts[:chat_eligibility] == true,
+        do: Keyword.delete(event.opts, :confidential),
+        else: event.opts
+
+    router.fire(%{event | opts: opts})
   end
 
   defp put_routing_assign(%Event{} = event, resolution, person_resolved?) do

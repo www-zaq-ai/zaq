@@ -2,16 +2,15 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRules do
   @moduledoc """
   Creates, updates, or clears incoming-message routing rules.
 
-  This is the standard tool command for `Zaq.Engine.IncomingMessageRoutingRule`.
-  It dispatches to the Engine node so BO screens, workflows, and configured agents
-  use the same validation and persistence path.
+  Dispatches fallback commands to Engine. Writes require a trusted Back Office
+  administrator or an explicit permission override in the execution context.
 
   Example:
 
       %{rules: [%{channel_config_id: 12, topic_id: "INBOX", routing_mode: "agent", configured_agent_id: 34}]}
 
-  Use `routing_mode: "none"` to disable routing at a scope and `"clear"` to delete
-  a rule. `"agent"` requires `configured_agent_id`.
+  Use `routing_mode: "none"` to make the fallback workflow-only and `"clear"`
+  to remove it. `"agent"` requires `configured_agent_id`.
   """
 
   @routing_modes ["agent", "none", "clear"]
@@ -101,7 +100,7 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRules do
   use Zaq.Engine.Workflows.Action,
     name: "upsert_incoming_routing_rules",
     description:
-      "Create, update, or clear incoming-message routing rules on the Engine node. Example rules: [%{channel_config_id: 12, topic_id: \"INBOX\", routing_mode: \"agent\", configured_agent_id: 34}]. Use routing_mode \"none\" to disable a scope and \"clear\" to delete a rule.",
+      "Create, update, or clear incoming-message routing fallbacks. Use routing_mode \"none\" for workflow-only handling and \"clear\" to remove a fallback.",
     schema: @schema,
     output_schema: @output_schema
 
@@ -187,10 +186,19 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRules do
   def run(_params, _context), do: {:error, "params must be a map"}
 
   defp dispatch_rules(rules, context) do
-    event =
-      Event.new(%{rules: rules}, :engine, opts: [action: :upsert_incoming_message_routing_rules])
+    context = context || %{}
 
-    node_router = MapUtils.fetch(context || %{}, :node_router) || NodeRouter
+    event =
+      Event.new(%{operation: :upsert_fallback, rules: rules}, :engine,
+        actor: MapUtils.fetch(context, :actor),
+        opts: [
+          action: :upsert_incoming_message_routing_rules,
+          confidential: true,
+          skip_permissions: MapUtils.fetch(context, :skip_permissions) == true
+        ]
+      )
+
+    node_router = MapUtils.fetch(context, :node_router) || NodeRouter
 
     node_router.dispatch(event)
     |> Map.get(:response)

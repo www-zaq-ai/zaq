@@ -558,13 +558,10 @@ mailbox. They must not resolve the destination agent or workflow; final routing 
 is resolved by Engine through `Zaq.Engine.IncomingMessageRouter` and
 `Zaq.Engine.IncomingMessageRoutingRule`.
 
-BO routing writes for global defaults, provider defaults, retrieval-channel assignments,
-and IMAP mailbox rules dispatch to Engine action `:upsert_incoming_message_routing_rules`.
-The registered tool `message.upsert_incoming_routing_rules` uses the same Engine dispatch
-path for agents and workflows. IMAP mailbox saves use the action's batch `rules` input.
-The People BO page uses the same action for person-scoped global, provider,
-retrieval-channel, and IMAP mailbox routing overrides; email person channels map to
-the receiving `email:imap` config, not `email:smtp` delivery config.
+Back Office manages routing one exact scope at a time through the
+[Engine routing write contract](engine.md#incoming-message-routing). Person
+overrides for email target the receiving `email:imap` config, not the
+`email:smtp` delivery config.
 
 ### `Zaq.Engine.Messages.Outgoing`
 
@@ -1044,18 +1041,27 @@ data-source connector refreshes also update capability data and failure state.
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.
 4. The `Chat` handlers fire: `on_new_mention`, `on_new_message`, `on_subscribed_message`, `on_reaction`.
-5. Registered message callbacks share an eligibility decision. Eligible messages enter Engine routing through `CommunicationBridge.route_incoming_message/4`; other human messages are captured without requesting a response.
+5. Registered message callbacks relay valid human messages through
+   `CommunicationBridge.route_incoming_message/4`. Engine decides whether to
+   request an agent, emit a workflow-only event, or capture history silently.
 
 Both ingress modes converge on the handlers registered in `register_handlers/3`: webhook-mode providers (Telegram) reach them through `Chat.handle_webhook_request/4`, listener-mode providers (Mattermost, Discord) through `Chat.route_event/4`. Reaction normalization belongs to the adapter and `Jido.Chat.EventNormalizer` — never to ZAQ.
 
-For non-DM thread replies, a ZAQ-authored root is an independent admission trigger.
-Root authorship is compared with the configured bot user ID through the adapter's
-message-fetch contract. Missing bot identity, unsupported lookup, inaccessible
-roots, and lookup failures leave admission to an explicit bot mention or a
-verified exact reply. Configured message patterns apply only to messages without
-a thread ID. ZAQ participating later in someone else's thread does not establish
-root ownership.
-DM handling remains independent of root authorship.
+Registered message handlers carry connector-scoped chat evidence in
+`Incoming.routing_context.chat_evidence`. The evidence distinguishes explicit
+bot mentions from adapter-reported mentions, exact replies from thread-root
+authorship, and observed false values from unavailable evidence. Subscription
+and ingress path are not routing facts. `Incoming.routing_facts/1` adds verified
+conversation type, text presence and known attachment classifications from
+Record metadata. Conditions receive only typed facts; they do not receive
+message text or downloaded media.
+
+For thread replies without direct addressing, Channels checks root authorship
+against the configured bot user ID using the adapter's message-fetch contract.
+An unsupported or unsuccessful lookup leaves root authorship unknown. The
+default Engine workflow uses this evidence and applies configured pattern
+matches only outside threads. Participating later in someone else's thread
+does not establish root ownership.
 
 ### Reaction flow
 
@@ -1118,7 +1124,6 @@ All cross-service calls are overridable via Application env:
 | Key                                 | Default                            |
 | ----------------------------------- | ---------------------------------- |
 | `:chat_bridge_node_router_module`   | `Zaq.NodeRouter`                   |
-| `:chat_bridge_router_module`        | `Zaq.Channels.CommunicationBridge` |
 | `:chat_bridge_accounts_module`      | `Zaq.Accounts`                     |
 | `:chat_bridge_permissions_module`   | `Zaq.Accounts.Permissions`         |
 | `:pipeline_hooks_module`            | `Zaq.Hooks`                        |

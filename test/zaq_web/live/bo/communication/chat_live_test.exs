@@ -14,6 +14,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
   alias Zaq.Channels.Web.Message, as: WebMessage
   alias Zaq.Engine.Conversations
   alias Zaq.Engine.Conversations.Message
+  alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Engine.Messages.Outgoing
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
@@ -238,7 +239,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
         enabled_tool_keys: []
       })
 
-    :ok = Zaq.System.set_global_default_agent_id(configured_agent.id)
+    {:ok, _} =
+      IncomingMessageRouting.upsert_rule(%{}, %{
+        routing_mode: :agent,
+        configured_agent_id: configured_agent.id
+      })
 
     on_exit(fn ->
       Application.delete_env(:zaq, :chat_live_node_router_module)
@@ -1128,7 +1133,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
   test "unbound BO callers keep no-answer acknowledgements without a delivery descriptor", %{
     user: user
   } do
-    :ok = Zaq.System.set_global_default_agent_id(nil)
+    {:ok, _} = IncomingMessageRouting.delete_rule(%{})
 
     assert :ok =
              BridgeClient.dispatch_message(
@@ -1149,7 +1154,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChatLiveTest do
   test "an exhausted route releases the composer without adding an assistant answer", %{
     conn: conn
   } do
-    :ok = Zaq.System.set_global_default_agent_id(nil)
+    {:ok, _} = IncomingMessageRouting.delete_rule(%{})
     {:ok, view, _html} = live(conn, ~p"/bo/chat")
     before_messages = :sys.get_state(view.pid).socket.assigns.messages
 
