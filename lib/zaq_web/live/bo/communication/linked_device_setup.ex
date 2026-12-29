@@ -255,7 +255,7 @@ defmodule ZaqWeb.Live.BO.Communication.LinkedDeviceSetup do
         actor: actor,
         target_node: attempt.session && node(attempt.session),
         opts: [
-          action: :authenticate_linked_device,
+          action: :auth_handshake,
           confidential: true,
           pairing_owner: owner,
           pairing_attempt: attempt.id,

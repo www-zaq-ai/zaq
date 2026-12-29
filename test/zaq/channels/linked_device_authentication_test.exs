@@ -831,7 +831,7 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     |> Event.new(:channels,
       actor: opts[:actor],
       opts: [
-        action: :authenticate_linked_device,
+        action: :auth_handshake,
         confidential: Keyword.get(opts, :confidential, true),
         pairing_owner: opts[:owner],
         pairing_attempt: opts[:attempt],

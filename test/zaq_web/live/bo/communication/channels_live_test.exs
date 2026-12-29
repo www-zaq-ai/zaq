@@ -467,7 +467,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
     test_pid = self()
 
     stub(Zaq.NodeRouterMock, :dispatch, fn event ->
-      if event.opts[:action] == :authenticate_linked_device do
+      if event.opts[:action] == :auth_handshake do
         send(test_pid, {:pairing_command, self(), event})
 
         receive do

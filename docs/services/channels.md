@@ -1014,14 +1014,15 @@ callbacks. CommunicationBridge routes targets/options without owning those contr
 The optional `Bridge.auth_handshake/2` callback supports saved connector
 configuration and provisional authentication. `DataSourceBridge.auth_handshake/2`
 keeps the configured entry point. Its callback receives the saved runtime config
-and the original params. The confidential linked-device Action checks that the
-current BO user is a super admin and passes the provider and trusted owner/attempt
-tuple separately from the request. The Channels registry's
+and the original params. The Channels `:auth_handshake` event accepts a provider
+and params for configured authentication. For provisional sign-in, `Channels.Api`
+requires confidential dispatch and verifies that the current BO user is a super admin.
+It passes the provider and trusted owner/attempt tuple separately from the request. The Channels registry's
 `ingress_mode: :linked_device` selects provisional authentication.
 JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`.
 Confirmation uses the displayed account ID and the original session owner.
-The private sink delegates authentication requests to `AuthenticateLinkedDevice`.
-On `:persist`, the Action saves the [encrypted organization grant](engine.md#linked-device-storage)
+`JidoChatBridge` handles private authentication and storage callbacks synchronously.
+On `:persist`, the bridge saves the [encrypted organization grant](engine.md#linked-device-storage)
 through Engine, then asks BO to save the connector through `ChannelConfigPersistence`.
 These confidential calls commit separately. Retrying the same pairing attempt
 reuses the saved credential and connector. The adapter receives the connector

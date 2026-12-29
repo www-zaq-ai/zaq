@@ -3,7 +3,7 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
   use ExUnitProperties
 
   alias Zaq.Accounts.People
-  alias Zaq.Channels.{Bridge, DataSourceBridge, DiskBridge, EmailBridge, JidoConnectBridge}
+  alias Zaq.Channels.{Api, Bridge, DataSourceBridge, DiskBridge, EmailBridge, JidoConnectBridge}
   alias Zaq.CommunicationFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
@@ -525,6 +525,21 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
   end
 
   describe "shared authentication handshake" do
+    test "the generic Channels event forwards configured authentication parameters" do
+      insert_data_source_config(:google_drive)
+      params = %{"scope" => "read"}
+
+      event =
+        Event.new(%{provider: :google_drive, params: params}, :channels,
+          opts: [action: :auth_handshake]
+        )
+
+      assert %{request: nil, response: {:ok, %{provider: "google_drive"}}} =
+               Api.handle_event(event, :auth_handshake, nil)
+
+      assert_received {:auth_handshake, "google_drive", ^params}
+    end
+
     test "configured dispatch forwards the provider config and params to a legacy callback" do
       insert_data_source_config(:google_drive)
       params = %{"scope" => "read", "context" => %{"provider" => "other"}}
