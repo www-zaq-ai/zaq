@@ -38,7 +38,7 @@ defmodule Zaq.Engine.Messages.Incoming do
   ]
 
   @type t :: %__MODULE__{
-          content: String.t(),
+          content: String.t() | nil,
           channel_id: String.t(),
           author_id: String.t() | nil,
           author_name: String.t() | nil,
@@ -64,7 +64,7 @@ defmodule Zaq.Engine.Messages.Incoming do
       content: fetch_required!(attrs, :content),
       channel_id: attrs |> fetch_required!(:channel_id) |> ConversationIdentity.normalize(),
       provider: fetch_required!(attrs, :provider),
-      attachments: normalize_attachments(fetch_optional(attrs, :attachments)),
+      attachments: fetch_optional(attrs, :attachments),
       author_id: fetch_optional(attrs, :author_id),
       author_name: fetch_optional(attrs, :author_name),
       thread_id: attrs |> fetch_optional(:thread_id) |> ConversationIdentity.normalize(),
@@ -78,8 +78,44 @@ defmodule Zaq.Engine.Messages.Incoming do
       metadata: metadata
     }
 
-    put_telemetry_dimensions(incoming, attrs)
+    incoming
+    |> normalize_content()
+    |> put_telemetry_dimensions(attrs)
   end
+
+  @doc "Canonicalizes blank attachment-only content without altering nonblank text."
+  @spec normalize_content(t()) :: t()
+  def normalize_content(%__MODULE__{content: content, attachments: attachments} = incoming) do
+    {content, attachments} = normalize_content(content, attachments)
+    %{incoming | content: content, attachments: attachments}
+  end
+
+  @doc "Normalizes content and attachment fields before constructing an incoming message."
+  @spec normalize_content(term(), term()) :: {term(), [Record.t()]}
+  def normalize_content(content, attachments) do
+    attachments = normalize_attachments(attachments)
+
+    if blank_content?(content) do
+      valid_attachments = Enum.filter(attachments, &valid_attachment?/1)
+      content = if valid_attachments == [], do: content, else: ""
+      {content, valid_attachments}
+    else
+      {content, attachments}
+    end
+  end
+
+  @doc "Checks canonical incoming payloads for text or at least one attachment."
+  @spec valid_content?(t()) :: boolean()
+  def valid_content?(%__MODULE__{content: content, attachments: attachments}) do
+    text_present?(content) or (content == "" and match?([_ | _], attachments))
+  end
+
+  @doc "Returns whether the given content contains any non-whitespace text."
+  @spec text_present?(term()) :: boolean()
+  def text_present?(content), do: is_binary(content) and String.trim(content) != ""
+
+  defp blank_content?(nil), do: true
+  defp blank_content?(content), do: is_binary(content) and not text_present?(content)
 
   @doc "Returns the ZAQ Person ID carried by the incoming message, if resolved."
   @spec person_id(t()) :: integer() | nil
@@ -88,6 +124,70 @@ defmodule Zaq.Engine.Messages.Incoming do
   @doc "Returns resolved team IDs from the incoming message person payload."
   @spec team_ids(t()) :: [integer()]
   def team_ids(%__MODULE__{person: person}), do: ActorNormalizer.team_ids(%{person: person})
+
+  @doc "Describes the fact keys and value types available to routing conditions."
+  @spec routing_fact_types() :: map()
+  def routing_fact_types do
+    boolean_facts = Map.new(RoutingContext.chat_evidence_fields(), &{&1, :boolean})
+
+    Map.merge(boolean_facts, %{
+      "has_text" => :boolean,
+      "has_attachments" => :boolean,
+      "conversation_type" => {:enum, ~w(one_to_one room recipient_addressed)},
+      "attachment_mime_types" => :string_list,
+      "attachment_media_categories" => :string_list
+    })
+  end
+
+  @doc "Projects normalized routing facts and known attachment classifications without exposing content."
+  @spec routing_facts(t()) :: map()
+  def routing_facts(%__MODULE__{
+        content: content,
+        routing_context: context,
+        attachments: attachments
+      }) do
+    context = RoutingContext.normalize(context)
+
+    {mime_types, categories} =
+      attachments |> Enum.map(&attachment_classification/1) |> Enum.unzip()
+
+    facts =
+      Map.merge(context.chat_evidence, %{
+        "has_text" => text_present?(content),
+        "has_attachments" => attachments != [],
+        "attachment_mime_types" => known_values(mime_types),
+        "attachment_media_categories" => known_values(categories)
+      })
+
+    case context.conversation_type do
+      nil -> facts
+      type -> Map.put(facts, "conversation_type", Atom.to_string(type))
+    end
+  end
+
+  defp attachment_classification(%Record{mime_type: type, attributes: attributes}) do
+    case normalized_mime_type(type) do
+      {mime_type, category} -> {mime_type, category}
+      nil -> {nil, known_media_category(attributes)}
+    end
+  end
+
+  defp normalized_mime_type(type) when is_binary(type) do
+    [base | _parameters] = String.split(type, ";", parts: 2)
+    mime_type = base |> String.trim() |> String.downcase()
+
+    case Regex.run(~r/\A([a-z0-9!#$&^_.+-]+)\/[a-z0-9!#$&^_.+-]+\z/, mime_type) do
+      [_, category] -> {mime_type, category}
+      nil -> nil
+    end
+  end
+
+  defp normalized_mime_type(_), do: nil
+
+  defp known_media_category(%{"media_kind" => kind}) when kind in ~w(image audio video), do: kind
+  defp known_media_category(_), do: nil
+
+  defp known_values(values), do: values |> Enum.reject(&is_nil/1) |> Enum.uniq() |> Enum.sort()
 
   defp put_telemetry_dimensions(%__MODULE__{} = incoming, attrs) do
     dimensions = build_telemetry_dimensions(incoming, attrs)
@@ -180,6 +280,11 @@ defmodule Zaq.Engine.Messages.Incoming do
     do: Enum.filter(attachments, &match?(%Record{}, &1))
 
   defp normalize_attachments(_), do: []
+
+  defp valid_attachment?(%Record{id: id, kind: kind}),
+    do: text_present?(id) and is_atom(kind) and not is_nil(kind)
+
+  defp valid_attachment?(_), do: false
 
   defp normalize_content_filter(list) when is_list(list) do
     Enum.filter(list, &is_binary/1)

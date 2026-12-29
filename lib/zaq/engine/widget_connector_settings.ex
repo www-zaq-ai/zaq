@@ -4,15 +4,14 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
 
   The confidential BO Action authenticates the caller. This context fixes the
   provider/kind, locks mutations against an existing lifecycle revision, uses
-  ChannelConfig encryption and IncomingMessageRouting, and returns allowlisted
+  ChannelConfig encryption, and returns allowlisted
   snapshots. Only successful key generation/rotation returns a plaintext key,
   once, for the administrator to provision to the host backend. Runtime failures
   after persistence are pending warnings, never false rollbacks.
   """
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.ConnectorConfig.{LiveUpdates, WidgetSettings}
-  alias Zaq.Engine.{ChannelConfig, ConnectorLifecycle, IncomingMessageRouting, LiveUpdateSettings}
+  alias Zaq.Engine.{ChannelConfig, ConnectorLifecycle, LiveUpdateSettings}
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.Repo
@@ -20,7 +19,7 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
   alias Zaq.Utils.ParseUtils
 
   @provider "web_widget"
-  @fields ~w(name enabled display_name allowed_domains agent_id identity_issuer identity_audience same_site live_updates)
+  @fields ~w(name enabled display_name allowed_domains identity_issuer identity_audience same_site live_updates)
 
   @doc "Executes an authenticated management request through the owning BO Action."
   def execute(request, opts \\ [])
@@ -154,8 +153,7 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
              opts
            ),
          :ok <- require_authentication_key(config, Ecto.Changeset.get_field(changeset, :enabled)),
-         {:ok, saved} <- persist_changeset(changeset),
-         :ok <- persist_routing(saved.id, params) do
+         {:ok, saved} <- persist_changeset(changeset) do
       persist_live_updates(saved, params)
     end
   end
@@ -230,18 +228,6 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
     end
   end
 
-  defp persist_routing(id, %{"agent_id" => choice}) do
-    with {:ok, normalized} <- AgentRouting.validate_choice(choice),
-         command = AgentRouting.rule_attrs(%{channel_config_id: id}, normalized),
-         {:ok, _} <- IncomingMessageRouting.apply_rule_commands([command]) do
-      :ok
-    else
-      {:error, _} -> {:error, :invalid_agent}
-    end
-  end
-
-  defp persist_routing(_id, _params), do: :ok
-
   defp enablement(%{"enabled" => value}, opts) do
     case Ecto.Type.cast(:boolean, value) do
       {:ok, true} -> enablement_prerequisites(opts)
@@ -315,8 +301,7 @@ defmodule Zaq.Engine.WidgetConnectorSettings do
       live_updates: projected_live_updates(config.settings),
       key_present?: key_present?(config),
       key_rotated_at: Map.get(config.settings || %{}, "key_rotated_at"),
-      revision: descriptor.revision,
-      agent_id: config |> ChannelConfig.get_provider_agent_choice() |> AgentRouting.select_value()
+      revision: descriptor.revision
     }
   end
 

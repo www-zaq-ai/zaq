@@ -297,6 +297,15 @@ Ecto.Adapters.SQL.Sandbox.allow(Zaq.Repo, self(), pid)
 Never call SQL Sandbox from a production module or from `init/1`. Use shared sandbox mode
 only in `async: false` tests where explicit ownership cannot model the process tree.
 
+When a test verifies committed state across independent database connections or
+stops an Engine process while another process must still access the database,
+use `Zaq.TestSupport.EngineRuntimeCase`. It runs a real Engine peer with an
+ordinary pool against a disposable, migrated PostgreSQL database. The test can
+read committed state through an independent observer. Synchronize on process
+monitors or lifecycle events, and keep intentional database-unavailability
+tests separate from normal startup and shutdown tests. Pass the module
+namespaces under test so coverage runs include their code executed in the peer.
+
 Prefer factories or builders that produce valid records, then override only fields
 relevant to the scenario. Use changesets or public contexts when their behavior matters;
 insert directly only when the test is intentionally arranging unrelated persisted state.

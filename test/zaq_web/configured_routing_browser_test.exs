@@ -36,8 +36,12 @@ defmodule ZaqWeb.ConfiguredRoutingBrowserTest do
       ChunkLanguages.invalidate()
       on_exit(fn -> ChunkLanguages.invalidate() end)
 
-      user = user_fixture()
+      user = admin_fixture()
       {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
+
+      assert {:ok, _} =
+               ZaqSystem.save_rag_model_config(:reranking, %{credential_id: nil, model: nil})
+
       {:ok, document} = Document.create(%{source: "routing-#{engine}/guide.md"})
       {:ok, _} = Permissions.grant_public(document)
 

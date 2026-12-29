@@ -659,6 +659,11 @@ defmodule Zaq.Channels.CommunicationBridge do
       |> maybe_put_event_opt(:node_router, Keyword.get(opts, :node_router))
       |> maybe_put_event_opt(:agent_hop_type, Keyword.get(opts, :agent_hop_type))
 
+    event_opts =
+      if opts[:chat_eligibility] == true,
+        do: event_opts ++ [chat_eligibility: true, confidential: true],
+        else: event_opts
+
     Event.new(msg, :engine,
       type: :sync,
       name: :incoming_message_routing_requested,
@@ -672,7 +677,8 @@ defmodule Zaq.Channels.CommunicationBridge do
       %Event{response: {:error, _} = error} ->
         error
 
-      %Event{next_hop: nil, assigns: %{"incoming_message_routing" => %{"mode" => "none"}}} ->
+      %Event{next_hop: nil, assigns: %{"incoming_message_routing" => %{"mode" => mode}}}
+      when mode in ["none", "silent"] ->
         no_answer_receipt(opts)
 
       %Event{response: %Outgoing{} = outgoing} ->

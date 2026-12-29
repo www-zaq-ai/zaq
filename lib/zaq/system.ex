@@ -18,7 +18,6 @@ defmodule Zaq.System do
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.Credential
   alias Zaq.Engine.Connect.Grant
-  alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Engine.Telemetry.Collector
   alias Zaq.Event
   alias Zaq.Ingestion.Chunk
@@ -129,38 +128,6 @@ defmodule Zaq.System do
          {:ok, _config} <- set_config(@grpc_max_message_bytes_key, bytes) do
       :ok
     end
-  end
-
-  @doc "Returns the global agent ID, or nil; `include_none: true` distinguishes an explicit None rule."
-  @spec get_global_default_agent_id(keyword()) :: integer() | nil | :none
-  def get_global_default_agent_id(opts \\ []) do
-    case IncomingMessageRouting.get_rule(%{}) do
-      %{routing_mode: :agent, configured_agent_id: configured_agent_id} -> configured_agent_id
-      %{routing_mode: :none} -> if Keyword.get(opts, :include_none, false), do: :none
-      _ -> nil
-    end
-  end
-
-  @doc "Sets or clears globally configured default agent id."
-  @spec set_global_default_agent_id(integer() | String.t() | nil) :: :ok | {:error, term()}
-  def set_global_default_agent_id(agent_id) do
-    rule =
-      case ParseUtils.parse_optional_int(agent_id, nil) do
-        nil -> %{routing_mode: :clear}
-        id -> %{routing_mode: :agent, configured_agent_id: id}
-      end
-
-    case dispatch_incoming_routing_rules([rule]) do
-      {:ok, _result} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp dispatch_incoming_routing_rules(rules) do
-    %{rules: rules, raw_errors: true}
-    |> Event.new(:engine, opts: [action: :upsert_incoming_message_routing_rules])
-    |> NodeRouter.dispatch()
-    |> Map.get(:response)
   end
 
   @doc "Returns globally configured base URL, or nil when unset."

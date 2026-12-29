@@ -58,6 +58,24 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
       end
     end
 
+    test "contains returns a boolean for matching, absent and non-list facts" do
+      comparison = %{"key" => "attachment_mime_types", "op" => "contains", "value" => "image/png"}
+
+      for {input, passed} <- [
+            {%{"attachment_mime_types" => ["audio/mpeg", "image/png"]}, true},
+            {%{"attachment_mime_types" => "image/png"}, false},
+            {%{"attachment_mime_types" => []}, false},
+            {%{}, false}
+          ] do
+        assert {:ok, %{passed: ^passed}} =
+                 ActionContract.execute(
+                   Condition,
+                   %{"input" => input, "conditions" => [comparison], "on_fail" => "continue"},
+                   @ctx
+                 )
+      end
+    end
+
     property "rejects unsupported resolved inputs before applying condition defaults" do
       invalid = one_of([integer(), float(), boolean(), constant(nil), list_of(integer())])
 
@@ -207,6 +225,21 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
       conditions = [%{"key" => "name", "op" => "empty"}]
 
       assert {:ok, %{passed: true}} = Condition.run(%{input: input, conditions: conditions}, @ctx)
+    end
+
+    test "presence compares missing and observed values without treating false as empty" do
+      for {input, default, empty?} <- [
+            {%{}, nil, true},
+            {%{"flag" => nil}, false, true},
+            {%{"flag" => false}, nil, false},
+            {%{"flag" => true}, nil, false},
+            {%{}, false, false}
+          ],
+          {op, expected} <- [{"empty", empty?}, {"not_empty", not empty?}] do
+        comparison = %{"key" => "flag", "op" => op, "default" => default}
+        params = %{input: input, conditions: [comparison], on_fail: :continue}
+        assert {:ok, %{passed: ^expected}} = Condition.run(params, @ctx)
+      end
     end
 
     test "defaults to eq when op is omitted" do
@@ -414,7 +447,7 @@ defmodule Zaq.Agent.Tools.Workflow.ConditionTest do
                  @ctx
                )
 
-      assert {:ok, %{passed: false}} =
+      assert {:ok, %{passed: true}} =
                Condition.run(
                  %{input: %{}, conditions: [%{key: "flag", op: :empty}], on_fail: :continue},
                  @ctx

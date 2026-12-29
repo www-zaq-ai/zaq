@@ -80,6 +80,32 @@ defmodule Zaq.Engine.Workflows.EdgeConditionTest do
     end
   end
 
+  describe "contains" do
+    test "matches a scalar member of an actual list" do
+      assert EdgeCondition.evaluate(:contains, ["audio/mpeg", "image/png", 1], "image/png")
+      assert EdgeCondition.evaluate("contains", [false], false)
+      refute EdgeCondition.evaluate(:contains, [1.0], 1)
+      refute EdgeCondition.evaluate(:contains, ["image/jpeg"], "image/png")
+      refute EdgeCondition.evaluate(:contains, [], "image/png")
+      refute EdgeCondition.evaluate(:contains, "image/png", "image/png")
+      refute EdgeCondition.evaluate(:contains, nil, "image/png")
+      assert EdgeCondition.evaluate(:in, "image/png", ["image/png"])
+    end
+
+    test "rejects non-scalar operands and date casting" do
+      for value <- [nil, [], %{}, :image] do
+        refute EdgeCondition.changeset(%{field: "attachments", op: :contains, value: value}).valid?
+      end
+
+      refute EdgeCondition.changeset(%{
+               field: "dates",
+               op: :contains,
+               type: :date,
+               value: "2026-12-25"
+             }).valid?
+    end
+  end
+
   describe "evaluate/3 — :neq" do
     test "returns true when not equal" do
       assert EdgeCondition.evaluate(:neq, "male", "female")

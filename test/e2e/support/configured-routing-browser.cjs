@@ -13,15 +13,13 @@ async function main() {
     const context = await browser.newContext({ baseURL, viewport: { width: 1280, height: 900 } })
     const page = await context.newPage()
     await loginToBackOffice(page, { username: opts.username, password: "StrongPass1!", returnTo: `${baseURL}/bo/system-config?tab=global` })
-    const global = page.locator("#global-default-agent-select")
+    const global = page.locator("#global-incoming-routing")
     await expect(global).toContainText("Unconfigured")
     await expect(global).not.toContainText("Default Zaq Agent")
-    await pickSearchableSelect(page, "#global-default-agent-select", opts.agent_name, { searchable: false })
-    await page.locator("form[phx-submit='save_global_default_agent']").evaluate(form => form.requestSubmit())
-    await waitForLiveViewSettled(page)
+    await saveGlobalRoute(page, opts.agent_name)
     await page.reload()
     await waitForLiveViewConnected(page)
-    await expect(page.locator("#global-default-agent-select-trigger")).toContainText(opts.agent_name)
+    await expectGlobalRoute(page, opts.agent_name)
 
     await page.goto(`${baseURL}/bo/chat`)
     await waitForLiveViewConnected(page)
@@ -32,21 +30,20 @@ async function main() {
 
     await page.goto(`${baseURL}/bo/system-config?tab=global`)
     await waitForLiveViewConnected(page)
-    await pickSearchableSelect(page, "#global-default-agent-select", "Unconfigured", { searchable: false })
-    await page.locator("form[phx-submit='save_global_default_agent']").evaluate(form => form.requestSubmit())
-    await waitForLiveViewSettled(page)
+    await global.getByRole("button", { name: "Manage rules" }).click()
+    await page.locator("#global-incoming-routing-dialog").getByRole("button", { name: "Remove rule 1" }).click()
+    await page.locator("#global-incoming-routing-dialog").getByRole("button", { name: "Save rules" }).click()
+    await expect(global).toContainText("Unconfigured")
     await page.reload()
     await waitForLiveViewConnected(page)
-    await expect(page.locator("#global-default-agent-select-trigger")).toContainText("Unconfigured")
+    await expect(global).toContainText("Unconfigured")
     await checkpoint("global-clear")
 
     // Explicit None is not the cleared root: it survives activation and a retry.
-    await pickSearchableSelect(page, "#global-default-agent-select", "None", { searchable: false })
-    await page.locator("form[phx-submit='save_global_default_agent']").evaluate(form => form.requestSubmit())
-    await waitForLiveViewSettled(page)
+    await saveGlobalRoute(page, "None")
     await page.reload()
     await waitForLiveViewConnected(page)
-    await expect(page.locator("#global-default-agent-select input[data-select-value]")).toHaveValue("none")
+    await expectGlobalRoute(page, "None")
     await checkpoint("explicit-global-none")
 
     await page.goto(`${baseURL}/bo/dashboard`)
@@ -61,7 +58,7 @@ async function main() {
 
     await page.goto(`${baseURL}/bo/system-config?tab=global`)
     await waitForLiveViewConnected(page)
-    await expect(page.locator("#global-default-agent-select input[data-select-value]")).toHaveValue("none")
+    await expectGlobalRoute(page, "None")
 
     // A deliberate configured selection still works even when the root is None.
     await page.goto(`${baseURL}/bo/chat`)
@@ -107,6 +104,27 @@ async function main() {
   } finally {
     await browser.close()
   }
+}
+
+async function saveGlobalRoute(page, destination) {
+  const global = page.locator("#global-incoming-routing")
+  const dialog = page.locator("#global-incoming-routing-dialog")
+  await global.getByRole("button", { name: "Manage rules" }).click()
+  await dialog.getByRole("button", { name: "Add rule" }).click()
+  await pickSearchableSelect(page, "#global-incoming-routing-mode", "Always", { searchable: false })
+  await pickSearchableSelect(page, "#global-incoming-routing-destination", destination, { searchable: false })
+  await dialog.getByRole("button", { name: "Apply to draft" }).click()
+  await dialog.getByRole("button", { name: "Save rules" }).click()
+  await expect(global).toContainText("1 rule")
+}
+
+async function expectGlobalRoute(page, destination) {
+  const global = page.locator("#global-incoming-routing")
+  const dialog = page.locator("#global-incoming-routing-dialog")
+  await expect(global).toContainText("1 rule")
+  await global.getByRole("button", { name: "Manage rules" }).click()
+  await expect(dialog.locator("ol > li")).toContainText(`Always → ${destination}`)
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
 }
 
 async function ask(page, question) {

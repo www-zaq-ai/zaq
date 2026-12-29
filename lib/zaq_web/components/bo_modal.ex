@@ -15,7 +15,8 @@ defmodule ZaqWeb.Components.BOModal do
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
 
   attr :id, :string, default: nil
-  attr :cancel_event, :string, required: true
+  attr :cancel_event, :any, required: true
+  attr :escape_scope, :atom, values: [:window, :dialog], default: :window
   attr :title, :string, default: nil
   attr :title_id, :string, default: nil
   attr :max_width_class, :string, default: "zaq-modal--width-sm"
@@ -40,7 +41,8 @@ defmodule ZaqWeb.Components.BOModal do
     <div
       id={@id}
       class="zaq-bo-modal-overlay"
-      phx-window-keydown={@cancel_event}
+      phx-window-keydown={if(@escape_scope == :window, do: @cancel_event)}
+      phx-keydown={if(@escape_scope == :dialog, do: @cancel_event)}
       phx-key="Escape"
       {@rest}
     >
@@ -73,7 +75,7 @@ defmodule ZaqWeb.Components.BOModal do
 
   attr :title, :string, required: true
   attr :title_id, :string, default: nil
-  attr :cancel_event, :string, required: true
+  attr :cancel_event, :any, required: true
 
   slot :actions, doc: "Optional controls rendered before the close button."
 
@@ -152,8 +154,9 @@ defmodule ZaqWeb.Components.BOModal do
   end
 
   attr :id, :string, default: nil
-  attr :cancel_event, :string, required: true
+  attr :cancel_event, :any, required: true
   attr :title, :string, required: true
+  attr :escape_scope, :atom, values: [:window, :dialog], default: :window
   attr :max_width_class, :string, default: "zaq-modal--width-3xl"
   attr :panel_class, :string, default: ""
   attr :body_class, :string, default: ""
@@ -168,6 +171,7 @@ defmodule ZaqWeb.Components.BOModal do
     <.modal_shell
       id={@id}
       cancel_event={@cancel_event}
+      escape_scope={@escape_scope}
       max_width_class={@max_width_class}
       panel_base_class="zaq-modal zaq-modal--flush zaq-modal--form"
       panel_class={@panel_class}

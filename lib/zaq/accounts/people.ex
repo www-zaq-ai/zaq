@@ -19,6 +19,8 @@ defmodule Zaq.Accounts.People do
   alias Zaq.Accounts.Team
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect.PersonLifecycle
+  alias Zaq.Engine.IncomingMessageRouting
+  alias Zaq.Engine.RoutingWorkflowReferences
   alias Zaq.Repo
 
   # ── People ──────────────────────────────────────────────────────────────
@@ -661,7 +663,9 @@ defmodule Zaq.Accounts.People do
 
   def delete_person(%Person{} = person) do
     PersonMerger.transaction(fn ->
+      RoutingWorkflowReferences.lock_mutations()
       PersonLifecycle.delete_people([person.id])
+      IncomingMessageRouting.delete_person_rules([person.id]) |> linked!()
       Repo.delete(person) |> linked!()
     end)
   end
@@ -712,9 +716,12 @@ defmodule Zaq.Accounts.People do
   end
 
   defp delete_people_group(ids) do
+    RoutingWorkflowReferences.lock_mutations()
     people = delete_participants(ids)
+    persisted_ids = Enum.map(people, fn {_, person} -> person.id end)
     # Lock the whole group's credentials once to preserve canonical lock order.
-    PersonLifecycle.delete_people(Enum.map(people, fn {_, person} -> person.id end))
+    PersonLifecycle.delete_people(persisted_ids)
+    IncomingMessageRouting.delete_person_rules(persisted_ids) |> linked!()
 
     Enum.each(people, fn {id, person} ->
       case Repo.delete(person) do

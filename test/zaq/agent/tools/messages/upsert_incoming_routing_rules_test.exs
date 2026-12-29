@@ -25,15 +25,20 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRulesTest do
 
     test "dispatches rules to the Engine node" do
       rules = [%{channel_config_id: 12, topic_id: "INBOX", routing_mode: "none"}]
+      actor = %{kind: :system, subject: "admin workflow"}
+      context = %{node_router: FakeNodeRouter, actor: actor, skip_permissions: true}
 
       assert {:ok, %{count: 1, results: [%{status: "upserted", rule: rule}]}} =
-               UpsertIncomingRoutingRules.run(%{rules: rules}, %{node_router: FakeNodeRouter})
+               UpsertIncomingRoutingRules.run(%{rules: rules}, context)
 
       assert is_nil(rule)
       assert_receive {:dispatched, event}
       assert event.next_hop.destination == :engine
       assert event.opts[:action] == :upsert_incoming_message_routing_rules
-      assert event.request == %{rules: rules}
+      assert event.opts[:confidential] == true
+      assert event.opts[:skip_permissions] == true
+      assert event.actor == actor
+      assert event.request == %{operation: :upsert_fallback, rules: rules}
     end
 
     test "is callable through Jido Exec with string-keyed JSON rule params" do
@@ -52,8 +57,10 @@ defmodule Zaq.Agent.Tools.Messages.UpsertIncomingRoutingRulesTest do
                Jido.Exec.run(UpsertIncomingRoutingRules, params, %{node_router: FakeNodeRouter})
 
       assert_receive {:dispatched, event}
+      assert event.opts[:skip_permissions] == false
 
       assert event.request == %{
+               operation: :upsert_fallback,
                rules: [
                  %{
                    person_id: 1,

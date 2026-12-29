@@ -20,9 +20,8 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
   alias Zaq.Agent.Skills
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.ChannelConfig
-  alias Zaq.Engine.IncomingMessageRoutingRule
+  alias Zaq.Engine.{IncomingMessageRouting, IncomingMessageRoutingRule}
   alias Zaq.Repo
-  alias Zaq.System, as: ZaqSystem
   alias ZaqWeb.Live.BO.AI.AgentsLive
 
   defmodule TokenBudgetGoogleModels do
@@ -787,11 +786,11 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
       configured_agent_id: agent.id
     })
 
-    previous_default_agent_id = ZaqSystem.get_global_default_agent_id()
-    :ok = ZaqSystem.set_global_default_agent_id(nil)
-    on_exit(fn -> ZaqSystem.set_global_default_agent_id(previous_default_agent_id) end)
-
-    :ok = ZaqSystem.set_global_default_agent_id(agent.id)
+    {:ok, _} =
+      IncomingMessageRouting.upsert_rule(%{}, %{
+        routing_mode: :agent,
+        configured_agent_id: agent.id
+      })
 
     {:ok, view, _html} = live(conn, ~p"/bo/agents")
 
@@ -2813,11 +2812,11 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLiveTest do
         advanced_options: %{}
       })
 
-    previous_default_agent_id = ZaqSystem.get_global_default_agent_id()
-    :ok = ZaqSystem.set_global_default_agent_id(nil)
-    :ok = ZaqSystem.set_global_default_agent_id(agent.id)
-
-    on_exit(fn -> ZaqSystem.set_global_default_agent_id(previous_default_agent_id) end)
+    {:ok, _} =
+      IncomingMessageRouting.upsert_rule(%{}, %{
+        routing_mode: :agent,
+        configured_agent_id: agent.id
+      })
 
     {:ok, view, _html} = live(conn, ~p"/bo/agents")
 

@@ -6,6 +6,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
   import Zaq.AccountsFixtures
   import Zaq.CommunicationFixtures
   import Zaq.SystemConfigFixtures
+  import ZaqWeb.RoutingRulesHelpers
 
   alias Zaq.Accounts
   alias Zaq.Accounts.People
@@ -13,7 +14,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
   alias Zaq.Accounts.PeoplePermissions
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Accounts.PersonSession
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.RetrievalChannel
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRouting
@@ -817,7 +817,9 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     assert render(view) =~ channel_identifier
   end
 
-  test "edit person modal saves person-scoped global routing", %{conn: conn} do
+  test "editing a person ignores a stale routing selector and preserves the saved rule", %{
+    conn: conn
+  } do
     person = person_fixture(%{"full_name" => "Routed Person"})
     agent = create_conversation_agent(true, "people-global")
 
@@ -827,27 +829,32 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     |> element("[phx-click='select_person'][phx-value-id='#{person.id}']")
     |> render_click()
 
+    id = "person-routing-#{person.id}"
+    assert has_element?(view, "##{id}", "0 rules")
+    editor = routing_editor(view, id)
+    add_always(editor, agent.id)
+    render_click(editor, "save_rules")
+
+    assert IncomingMessageRouting.get_rule(%{person_id: person.id}).configured_agent_id ==
+             agent.id
+
+    assert has_element?(view, "##{id}", "1 rule")
+    render_click(editor, "close_rules")
+
     view
     |> element(
       "[phx-click='open_modal'][phx-value-action='edit'][phx-value-entity='person'][phx-value-id='#{person.id}']"
     )
     |> render_click()
 
-    assert has_element?(view, "#person-global-routing-select")
-
     view
-    |> form("#person-modal-form", %{
-      "person" => %{
-        "full_name" => "Routed Person",
-        "routing_agent_id" => to_string(agent.id)
-      }
-    })
-    |> render_submit()
+    |> form("#person-modal-form")
+    |> render_submit(%{"person" => %{"full_name" => "Renamed", "routing_agent_id" => ""}})
+
+    assert People.get_person_with_channels!(person.id).full_name == "Renamed"
 
     assert IncomingMessageRouting.get_rule(%{person_id: person.id}).configured_agent_id ==
              agent.id
-
-    assert render(view) =~ "routes:"
   end
 
   test "channel edit modal saves person provider and retrieval routing", %{conn: conn} do
@@ -875,29 +882,27 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     |> element("[phx-click='select_person'][phx-value-id='#{person.id}']")
     |> render_click()
 
-    assert render(view) =~ "Mattermost Workspace"
-
-    view
-    |> element(
-      "[phx-click='open_modal'][phx-value-action='edit'][phx-value-entity='channel'][phx-value-id='#{channel.id}']"
-    )
-    |> render_click()
-
-    assert has_element?(view, "#person-provider-routing-select-#{config.id}")
-    assert has_element?(view, "#person-retrieval-routing-select-#{retrieval.id}")
+    prefix = "person-routing-#{person.id}"
+    refute has_element?(view, "##{prefix}-connector-#{config.id}")
+    assert open_channel_editor(view, channel.id) =~ "Mattermost Workspace"
 
     view
     |> form("#channel-modal-form")
-    |> render_submit(%{
-      "channel" => %{
-        "platform" => "mattermost",
-        "channel_identifier" => "@routing",
-        "rules" => %{
-          "#{config.id}::" => %{"choice" => to_string(provider_agent.id)},
-          "#{config.id}:#{retrieval.id}:" => %{"choice" => to_string(retrieval_agent.id)}
-        }
-      }
-    })
+    |> render_change(%{"channel" => %{"dm_channel_id" => "unsaved-dm-channel"}})
+
+    for {id, agent} <- [
+          {"#{prefix}-connector-#{config.id}", provider_agent},
+          {"#{prefix}-retrieval-#{retrieval.id}", retrieval_agent}
+        ] do
+      assert has_element?(view, "#channel-modal-form ##{id}", "0 rules")
+      editor = routing_editor(view, id)
+      add_always(editor, agent.id)
+      render_click(editor, "save_rules")
+      assert has_element?(view, "##{id}", "1 rule")
+      render_click(editor, "close_rules")
+    end
+
+    assert has_element?(view, "#channel-modal-form input[value='unsaved-dm-channel']")
 
     assert IncomingMessageRouting.get_rule(%{
              person_id: person.id,
@@ -914,7 +919,11 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
   test "email person channel uses imap receiving config and saves mailbox routing", %{conn: conn} do
     person = person_fixture(%{"full_name" => "Email Routed"})
 
-    channel_fixture(person, %{"platform" => "email", "channel_identifier" => "routed@example.com"})
+    channel =
+      channel_fixture(person, %{
+        "platform" => "email",
+        "channel_identifier" => "routed@example.com"
+      })
 
     assert {:ok, _smtp} =
              ChannelConfig.upsert_by_provider("email:smtp", %{
@@ -942,37 +951,22 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     |> element("[phx-click='select_person'][phx-value-id='#{person.id}']")
     |> render_click()
 
-    html = render(view)
+    refute render(view) =~ "Topic INBOX"
+    html = open_channel_editor(view, channel.id)
     assert html =~ "Email IMAP"
-    refute html =~ "Email SMTP"
-    assert html =~ "topic INBOX"
+    refute has_element?(view, "#person-channel-routing", "Email SMTP")
+    assert html =~ "Topic INBOX"
 
-    channel =
-      person.id
-      |> People.get_person_with_channels!()
-      |> Map.fetch!(:channels)
-      |> Enum.find(&(&1.channel_identifier == "routed@example.com"))
-
-    view
-    |> element(
-      "[phx-click='open_modal'][phx-value-action='edit'][phx-value-entity='channel'][phx-value-id='#{channel.id}']"
-    )
-    |> render_click()
-
-    assert has_element?(view, "#person-topic-routing-select-#{imap.id}-SU5CT1g")
-
-    view
-    |> form("#channel-modal-form")
-    |> render_submit(%{
-      "channel" => %{
-        "platform" => "email",
-        "channel_identifier" => "routed@example.com",
-        "rules" => %{
-          "#{imap.id}::SU5CT1g" => %{"choice" => AgentRouting.none_value()},
-          "#{imap.id}::U3VwcG9ydA" => %{"choice" => to_string(agent.id)}
-        }
-      }
-    })
+    for {topic, destination} <- [{"INBOX", :none}, {"Support", agent.id}] do
+      suffix = Base.url_encode64(topic, padding: false)
+      id = "person-routing-#{person.id}-connector-#{imap.id}-#{suffix}"
+      assert has_element?(view, "#channel-modal-form ##{id}", "0 rules")
+      editor = routing_editor(view, id)
+      add_always(editor, destination)
+      render_click(editor, "save_rules")
+      assert has_element?(view, "##{id}", "1 rule")
+      render_click(editor, "close_rules")
+    end
 
     assert IncomingMessageRouting.get_rule(%{
              person_id: person.id,
@@ -985,6 +979,14 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
              channel_config_id: imap.id,
              topic_id: "Support"
            }).configured_agent_id == agent.id
+  end
+
+  defp open_channel_editor(view, channel_id) do
+    view
+    |> element(
+      "[phx-click='open_modal'][phx-value-action='edit'][phx-value-entity='channel'][phx-value-id='#{channel_id}']"
+    )
+    |> render_click()
   end
 
   # ── Teams tab ─────────────────────────────────────────────────────────────

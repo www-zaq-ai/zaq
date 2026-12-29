@@ -25,7 +25,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias Zaq.System.TelemetryConfig
   alias Zaq.System.WebBrowsingConfig
   alias Zaq.Utils.Map, as: MapUtils
-  alias Zaq.Utils.ParseUtils
   alias ZaqWeb.Helpers.Timezone
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
@@ -86,8 +85,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      |> assign(:http_credential_provider_modal, false)
      |> assign(:http_credential_provider_action, :new)
      |> assign(:http_credential_provider_id, nil)
-     |> assign(:global_agent_options, global_agent_options())
-     |> assign(:global_default_agent_id, engine_get_global_default_agent_id())
      |> assign(:global_base_url, engine_get_global_base_url() || "")
      |> assign(:global_language, engine_get_system_language())
      |> assign(:global_timezone, engine_get_system_timezone())
@@ -764,22 +761,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
 
       {:error, %Ecto.Changeset{} = cs} ->
         {:noreply, TelemetryEvents.apply_save_error(socket, cs)}
-    end
-  end
-
-  def handle_event("save_global_default_agent", %{"global_default_agent_id" => raw_id}, socket) do
-    selection = if raw_id == "none", do: :none, else: ParseUtils.parse_optional_int(raw_id)
-
-    case engine_set_global_default_agent_id(selection) do
-      :ok ->
-        {:noreply,
-         socket
-         |> GlobalEvents.apply_default_agent_saved(engine_get_global_default_agent_id())
-         |> put_flash(:info, "Global default agent saved.")}
-
-      {:error, reason} ->
-        {:noreply,
-         put_flash(socket, :error, "Failed to save global default agent: #{inspect(reason)}")}
     end
   end
 
@@ -2285,28 +2266,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   defp unwrap_ok!({:ok, value}), do: value
   defp unwrap_ok!(value), do: value
 
-  defp engine_get_global_default_agent_id do
-    case dispatch_engine(:system_config_get_global_default_agent_id, %{include_none: true}) do
-      :none -> "none"
-      id -> id
-    end
-  end
-
-  defp engine_set_global_default_agent_id(id) do
-    rule =
-      case id do
-        nil -> %{routing_mode: :clear}
-        :none -> %{routing_mode: :none}
-        id -> %{routing_mode: :agent, configured_agent_id: id}
-      end
-
-    case dispatch_engine(:upsert_incoming_message_routing_rules, %{rules: [rule]}) do
-      {:ok, _result} -> :ok
-      {:error, reason} -> {:error, reason}
-      other -> {:error, other}
-    end
-  end
-
   defp load_grpc_limit(socket) do
     {mib, error} =
       case dispatch_engine(:system_config_get_grpc_max_message_bytes) do
@@ -2785,14 +2744,6 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
 
   defp agent_mcp_predefined_catalog,
     do: dispatch_agent(:system_config_mcp_predefined_catalog)
-
-  defp agent_list_active_agents,
-    do: dispatch_agent(:system_config_agent_list_active_agents)
-
-  defp global_agent_options do
-    agent_list_active_agents()
-    |> Enum.map(fn agent -> {agent.name, agent.id} end)
-  end
 
   defp maybe_prefill_scopes(%Ecto.Changeset{} = changeset, default_scopes)
        when is_list(default_scopes) do

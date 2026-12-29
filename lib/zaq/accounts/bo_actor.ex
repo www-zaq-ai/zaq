@@ -20,4 +20,14 @@ defmodule Zaq.Accounts.BOActor do
   end
 
   def current_user(_actor, _opts), do: {:error, :unauthorized}
+
+  @doc "Returns the current administrator for an actor issued by Back Office."
+  def current_admin(%{provider: "bo"} = actor) do
+    case current_user(actor) do
+      {:ok, %{role: %{name: role}}} = result when role in ["admin", "super_admin"] -> result
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  def current_admin(_actor), do: {:error, :unauthorized}
 end

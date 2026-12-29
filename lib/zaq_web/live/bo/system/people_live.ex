@@ -9,8 +9,10 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   alias Zaq.Accounts.Team
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
   alias Zaq.Ingestion
+  alias ZaqWeb.Components.BOModal
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
   alias ZaqWeb.Components.DesignSystem.EmptyState
+  alias ZaqWeb.Components.DesignSystem.Input, as: DSInput
   alias ZaqWeb.Components.DesignSystem.ListSelection
   alias ZaqWeb.Components.DesignSystem.SimplePagination
   alias ZaqWeb.Components.DesignSystem.Switch, as: DSSwitch
@@ -19,7 +21,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   alias ZaqWeb.Helpers.DateFormat
   alias ZaqWeb.Helpers.Selection
   alias ZaqWeb.Helpers.Timezone
-  alias ZaqWeb.Live.BO.Communication.AgentRoutingOptions
   alias ZaqWeb.Live.BO.EngineDispatch
   alias ZaqWeb.Live.BO.System.PeopleTable
   alias ZaqWeb.Live.BO.System.PersonRouting
@@ -36,8 +37,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
       |> assign(:loading, false)
       |> assign(:error, nil)
       |> assign(:selected_person, nil)
-      |> assign(:routing_values, %{})
-      |> assign(:modal_routing_values, %{})
       |> assign(:person_channels, [])
       |> assign(:person_documents, [])
       |> assign(:person_sessions, [])
@@ -62,7 +61,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
       |> assign(:page, 1)
       |> assign(:per_page, 20)
       |> assign(:total_count, 0)
-      |> assign(:agent_options, AgentRoutingOptions.agent_options())
       |> assign(:routing_targets, PersonRouting.routing_targets())
 
     {:ok, socket |> refresh_teams() |> refresh_people()}
@@ -480,7 +478,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
      |> assign(:modal_entity, :person)
      |> assign(:modal_parent_id, nil)
      |> assign(:modal_changeset, changeset)
-     |> assign(:modal_routing_values, PersonRouting.routing_values(changeset.data))
      |> assign(:modal_errors, [])}
   end
 
@@ -586,6 +583,8 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   # ── Save ─────────────────────────────────────────────────────────────────
 
   def handle_event("save", %{"person" => attrs}, socket) do
+    attrs = Map.delete(attrs, "routing_agent_id")
+
     result =
       case socket.assigns.modal do
         :edit ->
@@ -596,9 +595,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
       end
 
     case result do
-      {:ok, person} ->
-        routing_result = PersonRouting.maybe_persist_person_global_rule(person, attrs)
-
+      {:ok, _person} ->
         selected =
           if socket.assigns.selected_person do
             fetch_person_with_channels!(socket.assigns.selected_person.id)
@@ -614,7 +611,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
           |> assign(:modal_errors, [])
           |> refresh_people()
 
-        {:noreply, maybe_put_routing_error(socket, routing_result)}
+        {:noreply, socket}
 
       {:error, changeset} ->
         {:noreply, assign(socket, :modal_changeset, changeset)}
@@ -624,32 +621,18 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   def handle_event("save", %{"channel" => attrs}, socket) do
     person_id = socket.assigns.modal_parent_id || socket.assigns.selected_person.id
 
+    attrs = Map.delete(attrs, "rules")
+
     result =
-      case AgentRoutingOptions.form_rules(attrs["rules"]) do
-        {:ok, rules} ->
-          attrs = Map.delete(attrs, "rules")
+      case socket.assigns.modal do
+        :edit ->
+          people_command(:update_channel, %{
+            id: socket.assigns.modal_changeset.data.id,
+            attrs: attrs
+          })
 
-          case socket.assigns.modal do
-            :edit ->
-              people_command(:update_channel, %{
-                id: socket.assigns.modal_changeset.data.id,
-                attrs: attrs,
-                rules: rules
-              })
-
-            _ ->
-              attrs
-              |> Map.put("person_id", person_id)
-              |> then(&people_command(:add_channel, %{attrs: &1, rules: rules}))
-          end
-
-        {:error, reason} ->
-          {:error,
-           Ecto.Changeset.add_error(
-             socket.assigns.modal_changeset,
-             :channel_config_id,
-             "invalid routing selection: #{inspect(reason)}"
-           )}
+        _ ->
+          people_command(:add_channel, %{attrs: Map.put(attrs, "person_id", person_id)})
       end
 
     case result do
@@ -965,9 +948,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   end
 
   defp put_selected_person(socket, person) do
-    socket
-    |> assign(:selected_person, person)
-    |> assign(:routing_values, PersonRouting.routing_values(person))
+    assign(socket, :selected_person, person)
   end
 
   defp fetch_person_sessions(person_id) do
@@ -1044,11 +1025,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
 
   defp permission_scope_key(:everyone), do: "everyone"
   defp permission_scope_key({:team, id}), do: "team-#{id}"
-
-  defp maybe_put_routing_error(socket, {:ok, _result}), do: socket
-
-  defp maybe_put_routing_error(socket, {:error, reason}),
-    do: put_flash(socket, :error, "Routing rule save failed: #{inspect(reason)}")
 
   defp fetch_person_with_channels(id) do
     case people_command(:get_with_channels, %{id: id}) do
@@ -1300,13 +1276,13 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
               >
                 incomplete
               </span>
-              <% global_routing_value = PersonRouting.cached_value(@routing_values) %>
-              <span
-                id="person-global-routing-badge"
-                class="font-mono text-[0.62rem] px-1.5 py-0.5 rounded zaq-bg-accent-soft zaq-text-accent border border-[var(--zaq-color-accent)]"
-              >
-                routes: {PersonRouting.routing_choice_label(global_routing_value, @agent_options)}
-              </span>
+              <.live_component
+                module={ZaqWeb.Components.RoutingRules}
+                id={"person-routing-#{@selected_person.id}"}
+                label="Person routing"
+                scope={%{person_id: @selected_person.id}}
+                current_user={@current_user}
+              />
             </div>
           </div>
           <div>
@@ -1561,41 +1537,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
                   |> Timezone.shift()
                   |> Calendar.strftime("%Y-%m-%d %H:%M")}
                 </p>
-                <div
-                  :for={
-                    routing <- PersonRouting.person_channel_routing_configs(channel, @routing_targets)
-                  }
-                  class="mt-2 rounded-lg border border-black/6 bg-white px-2.5 py-2"
-                >
-                  <p class="font-mono text-[0.62rem] text-black/45 truncate">
-                    {routing.config.name} · provider route: {PersonRouting.routing_choice_label(
-                      PersonRouting.cached_value(@routing_values, routing.config.id),
-                      @agent_options
-                    )}
-                  </p>
-                  <p
-                    :for={retrieval_channel <- routing.retrieval_channels}
-                    class="font-mono text-[0.6rem] text-black/35 truncate mt-1"
-                  >
-                    #{retrieval_channel.channel_name}: {PersonRouting.routing_choice_label(
-                      PersonRouting.cached_value(
-                        @routing_values,
-                        routing.config.id,
-                        retrieval_channel.id
-                      ),
-                      @agent_options
-                    )}
-                  </p>
-                  <p
-                    :for={topic <- routing.topics}
-                    class="font-mono text-[0.6rem] text-black/35 truncate mt-1"
-                  >
-                    topic {topic}: {PersonRouting.routing_choice_label(
-                      PersonRouting.cached_value(@routing_values, routing.config.id, nil, topic),
-                      @agent_options
-                    )}
-                  </p>
-                </div>
               </div>
               <span
                 :if={idx == 0}
@@ -1682,6 +1623,31 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
     """
   end
 
+  defp people_modal(%{modal_entity: :channel} = assigns) do
+    ~H"""
+    <BOModal.form_dialog
+      id="people-modal-overlay"
+      title={if @modal == :edit, do: "Edit Channel", else: "Add Channel"}
+      cancel_event="close_modal"
+      escape_scope={:dialog}
+      max_width_class="zaq-modal--width-md"
+      phx-mounted={Phoenix.LiveView.JS.focus_first()}
+    >
+      <.channel_form
+        modal_changeset={@modal_changeset}
+        current_user={@current_user}
+        routing_targets={@routing_targets}
+      />
+      <:actions>
+        <DSButton.button variant={:secondary} phx-click="close_modal">Cancel</DSButton.button>
+        <DSButton.button id="save-channel-button" type="submit" form="channel-modal-form">
+          Save
+        </DSButton.button>
+      </:actions>
+    </BOModal.form_dialog>
+    """
+  end
+
   defp people_modal(assigns) do
     ~H"""
     <div
@@ -1694,8 +1660,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
             {case {@modal, @modal_entity} do
               {:new, :person} -> "New Person"
               {:edit, :person} -> "Edit Person"
-              {:new, :channel} -> "Add Channel"
-              {:edit, :channel} -> "Edit Channel"
               {:new, :team} -> "New Team"
               {:edit, :team} -> "Edit Team"
               {:merge, :merge} -> "Merge Persons"
@@ -1721,16 +1685,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
           :if={@modal_entity == :person}
           modal={@modal}
           modal_changeset={@modal_changeset}
-          agent_options={@agent_options}
-          routing_values={@modal_routing_values}
-        />
-        <.channel_form
-          :if={@modal_entity == :channel}
-          modal_changeset={@modal_changeset}
-          selected_person={@selected_person}
-          agent_options={@agent_options}
-          routing_targets={@routing_targets}
-          routing_values={@routing_values}
         />
         <.merge_form
           :if={@modal == :merge}
@@ -1828,27 +1782,6 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
             </option>
           </select>
         </div>
-        <div :if={@modal == :edit}>
-          <label class="block font-mono text-[0.7rem] text-black/50 mb-1.5">
-            Incoming routing
-          </label>
-          <select
-            id="person-global-routing-select"
-            name="person[routing_agent_id]"
-            class="w-full font-mono text-black text-sm px-3 py-2 rounded-lg border border-black/15 bg-black/[0.02] focus:outline-none focus:ring-2 focus:ring-[var(--zaq-color-accent-border)]"
-          >
-            <option
-              :for={{label, value} <- PersonRouting.routing_select_options(@agent_options)}
-              value={value}
-              selected={PersonRouting.cached_value(@routing_values) == to_string(value)}
-            >
-              {label}
-            </option>
-          </select>
-          <p class="font-mono text-[0.65rem] text-black/35 mt-1">
-            Overrides the default incoming-message route for this person.
-          </p>
-        </div>
         <div class="flex justify-end gap-2 pt-2">
           <button
             type="button"
@@ -1883,195 +1816,141 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
 
     assigns = assign(assigns, :platform_options, platform_options)
 
-    config_id = Ecto.Changeset.get_field(changeset, :channel_config_id)
     connectors = PersonRouting.routing_configs_for_platform(current, assigns.routing_targets)
-
-    assigns =
-      assigns
-      |> assign(:connectors, connectors)
-      |> assign(
-        :routing_configs,
-        Enum.filter(connectors, &(&1.config.id == config_id and &1.incoming?))
-      )
+    assigns = assign(assigns, :connectors, connectors)
 
     ~H"""
-    <div class="px-6 py-5">
-      <.form
-        id="channel-modal-form"
-        for={@modal_changeset}
-        phx-change="validate"
-        phx-submit="save"
-        class="space-y-4"
-      >
-        <div class="zaq-field">
-          <label for="person-channel-connector" class="zaq-field-label">Connector *</label>
-          <input
-            :if={not is_nil(@modal_changeset.data.id)}
-            type="hidden"
-            name="channel[channel_config_id]"
-            value={@modal_changeset.data.channel_config_id}
-          />
-          <select
-            id="person-channel-connector"
-            name="channel[channel_config_id]"
-            class="zaq-control-select"
-            disabled={not is_nil(@modal_changeset.data.id)}
-          >
-            <option value="">Select connector…</option>
-            <option
-              :for={target <- @connectors}
-              value={target.config.id}
-              selected={
-                Ecto.Changeset.get_field(@modal_changeset, :channel_config_id) == target.config.id
-              }
-            >
-              {target.config.name}{if target.config.enabled, do: "", else: " (disabled)"}
-            </option>
-          </select>
-          <p
-            :for={
-              {message, options} <- Keyword.get_values(@modal_changeset.errors, :channel_config_id)
-            }
-            class="zaq-field-error"
-          >
-            {translate_error({message, options})}
-          </p>
-        </div>
-        <div>
-          <label class="block font-mono text-[0.7rem] text-black/50 mb-1.5">Platform *</label>
-          <select
-            name="channel[platform]"
-            class="w-full font-mono text-black text-sm px-3 py-2 rounded-lg border border-black/15 bg-black/[0.02] focus:outline-none focus:ring-2 focus:ring-[var(--zaq-color-accent-border)]"
-          >
-            <option value="">Select platform…</option>
-            {@platform_options}
-          </select>
-          <p
-            :if={@modal_changeset.errors[:platform]}
-            class="font-mono text-[0.68rem] text-red-500 mt-1"
-          >
-            {translate_error(@modal_changeset.errors[:platform])}
-          </p>
-        </div>
-        <div>
-          <label class="block font-mono text-[0.7rem] text-black/50 mb-1.5">
-            Channel Identifier *
-          </label>
-          <input
-            type="text"
-            name="channel[channel_identifier]"
-            value={Ecto.Changeset.get_field(@modal_changeset, :channel_identifier)}
-            phx-debounce="300"
-            class="w-full font-mono text-black text-sm px-3 py-2 rounded-lg border border-black/15 bg-black/[0.02] focus:outline-none focus:ring-2 focus:ring-[var(--zaq-color-accent-border)]"
-            placeholder="@jane or jane@example.com"
-          />
-          <p
-            :if={@modal_changeset.errors[:channel_identifier]}
-            class="font-mono text-[0.68rem] text-red-500 mt-1"
-          >
-            {translate_error(@modal_changeset.errors[:channel_identifier])}
-          </p>
-        </div>
-        <div :if={Ecto.Changeset.get_field(@modal_changeset, :platform) == "mattermost"}>
-          <label class="block font-mono text-[0.7rem] text-black/50 mb-1.5">DM Channel ID</label>
-          <input
-            type="text"
-            name="channel[dm_channel_id]"
-            value={Ecto.Changeset.get_field(@modal_changeset, :dm_channel_id)}
-            phx-debounce="300"
-            class="w-full font-mono text-black text-sm px-3 py-2 rounded-lg border border-black/15 bg-black/[0.02] focus:outline-none focus:ring-2 focus:ring-[var(--zaq-color-accent-border)]"
-            placeholder="Mattermost DM channel ID"
-          />
-        </div>
-        <div
-          :if={@selected_person && @routing_configs != []}
-          class="space-y-3 rounded-xl border border-black/8 bg-black/[0.015] px-3 py-3"
+    <.form
+      id="channel-modal-form"
+      for={@modal_changeset}
+      phx-change="validate"
+      phx-submit="save"
+      class="zaq-layout-stack"
+    >
+      <div class="zaq-field-row-block">
+        <label for="person-channel-connector" class="zaq-field-label">Connector *</label>
+        <input
+          :if={not is_nil(@modal_changeset.data.id)}
+          type="hidden"
+          name="channel[channel_config_id]"
+          value={@modal_changeset.data.channel_config_id}
+        />
+        <select
+          id="person-channel-connector"
+          name="channel[channel_config_id]"
+          class="zaq-control-select"
+          disabled={not is_nil(@modal_changeset.data.id)}
         >
-          <div>
-            <p class="font-mono text-[0.7rem] text-black/50">Incoming routing</p>
-            <p class="font-mono text-[0.65rem] text-black/35 mt-0.5">
-              Person-specific overrides for matching receiving configs.
-            </p>
-          </div>
-          <div :for={routing <- @routing_configs} class="space-y-2">
-            <div>
-              <label class="block font-mono text-[0.65rem] text-black/45 mb-1">
-                {routing.config.name}
-              </label>
-              <AgentRoutingOptions.rule_select
-                id={"person-provider-routing-select-#{routing.config.id}"}
-                form="channel"
-                scope={%{channel_config_id: routing.config.id}}
-                options={@agent_options}
-                value={
-                  PersonRouting.form_value(
-                    @modal_changeset.params,
-                    @routing_values,
-                    routing.config.id
-                  )
-                }
-              />
-            </div>
-            <div :for={retrieval_channel <- routing.retrieval_channels}>
-              <label class="block font-mono text-[0.65rem] text-black/45 mb-1">
-                #{retrieval_channel.channel_name}
-              </label>
-              <AgentRoutingOptions.rule_select
-                id={"person-retrieval-routing-select-#{retrieval_channel.id}"}
-                form="channel"
-                scope={
-                  %{channel_config_id: routing.config.id, retrieval_channel_id: retrieval_channel.id}
-                }
-                options={@agent_options}
-                value={
-                  PersonRouting.form_value(
-                    @modal_changeset.params,
-                    @routing_values,
-                    routing.config.id,
-                    retrieval_channel.id
-                  )
-                }
-              />
-            </div>
-            <div :for={topic <- routing.topics}>
-              <label class="block font-mono text-[0.65rem] text-black/45 mb-1">
-                topic {topic}
-              </label>
-              <AgentRoutingOptions.rule_select
-                id={"person-topic-routing-select-#{routing.config.id}-#{Base.url_encode64(topic, padding: false)}"}
-                form="channel"
-                scope={%{channel_config_id: routing.config.id, topic_id: topic}}
-                options={@agent_options}
-                value={
-                  PersonRouting.form_value(
-                    @modal_changeset.params,
-                    @routing_values,
-                    routing.config.id,
-                    nil,
-                    topic
-                  )
-                }
-              />
-            </div>
-          </div>
-        </div>
-        <div class="flex justify-end gap-2 pt-2">
-          <button
-            type="button"
-            phx-click="close_modal"
-            class="font-mono text-[0.75rem] px-4 py-2 rounded-lg border border-black/15 text-black/60 hover:bg-black/5 transition-colors"
+          <option value="">Select connector…</option>
+          <option
+            :for={target <- @connectors}
+            value={target.config.id}
+            selected={
+              Ecto.Changeset.get_field(@modal_changeset, :channel_config_id) == target.config.id
+            }
           >
-            Cancel
-          </button>
-          <button
-            id="save-channel-button"
-            type="submit"
-            class="font-mono text-[0.75rem] font-bold px-4 py-2 rounded-lg bg-[var(--zaq-color-accent)] text-white hover:bg-[var(--zaq-color-accent-hover)] transition-colors"
-          >
-            Save
-          </button>
-        </div>
-      </.form>
+            {target.config.name}{if target.config.enabled, do: "", else: " (disabled)"}
+          </option>
+        </select>
+        <p
+          :for={{message, options} <- Keyword.get_values(@modal_changeset.errors, :channel_config_id)}
+          class="zaq-field-error"
+        >
+          {translate_error({message, options})}
+        </p>
+      </div>
+      <div class="zaq-field-row-block">
+        <label for="person-channel-platform" class="zaq-field-label">Platform *</label>
+        <select
+          id="person-channel-platform"
+          name="channel[platform]"
+          class="zaq-control-select"
+        >
+          <option value="">Select platform…</option>
+          {@platform_options}
+        </select>
+        <p
+          :if={@modal_changeset.errors[:platform]}
+          class="zaq-field-error"
+        >
+          {translate_error(@modal_changeset.errors[:platform])}
+        </p>
+      </div>
+      <DSInput.input
+        id="person-channel-identifier"
+        label="Channel Identifier *"
+        name="channel[channel_identifier]"
+        value={Ecto.Changeset.get_field(@modal_changeset, :channel_identifier)}
+        phx-debounce="300"
+        placeholder="@jane or jane@example.com"
+        errors={
+          for error <- Keyword.get_values(@modal_changeset.errors, :channel_identifier),
+              do: translate_error(error)
+        }
+      />
+      <DSInput.input
+        :if={Ecto.Changeset.get_field(@modal_changeset, :platform) == "mattermost"}
+        id="person-dm-channel-id"
+        label="DM Channel ID"
+        name="channel[dm_channel_id]"
+        value={Ecto.Changeset.get_field(@modal_changeset, :dm_channel_id)}
+        phx-debounce="300"
+        placeholder="Mattermost DM channel ID"
+      />
+      <.channel_routing
+        :if={@modal_changeset.data.id}
+        channel={@modal_changeset.data}
+        targets={@routing_targets}
+        current_user={@current_user}
+      />
+    </.form>
+    """
+  end
+
+  defp channel_routing(assigns) do
+    configs = PersonRouting.person_channel_routing_configs(assigns.channel, assigns.targets)
+    assigns = assign(assigns, configs: configs, person_id: assigns.channel.person_id)
+
+    ~H"""
+    <div :if={@configs != []} id="person-channel-routing" class="space-y-3">
+      <h4 class="zaq-text-h4">Channel routing rules</h4>
+      <div :for={routing <- @configs} class="zaq-card-default space-y-2 p-3">
+        <.live_component
+          module={ZaqWeb.Components.RoutingRules}
+          id={"person-routing-#{@person_id}-connector-#{routing.config.id}"}
+          label={routing.config.name}
+          scope={%{person_id: @person_id, channel_config_id: routing.config.id}}
+          current_user={@current_user}
+        />
+        <.live_component
+          :for={retrieval_channel <- routing.retrieval_channels}
+          module={ZaqWeb.Components.RoutingRules}
+          id={"person-routing-#{@person_id}-retrieval-#{retrieval_channel.id}"}
+          label={retrieval_channel.channel_name}
+          scope={
+            %{
+              person_id: @person_id,
+              channel_config_id: routing.config.id,
+              retrieval_channel_id: retrieval_channel.id
+            }
+          }
+          current_user={@current_user}
+        />
+        <.live_component
+          :for={topic <- routing.topics}
+          module={ZaqWeb.Components.RoutingRules}
+          id={"person-routing-#{@person_id}-connector-#{routing.config.id}-#{Base.url_encode64(topic, padding: false)}"}
+          label={"Topic #{topic}"}
+          scope={
+            %{
+              person_id: @person_id,
+              channel_config_id: routing.config.id,
+              topic_id: topic
+            }
+          }
+          current_user={@current_user}
+        />
+      </div>
     </div>
     """
   end
