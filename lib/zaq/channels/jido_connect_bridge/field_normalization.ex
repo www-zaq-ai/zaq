@@ -8,7 +8,9 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalization do
 
   @spec normalize_all(atom() | String.t(), String.t() | nil, map()) :: map()
   def normalize_all(provider, action_id, fields_map) when is_map(fields_map) do
-    Enum.reduce(fields_map, %{}, fn {field, value}, acc ->
+    fields_map
+    |> drop_translated_fields(action_id)
+    |> Enum.reduce(%{}, fn {field, value}, acc ->
       {normalized_field, normalized_value} =
         normalize_entry(provider, action_id, fields_map, field, value)
 
@@ -19,6 +21,17 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalization do
       end
     end)
   end
+
+  defp drop_translated_fields(fields, action_id) do
+    keys = translated_keys(action_id)
+    Map.drop(fields, keys ++ Enum.map(keys, &Atom.to_string/1))
+  end
+
+  defp translated_keys("google.drive.files.list"), do: [:filters, :include_permissions]
+  defp translated_keys("google.drive.file.get"), do: [:include_permissions]
+  defp translated_keys("google.drive.file.export"), do: [:document_mime_type]
+  defp translated_keys("google.sheets.sheet.add"), do: [:auto_suffix_on_conflict]
+  defp translated_keys(_), do: []
 
   defp normalize_entry(provider, action_id, fields_map, field, value)
 

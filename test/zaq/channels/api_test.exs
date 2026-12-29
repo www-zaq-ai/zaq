@@ -18,6 +18,45 @@ defmodule Zaq.Channels.ApiTest do
   alias Zaq.Repo
   alias Zaq.Types.EncryptedString
 
+  defmodule FormattingBridge do
+    def sheet_format_range(provider, params) do
+      send(self(), {:sheet_format_range, provider, params})
+
+      if params["spreadsheet_id"] == "denied",
+        do: {:error, :denied},
+        else:
+          {:ok,
+           %{status: "formatted", record: %Zaq.Contracts.Record{id: "s1", kind: :spreadsheet}}}
+    end
+  end
+
+  test "formatting event forwards scoped params and preserves bridge success and failure" do
+    for spreadsheet_id <- ["s1", "denied"] do
+      params = %{
+        "spreadsheet_id" => spreadsheet_id,
+        "range" => "Sheet1!B4",
+        "format" => %{"bold" => false},
+        "config_id" => "12"
+      }
+
+      event = %Event{
+        next_hop: :channels,
+        request: %{provider: :google_drive, params: params},
+        opts: [data_source_bridge_module: FormattingBridge]
+      }
+
+      result = Api.handle_event(event, :data_source_sheet_format_range, nil)
+      assert_received {:sheet_format_range, :google_drive, ^params}
+
+      if spreadsheet_id == "s1",
+        do:
+          assert(
+            {:ok, %{status: "formatted", record: %Record{kind: :spreadsheet}}} = result.response
+          ),
+        else: assert(result.response == {:error, :denied})
+    end
+  end
+
   defp insert_config(provider, attrs \\ %{}) do
     value = System.unique_integer([:positive])
 

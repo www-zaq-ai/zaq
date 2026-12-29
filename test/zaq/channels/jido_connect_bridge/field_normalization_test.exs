@@ -3,10 +3,54 @@ defmodule Zaq.Channels.JidoConnectBridge.FieldNormalizationTest do
 
   alias Zaq.Channels.JidoConnectBridge.FieldNormalization
 
+  test "formatting semantic parameters pass through without compilation" do
+    params = %{"spreadsheet_id" => "s1", "range" => "S!B4", "format" => %{"bold" => false}}
+
+    assert FieldNormalization.normalize_all("google_sheets", "google.sheets.range.format", params) ==
+             params
+  end
+
   test "normalize_all keeps values when no specific rule matches" do
     params = %{"query" => "invoice", "page_size" => 10}
 
     assert FieldNormalization.normalize_all("sharepoint", "sharepoint.files.search", params) ==
+             params
+  end
+
+  test "drops translated fields in atom and string form for their connector actions" do
+    cases = [
+      {"google.drive.files.list", %{filters: %{"kind" => "folder"}, include_permissions: true},
+       %{
+         query: "mimeType = 'application/vnd.google-apps.folder'",
+         fields: "files(permissions)",
+         unknown_field: "still validated"
+       }},
+      {"google.drive.file.get", %{include_permissions: true}, %{fields: "id,permissions"}},
+      {"google.drive.file.export", %{document_mime_type: "application/vnd.google-apps.document"},
+       %{mime_type: "text/plain"}},
+      {"google.sheets.sheet.add", %{auto_suffix_on_conflict: true}, %{title: "Budget"}}
+    ]
+
+    for {action_id, translated, retained} <- cases do
+      params = Map.merge(translated, retained)
+      string_params = Map.new(params, fn {key, value} -> {Atom.to_string(key), value} end)
+
+      assert FieldNormalization.normalize_all(:google_drive, action_id, params) == retained
+
+      assert FieldNormalization.normalize_all("google_drive", action_id, string_params) ==
+               Map.new(retained, fn {key, value} -> {Atom.to_string(key), value} end)
+    end
+  end
+
+  test "keeps translated field names subject to validation on other actions" do
+    params = %{
+      :filters => %{"kind" => "folder"},
+      :include_permissions => true,
+      "document_mime_type" => "application/vnd.google-apps.document",
+      "auto_suffix_on_conflict" => true
+    }
+
+    assert FieldNormalization.normalize_all(:google_drive, "google.drive.file.update", params) ==
              params
   end
 
