@@ -733,34 +733,11 @@ defmodule Zaq.Engine.Api do
   end
 
   def handle_event(
-        %Event{request: %{projection: :authentication} = request} = event,
+        %Event{request: %{projection: :authentication}} = event,
         :connect_fetch_credential,
         _context
       ) do
-    response =
-      with true <- event.opts[:confidential],
-           {:ok, %{kind: :system} = actor} <- ExecutionActor.validate(event.actor),
-           [access_scopes: [scope]] when is_binary(scope) <- event.opts[:credential_access],
-           %{credential_id: id, filters: %{provider: provider, name: name, metadata: metadata}}
-           when is_integer(id) and is_binary(provider) and is_binary(name) and is_map(metadata) <-
-             request,
-           {:ok, credential} <-
-             Connect.fetch_credential(id,
-               access_scopes: [scope],
-               filters: [
-                 provider: provider,
-                 name: name,
-                 metadata: metadata,
-                 auth_kind: "api_key",
-                 secret_binding: :grant
-               ]
-             ) do
-        Connect.resolve_credential(credential, actor)
-      else
-        _ -> {:error, :unauthorized}
-      end
-
-    %{event | request: nil, response: response}
+    %{event | request: nil, response: resolve_runtime_credential(event)}
   end
 
   def handle_event(%Event{} = event, :connect_fetch_credential, _context) do
@@ -1291,6 +1268,26 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :system_config_connect_change_credential, context),
     do: handle_event(event, :connect_change_credential, context)
+
+  def handle_event(
+        %Event{request: %{global: global}} = event,
+        :system_config_connect_update_credential,
+        _context
+      ) do
+    response =
+      Repo.transact(fn ->
+        with %{api_key: value} when is_binary(value) <- global,
+             {:ok, %{credential_id: id, owner_type: "org", auth_kind: "api_key", expires_at: nil}} <-
+               resolve_runtime_credential(event) do
+          Connect.replace_credential_grant(id, :org, %{api_key: value})
+        else
+          {:error, :unauthorized} = error -> error
+          _ -> {:error, :storage_unavailable}
+        end
+      end)
+
+    %{event | request: nil, response: response}
+  end
 
   def handle_event(%Event{} = event, :system_config_connect_update_credential, _context) do
     case event.request do
@@ -1828,6 +1825,30 @@ defmodule Zaq.Engine.Api do
 
   defp confidential_email_settings_event?(%Event{actor: actor, opts: opts}) do
     Keyword.get(opts, :confidential) == true and match?({:ok, _}, BOActor.current_user(actor))
+  end
+
+  defp resolve_runtime_credential(%Event{request: request} = event) do
+    with true <- event.opts[:confidential],
+         {:ok, %{kind: :system} = actor} <- ExecutionActor.validate(event.actor),
+         [access_scopes: [scope]] when is_binary(scope) <- event.opts[:credential_access],
+         %{credential_id: id, filters: %{provider: provider, name: name, metadata: metadata}}
+         when is_integer(id) and is_binary(provider) and is_binary(name) and is_map(metadata) <-
+           request,
+         {:ok, credential} <-
+           Connect.fetch_credential(id,
+             access_scopes: [scope],
+             filters: [
+               provider: provider,
+               name: name,
+               metadata: metadata,
+               auth_kind: "api_key",
+               secret_binding: :grant
+             ]
+           ) do
+      Connect.resolve_credential(credential, actor)
+    else
+      _ -> {:error, :unauthorized}
+    end
   end
 
   defp device_request(%{op: :start, credential_id: id, attrs: attrs}, opts)

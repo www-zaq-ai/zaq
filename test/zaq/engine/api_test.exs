@@ -618,6 +618,46 @@ defmodule Zaq.Engine.ApiTest do
              NodeRouter.dispatch(%{event | opts: matching}).response
   end
 
+  test "runtime grant replacement requires confidential dispatch, system identity and matching scope and filters" do
+    filters = %{
+      name: "runtime update",
+      provider: "example",
+      metadata: %{"subject" => "example:1"}
+    }
+
+    attrs =
+      Map.merge(filters, %{auth_kind: "api_key", request_format: "raw", secret_binding: :grant})
+
+    {:ok, credential} = Connect.create_credential(attrs, access_scope: "example")
+
+    {:ok, _} =
+      Connect.save_credential_configuration(credential, %{}, {:replace, %{api_key: "original"}})
+
+    request = %{credential_id: credential.id, filters: filters, global: %{api_key: "updated"}}
+
+    opts = [
+      action: :system_config_connect_update_credential,
+      confidential: true,
+      credential_access: [access_scopes: ["example"]]
+    ]
+
+    actor = %{kind: :system, subject: "example-runtime"}
+    event = Event.new(request, :engine, actor: actor, opts: opts)
+
+    for denied <- [
+          %{event | actor: nil},
+          %{event | opts: Keyword.delete(opts, :confidential)},
+          %{event | opts: Keyword.delete(opts, :credential_access)},
+          %{event | opts: Keyword.put(opts, :credential_access, access_scopes: ["other"])},
+          %{event | request: put_in(request.filters.metadata, %{"subject" => "example:2"})}
+        ] do
+      assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(denied)
+    end
+
+    assert {:ok, %{authentication: %{api_key: "original"}}} =
+             Connect.resolve_credential(credential, actor)
+  end
+
   test "connect_list_credentials rejects empty metadata and caller-selected scopes" do
     for filters <- [
           %{metadata: %{}},

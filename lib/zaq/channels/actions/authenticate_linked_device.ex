@@ -133,7 +133,7 @@ defmodule Zaq.Channels.Actions.AuthenticateLinkedDevice do
 
   def prepare_cleanup(_, _), do: {:error, :unauthorized}
 
-  @doc "Handles confidential credential binding, retrieval and clearing for the adapter."
+  @doc "Handles confidential credential binding, retrieval, updates and clearing for the adapter."
   def storage(config, %StorageRequest{version: 1, binding: nil, request: %{op: :bind}}),
     do: credential_id(config)
 
@@ -149,18 +149,12 @@ defmodule Zaq.Channels.Actions.AuthenticateLinkedDevice do
   def storage(config, %StorageRequest{
         version: 1,
         binding: id,
-        request: %{op: :get, namespace: "creds", key: key}
+        request: %{op: op, namespace: "creds", key: key} = operation
       })
-      when is_map(config) and is_integer(id) and is_binary(key) do
+      when op in [:get, :put] and is_map(config) and is_integer(id) and is_binary(key) do
     with ^id <- Map.get(config, :device_binding, id),
          {:ok, attrs} <- saved_credential_attrs(config) do
-      request = %{credential_id: id, filters: attrs, projection: :authentication}
-
-      case dispatch_key(request, @runtime, :connect_fetch_credential) do
-        {:ok, %{authentication: %{api_key: value}}} -> {:ok, value}
-        {:error, :unauthorized} = error -> error
-        _ -> {:error, :storage_unavailable}
-      end
+      access_grant(operation, %{credential_id: id, filters: attrs})
     else
       {:error, _} = error -> error
       _ -> {:error, :unauthorized}
@@ -168,6 +162,29 @@ defmodule Zaq.Channels.Actions.AuthenticateLinkedDevice do
   end
 
   def storage(_, _), do: {:error, :unauthorized}
+
+  defp access_grant(%{op: :get}, request) do
+    request = Map.put(request, :projection, :authentication)
+
+    case dispatch_key(request, @runtime, :connect_fetch_credential) do
+      {:ok, %{authentication: %{api_key: value}}} -> {:ok, value}
+      {:error, :unauthorized} = error -> error
+      _ -> {:error, :storage_unavailable}
+    end
+  end
+
+  defp access_grant(%{op: :put, value: value}, %{credential_id: id} = request)
+       when is_binary(value) do
+    request = Map.put(request, :global, %{api_key: value})
+
+    case dispatch_key(request, @runtime, :system_config_connect_update_credential) do
+      {:ok, %{credential_id: ^id, status: "active"}} -> :ok
+      {:error, :unauthorized} = error -> error
+      _ -> {:error, :storage_unavailable}
+    end
+  end
+
+  defp access_grant(_, _), do: {:error, :invalid_storage_request}
 
   defp credential_id(config) do
     with {:ok, attrs} <- binding_attrs(config),

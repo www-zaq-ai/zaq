@@ -508,6 +508,63 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     assert {:error, :storage_unavailable} = NamespaceStorage.get(store, profile, :creds, :self)
   end
 
+  @tag :tmp_dir
+  test "put replaces the encrypted grant in place and reconnect reads the update", %{
+    opts: opts,
+    tmp_dir: root
+  } do
+    {config, id, creds} = reconnect_fixture(opts)
+    grant_id = Repo.get_by!(Grant, credential_id: id, owner_type: "org").id
+    runtime = JidoChatBridge.runtime_options(config, storage_root: root)
+    assert {:ok, %{profile: profile, storage_route: route}} = Adapter.prepare_connection(runtime)
+    store = NamespaceStorage.new(profile: profile, options: route)
+    updated = Map.put(creds, :routing_info, <<0, 255>>)
+    encoded = Wire.encode(updated)
+
+    assert :ok = NamespaceStorage.put(store, profile, :creds, :self, updated)
+    assert %Grant{id: ^grant_id} = Repo.get_by!(Grant, credential_id: id, owner_type: "org")
+
+    ciphertext =
+      Repo.one!(from g in Grant, where: g.id == ^grant_id, select: fragment("?::text", g.api_key))
+
+    assert EncryptedString.encrypted?(ciphertext)
+    assert {:ok, ^encoded} = EncryptedString.decrypt(ciphertext)
+
+    assert {:ok, %{profile: ^profile, storage_route: rebound}} =
+             Adapter.prepare_connection(runtime)
+
+    assert rebound.binding == id
+    reopened = NamespaceStorage.new(profile: profile, options: rebound)
+    assert {:ok, ^updated} = NamespaceStorage.get(reopened, profile, :creds, :self)
+
+    assert :ok = NamespaceStorage.clear(reopened, profile)
+
+    assert {:error, :storage_unavailable} =
+             NamespaceStorage.put(store, profile, :creds, :self, creds)
+
+    refute Repo.get_by(Grant, credential_id: id, owner_type: "org")
+  end
+
+  test "put rejects a different binding, namespace, revoked grant or disabled connector", %{
+    opts: opts
+  } do
+    {config, id, _} = reconnect_fixture(opts)
+    {_, other_id, _} = reconnect_fixture(opts)
+    sink = JidoChatBridge.runtime_options(config, [])[:sink_mfa]
+    put = %{op: :put, namespace: "creds", key: Wire.encode(:self), value: Wire.encode(%{})}
+    other = Repo.get_by!(Grant, credential_id: other_id)
+    assert {:error, :unauthorized} = StorageRequest.call(sink, other_id, put)
+    assert {:error, :unauthorized} = StorageRequest.call(sink, id, %{put | namespace: "session"})
+    assert Repo.get!(Grant, other.id).api_key == other.api_key
+
+    assert {:ok, _} = Connect.revoke_credential_grant(id, :org)
+    assert {:error, :storage_unavailable} = StorageRequest.call(sink, id, put)
+    assert Repo.get_by!(Grant, credential_id: id).status == "revoked"
+
+    Repo.update!(Ecto.Changeset.change(config, enabled: false))
+    assert {:error, :unauthorized} = StorageRequest.call(sink, id, put)
+  end
+
   test "reconnect credentials stay out of shared and extension lookups", %{opts: opts} do
     {_, id, _} = reconnect_fixture(opts)
 
