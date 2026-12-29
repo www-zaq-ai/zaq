@@ -62,16 +62,8 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   def from_listener(_, %AuthenticationRequest{}, _), do: {:error, :unauthorized}
 
-  def from_listener(config, %Jido.Chat.Storage.Request{} = request, []) do
-    context = Map.take(config, [:id, :provider, :device_binding, :attempt_id])
-
-    request
-    |> Zaq.Event.new(:engine,
-      opts: [action: :linked_device_storage, confidential: true, device_context: context]
-    )
-    |> NodeRouter.dispatch()
-    |> Map.fetch!(:response)
-  end
+  def from_listener(config, %Jido.Chat.Storage.Request{} = request, []),
+    do: AuthenticateLinkedDevice.storage(config, request)
 
   def from_listener(_, %Jido.Chat.Storage.Request{}, _), do: {:error, :unauthorized}
 

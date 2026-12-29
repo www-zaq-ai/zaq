@@ -9,10 +9,7 @@ defmodule Zaq.Engine.ConnectorLifecycle do
   returned as bounded pending warnings for safe retry.
   """
 
-  alias Zaq.Accounts.BOActor
-  alias Zaq.Channels.Bridge
   alias Zaq.Engine.{ChannelConfig, DataSources}
-  alias Zaq.Engine.Connect.LinkedDeviceCredentials
   alias Zaq.Event
   alias Zaq.NodeRouter
   alias Zaq.Repo
@@ -127,28 +124,13 @@ defmodule Zaq.Engine.ConnectorLifecycle do
     do: {:ok, :already_archived}
 
   defp teardown_ingress(config, router, actor, opts) do
-    with {:ok, runtime} <- prepare_teardown(config, actor) do
-      dispatch_teardown(runtime, router, actor, opts)
-    end
-  end
-
-  defp prepare_teardown(config, actor) do
-    if Bridge.linked_device?(config.provider) do
-      with %{provider: "bo"} <- actor,
-           {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(actor),
-           {:ok, binding} <- LinkedDeviceCredentials.prepare_cleanup(config) do
-        {:ok, Map.put(runtime_config(config), :device_binding, binding)}
-      else
-        {:error, reason} -> {:error, {:ingress_teardown_failed, reason}}
-        _ -> {:error, :unauthorized}
-      end
-    else
-      {:ok, runtime_config(config)}
-    end
-  end
-
-  defp dispatch_teardown(runtime, router, actor, opts) do
-    case channels_call(router, :connector_teardown_ingress, %{config: runtime}, actor, opts) do
+    case channels_call(
+           router,
+           :connector_teardown_ingress,
+           %{config: runtime_config(config)},
+           actor,
+           opts
+         ) do
       {:ok, _} = ok -> ok
       {:error, {:ingress_teardown_failed, _}} = error -> error
       {:error, reason} -> {:error, {:ingress_teardown_failed, reason}}
@@ -178,9 +160,6 @@ defmodule Zaq.Engine.ConnectorLifecycle do
   end
 
   defp archive_current(current) do
-    if Bridge.linked_device?(current.provider),
-      do: LinkedDeviceCredentials.delete_cleared!(current)
-
     case ChannelConfig.archive(current) do
       {:ok, archived} -> {:archived, archived}
       {:error, changeset} -> Repo.rollback({:archive_failed, changeset})

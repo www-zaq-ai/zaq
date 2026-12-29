@@ -142,6 +142,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLiveTest do
 
     Application.put_env(:zaq, :channels, %{
       mattermost: %{bridge: BridgeFake, ingress_mode: :websocket},
+      whatsapp: Map.fetch!(previous_channels, :whatsapp),
       web: %{bridge: Zaq.Channels.WebBridge},
       email: %{bridge: Zaq.Channels.EmailBridge}
     })

@@ -9,6 +9,7 @@ defmodule Zaq.Engine.ApiTest do
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
   alias Zaq.Event
+  alias Zaq.NodeRouter
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
 
@@ -540,6 +541,93 @@ defmodule Zaq.Engine.ApiTest do
     result = Api.handle_event(event, :connect_get_active_grant, nil)
 
     assert result.response == {:grant, params}
+  end
+
+  test "connect_list_credentials matches exact metadata and returns only scoped IDs and names" do
+    metadata = %{"channel_id" => Ecto.UUID.generate()}
+
+    attrs = %{
+      name: "shared key",
+      provider: "whatsapp",
+      auth_kind: "api_key",
+      request_format: "raw",
+      secret_binding: :grant,
+      metadata: metadata
+    }
+
+    {:ok, shared} = Connect.create_credential(attrs)
+
+    {:ok, private} =
+      Connect.create_credential(%{attrs | name: "private key"}, access_scope: "linked_device")
+
+    {:ok, _} =
+      Connect.create_credential(%{
+        attrs
+        | name: "other key",
+          metadata: Map.put(metadata, "extra", true)
+      })
+
+    request = %{filters: %{metadata: metadata}}
+    event = Event.new(request, :engine, opts: [action: :connect_list_credentials])
+    assert NodeRouter.dispatch(event).response == [Map.take(shared, [:id, :name])]
+
+    runtime = %{
+      event
+      | actor: %{kind: :system, subject: "channel-runtime"},
+        opts: Keyword.put(event.opts, :credential_access, access_scopes: ["linked_device"])
+    }
+
+    assert NodeRouter.dispatch(runtime).response == {:error, :unauthorized}
+    confidential = %{runtime | opts: Keyword.put(runtime.opts, :confidential, true)}
+    assert NodeRouter.dispatch(confidential).response == [Map.take(private, [:id, :name])]
+
+    unfiltered = NodeRouter.dispatch(%{event | request: %{}}).response
+    assert Enum.any?(unfiltered, &(&1.id == shared.id))
+    refute Enum.any?(unfiltered, &(&1.id == private.id))
+  end
+
+  test "authentication requires an explicit matching scope on a trusted runtime event" do
+    filters = %{
+      name: "runtime credential",
+      provider: "example",
+      metadata: %{"subject" => "example:1"}
+    }
+
+    attrs =
+      Map.merge(filters, %{auth_kind: "api_key", request_format: "raw", secret_binding: :grant})
+
+    {:ok, credential} = Connect.create_credential(attrs, access_scope: "example")
+
+    {:ok, _} =
+      Connect.save_credential_configuration(credential, %{}, {:replace, %{api_key: "test-key"}})
+
+    request = %{credential_id: credential.id, filters: filters, projection: :authentication}
+
+    event =
+      Event.new(request, :engine,
+        actor: %{kind: :system, subject: "example-runtime"},
+        opts: [action: :connect_fetch_credential, confidential: true]
+      )
+
+    assert NodeRouter.dispatch(event).response == {:error, :unauthorized}
+    wrong = Keyword.put(event.opts, :credential_access, access_scopes: ["other"])
+    assert NodeRouter.dispatch(%{event | opts: wrong}).response == {:error, :unauthorized}
+    matching = Keyword.put(event.opts, :credential_access, access_scopes: ["example"])
+
+    assert {:ok, %{authentication: %{api_key: "test-key"}}} =
+             NodeRouter.dispatch(%{event | opts: matching}).response
+  end
+
+  test "connect_list_credentials rejects empty metadata and caller-selected scopes" do
+    for filters <- [
+          %{metadata: %{}},
+          %{metadata: %{"channel_id" => 1}, access_scope: "linked_device"}
+        ] do
+      event = Event.new(%{filters: filters}, :engine)
+
+      assert Api.handle_event(event, :connect_list_credentials, nil).response ==
+               {:error, :invalid_filters}
+    end
   end
 
   test "handles connect_fetch_credential action" do

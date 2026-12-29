@@ -4,17 +4,22 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
 
   import ExUnit.CaptureLog
 
+  alias Amarula.Protocol.Auth.AuthUtils
   alias Jido.Chat.{ActionEvent, EventEnvelope}
   alias Jido.Chat.Authentication.Request
+  alias Jido.Chat.Storage.Request, as: StorageRequest
   alias Jido.Chat.WhatsApp.{Adapter, ConnectionWorker}
+  alias Jido.Chat.WhatsApp.Storage.Request, as: Wire
   alias Jido.Chat.WhatsApp.Storage.Temporary
   alias Jido.Chat.WhatsApp.Transport.NamespaceStorage
   alias Zaq.Accounts
   alias Zaq.Channels.{Bridge, BridgeSupervisor, CommunicationBridge, JidoChatBridge}
-  alias Zaq.Engine.{ChannelConfig, ConnectorLifecycle}
-  alias Zaq.Engine.Connect.{Credential, LinkedDeviceCredentials}
+  alias Zaq.Engine.{ChannelConfig, Connect, ConnectorLifecycle}
+  alias Zaq.Engine.Connect.{Credential, Grant}
+  alias Zaq.Engine.Extension.HttpCredentials.Contract
   alias Zaq.Event
   alias Zaq.NodeRouter
+  alias Zaq.Types.EncryptedString
 
   defmodule ControlledAdapter do
     alias Jido.Chat.WhatsApp.Adapter
@@ -35,10 +40,16 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
 
     def authenticate(%{op: :begin} = request, owner, opts) do
       opts = Keyword.merge(opts, transport: __MODULE__, connect_opts: [observer: self()])
-      Adapter.authenticate(request, owner, opts)
+      sink = {__MODULE__, :capture_handoff, [self(), Keyword.fetch!(opts, :sink_mfa)]}
+      Adapter.authenticate(request, owner, Keyword.put(opts, :sink_mfa, sink))
     end
 
     def authenticate(request, owner, opts), do: Adapter.authenticate(request, owner, opts)
+
+    def capture_handoff(observer, {module, function, args} = sink, event, opts) do
+      send(observer, {:pairing_handoff, sink, event})
+      apply(module, function, args ++ [event, opts])
+    end
 
     def connect(config, opts) do
       if opts[:listener] do
@@ -213,8 +224,11 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
   end
 
   @tag :tmp_dir
-  test "only the active listener updates status and delivery uses its profile", %{tmp_dir: root} do
-    {config, binding} = saved_device()
+  test "only the active listener updates status and delivery uses its profile", %{
+    tmp_dir: root,
+    opts: opts
+  } do
+    {config, binding, _} = reconnect_fixture(opts)
     bridge_id = JidoChatBridge.runtime_bridge_id(config)
     on_exit(fn -> BridgeSupervisor.stop_bridge_runtime(config, bridge_id) end)
     assert :ok = JidoChatBridge.start_runtime(config, storage_root: root)
@@ -236,11 +250,36 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
   end
 
   @tag :tmp_dir
+  test "archive requires a current super admin before clearing an enabled connector", %{
+    tmp_dir: root,
+    opts: opts
+  } do
+    {config, id, _} = reconnect_fixture(opts)
+    {:ok, admin} = Accounts.change_password(admin_fixture(), %{password: "StrongPass1!"})
+    Process.put(:cleanup_root, root)
+    request = %{channel_config_id: config.id, provider: config.provider, kind: config.kind}
+
+    for actor <- [nil, %{provider: "bo", user_id: admin.id}] do
+      assert {:error, {:ingress_teardown_failed, :unauthorized}} =
+               ConnectorLifecycle.archive(request, actor, router: CleanupRouter)
+
+      assert Repo.get_by(Grant, credential_id: id, owner_type: "org")
+      refute Repo.get!(ChannelConfig, config.id).archived_at
+    end
+
+    assert {:ok, %{status: :archived}} =
+             ConnectorLifecycle.archive(request, opts[:actor], router: CleanupRouter)
+
+    refute Repo.get_by(Grant, credential_id: id, owner_type: "org")
+    assert Repo.get!(ChannelConfig, config.id).archived_at
+  end
+
+  @tag :tmp_dir
   test "disable retains the account and offline archive clears only its profile", %{
     tmp_dir: root,
     opts: opts
   } do
-    {config, binding} = saved_device()
+    {config, binding, _} = reconnect_fixture(opts)
     profile = Adapter.connection_profile(binding)
     files = Amarula.Storage.File.new(root: root)
 
@@ -255,7 +294,8 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     assert {:error, :not_running} =
              BridgeSupervisor.lookup_runtime(JidoChatBridge.runtime_bridge_id(config))
 
-    assert Repo.get(Credential, binding.credential_id)
+    assert Repo.get(Credential, binding)
+    assert Repo.get_by(Grant, credential_id: binding, owner_type: "org")
     assert {:ok, "local"} = Amarula.Storage.File.get(files, profile, :session, "peer")
 
     Process.put(:cleanup_root, root)
@@ -264,31 +304,10 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     assert {:ok, %{status: :archived, ingress: {:warning, :offline_cleanup}}} =
              ConnectorLifecycle.archive(request, opts[:actor], router: CleanupRouter)
 
-    refute Repo.get(Credential, binding.credential_id)
+    assert Repo.get(Credential, binding)
+    refute Repo.get_by(Grant, credential_id: binding, owner_type: "org")
     assert :error = Amarula.Storage.File.get(files, profile, :session, "peer")
     assert {:ok, "local"} = Amarula.Storage.File.get(files, "sibling", :session, "peer")
-  end
-
-  defp saved_device do
-    config =
-      Repo.insert!(%ChannelConfig{
-        name: Ecto.UUID.generate(),
-        provider: "whatsapp",
-        kind: "retrieval",
-        enabled: true,
-        url: "",
-        token: "",
-        settings: %{"account_id" => Ecto.UUID.generate()}
-      })
-
-    {:ok, binding} =
-      LinkedDeviceCredentials.provision(
-        config,
-        %{{"creds", "self"} => "opaque"},
-        Ecto.UUID.generate()
-      )
-
-    {config, binding}
   end
 
   defp connection_update(config, source, status) do
@@ -336,32 +355,342 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
     refute Repo.get_by(ChannelConfig, provider: attempt.provider)
   end
 
-  test "a failed save rolls back the connector and retries return the first receipt", %{
+  test "connector creation requires confidential dispatch and a current super admin", %{
     opts: opts
   } do
+    request = %{
+      op: :persist,
+      provider: "whatsapp",
+      attempt_id: Ecto.UUID.generate(),
+      account: %{external_id: "+15550001"}
+    }
+
+    {:ok, admin} = Accounts.change_password(admin_fixture(), %{password: "StrongPass1!"})
+
+    for {actor, confidential} <- [
+          {nil, true},
+          {opts[:actor], false},
+          {%{provider: "bo", user_id: admin.id}, true}
+        ] do
+      event =
+        Event.new(request, :bo,
+          actor: actor,
+          opts: [action: :save_linked_device_connector, confidential: confidential]
+        )
+
+      assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(event)
+    end
+
+    refute Repo.get_by(ChannelConfig, provider: "whatsapp")
+  end
+
+  test "a mismatched binding cannot mark pairing files ready", %{opts: opts} do
+    device = %{provider: "whatsapp", attempt_id: Ecto.UUID.generate()}
+    sink = JidoChatBridge.runtime_options(device, [])[:sink_mfa]
+    context = %{provider: device.provider, owner: {opts[:actor].user_id, self(), opts[:attempt]}}
+
+    request = %{
+      op: :persist,
+      attempt_id: device.attempt_id,
+      account: %{external_id: "+15550001"},
+      credentials: Wire.encode_records(%{{:creds, :self} => AuthUtils.init_auth_creds()})
+    }
+
+    assert {:ok, %{binding: binding, runtime: id}} = Request.call(sink, context, request)
+    runtime = %{binding: binding + 1, runtime: id, connection_options: %{}}
+    assert {:error, :unauthorized} = Request.call(sink, context, %{op: :start, runtime: runtime})
+    assert Repo.get!(ChannelConfig, id).settings["files_pending"]
+  end
+
+  test "persist rolls back invalid credential records", %{opts: opts} do
     attempt = %{provider: "whatsapp", attempt_id: Ecto.UUID.generate()}
     sink = JidoChatBridge.runtime_options(attempt, [])[:sink_mfa]
     context = %{provider: attempt.provider, owner: {opts[:actor].user_id, self(), opts[:attempt]}}
 
-    request = %{
-      op: :persist,
-      attempt_id: attempt.attempt_id,
-      account: %{external_id: "+15550001"},
-      credentials: %{}
+    for records <- [%{}, %{{"creds", Wire.encode(:self)} => " "}] do
+      request = %{
+        op: :persist,
+        attempt_id: attempt.attempt_id,
+        account: %{external_id: "+15550001"},
+        credentials: records
+      }
+
+      assert {:error, :save_failed} = Request.call(sink, context, request)
+      refute Repo.get_by(Credential, provider: "whatsapp")
+      refute Repo.get_by(Grant, provider: "whatsapp")
+    end
+  end
+
+  @tag :tmp_dir
+  test "persist encrypts the exact credential record delivered by the WhatsApp pairing sink", %{
+    opts: opts,
+    tmp_dir: root
+  } do
+    opts = Keyword.put(opts, :pairing_runtime, storage_root: root)
+    assert {:ok, %{session: session}} = authenticate(:begin, opts)
+
+    assert_receive {:whatsapp_connection, %{profile: profile, storage: {Temporary, storage_opts}},
+                    relay}
+
+    creds = AuthUtils.init_auth_creds()
+    storage = Temporary.new(storage_opts)
+    assert :ok = Temporary.put(storage, profile, :creds, :self, creds)
+    assert :ok = Temporary.put(storage, profile, :session, "peer", "file only")
+    send(relay, {:amarula, :connection_update, %{connection: :open}})
+    assert {:ok, %{account: %{external_id: account}}} = await_phase(:authenticated, opts, session)
+    refute Repo.get_by(Grant, provider: "whatsapp")
+
+    assert {:ok, %{phase: :saved, receipt: %{id: connector_id} = receipt}} =
+             authenticate(:confirm, opts, %{session: session, account_id: account})
+
+    assert_receive {:pairing_handoff, sink, %Request{context: context, request: request}}
+    assert %{op: :persist, account: %{external_id: ^account}, credentials: records} = request
+    assert [{{"creds", key}, value}] = Map.to_list(records)
+    assert {:ok, :self} = Wire.decode(key)
+    assert {:ok, ^creds} = Wire.decode(value)
+
+    retry = %{
+      request
+      | credentials: Wire.encode_records(%{{:creds, :self} => AuthUtils.init_auth_creds()})
     }
 
-    assert {:error, :save_failed} = Request.call(sink, context, request)
-    refute Repo.get_by(ChannelConfig, provider: "whatsapp")
-    request = %{request | credentials: %{{"creds", "self"} => "opaque"}}
-    assert {:ok, result} = Request.call(sink, context, request)
-    assert {:ok, ^result} = Request.call(sink, context, request)
-    assert [config] = ChannelConfig.list_by_provider("whatsapp")
+    assert {:ok, %{receipt: ^receipt, binding: id, runtime: ^connector_id}} =
+             Request.call(sink, context, retry)
 
-    assert {:error, :files_pending} =
-             Adapter.prepare_connection(JidoChatBridge.runtime_options(config, []))
+    assert [%{id: ^connector_id} = config] = ChannelConfig.list_by_provider("whatsapp")
+    bridge_id = JidoChatBridge.runtime_bridge_id(config)
+    on_exit(fn -> BridgeSupervisor.stop_bridge_runtime(config, bridge_id) end)
+
+    assert {:ok, ^value} =
+             StorageRequest.call(sink, id, %{op: :get, namespace: "creds", key: key})
+
+    subject = "channel:#{account}"
+
+    assert %Credential{
+             secret_binding: :grant,
+             api_key: nil,
+             access_scope: "linked_device",
+             metadata: %{"subject" => ^subject}
+           } =
+             Repo.get!(Credential, id)
+
+    assert %Grant{owner_type: "org", auth_kind: "api_key", api_key: ^value} =
+             Repo.get_by!(Grant, credential_id: id)
+
+    ciphertext =
+      Repo.one!(
+        from g in Grant, where: g.credential_id == ^id, select: fragment("?::text", g.api_key)
+      )
+
+    assert EncryptedString.encrypted?(ciphertext)
+    assert {:ok, ^value} = EncryptedString.decrypt(ciphertext)
+    assert {:ok, %{phase: :cancelled}} = authenticate(:cancel, opts, %{session: session})
 
     assert {:error, :unauthorized} =
              Request.call(sink, context, %{request | account: %{external_id: "other"}})
+  end
+
+  @tag :tmp_dir
+  test "reconnect reads the original grant through the adapter sink", %{opts: opts, tmp_dir: root} do
+    {config, id, creds} = reconnect_fixture(opts)
+
+    runtime =
+      JidoChatBridge.runtime_options(%{id: config.id, provider: config.provider},
+        storage_root: root
+      )
+
+    assert {:ok, %{profile: profile, storage_route: route}} = Adapter.prepare_connection(runtime)
+    assert route.binding == id
+    store = NamespaceStorage.new(profile: profile, options: route)
+    assert {:ok, ^creds} = NamespaceStorage.get(store, profile, :creds, :self)
+
+    assert {:ok, _} = Connect.revoke_credential_grant(id, :org)
+    assert {:error, :storage_unavailable} = NamespaceStorage.get(store, profile, :creds, :self)
+  end
+
+  test "reconnect credentials stay out of shared and extension lookups", %{opts: opts} do
+    {_, id, _} = reconnect_fixture(opts)
+
+    refute Enum.any?(Connect.list_credentials(), &(&1.id == id))
+    assert {:error, :not_found} = Connect.fetch_credential(id)
+    assert {:error, :not_found} = Connect.fetch_credential(id, Contract.execution_access())
+    assert {:error, :not_found} = Connect.issue_grant(%{credential_id: id})
+  end
+
+  test "reconnect reports a corrupt grant without overwriting it", %{opts: opts} do
+    {config, id, _} = reconnect_fixture(opts)
+    sink = JidoChatBridge.runtime_options(config, [])[:sink_mfa]
+    get = %{op: :get, namespace: "creds", key: Wire.encode(:self)}
+    grant = Repo.get_by!(Grant, credential_id: id, owner_type: "org")
+    Repo.query!("UPDATE connect_grants SET api_key = 'enc:v1:broken' WHERE id = $1", [grant.id])
+
+    assert {:error, :storage_unavailable} = StorageRequest.call(sink, id, get)
+
+    assert [["enc:v1:broken"]] ==
+             Repo.query!("SELECT api_key FROM connect_grants WHERE id = $1", [grant.id]).rows
+  end
+
+  test "reconnect requires confidential dispatch and the current connector's own binding", %{
+    opts: opts
+  } do
+    {config, id, _} = reconnect_fixture(opts)
+    {_, other_id, _} = reconnect_fixture(opts)
+    runtime = JidoChatBridge.runtime_options(config, [])
+    sink = runtime[:sink_mfa]
+    get = %{op: :get, namespace: "creds", key: Wire.encode(:self)}
+
+    event =
+      Event.new(
+        %{
+          credential_id: id,
+          filters: Map.take(Repo.get!(Credential, id), [:name, :provider, :metadata]),
+          projection: :authentication
+        },
+        :engine,
+        actor: %{kind: :system, subject: "channel-runtime"},
+        opts: [
+          action: :connect_fetch_credential,
+          credential_access: [access_scopes: ["linked_device"]]
+        ]
+      )
+
+    assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(event)
+    assert {:error, :unauthorized} = StorageRequest.call(sink, other_id, get)
+    assert {:error, :unauthorized} = StorageRequest.call(sink, id, %{get | namespace: "session"})
+    assert {:error, :unauthorized} = StorageRequest.call(sink, other_id, %{op: :clear})
+    assert Repo.get_by!(Grant, credential_id: other_id)
+
+    Repo.update!(Ecto.Changeset.change(config, enabled: false))
+    assert {:error, :unauthorized} = StorageRequest.call(sink, id, %{op: :clear})
+    assert Repo.get_by!(Grant, credential_id: id)
+    assert {:error, :unauthorized} = StorageRequest.call(sink, id, get)
+    assert {:error, :unauthorized} = Adapter.prepare_connection(runtime)
+  end
+
+  @tag :tmp_dir
+  test "clear removes only the bound connector's organization grant and tolerates retries", %{
+    opts: opts,
+    tmp_dir: root
+  } do
+    {config, id, _} = reconnect_fixture(opts)
+    {_, other_id, _} = reconnect_fixture(opts)
+    other_grant = Repo.get_by!(Grant, credential_id: other_id)
+    runtime = JidoChatBridge.runtime_options(config, storage_root: root)
+    assert {:ok, %{profile: profile, storage_route: route}} = Adapter.prepare_connection(runtime)
+    assert route.binding == id
+    store = NamespaceStorage.new(profile: profile, options: route)
+
+    assert :ok = NamespaceStorage.clear(store, profile)
+    refute Repo.get_by(Grant, credential_id: id, owner_type: "org")
+    assert Repo.get!(Credential, id)
+    assert {:error, :storage_unavailable} = NamespaceStorage.get(store, profile, :creds, :self)
+    assert :ok = NamespaceStorage.clear(store, profile)
+    assert Repo.get!(Grant, other_grant.id) == other_grant
+  end
+
+  test "reconnect rejects a missing runtime actor and a mismatched pinned credential", %{
+    opts: opts
+  } do
+    {config, id, _} = reconnect_fixture(opts)
+
+    request = %{
+      credential_id: id,
+      filters: Map.take(Repo.get!(Credential, id), [:name, :provider, :metadata]),
+      projection: :authentication
+    }
+
+    event =
+      Event.new(request, :engine,
+        opts: [
+          action: :connect_fetch_credential,
+          confidential: true,
+          credential_access: [access_scopes: ["linked_device"]]
+        ]
+      )
+
+    assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(event)
+
+    pinned = Map.put(config, :device_binding, id + 1)
+    get = %{op: :get, namespace: "creds", key: Wire.encode(:self)}
+
+    assert {:error, :unauthorized} =
+             JidoChatBridge.from_listener(pinned, %StorageRequest{binding: id, request: get}, [])
+
+    assert {:error, :unauthorized} =
+             JidoChatBridge.from_listener(
+               pinned,
+               %StorageRequest{binding: id, request: %{op: :clear}},
+               []
+             )
+
+    assert Repo.get_by!(Grant, credential_id: id)
+  end
+
+  test "persist requires confidential dispatch and the credential owner's current BO actor", %{
+    opts: opts
+  } do
+    actor = opts[:actor]
+
+    attrs = %{
+      provider: "whatsapp",
+      name: "linked_device:whatsapp:#{Ecto.UUID.generate()}",
+      metadata: %{"subject" => "channel:account"}
+    }
+
+    request = %{attrs: attrs, owner_id: actor.user_id, global: %{api_key: "opaque"}}
+    mismatch = %{request | owner_id: actor.user_id + 1}
+
+    for {identity, confidential, params} <- [
+          {actor, false, request},
+          {nil, true, request},
+          {actor, true, mismatch}
+        ] do
+      event =
+        Event.new(params, :engine,
+          actor: identity,
+          opts: [
+            action: :connect_create_credential,
+            confidential: confidential,
+            credential_access: [access_scopes: ["linked_device"]]
+          ]
+        )
+
+      assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(event)
+    end
+
+    refute Repo.get_by(Credential, provider: "whatsapp")
+  end
+
+  defp reconnect_fixture(opts) do
+    user_id = opts[:actor].user_id
+    attempt = Ecto.UUID.generate()
+    device = %{provider: "whatsapp", attempt_id: attempt}
+    sink = JidoChatBridge.runtime_options(device, [])[:sink_mfa]
+    context = %{provider: device.provider, owner: {user_id, self(), opts[:attempt]}}
+    account = %{external_id: Ecto.UUID.generate()}
+    creds = AuthUtils.init_auth_creds()
+
+    request = %{
+      op: :persist,
+      attempt_id: attempt,
+      account: account,
+      credentials: Wire.encode_records(%{{:creds, :self} => creds})
+    }
+
+    assert {:ok, %{receipt: %{id: connector_id}, binding: id, runtime: connector_id}} =
+             Request.call(sink, context, request)
+
+    event =
+      Event.new(
+        %{op: :start, id: connector_id, provider: device.provider, attempt_id: attempt},
+        :bo,
+        actor: opts[:actor],
+        opts: [action: :save_linked_device_connector, confidential: true]
+      )
+
+    assert {:ok, config} = NodeRouter.dispatch(event).response
+
+    {config, id, creds}
   end
 
   test "commands require a confidential event, a current super admin, and the same owner and attempt",

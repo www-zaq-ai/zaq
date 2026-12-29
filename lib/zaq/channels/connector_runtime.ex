@@ -1,6 +1,7 @@
 defmodule Zaq.Channels.ConnectorRuntime do
   @moduledoc "Provider teardown and runtime stages for Engine-resolved connector configurations."
 
+  alias Zaq.Channels.Actions.AuthenticateLinkedDevice
   alias Zaq.Channels.{Bridge, CommunicationBridge}
 
   @doc "Tears down ingress using supplied credentials, without configuration persistence."
@@ -29,12 +30,16 @@ defmodule Zaq.Channels.ConnectorRuntime do
 
   def teardown_ingress(_config, _opts), do: {:error, :invalid_request}
 
-  defp cleanup_connection(bridge, %{device_binding: binding} = config, opts)
-       when not is_nil(binding) do
+  defp cleanup_connection(bridge, config, opts) do
     with true <-
            Code.ensure_loaded?(bridge) and function_exported?(bridge, :cleanup_connection, 3),
+         {:ok, cleanup} <- AuthenticateLinkedDevice.prepare_cleanup(config, opts[:actor]),
          {:ok, listener} <- active_listener(bridge, config) do
-      case bridge.cleanup_connection(config, listener, opts) do
+      case bridge.cleanup_connection(
+             cleanup,
+             listener,
+             Keyword.drop(opts, [:actor, :device_binding])
+           ) do
         {:ok, :offline_cleanup} -> {:ok, {:warning, :offline_cleanup}}
         result -> result
       end
@@ -45,8 +50,6 @@ defmodule Zaq.Channels.ConnectorRuntime do
   catch
     :exit, _ -> {:error, :cleanup_unconfirmed}
   end
-
-  defp cleanup_connection(_, _, _), do: {:error, :missing_binding}
 
   defp active_listener(bridge, config) do
     case bridge.runtime_supervisor_module().lookup_runtime(bridge.runtime_bridge_id(config)) do

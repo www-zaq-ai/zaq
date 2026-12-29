@@ -407,7 +407,8 @@ defmodule Zaq.Channels.Api do
       ) do
     response =
       if Keyword.get(event.opts, :confidential) == true,
-        do: ConnectorRuntime.teardown_ingress(config, event.opts),
+        do:
+          ConnectorRuntime.teardown_ingress(config, Keyword.put(event.opts, :actor, event.actor)),
         else: {:error, :confidential_event_required}
 
     %{event | response: response}

@@ -702,26 +702,26 @@ remain available after Oban status expires.
 
 #### Linked-device storage
 
-`LinkedDeviceCredentials` uses the existing encrypted `connect_credentials.api_key`
-field for one complete, opaque record supplied by the adapter. Its trusted
-`access_scope` is `linked_device`. The credential has no grants. The unique
-credential name includes the provider and pairing attempt ID so concurrent
-confirmations cannot commit duplicate profiles. Its metadata holds the connector ID,
-the confirmed account ID, pairing attempt, namespace, record key and an
-encrypted, stable profile identifier.
+Connect stores the adapter’s opaque credential record in the encrypted
+`connect_grants.api_key` field of the organization grant. The credential has
+`secret_binding: :grant` and the private `linked_device` access scope.
+Its name identifies the provider and pairing attempt. The metadata subject
+`channel:<account.external_id>` contains the WhatsApp phone number in plaintext.
+Keep this metadata out of logs.
 
-Engine provisioning and startup require an enabled linked-device retrieval connector
-with the confirmed account ID in `settings["account_id"]`. The private storage
-Action rechecks the connector, account and binding on each confidential request.
-The sink retained from pairing must match the original attempt. A saved
-listener must match the connector ID and Engine-issued binding.
-An absent key returns `:error`. Decryption failure returns a storage error so
-the adapter cannot mistake corruption for a new account. Clearing a profile
-removes the value and invalidates the binding for subsequent writes.
-Before archive, Engine marks the exact credential for deletion to block new
-reads and writes. Channels clears that profile through the adapter. Engine
-then verifies the cleared credential and deletes it in the archive transaction.
-If cleanup fails, the connector remains available for an archive retry.
+Channels supplies the trusted access scope on confidential Engine events.
+The connector ID identifies the BO configuration. The credential ID serves as
+the adapter binding. On reconnect, Channels matches the credential by provider,
+name and exact metadata, then requests its authentication by ID. Missing or
+unreadable grant material returns a storage error.
+
+Disabling a connector retains the grant. During archive, Engine requests
+ingress teardown from Channels before saving the archive. Channels verifies
+the super admin and resolves the binding for the selected connector, even
+when disabled. The adapter’s `:clear` request removes the matching organization
+grant and leaves the credential record in place. Repeated clears succeed
+when the grant is already absent. If teardown fails, Engine stops the archive.
+Grant removal and archive persistence are separate transactions.
 
 #### Canonical credential-bound storage (`zaq-jrg.1`)
 

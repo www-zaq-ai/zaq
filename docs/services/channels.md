@@ -1021,11 +1021,17 @@ tuple separately from the request. The Channels registry's
 JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`.
 Confirmation uses the displayed account ID and the original session owner.
 The private sink delegates authentication requests to `AuthenticateLinkedDevice`.
-This Action sends the confirmed account and host records to Engine in a confidential
-event and passes the prepared connection to `CommunicationBridge.sync_config_runtime/3` after Engine authorizes
-activation. Engine saves the connector and credential together. Saved
-startup stays blocked until the adapter finishes writing files and requests
-activation. A pending activation can be retried on the same session.
+On `:persist`, the Action saves the [encrypted organization grant](engine.md#linked-device-storage)
+through Engine, then asks BO to save the connector through `ChannelConfigPersistence`.
+These confidential calls commit separately. Retrying the same pairing attempt
+reuses the saved credential and connector. The adapter receives the connector
+ID in its public receipt and the credential ID as its private binding.
+
+After the adapter writes its session files, it requests `:start`. Channels
+checks the connector and binding, asks BO to clear `files_pending`, and passes
+the prepared connection to `CommunicationBridge.sync_config_runtime/3`.
+A pending activation can be retried on the same session.
+
 `JidoChatBridge.runtime_options/2` builds the sink and storage options for pairing and saved startup.
 Settings supplies history and storage defaults together. WhatsApp routes only
 `:creds` to the host. Amarula stores the remaining namespaces in a subdirectory
