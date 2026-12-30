@@ -25,6 +25,21 @@ defmodule Zaq.Engine.Connect.MutationsTest do
     :public_key.pem_encode([:public_key.pem_entry_encode(:RSAPrivateKey, key)])
   end
 
+  test "trusted creation scopes the credential and rotation cannot recreate a cleared grant" do
+    attrs = attrs(%{provider: "whatsapp", request_format: "raw", secret_binding: :grant})
+    opts = [access_scope: "linked_device"]
+    key = {:replace, %{api_key: "opaque"}}
+    save = &Connect.save_credential_configuration/4
+    assert {:error, :invalid_configuration} = save.(nil, %{attrs | provider: "other"}, key, opts)
+    assert {:ok, %{credential_id: id}} = save.(nil, attrs, key, opts)
+    assert {:error, :not_found} = Connect.fetch_credential(id)
+    assert {:error, :invalid_configuration} = save.(id, %{}, key, access_scope: "shared")
+    assert {:ok, _} = Connect.remove_credential_grant(id, :org)
+    assert {:error, :not_found} = save.(id, %{}, key, require_active: true)
+    refute Repo.get(Credential, id)
+    refute Repo.get_by(Grant, credential_id: id)
+  end
+
   test "atomic policy completeness, absence, keep and safe results" do
     for policy <- [:disabled, :optional, :required] do
       config = attrs(%{personal_credential_policy: policy})

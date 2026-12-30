@@ -650,131 +650,100 @@ defmodule Zaq.Engine.ApiTest do
     assert result.response == {:grant, params}
   end
 
-  test "connect_list_credentials matches exact metadata and returns only scoped IDs and names" do
-    metadata = %{"channel_id" => Ecto.UUID.generate()}
+  test "credential listing never exposes private credentials through filters or options" do
+    {:ok, shared} =
+      Connect.create_credential(%{provider: "example", name: "shared", auth_kind: "api_key"})
+
+    %{credential_id: private} = runtime_binding()
+
+    for filters <- [%{}, %{metadata: %{}}, %{access_scope: "linked_device"}] do
+      result =
+        runtime_event(:connect_list_credentials, %{filters: filters}) |> NodeRouter.dispatch()
+
+      assert Enum.any?(result.response, &(&1.id == shared.id))
+      refute Enum.any?(result.response, &(&1.id == private))
+    end
+  end
+
+  test "runtime reads and replacements require confidential dispatch, actor, scope and binding" do
+    binding = runtime_binding()
+    other = runtime_binding()
+    read = runtime_event(:resolve_runtime_credential, binding)
+    update = Map.put(binding, :global, %{api_key: "updated"})
+    write = runtime_event(:connect_save_credential_configuration, update)
+
+    for event <- [read, write] do
+      for denied <- [
+            %{event | actor: nil},
+            %{event | actor: %{kind: :system, subject: "other"}},
+            %{event | opts: Keyword.delete(event.opts, :confidential)},
+            %{event | opts: Keyword.delete(event.opts, :credential_access)},
+            %{event | request: %{event.request | credential_id: other.credential_id}},
+            %{event | request: %{event.request | connector_id: other.connector_id}}
+          ] do
+        assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(denied)
+      end
+
+      for scope <- ["other", "shared", "extension"] do
+        opts = Keyword.put(event.opts, :credential_access, access_scopes: [scope])
+        assert NodeRouter.dispatch(%{event | opts: opts}).response == {:error, :unauthorized}
+      end
+    end
+
+    assert {:ok, %{authentication: %{api_key: "original"}}} = NodeRouter.dispatch(read).response
+    assert {:ok, _} = NodeRouter.dispatch(write).response
+    assert {:ok, %{authentication: %{api_key: "updated"}}} = NodeRouter.dispatch(read).response
+
+    config = ChannelConfig.get(binding.connector_id)
+    copied = ChannelConfig.get(other.connector_id).settings["connect"]
+
+    Repo.update!(
+      Ecto.Changeset.change(config, settings: Map.put(config.settings, "connect", copied))
+    )
+
+    for event <- [read, write] do
+      request = %{event.request | credential_id: other.credential_id}
+      assert NodeRouter.dispatch(%{event | request: request}).response == {:error, :unauthorized}
+    end
+  end
+
+  defp runtime_event(action, request) do
+    Event.new(request, :engine,
+      actor: %{kind: :system, subject: "channel-runtime"},
+      opts: [
+        action: action,
+        confidential: true,
+        credential_access: [access_scopes: ["linked_device"]]
+      ]
+    )
+  end
+
+  defp runtime_binding do
+    attempt = Ecto.UUID.generate()
+    name = "linked_device:whatsapp:#{attempt}"
 
     attrs = %{
-      name: "shared key",
       provider: "whatsapp",
+      name: name,
       auth_kind: "api_key",
       request_format: "raw",
-      secret_binding: :grant,
-      metadata: metadata
+      secret_binding: :grant
     }
 
-    {:ok, shared} = Connect.create_credential(attrs)
+    key = {:replace, %{api_key: "original"}}
 
-    {:ok, private} =
-      Connect.create_credential(%{attrs | name: "private key"}, access_scope: "linked_device")
+    {:ok, %{credential_id: id}} =
+      Connect.save_credential_configuration(nil, attrs, key, access_scope: "linked_device")
 
-    {:ok, _} =
-      Connect.create_credential(%{
-        attrs
-        | name: "other key",
-          metadata: Map.put(metadata, "extra", true)
-      })
-
-    request = %{filters: %{metadata: metadata}}
-    event = Event.new(request, :engine, opts: [action: :connect_list_credentials])
-    assert NodeRouter.dispatch(event).response == [Map.take(shared, [:id, :name])]
-
-    runtime = %{
-      event
-      | actor: %{kind: :system, subject: "channel-runtime"},
-        opts: Keyword.put(event.opts, :credential_access, access_scopes: ["linked_device"])
+    settings = %{
+      "connect" => %{"credential_id" => to_string(id)},
+      "pairing_attempt_id" => attempt
     }
 
-    assert NodeRouter.dispatch(runtime).response == {:error, :unauthorized}
-    confidential = %{runtime | opts: Keyword.put(runtime.opts, :confidential, true)}
-    assert NodeRouter.dispatch(confidential).response == [Map.take(private, [:id, :name])]
+    config =
+      channel_config_fixture(%{provider: "whatsapp", kind: "retrieval", settings: settings})
 
-    unfiltered = NodeRouter.dispatch(%{event | request: %{}}).response
-    assert Enum.any?(unfiltered, &(&1.id == shared.id))
-    refute Enum.any?(unfiltered, &(&1.id == private.id))
-  end
-
-  test "authentication requires an explicit matching scope on a trusted runtime event" do
-    filters = %{
-      name: "runtime credential",
-      provider: "example",
-      metadata: %{"subject" => "example:1"}
-    }
-
-    attrs =
-      Map.merge(filters, %{auth_kind: "api_key", request_format: "raw", secret_binding: :grant})
-
-    {:ok, credential} = Connect.create_credential(attrs, access_scope: "example")
-
-    {:ok, _} =
-      Connect.save_credential_configuration(credential, %{}, {:replace, %{api_key: "test-key"}})
-
-    request = %{credential_id: credential.id, filters: filters, projection: :authentication}
-
-    event =
-      Event.new(request, :engine,
-        actor: %{kind: :system, subject: "example-runtime"},
-        opts: [action: :connect_fetch_credential, confidential: true]
-      )
-
-    assert NodeRouter.dispatch(event).response == {:error, :unauthorized}
-    wrong = Keyword.put(event.opts, :credential_access, access_scopes: ["other"])
-    assert NodeRouter.dispatch(%{event | opts: wrong}).response == {:error, :unauthorized}
-    matching = Keyword.put(event.opts, :credential_access, access_scopes: ["example"])
-
-    assert {:ok, %{authentication: %{api_key: "test-key"}}} =
-             NodeRouter.dispatch(%{event | opts: matching}).response
-  end
-
-  test "runtime grant replacement requires confidential dispatch, system identity and matching scope and filters" do
-    filters = %{
-      name: "runtime update",
-      provider: "example",
-      metadata: %{"subject" => "example:1"}
-    }
-
-    attrs =
-      Map.merge(filters, %{auth_kind: "api_key", request_format: "raw", secret_binding: :grant})
-
-    {:ok, credential} = Connect.create_credential(attrs, access_scope: "example")
-
-    {:ok, _} =
-      Connect.save_credential_configuration(credential, %{}, {:replace, %{api_key: "original"}})
-
-    request = %{credential_id: credential.id, filters: filters, global: %{api_key: "updated"}}
-
-    opts = [
-      action: :system_config_connect_update_credential,
-      confidential: true,
-      credential_access: [access_scopes: ["example"]]
-    ]
-
-    actor = %{kind: :system, subject: "example-runtime"}
-    event = Event.new(request, :engine, actor: actor, opts: opts)
-
-    for denied <- [
-          %{event | actor: nil},
-          %{event | opts: Keyword.delete(opts, :confidential)},
-          %{event | opts: Keyword.delete(opts, :credential_access)},
-          %{event | opts: Keyword.put(opts, :credential_access, access_scopes: ["other"])},
-          %{event | request: put_in(request.filters.metadata, %{"subject" => "example:2"})}
-        ] do
-      assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(denied)
-    end
-
-    assert {:ok, %{authentication: %{api_key: "original"}}} =
-             Connect.resolve_credential(credential, actor)
-  end
-
-  test "connect_list_credentials rejects empty metadata and caller-selected scopes" do
-    for filters <- [
-          %{metadata: %{}},
-          %{metadata: %{"channel_id" => 1}, access_scope: "linked_device"}
-        ] do
-      event = Event.new(%{filters: filters}, :engine)
-
-      assert Api.handle_event(event, :connect_list_credentials, nil).response ==
-               {:error, :invalid_filters}
-    end
+    %{credential_id: id, connector_id: config.id}
   end
 
   test "handles connect_fetch_credential action" do

@@ -23,6 +23,7 @@ defmodule Zaq.Engine.ChannelConfig do
   @smtp_provider "email:smtp"
   @imap_provider "email:imap"
   @valid_kinds ~w(data_source retrieval)
+  @pairing_fields ~w(connect account_id paired_by pairing_attempt_id files_pending)
   @valid_providers ~w(mattermost slack teams google_drive sharepoint email:smtp email:imap telegram discord disk web_widget)
 
   schema "channel_configs" do
@@ -43,49 +44,10 @@ defmodule Zaq.Engine.ChannelConfig do
     timestamps(type: :utc_datetime)
   end
 
-  @doc "Builds a retrieval connector for an account confirmed by its adapter."
-  def linked_device_changeset(provider, attempt, user_id, identity) do
-    settings = %{
-      "account_id" => identity.external_id,
-      "pairing_attempt_id" => attempt,
-      "paired_by" => user_id,
-      "files_pending" => true
-    }
-
-    settings =
-      case identity[:bot_user_id] do
-        id when is_binary(id) and id != "" ->
-          Map.put(settings, "jido_chat", %{"bot_user_id" => id})
-
-        _ ->
-          settings
-      end
-
-    attrs = %{
-      name: account_name(identity),
-      provider: provider,
-      kind: "retrieval",
-      enabled: true,
-      settings: settings
-    }
-
-    changeset(%__MODULE__{}, attrs)
-  end
-
-  defp account_name(%{display_name: name, external_id: id}) when is_binary(name) do
-    case String.trim(name) do
-      "" -> id
-      value -> value
-    end
-  end
-
-  defp account_name(%{external_id: id}), do: id
-
   def changeset(config, attrs) do
     config
     |> cast(attrs, [:name, :provider, :kind, :url, :token, :enabled, :settings])
     |> validate_required([:name, :provider, :kind])
-    |> validate_provider()
     |> validate_inclusion(:kind, @valid_kinds)
     |> maybe_require_connection_fields()
     |> maybe_validate_imap_settings()
@@ -128,6 +90,7 @@ defmodule Zaq.Engine.ChannelConfig do
     case fetch_change(changeset, :settings) do
       {:ok, settings} when is_map(settings) ->
         current = changeset.repo.get!(__MODULE__, id, lock: "FOR UPDATE")
+        settings = preserve_pairing_settings(current, settings)
         settings = Map.delete(settings, "live_updates")
 
         settings =
@@ -140,6 +103,18 @@ defmodule Zaq.Engine.ChannelConfig do
 
       _ ->
         changeset
+    end
+  end
+
+  defp preserve_pairing_settings(%{provider: provider, settings: saved}, settings) do
+    if Bridge.linked_device?(provider) do
+      for {namespace, %{"ingress" => ingress}} <- Map.drop(settings, @pairing_fields),
+          is_map(ingress) and is_map(Map.get(saved, namespace, %{})),
+          reduce: saved do
+        acc -> put_in(acc, [Access.key(namespace, %{}), "ingress"], ingress)
+      end
+    else
+      settings
     end
   end
 
@@ -204,18 +179,22 @@ defmodule Zaq.Engine.ChannelConfig do
     |> maybe_put_runtime_token("token")
   end
 
-  defp validate_provider(changeset) do
-    if get_field(changeset, :kind) == "retrieval" and
-         Bridge.linked_device?(get_field(changeset, :provider)),
-       do: changeset,
-       else: validate_inclusion(changeset, :provider, @valid_providers)
-  end
-
   defp maybe_require_connection_fields(changeset) do
     kind = get_field(changeset, :kind)
 
-    case {kind, get_field(changeset, :provider)} do
+    provider = get_field(changeset, :provider)
+    linked = kind == "retrieval" and Bridge.linked_device?(provider)
+
+    changeset =
+      if linked, do: changeset, else: validate_inclusion(changeset, :provider, @valid_providers)
+
+    case {kind, provider} do
       {"data_source", _provider} ->
+        changeset
+        |> maybe_put_placeholder(:url)
+        |> maybe_put_placeholder(:token)
+
+      {"retrieval", key} when key == "web_widget" or linked ->
         changeset
         |> maybe_put_placeholder(:url)
         |> maybe_put_placeholder(:token)
@@ -226,14 +205,7 @@ defmodule Zaq.Engine.ChannelConfig do
       {_kind, @imap_provider} ->
         validate_required(changeset, [:settings, :token])
 
-      {"retrieval", provider} ->
-        if provider == "web_widget" or Bridge.linked_device?(provider) do
-          changeset |> maybe_put_placeholder(:url) |> maybe_put_placeholder(:token)
-        else
-          validate_required(changeset, [:url, :token])
-        end
-
-      _ ->
+      {_kind, _provider} ->
         validate_required(changeset, [:url, :token])
     end
   end

@@ -41,6 +41,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Utils.ParseUtils
 
   alias Jido.Chat.ReactionEvent
   alias Zaq.Channels.JidoChatBridge.AdapterOptions
@@ -66,10 +67,10 @@ defmodule Zaq.Channels.JidoChatBridge do
   Routes private callbacks before chat delivery to avoid blocking the listener on itself.
   """
   def from_listener(
-        %{provider: provider, attempt_id: attempt},
+        %{provider: provider, attempt_id: attempt, pairing_owner: owner},
         %AuthenticationRequest{
           version: 1,
-          context: %{provider: provider, owner: {id, pid, ref}},
+          context: %{provider: provider, owner: {id, pid, ref} = owner},
           request: request
         },
         []
@@ -81,8 +82,11 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   def from_listener(_, %AuthenticationRequest{}, _), do: {:error, :unauthorized}
 
-  def from_listener(config, %StorageRequest{version: 1, binding: binding, request: request}, []),
-    do: storage(config, binding, request)
+  def from_listener(%{provider: provider} = config, %StorageRequest{version: 1} = op, []) do
+    if Bridge.linked_device?(provider),
+      do: storage(config, op.binding, op.request),
+      else: {:error, :unauthorized}
+  end
 
   def from_listener(_, %StorageRequest{}, _), do: {:error, :unauthorized}
 
@@ -102,104 +106,148 @@ defmodule Zaq.Channels.JidoChatBridge do
            account: %{external_id: account} = identity,
            credentials: records
          },
-         %{provider: provider, attempt_id: attempt},
-         %{user_id: owner} = actor
+         %{provider: provider, attempt_id: attempt} = device,
+         actor
        )
-       when is_map(records) and is_binary(account) and account != "" do
+       when is_binary(account) and account != "" and is_map(records) do
     with true <- Bridge.linked_device?(provider),
          {:ok, ^attempt} <- Ecto.UUID.cast(attempt),
-         [value] <- Map.values(records) do
-      attrs = credential_attrs(provider, attempt, account)
-      request = %{attrs: attrs, owner_id: owner, global: %{api_key: value}}
-
-      connector = %{
-        op: :persist,
-        provider: provider,
-        attempt_id: attempt,
-        account: Map.take(identity, [:external_id, :display_name, :bot_user_id])
-      }
-
-      with {:ok, binding} <- dispatch_key(request, actor, :connect_create_credential),
-           {:ok, %{id: id}} <- save_connector(connector, actor) do
-        {:ok, %{receipt: %{id: id}, binding: binding, runtime: id}}
-      end
+         [{{namespace, _key}, value}] <- Map.to_list(records),
+         true <- host_namespace?(device, namespace),
+         {:ok, binding} <- persist_binding(device, actor, account, value),
+         request = pairing_request(device, identity, binding),
+         {:ok, %{id: id}} <- save_connector(request, actor) do
+      {:ok, %{receipt: %{id: id}, binding: binding, runtime: id}}
     else
-      records when is_list(records) -> {:error, :save_failed}
-      _ -> {:error, :unauthorized}
+      {:error, :unauthorized} = error -> error
+      error when error in [:error, false] -> {:error, :unauthorized}
+      _ -> {:error, :save_failed}
     end
   end
 
   defp confirm(
          %{op: :start, runtime: %{runtime: id, binding: binding, connection_options: options}},
-         %{provider: provider, attempt_id: attempt} = device,
-         %{user_id: owner} = actor
+         device,
+         actor
        )
        when is_integer(id) and is_integer(binding) and is_map(options) do
-    with {:ok, %{kind: "retrieval", settings: settings}} <-
-           Bridge.fetch_channel_config(provider, id),
-         %{"pairing_attempt_id" => ^attempt, "paired_by" => ^owner, "account_id" => account}
-         when is_binary(account) <- settings,
-         {:ok, ^binding} <- lookup_binding(credential_attrs(provider, attempt, account)),
-         {:ok, config} <- save_connector(Map.merge(device, %{op: :start, id: id}), actor) do
-      CommunicationBridge.sync_config_runtime(nil, config, connection_options: options)
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :unauthorized}
-    end
+    request = Map.merge(device, %{op: :start, id: id, credential_id: binding})
+
+    with {:ok, config} <- save_connector(request, actor),
+         do: CommunicationBridge.sync_config_runtime(nil, config, connection_options: options)
   end
 
   defp confirm(%{op: :persist}, _, _), do: {:error, :unauthorized}
   defp confirm(_, _, _), do: {:error, :invalid_request}
 
+  defp pairing_request(device, account, binding) do
+    name = if is_binary(account[:display_name]), do: String.trim(account.display_name), else: ""
+
+    settings =
+      case account[:bot_user_id] do
+        bot when is_binary(bot) and bot != "" -> %{"jido_chat" => %{"bot_user_id" => bot}}
+        _ -> %{}
+      end
+
+    Map.merge(device, %{
+      op: :persist,
+      account_id: account.external_id,
+      name: if(name == "", do: account.external_id, else: name),
+      settings: settings,
+      credential_id: binding
+    })
+  end
+
+  defp pairing_connector(%{provider: provider, attempt_id: attempt}) do
+    configs = ChannelConfig.list_by_provider(to_string(provider))
+    Enum.find(configs, &(&1.settings["pairing_attempt_id"] == attempt))
+  end
+
+  defp persist_binding(device, %{user_id: owner} = actor, account, value) do
+    case pairing_connector(device) do
+      nil ->
+        request =
+          Map.merge(device, %{credential_id: nil, owner_id: owner, global: %{api_key: value}})
+
+        with {:ok, %{credential_id: id}} <-
+               dispatch_key(:connect_save_credential_configuration, request, actor),
+             do: {:ok, id}
+
+      %{enabled: true, settings: %{"paired_by" => ^owner, "account_id" => ^account}} = config ->
+        saved_id(config)
+
+      _ ->
+        {:error, :unauthorized}
+    end
+  end
+
+  defp saved_id(config) do
+    case ParseUtils.parse_optional_int(Settings.nested(config, "connect")["credential_id"]) do
+      n when is_integer(n) and n > 0 -> {:ok, n}
+      _ -> {:error, :unauthorized}
+    end
+  end
+
   defp save_connector(request, actor) do
-    request
-    |> Event.new(:bo,
-      actor: actor,
-      opts: [action: :save_linked_device_connector, confidential: true]
-    )
-    |> NodeRouter.dispatch()
-    |> Map.fetch!(:response)
+    dispatch_private(:bo, request, actor, action: :save_linked_device_connector)
   end
 
   defp prepare_cleanup(%{kind: "retrieval"} = config, %{provider: "bo", user_id: user_id}) do
     cleanup = Map.put(config, :archive_actor, %{provider: "bo", user_id: user_id})
 
-    with {:ok, id} <- credential_id(cleanup) do
-      {:ok, Map.put(cleanup, :device_binding, id)}
+    case credential_id(cleanup) do
+      {status, id} when status in [:ok, :cleared] -> {:ok, Map.put(cleanup, :device_binding, id)}
+      error -> error
     end
   end
 
   defp prepare_cleanup(_, _), do: {:error, :unauthorized}
 
-  defp storage(config, nil, %{op: :bind}),
-    do: credential_id(config)
+  defp storage(%{attempt_id: _, pairing_owner: {owner, _, _}} = device, binding, operation) do
+    case pairing_connector(device) do
+      %{enabled: true, settings: %{"paired_by" => ^owner}} = saved ->
+        storage(saved, binding, operation)
 
-  defp storage(config, id, %{op: :clear})
-       when is_integer(id) do
+      _ ->
+        {:error, :unauthorized}
+    end
+  end
+
+  defp storage(%{device_binding: pinned}, id, _) when is_integer(id) and id != pinned,
+    do: {:error, :unauthorized}
+
+  defp storage(config, nil, %{op: :bind}) do
+    case credential_id(config) do
+      {:cleared, _} -> {:error, :storage_unavailable}
+      result -> result
+    end
+  end
+
+  defp storage(config, id, %{op: :clear}) when is_integer(id) do
     case credential_id(config) do
       {:ok, ^id} -> clear_grant(id)
-      {:error, _} = error -> error
+      {:cleared, ^id} -> :ok
       _ -> {:error, :unauthorized}
     end
   end
 
-  defp storage(config, id, %{op: op, namespace: "creds", key: key} = operation)
-       when op in [:get, :put] and is_map(config) and is_integer(id) and is_binary(key) do
-    with ^id <- Map.get(config, :device_binding, id),
-         {:ok, attrs} <- saved_credential_attrs(config) do
-      access_grant(operation, %{credential_id: id, filters: attrs})
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :unauthorized}
-    end
+  defp storage(%{id: connector_id} = config, id, %{op: op, key: key} = operation)
+       when op in [:get, :put] and is_integer(id) and is_binary(key) do
+    if host_namespace?(config, operation[:namespace]),
+      do: access_grant(operation, %{credential_id: id, connector_id: connector_id}),
+      else: {:error, :unauthorized}
   end
 
   defp storage(_, _, _), do: {:error, :unauthorized}
 
-  defp access_grant(%{op: :get}, request) do
-    request = Map.put(request, :projection, :authentication)
+  defp host_namespace?(config, namespace) do
+    Settings.jido_chat_storage(config)
+    |> Keyword.get(:storage_namespaces, [])
+    |> Enum.any?(fn {name, storage} -> storage == :host and to_string(name) == namespace end)
+  end
 
-    case dispatch_key(request, @credential_actor, :connect_fetch_credential) do
+  defp access_grant(%{op: :get}, request) do
+    case dispatch_key(:resolve_runtime_credential, request) do
       {:ok, %{authentication: %{api_key: value}}} -> {:ok, value}
       {:error, :unauthorized} = error -> error
       _ -> {:error, :storage_unavailable}
@@ -210,8 +258,8 @@ defmodule Zaq.Channels.JidoChatBridge do
        when is_binary(value) do
     request = Map.put(request, :global, %{api_key: value})
 
-    case dispatch_key(request, @credential_actor, :system_config_connect_update_credential) do
-      {:ok, %{credential_id: ^id, status: "active"}} -> :ok
+    case dispatch_key(:connect_save_credential_configuration, request) do
+      {:ok, %{credential_id: ^id, global_grant: %{status: "active"}}} -> :ok
       {:error, :unauthorized} = error -> error
       _ -> {:error, :storage_unavailable}
     end
@@ -220,101 +268,58 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp access_grant(_, _), do: {:error, :invalid_storage_request}
 
   defp credential_id(config) do
-    with {:ok, attrs} <- binding_attrs(config),
-         {:ok, id} <- lookup_binding(attrs),
+    with {:ok, saved} <- binding_config(config),
+         {:ok, id} <- saved_id(saved),
          ^id <- Map.get(config, :device_binding, id) do
-      {:ok, id}
+      check = %{credential_id: id, connector_id: saved.id, projection: :binding}
+
+      case dispatch_key(:resolve_runtime_credential, check) do
+        {:ok, %{credential_id: ^id}} -> {:ok, id}
+        {:error, :not_found} -> {:cleared, id}
+        _ -> {:error, :unauthorized}
+      end
     else
-      {:error, _} = error -> error
       _ -> {:error, :unauthorized}
     end
   end
 
-  defp lookup_binding(attrs) do
-    case dispatch_key(%{filters: attrs}, @credential_actor, :connect_list_credentials) do
-      [%{id: id}] -> {:ok, id}
-      {:error, _} = error -> error
+  defp binding_config(%{archive_actor: actor} = config) do
+    case BOActor.current_user(actor) do
+      {:ok, %{role: %{name: "super_admin"}}} -> {:ok, config}
       _ -> {:error, :unauthorized}
     end
   end
+
+  defp binding_config(%{provider: provider, id: id})
+       when is_integer(id),
+       do: Bridge.fetch_channel_config(provider, id)
+
+  defp binding_config(_), do: {:error, :unauthorized}
 
   defp clear_grant(id) do
     filters = %{credential_id: id, resource_type: "connect_credential", owner_type: "org"}
-    request = %{filters: filters, projection: :summary}
 
     with [%{id: grant_id, credential_id: ^id, owner_id: nil}] <-
-           dispatch_key(request, @credential_actor, :connect_list_grants),
+           dispatch_key(:system_config_connect_list_grants, %{filters: filters}),
+         request = %{credential_id: id, grant_id: grant_id},
          {:ok, %{credential_id: ^id, status: "absent"}} <-
-           dispatch_key(
-             %{credential_id: id, grant_id: grant_id},
-             @credential_actor,
-             :system_config_connect_delete_grant
-           ) do
+           dispatch_key(:system_config_connect_delete_grant, request) do
       :ok
     else
       [] -> :ok
+      {:error, :not_found} -> :ok
       _ -> {:error, :storage_unavailable}
     end
   end
 
-  defp binding_attrs(%{archive_actor: actor, provider: provider} = config) do
-    with true <- Bridge.linked_device?(provider),
-         {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(actor) do
-      connector_attrs(config)
-    else
-      _ -> {:error, :unauthorized}
-    end
+  defp dispatch_key(action, request, actor \\ @credential_actor) do
+    opts = [action: action, credential_access: @credential_access]
+    dispatch_private(:engine, request, actor, opts)
   end
 
-  defp binding_attrs(config), do: saved_credential_attrs(config)
-
-  defp saved_credential_attrs(%{id: id, provider: provider}) when is_integer(id) do
-    with true <- Bridge.linked_device?(provider),
-         {:ok, %{kind: "retrieval"} = config} <- Bridge.fetch_channel_config(provider, id) do
-      connector_attrs(config)
-    else
-      _ -> {:error, :unauthorized}
-    end
-  end
-
-  defp saved_credential_attrs(%{provider: provider, attempt_id: attempt})
-       when is_binary(attempt) do
-    case Enum.find(
-           ChannelConfig.list_by_provider(to_string(provider)),
-           &(&1.settings["pairing_attempt_id"] == attempt)
-         ) do
-      nil -> {:error, :unauthorized}
-      config -> saved_credential_attrs(config)
-    end
-  end
-
-  defp saved_credential_attrs(_), do: {:error, :unauthorized}
-
-  defp connector_attrs(%{settings: %{"files_pending" => true}}), do: {:error, :files_pending}
-
-  defp connector_attrs(%{
-         provider: provider,
-         settings: %{"pairing_attempt_id" => attempt, "account_id" => account}
-       })
-       when is_binary(attempt) and is_binary(account) and account != "",
-       do: {:ok, credential_attrs(to_string(provider), attempt, account)}
-
-  defp connector_attrs(_), do: {:error, :unauthorized}
-
-  defp credential_attrs(provider, attempt, account) do
-    %{
-      provider: provider,
-      name: "linked_device:#{provider}:#{attempt}",
-      metadata: %{"subject" => "channel:#{account}"}
-    }
-  end
-
-  defp dispatch_key(request, actor, action) do
+  defp dispatch_private(role, request, actor, opts) do
     request
-    |> Event.new(:engine,
-      actor: actor,
-      opts: [action: action, confidential: true, credential_access: @credential_access]
-    )
+    |> Event.new(role, actor: actor, opts: [{:confidential, true} | opts])
     |> NodeRouter.dispatch()
     |> Map.fetch!(:response)
   end
@@ -500,6 +505,7 @@ defmodule Zaq.Channels.JidoChatBridge do
       attempt = %{
         provider: provider,
         attempt_id: Ecto.UUID.generate(),
+        pairing_owner: owner,
         settings: runtime_opts[:settings]
       }
 

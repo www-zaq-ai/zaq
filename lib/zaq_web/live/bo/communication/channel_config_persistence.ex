@@ -25,7 +25,11 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelConfigPersistence do
   defp persist(:new, changeset), do: Repo.insert(changeset)
   defp persist(:edit, changeset), do: Repo.update(changeset)
 
-  def save_linked_device(%{provider: provider, attempt_id: attempt} = request, user_id) do
+  def save_linked_device(
+        %{provider: provider, attempt_id: attempt, credential_id: id} = request,
+        user_id
+      )
+      when is_integer(id) and id > 0 do
     Repo.transact(fn ->
       Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["pairing:#{attempt}"])
 
@@ -36,25 +40,29 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelConfigPersistence do
             lock: "FOR UPDATE"
         )
 
-      case save_pairing(config, request, user_id) do
-        {:ok, config} -> {:ok, config}
-        _ -> {:error, :save_failed}
-      end
+      save_pairing(config, request, user_id)
     end)
   end
 
+  def save_linked_device(_, _), do: {:error, :unauthorized}
+
   defp save_pairing(
          nil,
-         %{
-           op: :persist,
-           provider: provider,
-           attempt_id: attempt,
-           account: %{external_id: id} = account
-         },
+         %{op: :persist, account_id: id, name: name, settings: settings} = request,
          user_id
        )
-       when is_binary(id) and id != "" do
-    persist(:new, ChannelConfig.linked_device_changeset(provider, attempt, user_id, account))
+       when is_binary(id) and id != "" and is_map(settings) do
+    settings =
+      Map.merge(settings, %{
+        "account_id" => id,
+        "paired_by" => user_id,
+        "pairing_attempt_id" => request.attempt_id,
+        "files_pending" => true,
+        "connect" => %{"credential_id" => to_string(request.credential_id)}
+      })
+
+    attrs = %{name: name, provider: request.provider, kind: "retrieval", settings: settings}
+    persist(:new, ChannelConfig.changeset(%ChannelConfig{}, attrs))
   end
 
   defp save_pairing(
@@ -62,20 +70,21 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelConfigPersistence do
            enabled: true,
            archived_at: nil,
            kind: "retrieval",
-           settings: %{"paired_by" => user_id, "account_id" => account} = settings,
-           id: id
+           settings: %{"paired_by" => user_id, "account_id" => account} = settings
          } = config,
          request,
          user_id
        ) do
-    case request do
-      %{op: :persist, account: %{external_id: ^account}} ->
+    binding = to_string(request.credential_id)
+
+    case {settings["connect"]["credential_id"], request} do
+      {^binding, %{op: :persist, account_id: ^account}} ->
         {:ok, config}
 
-      %{op: :start, id: ^id} ->
+      {^binding, %{op: :start, id: id}} when id == config.id ->
         persist(
           :edit,
-          ChannelConfig.changeset(config, %{settings: Map.delete(settings, "files_pending")})
+          Ecto.Changeset.change(config, settings: Map.delete(settings, "files_pending"))
         )
 
       _ ->

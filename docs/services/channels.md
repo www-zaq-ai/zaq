@@ -1025,9 +1025,9 @@ These confidential calls commit separately. Retrying the same pairing attempt
 reuses the saved credential and connector. The adapter receives the connector
 ID in its public receipt and the credential ID as its private binding.
 
-After the adapter writes its session files, it requests `:start`. Channels
-checks the connector and binding, asks BO to clear `files_pending`, and passes
-the prepared connection to `CommunicationBridge.sync_config_runtime/3`.
+After the adapter writes its session files, it requests `:start`. BO verifies
+the owner, attempt and saved credential ID before clearing `files_pending`.
+Channels passes the connection to `CommunicationBridge.sync_config_runtime/3`.
 A pending activation can be retried on the same session.
 
 `JidoChatBridge.runtime_options/2` builds the sink and storage options for pairing and saved startup.

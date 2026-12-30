@@ -705,23 +705,22 @@ remain available after Oban status expires.
 Connect stores the adapter’s opaque credential record in the encrypted
 `connect_grants.api_key` field of the organization grant. The credential has
 `secret_binding: :grant` and the private `linked_device` access scope.
-Its name identifies the provider and pairing attempt. The metadata subject
-`channel:<account.external_id>` contains the WhatsApp phone number in plaintext.
-Keep this metadata out of logs.
+The connector stores the credential ID in `settings["connect"]["credential_id"]`.
+The phone number stays out of credential metadata and the grant subject.
 
-Channels supplies the trusted access scope on confidential Engine events.
-The connector ID identifies the BO configuration. The credential ID serves as
-the adapter binding. On reconnect, Channels matches the credential by provider,
-name and exact metadata, then requests its authentication by ID. Missing or
-unreadable grant material returns a storage error.
+On confidential requests, Engine checks the actor, scope and saved connector
+binding. `:resolve_runtime_credential` reads by ID. The save action
+`:connect_save_credential_configuration` creates the credential and grant
+atomically or replaces an active key. If a connector save fails, a retry
+can reuse the grant by matching the unique attempt name and credential material.
 
 Disabling a connector retains the grant. During archive, Engine requests
 ingress teardown from Channels before saving the archive. Channels verifies
 the super admin and resolves the binding for the selected connector, even
-when disabled. The adapter’s `:clear` request removes the matching organization
-grant and leaves the credential record in place. Repeated clears succeed
-when the grant is already absent. If teardown fails, Engine stops the archive.
-Grant removal and archive persistence are separate transactions.
+when disabled. The adapter’s `:clear` request deletes the organization grant
+and its linked-device credential in one transaction. Repeated clears succeed
+after deletion. If teardown fails, Engine stops the archive. Archive persistence
+runs in a separate transaction.
 
 #### Canonical credential-bound storage (`zaq-jrg.1`)
 
@@ -858,7 +857,8 @@ literal identities without alias normalization or global fallback.
 - `revoke_credential_grant(credential_or_id, owner)` clears secrets, cached expiry
   and metadata while retaining the revoked row. It does not require usable auth.
 - `remove_credential_grant(credential_or_id, owner)` deletes the row, restoring
-  absence semantics. Repeated cleanup of an absent slot succeeds.
+  absence semantics. Removing a linked device’s organization grant also
+  deletes its dedicated credential. Other credentials remain in place.
 
 Owners are explicit `:org` or `{:person, positive_integer_id}`. These are **trusted
 internal APIs**, not browser-authenticated operations. Replacement checks the literal
