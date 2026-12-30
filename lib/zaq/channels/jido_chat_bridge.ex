@@ -28,8 +28,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   alias Jido.Chat.Storage.Request, as: StorageRequest
   alias Jido.Chat.Thread
 
-  alias Zaq.Accounts.BOActor
-
   alias Zaq.Channels.{
     Bridge,
     BridgeSupervisor,
@@ -166,12 +164,8 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp persist_binding(device, %{user_id: owner} = actor, account, value) do
     case pairing_connector(device) do
       nil ->
-        request =
-          Map.merge(device, %{credential_id: nil, owner_id: owner, global: %{api_key: value}})
-
-        with {:ok, %{credential_id: id}} <-
-               dispatch_key(:connect_save_credential_configuration, request, actor),
-             do: {:ok, id}
+        request = Map.merge(device, %{credential_id: nil, owner_id: owner, value: value})
+        dispatch_key(:connect_save_credential_configuration, request, actor)
 
       %{enabled: true, settings: %{"paired_by" => ^owner, "account_id" => ^account}} = config ->
         saved_id(config)
@@ -195,10 +189,7 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp prepare_cleanup(%{kind: "retrieval"} = config, %{provider: "bo", user_id: user_id}) do
     cleanup = Map.put(config, :archive_actor, %{provider: "bo", user_id: user_id})
 
-    case credential_id(cleanup) do
-      {status, id} when status in [:ok, :cleared] -> {:ok, Map.put(cleanup, :device_binding, id)}
-      error -> error
-    end
+    with {:ok, id} <- credential_id(cleanup), do: {:ok, Map.put(cleanup, :device_binding, id)}
   end
 
   defp prepare_cleanup(_, _), do: {:error, :unauthorized}
@@ -216,25 +207,18 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp storage(%{device_binding: pinned}, id, _) when is_integer(id) and id != pinned,
     do: {:error, :unauthorized}
 
-  defp storage(config, nil, %{op: :bind}) do
-    case credential_id(config) do
-      {:cleared, _} -> {:error, :storage_unavailable}
-      result -> result
-    end
-  end
+  defp storage(config, nil, %{op: :bind}), do: credential_id(config)
 
-  defp storage(config, id, %{op: :clear}) when is_integer(id) do
-    case credential_id(config) do
-      {:ok, ^id} -> clear_grant(id)
-      {:cleared, ^id} -> :ok
-      _ -> {:error, :unauthorized}
-    end
+  defp storage(%{id: connector_id} = config, id, %{op: :clear}) when is_integer(id) do
+    request = %{credential_id: id, connector_id: connector_id}
+    actor = Map.get(config, :archive_actor, @credential_actor)
+    dispatch_key(:connect_delete_credential_configuration, request, actor)
   end
 
   defp storage(%{id: connector_id} = config, id, %{op: op, key: key} = operation)
        when op in [:get, :put] and is_integer(id) and is_binary(key) do
     if host_namespace?(config, operation[:namespace]),
-      do: access_grant(operation, %{credential_id: id, connector_id: connector_id}),
+      do: access_storage(operation, %{credential_id: id, connector_id: connector_id}),
       else: {:error, :unauthorized}
   end
 
@@ -246,71 +230,33 @@ defmodule Zaq.Channels.JidoChatBridge do
     |> Enum.any?(fn {name, storage} -> storage == :host and to_string(name) == namespace end)
   end
 
-  defp access_grant(%{op: :get}, request) do
-    case dispatch_key(:resolve_runtime_credential, request) do
-      {:ok, %{authentication: %{api_key: value}}} -> {:ok, value}
-      {:error, :unauthorized} = error -> error
-      _ -> {:error, :storage_unavailable}
-    end
-  end
+  defp access_storage(%{op: :get}, request),
+    do: dispatch_key(:resolve_runtime_credential, request)
 
-  defp access_grant(%{op: :put, value: value}, %{credential_id: id} = request)
-       when is_binary(value) do
-    request = Map.put(request, :global, %{api_key: value})
+  defp access_storage(%{op: :put, value: value}, request) when is_binary(value),
+    do: dispatch_key(:connect_save_credential_configuration, Map.put(request, :value, value))
 
-    case dispatch_key(:connect_save_credential_configuration, request) do
-      {:ok, %{credential_id: ^id, global_grant: %{status: "active"}}} -> :ok
-      {:error, :unauthorized} = error -> error
-      _ -> {:error, :storage_unavailable}
-    end
-  end
-
-  defp access_grant(_, _), do: {:error, :invalid_storage_request}
+  defp access_storage(_, _), do: {:error, :invalid_storage_request}
 
   defp credential_id(config) do
     with {:ok, saved} <- binding_config(config),
          {:ok, id} <- saved_id(saved),
          ^id <- Map.get(config, :device_binding, id) do
       check = %{credential_id: id, connector_id: saved.id, projection: :binding}
-
-      case dispatch_key(:resolve_runtime_credential, check) do
-        {:ok, %{credential_id: ^id}} -> {:ok, id}
-        {:error, :not_found} -> {:cleared, id}
-        _ -> {:error, :unauthorized}
-      end
+      actor = Map.get(config, :archive_actor, @credential_actor)
+      dispatch_key(:resolve_runtime_credential, check, actor)
     else
       _ -> {:error, :unauthorized}
     end
   end
 
-  defp binding_config(%{archive_actor: actor} = config) do
-    case BOActor.current_user(actor) do
-      {:ok, %{role: %{name: "super_admin"}}} -> {:ok, config}
-      _ -> {:error, :unauthorized}
-    end
-  end
+  defp binding_config(%{archive_actor: _} = config), do: {:ok, config}
 
   defp binding_config(%{provider: provider, id: id})
        when is_integer(id),
        do: Bridge.fetch_channel_config(provider, id)
 
   defp binding_config(_), do: {:error, :unauthorized}
-
-  defp clear_grant(id) do
-    filters = %{credential_id: id, resource_type: "connect_credential", owner_type: "org"}
-
-    with [%{id: grant_id, credential_id: ^id, owner_id: nil}] <-
-           dispatch_key(:system_config_connect_list_grants, %{filters: filters}),
-         request = %{credential_id: id, grant_id: grant_id},
-         {:ok, %{credential_id: ^id, status: "absent"}} <-
-           dispatch_key(:system_config_connect_delete_grant, request) do
-      :ok
-    else
-      [] -> :ok
-      {:error, :not_found} -> :ok
-      _ -> {:error, :storage_unavailable}
-    end
-  end
 
   defp dispatch_key(action, request, actor \\ @credential_actor) do
     opts = [action: action, credential_access: @credential_access]

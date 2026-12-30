@@ -709,18 +709,19 @@ The connector stores the credential ID in `settings["connect"]["credential_id"]`
 The phone number stays out of credential metadata and the grant subject.
 
 On confidential requests, Engine checks the actor, scope and saved connector
-binding. `:resolve_runtime_credential` reads by ID. The save action
-`:connect_save_credential_configuration` creates the credential and grant
-atomically or replaces an active key. If a connector save fails, a retry
-can reuse the grant by matching the unique attempt name and credential material.
+binding. `:resolve_runtime_credential` returns the opaque value by ID.
+`:connect_save_credential_configuration` accepts that value and creates the
+credential and grant atomically or replaces an active key. If a connector save
+fails, a retry can reuse the grant by matching the unique attempt name and
+credential material.
 
 Disabling a connector retains the grant. During archive, Engine requests
-ingress teardown from Channels before saving the archive. Channels verifies
-the super admin and resolves the binding for the selected connector, even
-when disabled. The adapter’s `:clear` request deletes the organization grant
-and its linked-device credential in one transaction. Repeated clears succeed
-after deletion. If teardown fails, Engine stops the archive. Archive persistence
-runs in a separate transaction.
+ingress teardown from Channels before saving the archive. Engine verifies
+the current super admin for archive cleanup, including disabled connectors.
+The adapter’s `:clear` request uses `:connect_delete_credential_configuration`
+to delete the organization grant and its credential in one transaction.
+Repeated clears succeed after deletion. If teardown fails, Engine stops the
+archive. Archive persistence runs in a separate transaction.
 
 #### Canonical credential-bound storage (`zaq-jrg.1`)
 

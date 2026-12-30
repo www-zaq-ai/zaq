@@ -9,7 +9,6 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Accounts.BOActor
   alias Zaq.Accounts.People
   alias Zaq.Channels.Events, as: ChannelsEvents
-  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
@@ -725,11 +724,15 @@ defmodule Zaq.Engine.Api do
   end
 
   def handle_event(%Event{} = event, action, _context)
-      when action in [:resolve_runtime_credential, :connect_save_credential_configuration] do
+      when action in [
+             :resolve_runtime_credential,
+             :connect_save_credential_configuration,
+             :connect_delete_credential_configuration
+           ] do
     response =
       with true <- event.opts[:confidential],
            [access_scopes: ["linked_device"]] <- event.opts[:credential_access],
-           {:ok, target} <- credential_target(event.actor, event.request) do
+           {:ok, target} <- credential_target(action, event.actor, event.request) do
         credential_action(action, target, event.request, event.actor)
       else
         _ -> {:error, :unauthorized}
@@ -1690,11 +1693,11 @@ defmodule Zaq.Engine.Api do
     {:error, {:invalid_request, %{message_ref: other}}}
   end
 
-  defp credential_target(%{provider: "bo", user_id: owner} = actor, %{
-         owner_id: owner,
-         credential_id: nil,
-         attempt_id: attempt
-       }) do
+  defp credential_target(
+         :connect_save_credential_configuration,
+         %{provider: "bo", user_id: owner} = actor,
+         %{owner_id: owner, credential_id: nil, attempt_id: attempt}
+       ) do
     with {:ok, ^attempt} <- Ecto.UUID.cast(attempt),
          {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(actor) do
       {:ok, nil}
@@ -1703,89 +1706,77 @@ defmodule Zaq.Engine.Api do
     end
   end
 
-  defp credential_target(actor, %{connector_id: connector_id, credential_id: id} = request)
+  defp credential_target(
+         action,
+         actor,
+         %{connector_id: connector_id, credential_id: id} = request
+       )
        when connector_id in 1..9_223_372_036_854_775_807 and id in 1..9_223_372_036_854_775_807 do
-    binding_only = request[:projection] == :binding and not Map.has_key?(request, :global)
-
-    with {:ok, %{kind: :system, subject: "channel-runtime"}} <- ExecutionActor.validate(actor),
-         %ChannelConfig{archived_at: nil, kind: "retrieval"} = config <-
+    with %ChannelConfig{archived_at: nil, kind: "retrieval"} = config <-
            ChannelConfig.get(connector_id),
-         true <- config.enabled or binding_only,
-         true <- Settings.nested(config, "connect")["credential_id"] == to_string(id),
-         true <- config.settings["files_pending"] != true,
-         attempt when is_binary(attempt) <- config.settings["pairing_attempt_id"],
-         {:ok, credential} <- Connect.fetch_credential(id, access_scopes: ["linked_device"]),
-         true <- credential.provider == config.provider,
-         true <- credential.name == linked_device_name(config.provider, attempt) do
-      {:ok, credential}
+         true <- credential_actor?(action, actor, request, config),
+         true <- config.settings["files_pending"] != true do
+      Connect.device_binding(config, id)
     else
-      {:error, :not_found} -> {:ok, :missing}
       _ -> {:error, :unauthorized}
     end
   end
 
-  defp credential_target(_, _), do: {:error, :unauthorized}
+  defp credential_target(_, _, _), do: {:error, :unauthorized}
 
-  defp linked_device_name(provider, attempt), do: "linked_device:#{provider}:#{attempt}"
+  defp credential_actor?(action, %{provider: "bo"} = actor, request, _) do
+    cleanup =
+      action == :connect_delete_credential_configuration or
+        (action == :resolve_runtime_credential and request[:projection] == :binding)
 
-  defp credential_action(_, :missing, _, _), do: {:error, :not_found}
+    cleanup and match?({:ok, %{role: %{name: "super_admin"}}}, BOActor.current_user(actor))
+  end
 
-  defp credential_action(:resolve_runtime_credential, %{id: id}, %{projection: :binding}, _),
-    do: {:ok, %{credential_id: id}}
+  defp credential_actor?(_, actor, _, config) do
+    config.enabled and
+      match?({:ok, %{kind: :system, subject: "channel-runtime"}}, ExecutionActor.validate(actor))
+  end
 
-  defp credential_action(:resolve_runtime_credential, %{id: _} = credential, _, actor),
-    do: Connect.resolve_credential(credential, actor)
+  defp credential_action(:connect_delete_credential_configuration, :missing, _, _), do: :ok
+
+  defp credential_action(:connect_delete_credential_configuration, id, _, _) do
+    case Connect.remove_credential_grant(id, :org) do
+      {:ok, _} -> :ok
+      {:error, :not_found} -> :ok
+      _ -> {:error, :storage_unavailable}
+    end
+  end
+
+  defp credential_action(
+         :resolve_runtime_credential,
+         :missing,
+         %{projection: :binding, credential_id: id},
+         %{provider: "bo"}
+       ),
+       do: {:ok, id}
+
+  defp credential_action(_, :missing, _, _), do: {:error, :storage_unavailable}
+
+  defp credential_action(:resolve_runtime_credential, id, %{projection: :binding}, _),
+    do: {:ok, id}
+
+  defp credential_action(:resolve_runtime_credential, id, _, actor),
+    do: Connect.resolve_device_value(id, actor)
 
   defp credential_action(
          :connect_save_credential_configuration,
          nil,
-         %{provider: provider, attempt_id: attempt, global: %{api_key: key}},
+         %{provider: provider, attempt_id: attempt, value: value},
          actor
        )
-       when is_binary(attempt) and is_binary(provider) and is_binary(key) do
-    name = linked_device_name(provider, attempt)
-    filters = [access_scope: "linked_device", provider: provider, name: name]
-
-    case Connect.list_credentials(filters: filters) do
-      [] ->
-        attrs = %{
-          provider: provider,
-          name: name,
-          auth_kind: "api_key",
-          secret_binding: :grant,
-          request_format: "raw"
-        }
-
-        Connect.save_credential_configuration(nil, attrs, {:replace, %{api_key: key}},
-          access_scope: "linked_device"
-        )
-
-      [%{id: id}] ->
-        verify_existing_key(id, key, actor)
-    end
+       when is_binary(provider) and is_binary(value) do
+    Connect.save_device_credential(provider, attempt, value, actor)
   end
 
-  defp credential_action(
-         :connect_save_credential_configuration,
-         %{id: id},
-         %{global: %{api_key: key}},
-         _
-       )
-       when is_binary(key) do
-    Connect.save_credential_configuration(id, %{}, {:replace, %{api_key: key}},
-      access_scope: "linked_device",
-      require_active: true
-    )
-  end
+  defp credential_action(:connect_save_credential_configuration, id, %{value: value}, _)
+       when is_integer(id) and is_binary(value), do: Connect.replace_device_value(id, value)
 
   defp credential_action(_, _, _, _), do: {:error, :unauthorized}
-
-  defp verify_existing_key(id, key, actor) do
-    case Connect.resolve_credential(id, actor) do
-      {:ok, %{authentication: %{api_key: ^key}}} -> {:ok, %{credential_id: id}}
-      _ -> {:error, :unauthorized}
-    end
-  end
 
   defp confidential_email_settings_event?(%Event{actor: actor, opts: opts}) do
     Keyword.get(opts, :confidential) == true and match?({:ok, _}, BOActor.current_user(actor))

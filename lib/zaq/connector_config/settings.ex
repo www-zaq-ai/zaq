@@ -11,6 +11,16 @@ defmodule Zaq.ConnectorConfig.Settings do
 
   def nested(_config, _key), do: %{}
 
+  @doc "Applies submitted ingress options to adapter settings while preserving the paired identity."
+  @spec merge_editable_settings(map(), map()) :: map()
+  def merge_editable_settings(%{settings: saved}, edits) do
+    for {namespace, %{"ingress" => ingress}} <- edits,
+        is_map(ingress) and is_map(Map.get(saved, namespace, %{})),
+        reduce: saved do
+      acc -> put_in(acc, [Access.key(namespace, %{}), "ingress"], ingress)
+    end
+  end
+
   def jido_chat_settings(config), do: nested(config, "jido_chat")
 
   def jido_chat_setting(config, key, default \\ nil) when is_binary(key),

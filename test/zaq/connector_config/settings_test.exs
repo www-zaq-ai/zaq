@@ -4,6 +4,34 @@ defmodule Zaq.ConnectorConfig.SettingsTest do
 
   alias Zaq.ConnectorConfig.{ImapSettings, Settings, SmtpSettings}
 
+  property "ingress edits preserve the paired identity and unrelated settings" do
+    check all(bot_id <- string(:alphanumeric, min_length: 1), history <- boolean()) do
+      saved = %{
+        "jido_chat" => %{"bot_user_id" => bot_id, "ingress" => %{"sync_history" => not history}},
+        "other" => %{"enabled" => true}
+      }
+
+      ingress = %{"sync_history" => history}
+      edits = %{"jido_chat" => %{"ingress" => ingress, "bot_user_id" => "replacement"}}
+
+      assert Settings.merge_editable_settings(%{settings: saved}, edits) ==
+               put_in(saved, ["jido_chat", "ingress"], ingress)
+    end
+  end
+
+  test "ingress edits can initialize a namespace and ignore malformed input" do
+    saved = %{"existing" => "unchanged"}
+
+    edits = %{
+      "adapter" => %{"ingress" => %{}, "bot_user_id" => "injected"},
+      "existing" => %{"ingress" => %{}},
+      "invalid" => %{"ingress" => false}
+    }
+
+    assert Settings.merge_editable_settings(%{settings: saved}, edits) ==
+             Map.put(saved, "adapter", %{"ingress" => %{}})
+  end
+
   test "only WhatsApp defaults both history flags to false" do
     defaults = %{"sync_history" => false, "sync_full_history" => false}
     assert Settings.jido_chat_ingress(%{provider: "whatsapp"}) == defaults

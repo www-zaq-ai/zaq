@@ -754,7 +754,7 @@ defmodule Zaq.Channels.LinkedDeviceAuthenticationTest do
       provider: "whatsapp",
       attempt_id: Ecto.UUID.generate(),
       owner_id: actor.user_id,
-      global: %{api_key: "opaque"}
+      value: "opaque"
     }
 
     mismatch = %{request | owner_id: actor.user_id + 1}

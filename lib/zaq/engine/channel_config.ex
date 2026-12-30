@@ -106,16 +106,10 @@ defmodule Zaq.Engine.ChannelConfig do
     end
   end
 
-  defp preserve_pairing_settings(%{provider: provider, settings: saved}, settings) do
-    if Bridge.linked_device?(provider) do
-      for {namespace, %{"ingress" => ingress}} <- Map.drop(settings, @pairing_fields),
-          is_map(ingress) and is_map(Map.get(saved, namespace, %{})),
-          reduce: saved do
-        acc -> put_in(acc, [Access.key(namespace, %{}), "ingress"], ingress)
-      end
-    else
-      settings
-    end
+  defp preserve_pairing_settings(current, settings) do
+    if Bridge.linked_device?(current.provider),
+      do: Settings.merge_editable_settings(current, Map.drop(settings, @pairing_fields)),
+      else: settings
   end
 
   defp reject_archived_reactivation(changeset) do

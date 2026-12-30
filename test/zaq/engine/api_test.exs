@@ -665,14 +665,15 @@ defmodule Zaq.Engine.ApiTest do
     end
   end
 
-  test "runtime reads and replacements require confidential dispatch, actor, scope and binding" do
+  test "runtime reads, replacements and deletion require confidential dispatch, actor, scope and binding" do
     binding = runtime_binding()
     other = runtime_binding()
     read = runtime_event(:resolve_runtime_credential, binding)
-    update = Map.put(binding, :global, %{api_key: "updated"})
+    update = Map.put(binding, :value, "updated")
     write = runtime_event(:connect_save_credential_configuration, update)
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
 
-    for event <- [read, write] do
+    for event <- [read, write, delete] do
       for denied <- [
             %{event | actor: nil},
             %{event | actor: %{kind: :system, subject: "other"}},
@@ -690,9 +691,9 @@ defmodule Zaq.Engine.ApiTest do
       end
     end
 
-    assert {:ok, %{authentication: %{api_key: "original"}}} = NodeRouter.dispatch(read).response
-    assert {:ok, _} = NodeRouter.dispatch(write).response
-    assert {:ok, %{authentication: %{api_key: "updated"}}} = NodeRouter.dispatch(read).response
+    assert {:ok, "original"} = NodeRouter.dispatch(read).response
+    assert :ok = NodeRouter.dispatch(write).response
+    assert {:ok, "updated"} = NodeRouter.dispatch(read).response
 
     config = ChannelConfig.get(binding.connector_id)
     copied = ChannelConfig.get(other.connector_id).settings["connect"]
@@ -701,10 +702,67 @@ defmodule Zaq.Engine.ApiTest do
       Ecto.Changeset.change(config, settings: Map.put(config.settings, "connect", copied))
     )
 
-    for event <- [read, write] do
+    for event <- [read, write, delete] do
       request = %{event.request | credential_id: other.credential_id}
       assert NodeRouter.dispatch(%{event | request: request}).response == {:error, :unauthorized}
     end
+  end
+
+  test "only the bound cleanup action can remove a private device credential and retries succeed" do
+    binding = runtime_binding()
+    id = binding.credential_id
+    grant = Repo.get_by!(Connect.Grant, credential_id: id)
+    request = %{credential_id: id, grant_id: grant.id}
+    legacy = runtime_event(:system_config_connect_delete_grant, request)
+    assert {:error, :not_found} = NodeRouter.dispatch(legacy).response
+    assert Repo.get(Connect.Grant, grant.id)
+
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
+    assert %{request: nil, response: :ok} = NodeRouter.dispatch(delete)
+    refute Repo.get(Connect.Grant, grant.id)
+    refute Repo.get(Connect.Credential, id)
+    assert %{request: nil, response: :ok} = NodeRouter.dispatch(delete)
+  end
+
+  test "only archive cleanup can recover the profile ID after the credential has been cleared" do
+    binding = runtime_binding()
+    lookup = runtime_event(:resolve_runtime_credential, Map.put(binding, :projection, :binding))
+    assert {:ok, binding.credential_id} == NodeRouter.dispatch(lookup).response
+
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
+    assert :ok = NodeRouter.dispatch(delete).response
+    assert {:error, :storage_unavailable} = NodeRouter.dispatch(lookup).response
+
+    {:ok, admin} =
+      Zaq.Accounts.change_password(super_admin_fixture(), %{password: "StrongPass1!"})
+
+    actor = %{provider: "bo", user_id: admin.id}
+    assert {:ok, binding.credential_id} == NodeRouter.dispatch(%{lookup | actor: actor}).response
+    assert :ok = NodeRouter.dispatch(%{delete | actor: actor}).response
+  end
+
+  test "cleanup rejects a shared credential even when its ID is stored on the connector" do
+    binding = runtime_binding()
+    config = ChannelConfig.get(binding.connector_id)
+
+    {:ok, shared} =
+      Connect.create_credential(%{
+        provider: config.provider,
+        name: "shared",
+        auth_kind: "api_key"
+      })
+
+    settings = put_in(config.settings, ["connect", "credential_id"], to_string(shared.id))
+    Repo.update!(Ecto.Changeset.change(config, settings: settings))
+
+    delete =
+      runtime_event(:connect_delete_credential_configuration, %{
+        binding
+        | credential_id: shared.id
+      })
+
+    assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(delete)
+    assert Repo.get(Connect.Credential, shared.id)
   end
 
   defp runtime_event(action, request) do
