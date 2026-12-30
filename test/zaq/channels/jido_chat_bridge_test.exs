@@ -339,6 +339,21 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
   end
 
+  defmodule PhoneProfileAdapter do
+    alias Jido.Chat.UserInfo
+
+    def connection_options(nil, _opts), do: %{profile: "test"}
+
+    def get_user("mapped@lid" = id, _opts),
+      do: {:ok, UserInfo.new(%{id: id, metadata: %{phone: "+15550001"}})}
+
+    def get_user("unmapped@lid" = id, _opts),
+      do: {:ok, UserInfo.new(%{id: id, metadata: %{phone: nil}})}
+
+    def get_user("both", _opts),
+      do: {:ok, %{phone: "+15550002", metadata: %{phone: "+15550001"}}}
+  end
+
   defmodule StubAdapterGetUser do
     def get_user(author_id, opts) do
       send(self(), {:adapter_get_user, author_id, opts})
@@ -4581,6 +4596,25 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       end)
 
       :ok
+    end
+
+    test "uses the WhatsApp metadata phone when available and preserves a top-level phone" do
+      Application.put_env(:zaq, :channels, %{
+        whatsapp: %{
+          bridge: JidoChatBridge,
+          adapter: PhoneProfileAdapter,
+          ingress_mode: :linked_device
+        }
+      })
+
+      details = %{provider: "whatsapp", id: 42, url: nil, token: nil}
+
+      assert {:ok, %{"phone" => "+15550001"}} =
+               JidoChatBridge.fetch_profile("mapped@lid", details)
+
+      assert {:ok, %{"phone" => "+15550002"}} = JidoChatBridge.fetch_profile("both", details)
+      assert {:ok, profile} = JidoChatBridge.fetch_profile("unmapped@lid", details)
+      refute Map.has_key?(profile, "phone")
     end
 
     test "returns mapped canonical profile when adapter supports get_user/2" do

@@ -814,7 +814,9 @@ defmodule Zaq.Channels.JidoChatBridge do
         "email" => MapUtils.fetch(user, :email),
         "display_name" => MapUtils.fetch(user, :display_name) || MapUtils.fetch(user, :full_name),
         "username" => MapUtils.fetch(user, :username),
-        "phone" => MapUtils.fetch(user, :phone)
+        "phone" =>
+          MapUtils.fetch(user, :phone) ||
+            Zaq.Utils.Map.metadata_value(MapUtils.fetch(user, :metadata), :phone)
       }
 
       {:ok, Map.reject(profile, fn {_key, value} -> is_nil(value) end)}
