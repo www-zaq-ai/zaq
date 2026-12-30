@@ -1019,8 +1019,8 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <- present_reference?(reference) || {:error, :invalid_media_reference},
          {:ok, adapter} <- resolve_adapter_for_provider(provider, config_opts),
          true <- supports_callback?(adapter, :fetch_media, 2) || {:error, :unsupported},
-         {:ok, content} when is_binary(content) <-
-           adapter.fetch_media(reference, media_opts(details)),
+         {:ok, opts} <- media_opts(provider, adapter, details),
+         {:ok, content} when is_binary(content) <- adapter.fetch_media(reference, opts),
          :ok <- enforce_media_size(byte_size(content), max_bytes) do
       {:ok,
        %{
@@ -1932,6 +1932,14 @@ defmodule Zaq.Channels.JidoChatBridge do
     case Zaq.Config.get(:zaq, :message_trace_artifact_max_bytes, 100 * 1024 * 1024, opts) do
       max_bytes when is_integer(max_bytes) and max_bytes > 0 -> max_bytes
       _ -> 100 * 1024 * 1024
+    end
+  end
+
+  defp media_opts(provider, adapter, details) do
+    if Bridge.linked_device?(provider) do
+      AdapterOptions.delivery(provider, adapter, details)
+    else
+      {:ok, media_opts(details)}
     end
   end
 

@@ -64,9 +64,30 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
   end
 
+  defmodule LinkedDeviceMediaAdapter do
+    def connection_options(nil, opts) do
+      {JidoChatBridge, :from_listener, [%{id: id, provider: "whatsapp"}]} =
+        Keyword.fetch!(opts, :sink_mfa)
+
+      case id do
+        41 -> %{profile: "first"}
+        42 -> %{profile: "second"}
+        43 -> {:error, :unauthorized}
+      end
+    end
+
+    def fetch_media(reference, opts) do
+      send(self(), {:media_download, reference, opts[:profile]})
+      {:ok, "document bytes"}
+    end
+  end
+
   defmodule MediaMaterializationConfig do
     def get(:zaq, :channels, _default, _opts) do
-      %{mattermost: %{bridge: JidoChatBridge, adapter: Process.get(:fetch_media_adapter)}}
+      %{
+        mattermost: %{bridge: JidoChatBridge, adapter: Process.get(:fetch_media_adapter)},
+        whatsapp: %{bridge: JidoChatBridge, adapter: LinkedDeviceMediaAdapter}
+      }
     end
 
     def get(:zaq, :message_trace_artifact_max_bytes, default, _opts),
@@ -991,6 +1012,34 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   describe "communication media materialization" do
+    test "fetches WhatsApp media with the originating connector's adapter profile" do
+      for {id, profile} <- [{41, "first"}, {42, "second"}] do
+        config = %{id: id, provider: "whatsapp"}
+        details = %{id: id, config: MediaMaterializationConfig}
+        reference = "whatsapp://media/v1/#{id}"
+
+        assert {:ok, %{record: %Record{content: "document bytes"}}} =
+                 JidoChatBridge.materialize_record(
+                   config,
+                   %{reference: reference, size: 14},
+                   details
+                 )
+
+        assert_received {:media_download, ^reference, ^profile}
+      end
+    end
+
+    test "skips WhatsApp downloads when connector resolution fails" do
+      for {id, reason} <- [{nil, :missing_connection_details}, {43, :unauthorized}] do
+        config = %{id: id, provider: "whatsapp"}
+        details = %{id: id, config: MediaMaterializationConfig}
+        request = %{reference: "whatsapp://media/v1/example", size: 14}
+
+        assert {:error, ^reason} = JidoChatBridge.materialize_record(config, request, details)
+        refute_received {:media_download, _, _}
+      end
+    end
+
     test "uses the JidoChat adapter fetch_media abstraction" do
       put_fetch_media_adapter(FetchMediaAdapter)
 
