@@ -9,6 +9,7 @@ defmodule Zaq.Engine.ApiTest do
   alias Zaq.Engine.Messages.Incoming
   alias Zaq.Engine.Workflows
   alias Zaq.Event
+  alias Zaq.NodeRouter
   alias Zaq.Repo
   alias Zaq.SystemConfigFixtures
 
@@ -647,6 +648,160 @@ defmodule Zaq.Engine.ApiTest do
     result = Api.handle_event(event, :connect_get_active_grant, nil)
 
     assert result.response == {:grant, params}
+  end
+
+  test "credential listing never exposes private credentials through filters or options" do
+    {:ok, shared} =
+      Connect.create_credential(%{provider: "example", name: "shared", auth_kind: "api_key"})
+
+    %{credential_id: private} = runtime_binding()
+
+    for filters <- [%{}, %{metadata: %{}}, %{access_scope: "linked_device"}] do
+      result =
+        runtime_event(:connect_list_credentials, %{filters: filters}) |> NodeRouter.dispatch()
+
+      assert Enum.any?(result.response, &(&1.id == shared.id))
+      refute Enum.any?(result.response, &(&1.id == private))
+    end
+  end
+
+  test "runtime reads, replacements and deletion require confidential dispatch, actor, scope and binding" do
+    binding = runtime_binding()
+    other = runtime_binding()
+    read = runtime_event(:resolve_runtime_credential, binding)
+    update = Map.put(binding, :value, "updated")
+    write = runtime_event(:connect_save_credential_configuration, update)
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
+
+    for event <- [read, write, delete] do
+      for denied <- [
+            %{event | actor: nil},
+            %{event | actor: %{kind: :system, subject: "other"}},
+            %{event | opts: Keyword.delete(event.opts, :confidential)},
+            %{event | opts: Keyword.delete(event.opts, :credential_access)},
+            %{event | request: %{event.request | credential_id: other.credential_id}},
+            %{event | request: %{event.request | connector_id: other.connector_id}}
+          ] do
+        assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(denied)
+      end
+
+      for scope <- ["other", "shared", "extension"] do
+        opts = Keyword.put(event.opts, :credential_access, access_scopes: [scope])
+        assert NodeRouter.dispatch(%{event | opts: opts}).response == {:error, :unauthorized}
+      end
+    end
+
+    assert {:ok, "original"} = NodeRouter.dispatch(read).response
+    assert :ok = NodeRouter.dispatch(write).response
+    assert {:ok, "updated"} = NodeRouter.dispatch(read).response
+
+    config = ChannelConfig.get(binding.connector_id)
+    copied = ChannelConfig.get(other.connector_id).settings["connect"]
+
+    Repo.update!(
+      Ecto.Changeset.change(config, settings: Map.put(config.settings, "connect", copied))
+    )
+
+    for event <- [read, write, delete] do
+      request = %{event.request | credential_id: other.credential_id}
+      assert NodeRouter.dispatch(%{event | request: request}).response == {:error, :unauthorized}
+    end
+  end
+
+  test "only the bound cleanup action can remove a private device credential and retries succeed" do
+    binding = runtime_binding()
+    id = binding.credential_id
+    grant = Repo.get_by!(Connect.Grant, credential_id: id)
+    request = %{credential_id: id, grant_id: grant.id}
+    legacy = runtime_event(:system_config_connect_delete_grant, request)
+    assert {:error, :not_found} = NodeRouter.dispatch(legacy).response
+    assert Repo.get(Connect.Grant, grant.id)
+
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
+    assert %{request: nil, response: :ok} = NodeRouter.dispatch(delete)
+    refute Repo.get(Connect.Grant, grant.id)
+    refute Repo.get(Connect.Credential, id)
+    assert %{request: nil, response: :ok} = NodeRouter.dispatch(delete)
+  end
+
+  test "only archive cleanup can recover the profile ID after the credential has been cleared" do
+    binding = runtime_binding()
+    lookup = runtime_event(:resolve_runtime_credential, Map.put(binding, :projection, :binding))
+    assert {:ok, binding.credential_id} == NodeRouter.dispatch(lookup).response
+
+    delete = runtime_event(:connect_delete_credential_configuration, binding)
+    assert :ok = NodeRouter.dispatch(delete).response
+    assert {:error, :storage_unavailable} = NodeRouter.dispatch(lookup).response
+
+    {:ok, admin} =
+      Zaq.Accounts.change_password(super_admin_fixture(), %{password: "StrongPass1!"})
+
+    actor = %{provider: "bo", user_id: admin.id}
+    assert {:ok, binding.credential_id} == NodeRouter.dispatch(%{lookup | actor: actor}).response
+    assert :ok = NodeRouter.dispatch(%{delete | actor: actor}).response
+  end
+
+  test "cleanup rejects a shared credential even when its ID is stored on the connector" do
+    binding = runtime_binding()
+    config = ChannelConfig.get(binding.connector_id)
+
+    {:ok, shared} =
+      Connect.create_credential(%{
+        provider: config.provider,
+        name: "shared",
+        auth_kind: "api_key"
+      })
+
+    settings = put_in(config.settings, ["connect", "credential_id"], to_string(shared.id))
+    Repo.update!(Ecto.Changeset.change(config, settings: settings))
+
+    delete =
+      runtime_event(:connect_delete_credential_configuration, %{
+        binding
+        | credential_id: shared.id
+      })
+
+    assert %{request: nil, response: {:error, :unauthorized}} = NodeRouter.dispatch(delete)
+    assert Repo.get(Connect.Credential, shared.id)
+  end
+
+  defp runtime_event(action, request) do
+    Event.new(request, :engine,
+      actor: %{kind: :system, subject: "channel-runtime"},
+      opts: [
+        action: action,
+        confidential: true,
+        credential_access: [access_scopes: ["linked_device"]]
+      ]
+    )
+  end
+
+  defp runtime_binding do
+    attempt = Ecto.UUID.generate()
+    name = "linked_device:whatsapp:#{attempt}"
+
+    attrs = %{
+      provider: "whatsapp",
+      name: name,
+      auth_kind: "api_key",
+      request_format: "raw",
+      secret_binding: :grant
+    }
+
+    key = {:replace, %{api_key: "original"}}
+
+    {:ok, %{credential_id: id}} =
+      Connect.save_credential_configuration(nil, attrs, key, access_scope: "linked_device")
+
+    settings = %{
+      "connect" => %{"credential_id" => to_string(id)},
+      "pairing_attempt_id" => attempt
+    }
+
+    config =
+      channel_config_fixture(%{provider: "whatsapp", kind: "retrieval", settings: settings})
+
+    %{credential_id: id, connector_id: config.id}
   end
 
   test "handles connect_fetch_credential action" do

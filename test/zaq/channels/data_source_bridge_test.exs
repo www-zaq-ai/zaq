@@ -3,7 +3,7 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
   use ExUnitProperties
 
   alias Zaq.Accounts.People
-  alias Zaq.Channels.{Bridge, DataSourceBridge, DiskBridge, EmailBridge}
+  alias Zaq.Channels.{Api, Bridge, DataSourceBridge, DiskBridge, EmailBridge, JidoConnectBridge}
   alias Zaq.CommunicationFixtures
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
@@ -18,6 +18,10 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
       send(self(), {:projection_sync, event})
       %{event | response: :ok}
     end
+  end
+
+  defmodule ProvisionalAuthBridge do
+    def auth_handshake({:provisional, _, _} = context, params), do: {:ok, {context, params}}
   end
 
   defmodule StubDataSourceBridge do
@@ -518,6 +522,77 @@ defmodule Zaq.Channels.DataSourceBridgeTest do
 
     assert {:ok, %{provider: "google_drive"}} = DataSourceBridge.auth_handshake(:google_drive)
     assert_received {:auth_handshake, "google_drive", %{}}
+  end
+
+  describe "shared authentication handshake" do
+    test "the generic Channels event forwards configured authentication parameters" do
+      insert_data_source_config(:google_drive)
+      params = %{"scope" => "read"}
+
+      event =
+        Event.new(%{provider: :google_drive, params: params}, :channels,
+          opts: [action: :auth_handshake]
+        )
+
+      assert %{request: nil, response: {:ok, %{provider: "google_drive"}}} =
+               Api.handle_event(event, :auth_handshake, nil)
+
+      assert_received {:auth_handshake, "google_drive", ^params}
+    end
+
+    test "configured dispatch forwards the provider config and params to a legacy callback" do
+      insert_data_source_config(:google_drive)
+      params = %{"scope" => "read", "context" => %{"provider" => "other"}}
+
+      assert {:ok, %{provider: "google_drive"}} =
+               Bridge.auth_handshake({:configured, :google_drive}, params)
+
+      assert_received {:auth_handshake, "google_drive", ^params}
+    end
+
+    test "reports unknown providers and missing saved configuration" do
+      owner = {1, self(), make_ref()}
+      provider = "unknown-handshake-provider"
+
+      assert {:error, {:no_bridge, ^provider}} =
+               Bridge.auth_handshake({:provisional, provider, owner}, %{op: :begin})
+
+      assert {:error, {:no_bridge, ^provider}} = DataSourceBridge.auth_handshake(provider)
+
+      assert {:error, {:channel_not_configured, :google_drive}} =
+               DataSourceBridge.auth_handshake(:google_drive)
+    end
+
+    test "keeps legacy callbacks out of provisional dispatch" do
+      owner = {1, self(), make_ref()}
+      params = %{op: :begin}
+
+      assert {:error, :unsupported} =
+               Bridge.auth_handshake({:provisional, :google_drive, owner}, params)
+
+      configure_channels(%{google_drive: %{bridge: JidoConnectBridge}})
+      insert_data_source_config(:google_drive)
+
+      assert {:error, :unsupported} =
+               Bridge.auth_handshake({:provisional, :google_drive, owner}, params)
+
+      assert {:error, :unsupported} = DataSourceBridge.auth_handshake(:google_drive)
+    end
+
+    test "provisional dispatch passes trusted context separately without loading a saved config" do
+      configure_channels(%{
+        google_drive: %{bridge: ProvisionalAuthBridge, ingress_mode: :linked_device}
+      })
+
+      context = {:provisional, :google_drive, {1, self(), make_ref()}}
+      params = %{op: :begin}
+
+      assert {:ok, {^context, ^params}} = Bridge.auth_handshake(context, params)
+
+      insert_data_source_config(:google_drive)
+
+      assert {:error, :unsupported} = DataSourceBridge.auth_handshake(:google_drive, params)
+    end
   end
 
   test "returns no_bridge for missing provider bridge" do

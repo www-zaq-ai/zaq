@@ -8,6 +8,9 @@ defmodule Zaq.Channels.ConnectorRuntime do
 
   def teardown_ingress(%{id: id, provider: provider} = config, opts) do
     case Bridge.provider_config(provider) do
+      %{ingress_mode: :linked_device, bridge: bridge} ->
+        cleanup_connection(bridge, config, opts)
+
       %{ingress_mode: :webhook} ->
         module = Keyword.get(opts, :communication_bridge_module, CommunicationBridge)
 
@@ -25,6 +28,39 @@ defmodule Zaq.Channels.ConnectorRuntime do
   end
 
   def teardown_ingress(_config, _opts), do: {:error, :invalid_request}
+
+  defp cleanup_connection(bridge, config, opts) do
+    with true <-
+           Code.ensure_loaded?(bridge) and function_exported?(bridge, :cleanup_connection, 3),
+         {:ok, listener} <- active_listener(bridge, config) do
+      case bridge.cleanup_connection(config, listener, opts) do
+        {:ok, :offline_cleanup} -> {:ok, {:warning, :offline_cleanup}}
+        result -> result
+      end
+    else
+      false -> {:error, :unsupported}
+      {:error, _} = error -> error
+    end
+  catch
+    :exit, _ -> {:error, :cleanup_unconfirmed}
+  end
+
+  defp active_listener(bridge, config) do
+    case bridge.runtime_supervisor_module().lookup_runtime(bridge.runtime_bridge_id(config)) do
+      {:ok, %{listener_pids: pids}} ->
+        case Enum.filter(pids, &Process.alive?/1) do
+          [] -> {:ok, nil}
+          [pid] -> {:ok, pid}
+          _ -> {:error, :ambiguous_listener}
+        end
+
+      {:error, :not_running} ->
+        {:ok, nil}
+
+      error ->
+        error
+    end
+  end
 
   @doc "Stops the supplied exact connector runtime, without repeating provider ingress teardown."
   def sync_runtime(

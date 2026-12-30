@@ -32,6 +32,7 @@ defmodule Zaq.Engine.Connect do
 
   alias Ecto.Changeset
   alias Oban.Job
+  alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.Connect.{Credential, Grant, MutationEvents, Mutations, OAuth, Refresh}
   alias Zaq.Engine.Connect.GrantRefreshWorker
@@ -82,6 +83,69 @@ defmodule Zaq.Engine.Connect do
         ) :: Zaq.Engine.Connect.Mutations.result()
   defdelegate save_credential_configuration(credential, attrs, global \\ :keep, opts \\ []),
     to: Zaq.Engine.Connect.Mutations
+
+  @doc "Distinguishes a cleared binding from an ID owned by another scope or pairing."
+  def device_binding(%ChannelConfig{provider: provider} = config, id) do
+    attempt = config.settings["pairing_attempt_id"]
+
+    if is_binary(attempt) and Settings.nested(config, "connect")["credential_id"] == to_string(id) do
+      name = linked_device_name(provider, attempt)
+      query = from c in Credential, select: {c.access_scope, c.provider, c.name}
+
+      case Repo.get(query, id, @credential_query_opts) do
+        {"linked_device", ^provider, ^name} -> {:ok, id}
+        nil -> {:ok, :missing}
+        _ -> {:error, :unauthorized}
+      end
+    else
+      {:error, :unauthorized}
+    end
+  end
+
+  defp linked_device_name(provider, attempt), do: "linked_device:#{provider}:#{attempt}"
+
+  @device_auth %{auth_kind: "api_key", secret_binding: :grant, request_format: "raw"}
+
+  @doc "Creates a private credential or verifies the original value on a pairing retry."
+  def save_device_credential(provider, attempt, value, actor) do
+    name = linked_device_name(provider, attempt)
+    filters = [access_scope: "linked_device", provider: provider, name: name]
+
+    case list_credentials(filters: filters) do
+      [] ->
+        attrs = Map.merge(@device_auth, %{provider: provider, name: name})
+        material = {:replace, %{api_key: value}}
+
+        with {:ok, %{credential_id: id}} <-
+               save_credential_configuration(nil, attrs, material, access_scope: "linked_device"),
+             do: {:ok, id}
+
+      [%{id: id}] ->
+        case resolve_device_value(id, actor) do
+          {:ok, ^value} -> {:ok, id}
+          _ -> {:error, :unauthorized}
+        end
+    end
+  end
+
+  @doc "Resolves an authorized device's opaque storage value for confidential dispatch."
+  def resolve_device_value(credential, actor) do
+    case resolve_credential(credential, actor) do
+      {:ok, %{authentication: %{api_key: value}}} -> {:ok, value}
+      _ -> {:error, :storage_unavailable}
+    end
+  end
+
+  @doc "Replaces an active device value without recreating a cleared credential."
+  def replace_device_value(id, value) do
+    case save_credential_configuration(id, %{}, {:replace, %{api_key: value}},
+           access_scope: "linked_device",
+           require_active: true
+         ) do
+      {:ok, %{credential_id: ^id, global_grant: %{status: "active"}}} -> :ok
+      _ -> {:error, :storage_unavailable}
+    end
+  end
 
   @doc "Trusted complete replacement in an explicit canonical owner slot."
   @spec replace_credential_grant(
@@ -462,7 +526,10 @@ defmodule Zaq.Engine.Connect do
   @spec remove_grant_for_credential(integer(), integer()) ::
           {:ok, map() | Grant.t()} | {:error, mutation_error()}
   def remove_grant_for_credential(credential_id, grant_id) do
-    case Repo.get_by(Grant, id: grant_id, credential_id: credential_id) do
+    query =
+      from g in Grant, join: c in assoc(g, :credential), where: c.access_scope != "linked_device"
+
+    case Repo.get_by(query, id: grant_id, credential_id: credential_id) do
       %Grant{resource_type: "connect_credential", owner_type: "person", owner_id: owner_id} ->
         remove_credential_grant(credential_id, {:person, owner_id})
 

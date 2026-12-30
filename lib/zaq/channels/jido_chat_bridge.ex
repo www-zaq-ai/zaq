@@ -2,9 +2,8 @@ defmodule Zaq.Channels.JidoChatBridge do
   @moduledoc """
   Bridge for the jido_chat family of adapters (Mattermost, Telegram, etc.).
 
-  `from_listener/3` is the `sink_mfa` target for adapter listeners. It forwards
-  raw payloads to the per-bridge state process, where normalization and
-  Jido.Chat event handling happen atomically.
+  `from_listener/3` handles private adapter requests synchronously. It forwards
+  chat payloads to the per-bridge state process for normalization and delivery.
 
   `send_reply/2` is called by Channels API for outbound delivery to any
   jido_chat-backed platform.
@@ -23,12 +22,16 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   alias Jido.Chat
   alias Jido.Chat.Adapter
+  alias Jido.Chat.Authentication.Request, as: AuthenticationRequest
   alias Jido.Chat.Capabilities
   alias Jido.Chat.Media
+  alias Jido.Chat.Storage.Request, as: StorageRequest
   alias Jido.Chat.Thread
 
   alias Zaq.Channels.{
     Bridge,
+    BridgeSupervisor,
+    CommunicationBridge,
     RetrievalChannel,
     Supervisor,
     WebhookUrl
@@ -36,9 +39,9 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   alias Zaq.ConnectorConfig.Settings
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Utils.ParseUtils
 
   alias Jido.Chat.ReactionEvent
-  alias Jido.Chat.Thread
   alias Zaq.Channels.JidoChatBridge.AdapterOptions
   alias Zaq.Channels.JidoChatBridge.DeliveryResult
   alias Zaq.Channels.JidoChatBridge.ListenerStatus
@@ -48,21 +51,231 @@ defmodule Zaq.Channels.JidoChatBridge do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Messages.{ConversationIdentity, Incoming, Outgoing}
   import Zaq.Engine.Messages, only: [is_present_message_id: 1]
+  alias Zaq.Event
+  alias Zaq.MapUtils
   alias Zaq.NodeRouter
   alias Zaq.Types.EncryptedString
+
+  @credential_actor %{kind: :system, subject: "channel-runtime"}
+  @credential_access [access_scopes: ["linked_device"]]
 
   @test_message "✅ **Zaq Connection Test**\nThis is an automated test message. If you see this, the channel is configured correctly."
 
   @doc """
-  Sink target for `sink_mfa`. Always routes through the bridge state process.
+  Routes private callbacks before chat delivery to avoid blocking the listener on itself.
   """
+  def from_listener(
+        %{provider: provider, attempt_id: attempt, pairing_owner: owner},
+        %AuthenticationRequest{
+          version: 1,
+          context: %{provider: provider, owner: {id, pid, ref} = owner},
+          request: request
+        },
+        []
+      )
+      when is_integer(id) and id > 0 and is_pid(pid) and is_reference(ref) do
+    device = %{provider: to_string(provider), attempt_id: attempt}
+    confirm(request, device, %{provider: "bo", user_id: id})
+  end
+
+  def from_listener(_, %AuthenticationRequest{}, _), do: {:error, :unauthorized}
+
+  def from_listener(%{provider: provider} = config, %StorageRequest{version: 1} = op, []) do
+    if Bridge.linked_device?(provider),
+      do: storage(config, op.binding, op.request),
+      else: {:error, :unauthorized}
+  end
+
+  def from_listener(_, %StorageRequest{}, _), do: {:error, :unauthorized}
+
   def from_listener(config, payload, sink_opts) when is_map(payload) do
     bridge_id = sink_opts[:bridge_id] || runtime_bridge_id(config)
 
     with {:ok, normalized_config} <- ensure_provider_atom(config),
-         :ok <- ensure_runtime_started(normalized_config, bridge_id, []),
-         {:ok, state_pid} <- supervisor_module().lookup_state_pid(bridge_id) do
+         {:ok, state_pid} <- listener_state(normalized_config, bridge_id) do
       state_module().process_listener_payload(state_pid, normalized_config, payload, sink_opts)
+    end
+  end
+
+  defp confirm(
+         %{
+           op: :persist,
+           attempt_id: attempt,
+           account: %{external_id: account} = identity,
+           credentials: records
+         },
+         %{provider: provider, attempt_id: attempt} = device,
+         actor
+       )
+       when is_binary(account) and account != "" and is_map(records) do
+    with true <- Bridge.linked_device?(provider),
+         {:ok, ^attempt} <- Ecto.UUID.cast(attempt),
+         [{{namespace, _key}, value}] <- Map.to_list(records),
+         true <- host_namespace?(device, namespace),
+         {:ok, binding} <- persist_binding(device, actor, account, value),
+         request = pairing_request(device, identity, binding),
+         {:ok, %{id: id}} <- save_connector(request, actor) do
+      {:ok, %{receipt: %{id: id}, binding: binding, runtime: id}}
+    else
+      {:error, :unauthorized} = error -> error
+      error when error in [:error, false] -> {:error, :unauthorized}
+      _ -> {:error, :save_failed}
+    end
+  end
+
+  defp confirm(
+         %{op: :start, runtime: %{runtime: id, binding: binding, connection_options: options}},
+         device,
+         actor
+       )
+       when is_integer(id) and is_integer(binding) and is_map(options) do
+    request = Map.merge(device, %{op: :start, id: id, credential_id: binding})
+
+    with {:ok, config} <- save_connector(request, actor),
+         do: CommunicationBridge.sync_config_runtime(nil, config, connection_options: options)
+  end
+
+  defp confirm(%{op: :persist}, _, _), do: {:error, :unauthorized}
+  defp confirm(_, _, _), do: {:error, :invalid_request}
+
+  defp pairing_request(device, account, binding) do
+    name = if is_binary(account[:display_name]), do: String.trim(account.display_name), else: ""
+
+    settings =
+      case account[:bot_user_id] do
+        bot when is_binary(bot) and bot != "" -> %{"jido_chat" => %{"bot_user_id" => bot}}
+        _ -> %{}
+      end
+
+    Map.merge(device, %{
+      op: :persist,
+      account_id: account.external_id,
+      name: if(name == "", do: account.external_id, else: name),
+      settings: settings,
+      credential_id: binding
+    })
+  end
+
+  defp pairing_connector(%{provider: provider, attempt_id: attempt}) do
+    configs = ChannelConfig.list_by_provider(to_string(provider))
+    Enum.find(configs, &(&1.settings["pairing_attempt_id"] == attempt))
+  end
+
+  defp persist_binding(device, %{user_id: owner} = actor, account, value) do
+    case pairing_connector(device) do
+      nil ->
+        request = Map.merge(device, %{credential_id: nil, owner_id: owner, value: value})
+        dispatch_key(:connect_save_credential_configuration, request, actor)
+
+      %{enabled: true, settings: %{"paired_by" => ^owner, "account_id" => ^account}} = config ->
+        saved_id(config)
+
+      _ ->
+        {:error, :unauthorized}
+    end
+  end
+
+  defp saved_id(config) do
+    case ParseUtils.parse_optional_int(Settings.nested(config, "connect")["credential_id"]) do
+      n when is_integer(n) and n > 0 -> {:ok, n}
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp save_connector(request, actor) do
+    dispatch_private(:bo, request, actor, action: :save_linked_device_connector)
+  end
+
+  defp prepare_cleanup(%{kind: "retrieval"} = config, %{provider: "bo", user_id: user_id}) do
+    cleanup = Map.put(config, :archive_actor, %{provider: "bo", user_id: user_id})
+
+    with {:ok, id} <- credential_id(cleanup), do: {:ok, Map.put(cleanup, :device_binding, id)}
+  end
+
+  defp prepare_cleanup(_, _), do: {:error, :unauthorized}
+
+  defp storage(%{attempt_id: _, pairing_owner: {owner, _, _}} = device, binding, operation) do
+    case pairing_connector(device) do
+      %{enabled: true, settings: %{"paired_by" => ^owner}} = saved ->
+        storage(saved, binding, operation)
+
+      _ ->
+        {:error, :unauthorized}
+    end
+  end
+
+  defp storage(%{device_binding: pinned}, id, _) when is_integer(id) and id != pinned,
+    do: {:error, :unauthorized}
+
+  defp storage(config, nil, %{op: :bind}), do: credential_id(config)
+
+  defp storage(%{id: connector_id} = config, id, %{op: :clear}) when is_integer(id) do
+    request = %{credential_id: id, connector_id: connector_id}
+    actor = Map.get(config, :archive_actor, @credential_actor)
+    dispatch_key(:connect_delete_credential_configuration, request, actor)
+  end
+
+  defp storage(%{id: connector_id} = config, id, %{op: op, key: key} = operation)
+       when op in [:get, :put] and is_integer(id) and is_binary(key) do
+    if host_namespace?(config, operation[:namespace]),
+      do: access_storage(operation, %{credential_id: id, connector_id: connector_id}),
+      else: {:error, :unauthorized}
+  end
+
+  defp storage(_, _, _), do: {:error, :unauthorized}
+
+  defp host_namespace?(config, namespace) do
+    Settings.jido_chat_storage(config)
+    |> Keyword.get(:storage_namespaces, [])
+    |> Enum.any?(fn {name, storage} -> storage == :host and to_string(name) == namespace end)
+  end
+
+  defp access_storage(%{op: :get}, request),
+    do: dispatch_key(:resolve_runtime_credential, request)
+
+  defp access_storage(%{op: :put, value: value}, request) when is_binary(value),
+    do: dispatch_key(:connect_save_credential_configuration, Map.put(request, :value, value))
+
+  defp access_storage(_, _), do: {:error, :invalid_storage_request}
+
+  defp credential_id(config) do
+    with {:ok, saved} <- binding_config(config),
+         {:ok, id} <- saved_id(saved),
+         ^id <- Map.get(config, :device_binding, id) do
+      check = %{credential_id: id, connector_id: saved.id, projection: :binding}
+      actor = Map.get(config, :archive_actor, @credential_actor)
+      dispatch_key(:resolve_runtime_credential, check, actor)
+    else
+      _ -> {:error, :unauthorized}
+    end
+  end
+
+  defp binding_config(%{archive_actor: _} = config), do: {:ok, config}
+
+  defp binding_config(%{provider: provider, id: id})
+       when is_integer(id),
+       do: Bridge.fetch_channel_config(provider, id)
+
+  defp binding_config(_), do: {:error, :unauthorized}
+
+  defp dispatch_key(action, request, actor \\ @credential_actor) do
+    opts = [action: action, credential_access: @credential_access]
+    dispatch_private(:engine, request, actor, opts)
+  end
+
+  defp dispatch_private(role, request, actor, opts) do
+    request
+    |> Event.new(role, actor: actor, opts: [{:confidential, true} | opts])
+    |> NodeRouter.dispatch()
+    |> Map.fetch!(:response)
+  end
+
+  defp listener_state(config, bridge_id) do
+    if Bridge.linked_device?(config.provider) do
+      supervisor_module().lookup_state_pid(bridge_id)
+    else
+      with :ok <- ensure_runtime_started(config, bridge_id, []),
+           do: supervisor_module().lookup_state_pid(bridge_id)
     end
   end
 
@@ -123,10 +336,14 @@ defmodule Zaq.Channels.JidoChatBridge do
   def runtime_supervisor_module, do: supervisor_module()
 
   @impl true
-  def start_runtime(config) do
-    config = ChannelConfig.to_runtime_config(config)
+  def start_runtime(config), do: start_runtime(config, [])
 
-    ensure_runtime_started(config, runtime_bridge_id(config), [])
+  @impl Bridge
+  def start_runtime({:provider, _} = target, opts), do: super(target, opts)
+
+  def start_runtime(config, opts) when is_map(config) do
+    config = ChannelConfig.to_runtime_config(config)
+    ensure_runtime_started(config, runtime_bridge_id(config), opts)
   end
 
   @impl true
@@ -158,21 +375,10 @@ defmodule Zaq.Channels.JidoChatBridge do
   @impl true
   def sync_runtime(before_config, after_config)
 
-  def sync_runtime(nil, %{enabled: true} = after_config) do
-    after_config = ChannelConfig.to_runtime_config(after_config)
+  def sync_runtime(nil, %{enabled: true} = config), do: sync_runtime(nil, config, [])
 
-    with :ok <- start_runtime(after_config) do
-      ensure_ingress_on_enabled(after_config)
-    end
-  end
-
-  def sync_runtime(%{enabled: false}, %{enabled: true} = after_config) do
-    after_config = ChannelConfig.to_runtime_config(after_config)
-
-    with :ok <- start_runtime(after_config) do
-      ensure_ingress_on_enabled(after_config)
-    end
-  end
+  def sync_runtime(%{enabled: false}, %{enabled: true} = config),
+    do: sync_runtime(nil, config, [])
 
   def sync_runtime(%{enabled: true} = before_config, %{enabled: false} = after_config) do
     before_config = ChannelConfig.to_runtime_config(before_config)
@@ -205,17 +411,73 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   def sync_runtime(_before, _after), do: :ok
 
+  @impl Bridge
+  def sync_runtime(nil, %{enabled: true} = config, opts) do
+    config = ChannelConfig.to_runtime_config(config)
+
+    with :ok <- start_runtime(config, opts), do: ensure_ingress_on_enabled(config)
+  end
+
+  def sync_runtime(nil, _, _), do: {:error, :disabled}
+
+  @impl Bridge
+  def cleanup_connection(config, listener, opts) do
+    with {:ok, %{device_binding: binding} = cleanup} <- prepare_cleanup(config, opts[:actor]),
+         {:ok, adapter} <- adapter_for(config.provider),
+         true <-
+           Code.ensure_loaded?(adapter) and function_exported?(adapter, :cleanup_connection, 3) do
+      runtime_opts = Keyword.drop(opts, [:actor, :device_binding])
+      adapter.cleanup_connection(listener, binding, runtime_options(cleanup, runtime_opts))
+    else
+      false -> {:error, :unsupported}
+      {:error, _} = error -> error
+    end
+  end
+
   @doc "Tests adapter connectivity by sending a test message."
   @impl true
   def test_connection(config, channel_id) do
-    with {:ok, adapter} <- adapter_for(config.provider) do
-      adapter.send_message(
-        channel_id,
-        @test_message,
-        AdapterOptions.build(config.provider, config)
-      )
+    with {:ok, adapter} <- adapter_for(config.provider),
+         {:ok, opts} <- AdapterOptions.delivery(config.provider, adapter, config) do
+      adapter.send_message(channel_id, @test_message, opts)
     end
   end
+
+  @impl Bridge
+  def auth_handshake({:provisional, provider, {_, owner_pid, _} = owner}, %{op: :begin} = request) do
+    with {:ok, adapter} <- adapter_for(provider) do
+      {runtime_opts, request} = Map.pop(request, :runtime_opts, [])
+
+      attempt = %{
+        provider: provider,
+        attempt_id: Ecto.UUID.generate(),
+        pairing_owner: owner,
+        settings: runtime_opts[:settings]
+      }
+
+      opts =
+        runtime_options(attempt, runtime_opts) ++
+          [
+            ingress: Settings.jido_chat_ingress(attempt),
+            supervisor: BridgeSupervisor,
+            owner: owner_pid,
+            attempt_id: attempt.attempt_id,
+            context: %{provider: provider, owner: owner}
+          ]
+
+      Adapter.authenticate(adapter, request, owner, opts)
+    end
+  end
+
+  def auth_handshake({:provisional, provider, owner}, %{op: op, session: _} = request)
+      when op in [:status, :retry, :confirm, :cancel] do
+    with {:ok, adapter} <- adapter_for(provider) do
+      Adapter.authenticate(adapter, request, owner, [])
+    end
+  end
+
+  def auth_handshake(config, _request) when is_map(config), do: {:error, :unsupported}
+  def auth_handshake(_context, _request), do: {:error, :invalid_request}
 
   @impl true
   def channel_ingress_status(config) when is_map(config) do
@@ -223,7 +485,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     ingress_mode = ingress_mode_for(provider)
 
     case ingress_mode do
-      mode when mode in [:websocket, :gateway, :polling] ->
+      mode when mode in [:websocket, :gateway, :polling, :linked_device] ->
         listener_runtime_status(config, mode)
 
       :webhook ->
@@ -428,7 +690,9 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp post_reaction_follow_up(config, %Thread{} = thread, text) do
     thread = %{thread | metadata: Map.put(thread.metadata || %{}, :url, config.url)}
 
-    Thread.post(thread, text, AdapterOptions.build(config_value(config, :provider), config))
+    with {:ok, opts} <-
+           AdapterOptions.delivery(config_value(config, :provider), thread.adapter, config),
+         do: Thread.post(thread, text, opts)
   end
 
   defp post_reaction_follow_up(_config, _thread, _text), do: :ok
@@ -463,8 +727,8 @@ defmodule Zaq.Channels.JidoChatBridge do
   """
   @spec send_reply(Outgoing.t(), map()) :: {:ok, map()} | {:error, term()}
   @impl true
-  def send_reply(%Outgoing{} = outgoing, %{url: url, token: token}) do
-    do_send_reply(outgoing, %{url: url, token: token})
+  def send_reply(%Outgoing{} = outgoing, %{url: _, token: _} = connection) do
+    do_send_reply(outgoing, connection)
   end
 
   def send_reply(%Outgoing{} = outgoing, _connection_details) do
@@ -544,16 +808,18 @@ defmodule Zaq.Channels.JidoChatBridge do
       when is_binary(author_id) do
     with {:ok, adapter} <- resolve_adapter_for_provider(provider),
          true <- function_exported?(adapter, :get_user, 2) || {:error, :unsupported},
-         {:ok, user} <- adapter.get_user(author_id, AdapterOptions.build(provider, details)) do
-      {:ok,
-       %{
-         "email" => Map.get(user, :email) || Map.get(user, "email"),
-         "display_name" =>
-           Map.get(user, :display_name) || Map.get(user, "display_name") ||
-             Map.get(user, :full_name) || Map.get(user, "full_name"),
-         "username" => Map.get(user, :username) || Map.get(user, "username"),
-         "phone" => Map.get(user, :phone) || Map.get(user, "phone")
-       }}
+         {:ok, opts} <- AdapterOptions.delivery(provider, adapter, details),
+         {:ok, user} <- adapter.get_user(author_id, opts) do
+      profile = %{
+        "email" => MapUtils.fetch(user, :email),
+        "display_name" => MapUtils.fetch(user, :display_name) || MapUtils.fetch(user, :full_name),
+        "username" => MapUtils.fetch(user, :username),
+        "phone" =>
+          MapUtils.fetch(user, :phone) ||
+            Zaq.Utils.Map.metadata_value(MapUtils.fetch(user, :metadata), :phone)
+      }
+
+      {:ok, Map.reject(profile, fn {_key, value} -> is_nil(value) end)}
     end
   end
 
@@ -568,7 +834,8 @@ defmodule Zaq.Channels.JidoChatBridge do
   def send_typing(provider, channel_id, %{url: _url, token: _token} = details) do
     with {:ok, adapter} <- resolve_adapter_for_provider(provider),
          true <- function_exported?(adapter, :start_typing, 2) || {:error, :unsupported},
-         result <- adapter.start_typing(channel_id, AdapterOptions.build(provider, details)) do
+         {:ok, opts} <- AdapterOptions.delivery(provider, adapter, details),
+         result <- adapter.start_typing(channel_id, opts) do
       normalize_outbound_result(result)
     end
   end
@@ -591,10 +858,9 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   def add_reaction(provider, channel_id, message_id, emoji, %{url: _url, token: _token} = details)
       when is_present_message_id(message_id) and is_binary(emoji) do
-    opts = AdapterOptions.build(provider, details)
-
     with {:ok, adapter} <- resolve_adapter_for_provider(provider),
          true <- function_exported?(adapter, :add_reaction, 4) || {:error, :unsupported},
+         {:ok, opts} <- AdapterOptions.delivery(provider, adapter, details),
          result <- adapter.add_reaction(channel_id, message_id, emoji, opts) do
       normalize_outbound_result(result)
     end
@@ -624,13 +890,10 @@ defmodule Zaq.Channels.JidoChatBridge do
         %{url: _url, token: _token} = details
       )
       when is_present_message_id(message_id) and is_binary(emoji) do
-    opts =
-      provider
-      |> AdapterOptions.build(details)
-      |> maybe_put_user_id(details)
-
     with {:ok, adapter} <- resolve_adapter_for_provider(provider),
          true <- function_exported?(adapter, :remove_reaction, 4) || {:error, :unsupported},
+         {:ok, options} <- AdapterOptions.delivery(provider, adapter, details),
+         opts = maybe_put_user_id(options, details),
          result <- adapter.remove_reaction(channel_id, message_id, emoji, opts) do
       normalize_outbound_result(result)
     end
@@ -758,8 +1021,8 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <- present_reference?(reference) || {:error, :invalid_media_reference},
          {:ok, adapter} <- resolve_adapter_for_provider(provider, config_opts),
          true <- supports_callback?(adapter, :fetch_media, 2) || {:error, :unsupported},
-         {:ok, content} when is_binary(content) <-
-           adapter.fetch_media(reference, media_opts(details)),
+         {:ok, opts} <- media_opts(provider, adapter, details),
+         {:ok, content} when is_binary(content) <- adapter.fetch_media(reference, opts),
          :ok <- enforce_media_size(byte_size(content), max_bytes) do
       {:ok,
        %{
@@ -798,10 +1061,10 @@ defmodule Zaq.Channels.JidoChatBridge do
   def open_dm_channel(author_id, %{url: _url, token: _token, bot_user_id: bot_user_id} = details)
       when is_binary(author_id) and is_binary(bot_user_id) do
     provider = Map.get(details, :provider, "mattermost")
-    opts = AdapterOptions.build(provider, details)
 
     with {:ok, adapter} <- resolve_adapter_for_provider(provider),
          true <- function_exported?(adapter, :open_dm_channel, 3) || {:error, :unsupported},
+         {:ok, opts} <- AdapterOptions.delivery(provider, adapter, details),
          {:ok, channel} <- adapter.open_dm_channel(bot_user_id, author_id, opts),
          channel_id when is_binary(channel_id) <- channel["id"] || {:error, :missing_channel_id} do
       {:ok, channel_id}
@@ -981,12 +1244,9 @@ defmodule Zaq.Channels.JidoChatBridge do
          true <- is_binary(root_id) and root_id != "",
          adapter when is_atom(adapter) <- thread.adapter,
          true <- function_exported?(adapter, :fetch_message, 3),
-         {:ok, root_message} <-
-           adapter.fetch_message(
-             thread.external_room_id,
-             root_id,
-             AdapterOptions.build(config_value(config, :provider), config)
-           ),
+         {:ok, options} <-
+           AdapterOptions.delivery(config_value(config, :provider), adapter, config),
+         {:ok, root_message} <- adapter.fetch_message(thread.external_room_id, root_id, options),
          author_id when not is_nil(author_id) <- message_author_id(root_message) do
       to_string(author_id) == bot_user_id
     else
@@ -1152,8 +1412,9 @@ defmodule Zaq.Channels.JidoChatBridge do
   defp listener_specs(config, bridge_id, runtime_opts) do
     with {:ok, adapter} <- adapter_for(config.provider),
          true <- ingress_starts_listener?(ingress_mode_for(config.provider)),
-         {:ok, specs} <-
-           adapter.listener_child_specs(bridge_id, listener_opts(config, bridge_id, runtime_opts)) do
+         opts = listener_opts(config, bridge_id, runtime_opts),
+         {:ok, prepared} <- Adapter.prepare_connection(adapter, opts),
+         {:ok, specs} <- adapter.listener_child_specs(bridge_id, prepared) do
       {:ok, Enum.map(specs, &Map.put(&1, :restart, :temporary))}
     else
       false -> {:ok, []}
@@ -1167,27 +1428,24 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     ingress_mode = ingress_mode_for(config.provider)
 
-    default_ingress = %{"mode" => Atom.to_string(ingress_mode)}
-    configured_ingress = Settings.jido_chat_setting(config, "ingress", %{})
-
     ingress =
-      if is_map(configured_ingress),
-        do: Map.merge(default_ingress, configured_ingress),
-        else: default_ingress
+      Map.put_new(Settings.jido_chat_ingress(config), "mode", Atom.to_string(ingress_mode))
 
     AdapterOptions.build(config.provider, config) ++
+      runtime_options(config, runtime_opts) ++
+      Keyword.take(runtime_opts, [:connection_options]) ++
       [
         bot_user_id: Settings.jido_chat_bot_user_id(config),
         bot_name: Settings.jido_chat_bot_name(config),
         channel_ids: channel_ids,
         bridge_id: bridge_id,
         ingress: ingress,
-        sink_mfa: sink_mfa_for(config),
         sink_opts: [transport: ingress_mode, bridge_id: bridge_id]
       ]
   end
 
-  defp sink_mfa_for(config), do: {__MODULE__, :from_listener, [config]}
+  @doc "Builds the shared sink and storage options for pairing and listener startup."
+  defdelegate runtime_options(config, runtime_opts), to: AdapterOptions
 
   defp ingress_mode_for(provider) do
     provider_key = provider_to_atom(provider)
@@ -1197,26 +1455,16 @@ defmodule Zaq.Channels.JidoChatBridge do
     |> Kernel.||(:websocket)
   end
 
-  defp ingress_starts_listener?(mode), do: mode in [:websocket, :gateway, :polling]
+  defp ingress_starts_listener?(mode),
+    do: mode in [:websocket, :gateway, :polling, :linked_device]
 
   defp listener_runtime_status(config, mode) do
     bridge_id = runtime_bridge_id(config)
 
     case supervisor_module().lookup_runtime(bridge_id) do
-      {:ok, %{listener_pids: listener_pids, state_pid: state_pid}} ->
-        alive_listener_count = Enum.count(listener_pids, &Process.alive?/1)
-        state_alive = is_pid(state_pid) and Process.alive?(state_pid)
-        recorded_status = listener_recorded_status(state_pid)
-        auth_status = ListenerStatus.query_listener_pids(listener_pids)
-
-        {:ok,
-         listener_status_payload(recorded_status, auth_status, mode, %{
-           bridge_id: bridge_id,
-           state_pid: inspect(state_pid),
-           state_alive: state_alive,
-           listeners_total: length(listener_pids),
-           listeners_alive: alive_listener_count
-         })}
+      {:ok, runtime} ->
+        recorded = listener_recorded_status(runtime.state_pid)
+        {:ok, ListenerStatus.runtime_status(mode, bridge_id, runtime, recorded)}
 
       {:error, :not_running} ->
         {:ok,
@@ -1233,79 +1481,6 @@ defmodule Zaq.Channels.JidoChatBridge do
     end
   end
 
-  defp listener_status_payload(%{status: status} = recorded_status, _auth_status, mode, details)
-       when status in [:error, "error"] do
-    recorded_status
-    |> Map.put_new(:mode, Atom.to_string(mode))
-    |> Map.update(:details, Map.take(details, [:bridge_id]), fn recorded_details ->
-      recorded_details
-      |> status_details_map()
-      |> Map.put_new(:bridge_id, details.bridge_id)
-    end)
-  end
-
-  defp listener_status_payload(
-         %{"status" => status} = recorded_status,
-         _auth_status,
-         mode,
-         details
-       )
-       when status in [:error, "error"] do
-    recorded_status
-    |> Map.put_new(:mode, Atom.to_string(mode))
-    |> Map.update(:details, Map.take(details, [:bridge_id]), fn recorded_details ->
-      recorded_details
-      |> status_details_map()
-      |> Map.put_new(:bridge_id, details.bridge_id)
-    end)
-  end
-
-  defp listener_status_payload(_recorded_status, auth_status, mode, details)
-       when is_map(auth_status) do
-    auth_status
-    |> Map.put_new(:mode, Atom.to_string(mode))
-    |> Map.update(:details, Map.take(details, [:bridge_id]), fn recorded_details ->
-      recorded_details
-      |> status_details_map()
-      |> Map.put_new(:bridge_id, details.bridge_id)
-    end)
-  end
-
-  defp listener_status_payload(recorded_status, _auth_status, mode, details)
-       when is_map(recorded_status) do
-    recorded_status
-    |> Map.put_new(:mode, Atom.to_string(mode))
-    |> Map.update(:details, Map.take(details, [:bridge_id]), fn recorded_details ->
-      recorded_details
-      |> status_details_map()
-      |> Map.put_new(:bridge_id, details.bridge_id)
-    end)
-  end
-
-  defp listener_status_payload(
-         _recorded_status,
-         _auth_status,
-         mode,
-         %{state_alive: false, listeners_alive: 0} = details
-       ) do
-    %{
-      status: :error,
-      mode: Atom.to_string(mode),
-      summary: "Ingress runtime exists but no process is alive",
-      reason: :runtime_not_alive,
-      details: Map.take(details, [:bridge_id])
-    }
-  end
-
-  defp listener_status_payload(_recorded_status, _auth_status, mode, details) do
-    %{
-      status: :pending,
-      mode: Atom.to_string(mode),
-      summary: "Ingress listener is connecting and authenticating",
-      details: details
-    }
-  end
-
   defp listener_recorded_status(state_pid) when is_pid(state_pid) do
     state_module().ingress_status(state_pid)
   catch
@@ -1313,9 +1488,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   end
 
   defp listener_recorded_status(_state_pid), do: nil
-
-  defp status_details_map(details) when is_map(details), do: details
-  defp status_details_map(details), do: %{details: details}
 
   defp webhook_ingress_status(config) do
     case list_ingress_subscriptions(config, %{}) do
@@ -1368,7 +1540,7 @@ defmodule Zaq.Channels.JidoChatBridge do
 
   defp ingress_subscription_opts(config, params) do
     bridge_id = runtime_bridge_id(config)
-    ingress = normalized_ingress(config)
+    ingress = Settings.jido_chat_ingress(config)
     token = normalized_subscription_token(config)
 
     AdapterOptions.build(config.provider, %{url: config.url, token: token}) ++
@@ -1584,7 +1756,7 @@ defmodule Zaq.Channels.JidoChatBridge do
     %{
       bot_name: Settings.jido_chat_bot_name(config),
       bot_user_id: Settings.jido_chat_bot_user_id(config),
-      ingress: normalized_ingress(config)
+      ingress: Settings.jido_chat_ingress(config)
     }
   end
 
@@ -1593,13 +1765,6 @@ defmodule Zaq.Channels.JidoChatBridge do
       bot_name: Settings.jido_chat_bot_name(config),
       message_patterns: normalized_message_patterns(config)
     }
-  end
-
-  defp normalized_ingress(config) do
-    case Settings.jido_chat_setting(config, "ingress", %{}) do
-      ingress when is_map(ingress) -> ingress
-      _ -> %{}
-    end
   end
 
   defp normalized_message_patterns(config) do
@@ -1769,6 +1934,14 @@ defmodule Zaq.Channels.JidoChatBridge do
     case Zaq.Config.get(:zaq, :message_trace_artifact_max_bytes, 100 * 1024 * 1024, opts) do
       max_bytes when is_integer(max_bytes) and max_bytes > 0 -> max_bytes
       _ -> 100 * 1024 * 1024
+    end
+  end
+
+  defp media_opts(provider, adapter, details) do
+    if Bridge.linked_device?(provider) do
+      AdapterOptions.delivery(provider, adapter, details)
+    else
+      {:ok, media_opts(details)}
     end
   end
 
@@ -1999,35 +2172,28 @@ defmodule Zaq.Channels.JidoChatBridge do
 
     post_body = build_post_body(body, metadata)
 
-    case Chat.Thread.post(thread, post_body, format_delivery_opts(provider, connection, metadata)) do
-      {:ok, post} ->
-        {:ok,
-         %{
-           action: :created,
-           message_id: post.id
-         }}
-
-      {:error, reason} ->
-        {:error, reason}
+    with {:ok, opts} <- AdapterOptions.delivery(provider, adapter_module, connection),
+         {:ok, post} <-
+           Chat.Thread.post(thread, post_body, maybe_put_format_from_metadata(opts, metadata)) do
+      {:ok, %{action: :created, message_id: post.id}}
     end
   end
 
   defp edit_message(provider, adapter_module, channel_id, message_id, body, connection, request) do
     metadata = Map.get(request, :metadata, %{})
 
-    opts =
-      (AdapterOptions.build(provider, connection) ++
-         [update_intent: Map.get(request, :update_intent)])
-      |> maybe_put_format_from_metadata(metadata)
+    with {:ok, opts} <- AdapterOptions.delivery(provider, adapter_module, connection) do
+      opts =
+        opts
+        |> Keyword.put(:update_intent, Map.get(request, :update_intent))
+        |> maybe_put_format_from_metadata(metadata)
 
-    result = adapter_module.edit_message(channel_id, message_id, body, opts)
+      result = adapter_module.edit_message(channel_id, message_id, body, opts)
 
-    case DeliveryResult.normalize_edit(adapter_module, result) do
-      :ok ->
-        {:ok, %{action: :updated, message_id: ConversationIdentity.normalize(message_id)}}
-
-      {:error, reason} ->
-        {:error, reason}
+      case DeliveryResult.normalize_edit(adapter_module, result) do
+        :ok -> {:ok, %{action: :updated, message_id: ConversationIdentity.normalize(message_id)}}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
@@ -2040,12 +2206,6 @@ defmodule Zaq.Channels.JidoChatBridge do
   end
 
   defp metadata_message_id(_), do: nil
-
-  defp format_delivery_opts(provider, connection, metadata) do
-    provider
-    |> AdapterOptions.build(connection)
-    |> maybe_put_format_from_metadata(metadata)
-  end
 
   defp build_post_body(body, metadata) when is_binary(body) do
     %{text: body, formatted: body, metadata: post_metadata(metadata)}

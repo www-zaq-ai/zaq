@@ -311,13 +311,21 @@ defmodule Zaq.Channels.CommunicationBridge do
   end
 
   @doc "Synchronizes runtime processes when a channel config changes via Bridge resolution."
-  @spec sync_config_runtime(map() | nil, map()) :: :ok | {:error, term()}
-  def sync_config_runtime(before_config, %{provider: provider} = after_config) do
+  @spec sync_config_runtime(map() | nil, map(), keyword()) :: :ok | {:error, term()}
+  def sync_config_runtime(before_config, %{provider: provider} = after_config, opts \\ []) do
     with {:ok, bridge} <- Bridge.resolve_bridge(provider) do
-      if bridge_supports?(bridge, :sync_runtime, 2) do
-        bridge.sync_runtime(before_config, after_config)
-      else
-        fallback_sync_config_runtime(before_config, after_config)
+      cond do
+        opts != [] and is_nil(before_config) and bridge_supports?(bridge, :sync_runtime, 3) ->
+          bridge.sync_runtime(nil, after_config, opts)
+
+        opts != [] ->
+          {:error, :unsupported}
+
+        bridge_supports?(bridge, :sync_runtime, 2) ->
+          bridge.sync_runtime(before_config, after_config)
+
+        true ->
+          fallback_sync_config_runtime(before_config, after_config)
       end
     end
   end

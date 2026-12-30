@@ -27,11 +27,14 @@ defmodule Zaq.People.Resolver do
   end
 
   def normalize("whatsapp", attrs) do
-    phone = get(attrs, :phone) || get(attrs, :channel_id)
+    id = get(attrs, :channel_id) || get(attrs, :phone)
+    phone = get(attrs, :phone) || if(is_binary(id) and not String.contains?(id, "@"), do: id)
 
     %{
-      "channel_id" => phone,
-      "phone" => phone
+      "channel_id" => id,
+      "phone" => phone,
+      "display_name" => get(attrs, :display_name),
+      "dm_channel_id" => get(attrs, :dm_channel_id)
     }
   end
 

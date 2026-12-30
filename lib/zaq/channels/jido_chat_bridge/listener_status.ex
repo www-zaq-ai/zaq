@@ -3,6 +3,56 @@ defmodule Zaq.Channels.JidoChatBridge.ListenerStatus do
 
   @auth_timeout 250
 
+  def runtime_status(mode, bridge_id, %{listener_pids: pids, state_pid: pid}, recorded) do
+    details = %{
+      bridge_id: bridge_id,
+      state_pid: inspect(pid),
+      state_alive: is_pid(pid) and Process.alive?(pid),
+      listeners_total: length(pids),
+      listeners_alive: Enum.count(pids, &Process.alive?/1)
+    }
+
+    status = preferred_status(recorded, query_listener_pids(pids))
+
+    cond do
+      mode == :linked_device and details.listeners_alive == 0 ->
+        %{
+          status: :error,
+          mode: "linked_device",
+          summary: "Linked device listener stopped",
+          details: %{bridge_id: bridge_id}
+        }
+
+      is_map(status) ->
+        status
+        |> Map.put_new(:mode, Atom.to_string(mode))
+        |> Map.update(:details, %{bridge_id: bridge_id}, &add_bridge_id(&1, bridge_id))
+
+      not details.state_alive and details.listeners_alive == 0 ->
+        %{
+          status: :error,
+          mode: Atom.to_string(mode),
+          summary: "Ingress runtime exists but no process is alive",
+          reason: :runtime_not_alive,
+          details: %{bridge_id: bridge_id}
+        }
+
+      true ->
+        Map.merge(status_from_auth(:pending), %{mode: Atom.to_string(mode), details: details})
+    end
+  end
+
+  defp preferred_status(%{status: status} = recorded, _) when status in [:error, "error"],
+    do: recorded
+
+  defp preferred_status(%{"status" => status} = recorded, _) when status in [:error, "error"],
+    do: recorded
+
+  defp preferred_status(recorded, auth), do: auth || recorded
+
+  defp add_bridge_id(details, id) when is_map(details), do: Map.put_new(details, :bridge_id, id)
+  defp add_bridge_id(details, id), do: %{details: details, bridge_id: id}
+
   def auth_status(pid, timeout \\ @auth_timeout) when is_pid(pid) do
     ref = make_ref()
     monitor_ref = Process.monitor(pid)

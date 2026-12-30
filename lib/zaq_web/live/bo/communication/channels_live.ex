@@ -23,6 +23,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.ChannelConfigPersistence
   alias ZaqWeb.Live.BO.Communication.IngressStatusUI
+  alias ZaqWeb.Live.BO.Communication.LinkedDeviceSetup
   alias ZaqWeb.Live.BO.Communication.OAuthClaimState
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
   alias ZaqWeb.Live.BO.EngineDispatch
@@ -72,6 +73,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:ingress_status_modal, nil)
      |> assign(:selected_config_id, first_config && first_config.id)
      # config modal
+     |> assign(:config_auth_mode, config_auth_mode(kind, provider))
+     |> LinkedDeviceSetup.init()
      |> assign(:modal, nil)
      |> assign(:changeset, nil)
      |> assign(:form, nil)
@@ -126,9 +129,20 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> maybe_schedule_pending_ingress_status_refresh()}
   end
 
+  def handle_async({LinkedDeviceSetup, attempt, operation}, result, socket) do
+    socket =
+      socket |> LinkedDeviceSetup.complete(attempt, operation, result) |> apply_modal_transition()
+
+    {:noreply, socket}
+  end
+
   @impl true
   def handle_info(:refresh_pending_ingress_statuses, socket) do
     {:noreply, retry_ingress_status_refresh(socket)}
+  end
+
+  def handle_info({:observe_linked_device, attempt, generation}, socket) do
+    {:noreply, LinkedDeviceSetup.observe(socket, attempt, generation)}
   end
 
   # -------------------------------------------------------------------------
@@ -169,6 +183,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # Config CRUD events
   # -------------------------------------------------------------------------
 
+  def handle_event(
+        "open_modal",
+        _params,
+        %{assigns: %{config_auth_mode: :linked_device, modal: :new}} = socket
+      ) do
+    {:noreply, socket}
+  end
+
   def handle_event("open_modal", %{"action" => "new"}, socket) do
     changeset =
       ChannelConfig.changeset(%ChannelConfig{}, %{"provider" => socket.assigns.provider})
@@ -178,7 +200,8 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:modal, :new)
      |> assign(:changeset, changeset)
      |> assign(:form, to_form(changeset, as: :form))
-     |> assign(:modal_errors, [])}
+     |> assign(:modal_errors, [])
+     |> maybe_start_linked_device()}
   end
 
   def handle_event("open_modal", %{"action" => "edit", "id" => id}, socket) do
@@ -195,16 +218,18 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   end
 
   def handle_event("close_modal", _params, socket) do
-    {:noreply,
-     socket
-     |> assign(:modal, nil)
-     |> assign(:changeset, nil)
-     |> assign(:form, nil)
-     |> assign(:modal_errors, [])
-     |> assign(:credential_modal, false)
-     |> assign(:credential_changeset, nil)
-     |> assign(:credential_form, nil)
-     |> assign(:credential_errors, [])}
+    {:noreply, socket |> LinkedDeviceSetup.close() |> apply_modal_transition()}
+  end
+
+  def handle_event("confirm_linked_device", _params, socket) do
+    if socket.assigns.config_auth_mode == :linked_device and socket.assigns.modal == :new and
+         BOActor.super_admin?(socket.assigns.current_user),
+       do: {:noreply, LinkedDeviceSetup.confirm(socket)},
+       else: {:noreply, socket}
+  end
+
+  def handle_event("authenticate_linked_device", _params, socket) do
+    {:noreply, maybe_start_linked_device(socket)}
   end
 
   def handle_event("open_new_credential", _params, socket) do
@@ -309,6 +334,14 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
      |> assign(:form, to_form(changeset, as: :form))}
   end
 
+  def handle_event(
+        "save",
+        _params,
+        %{assigns: %{config_auth_mode: :linked_device}} = socket
+      ) do
+    {:noreply, socket}
+  end
+
   def handle_event("save", %{"form" => params} = event, socket) do
     socket = update_live_update_draft(socket, event)
 
@@ -401,7 +434,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
       {:ok, result} ->
         {:noreply,
          socket
-         |> delete_config_success_socket()
+         |> refresh_config_list()
          |> put_archive_result_flash(result, "Channel config archived.")}
 
       {:error, :connector_not_found} ->
@@ -409,6 +442,16 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
          socket
          |> assign(:confirm_delete, nil)
          |> put_flash(:error, "Config not found.")}
+
+      {:error, {:ingress_teardown_failed, _}}
+      when socket.assigns.config_auth_mode == :linked_device ->
+        {:noreply,
+         socket
+         |> assign(:confirm_delete, nil)
+         |> put_flash(
+           :error,
+           "Device cleanup could not be confirmed. Check the linked device before retrying deletion."
+         )}
 
       {:error, {:ingress_teardown_failed, reason}} ->
         {:noreply,
@@ -753,6 +796,60 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
   # -------------------------------------------------------------------------
   # Private
   # -------------------------------------------------------------------------
+
+  defp maybe_start_linked_device(
+         %{assigns: %{config_auth_mode: :linked_device, modal: :new}} = socket
+       ) do
+    if BOActor.super_admin?(socket.assigns.current_user),
+      do: LinkedDeviceSetup.start_or_retry(socket),
+      else: socket
+  end
+
+  defp maybe_start_linked_device(socket), do: socket
+
+  defp config_modal_title(:new, :linked_device, %{account: account}, _provider),
+    do: account.display_name || account.external_id
+
+  defp config_modal_title(:new, :linked_device, _, provider), do: "Link your #{provider} account"
+  defp config_modal_title(:new, _, _, _), do: "New Config"
+  defp config_modal_title(_, _, _, _), do: "Edit Config"
+
+  defp apply_modal_transition({:keep_open, socket}), do: socket
+
+  defp apply_modal_transition({result, id, socket})
+       when result in [:saved, :pending_activation] do
+    socket =
+      {:close, socket}
+      |> apply_modal_transition()
+      |> assign(:selected_config_id, id)
+      |> refresh_config_list()
+
+    case result do
+      :saved ->
+        put_flash(socket, :info, "Account linked.")
+
+      :pending_activation ->
+        put_flash(socket, :error, "Account saved. Connection setup is incomplete.")
+    end
+  end
+
+  defp apply_modal_transition({:close, socket}) do
+    socket
+    |> assign(:modal, nil)
+    |> assign(:changeset, nil)
+    |> assign(:form, nil)
+    |> assign(:modal_errors, [])
+    |> assign(:credential_modal, false)
+    |> assign(:credential_changeset, nil)
+    |> assign(:credential_form, nil)
+    |> assign(:credential_errors, [])
+  end
+
+  defp config_auth_mode(:retrieval, provider),
+    do: if(Bridge.linked_device?(provider), do: :linked_device, else: :manual_bot)
+
+  defp config_auth_mode(:data_source, _provider), do: :credential
+  defp config_auth_mode(_kind, _provider), do: :manual_bot
 
   defp fetch_posts(socket, channel_id, cursor_opts) do
     socket = assign(socket, :posts_status, :loading)
@@ -1164,6 +1261,13 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
           "#{message} Runtime sync is pending: #{inspect(result.runtime)}"
         )
 
+      result.ingress == {:warning, :offline_cleanup} ->
+        put_flash(
+          socket,
+          :info,
+          "#{message} Local data removed. Check the linked device on your phone and unlink it if still listed."
+        )
+
       match?({:warning, _}, result.ingress) ->
         {:warning, reason} = result.ingress
 
@@ -1178,7 +1282,7 @@ defmodule ZaqWeb.Live.BO.Communication.ChannelsLive do
     end
   end
 
-  defp delete_config_success_socket(socket) do
+  defp refresh_config_list(socket) do
     configs = list_configs(socket.assigns.provider)
     first_config = selected_config(configs, selected_id(socket))
 

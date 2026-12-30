@@ -1008,6 +1008,43 @@ does not change target meaning. Legacy connector overrides are preserved by defa
 while bridges needing option-aware connector behavior can override the additive
 callbacks. CommunicationBridge routes targets/options without owning those contracts.
 
+The optional `Bridge.auth_handshake/2` callback supports saved connector
+configuration and provisional authentication. `DataSourceBridge.auth_handshake/2`
+keeps the configured entry point. Its callback receives the saved runtime config
+and the original params. The Channels `:auth_handshake` event accepts a provider
+and params for configured authentication. For provisional sign-in, `Channels.Api`
+requires confidential dispatch and verifies that the current BO user is a super admin.
+It passes the provider and trusted owner/attempt tuple separately from the request. The Channels registry's
+`ingress_mode: :linked_device` selects provisional authentication.
+JidoChatBridge delegates pairing to `Jido.Chat.Adapter.authenticate/4`.
+Confirmation uses the displayed account ID and the original session owner.
+`JidoChatBridge` handles private authentication and storage callbacks synchronously.
+On `:persist`, the bridge saves the [encrypted organization grant](engine.md#linked-device-storage)
+through Engine, then asks BO to save the connector through `ChannelConfigPersistence`.
+These confidential calls commit separately. Retrying the same pairing attempt
+reuses the saved credential and connector. The adapter receives the connector
+ID in its public receipt and the credential ID as its private binding.
+
+After the adapter writes its session files, it requests `:start`. BO verifies
+the owner, attempt and saved credential ID before clearing `files_pending`.
+Channels passes the connection to `CommunicationBridge.sync_config_runtime/3`.
+A pending activation can be retried on the same session.
+
+`JidoChatBridge.runtime_options/2` builds the sink and storage options for pairing and saved startup.
+Settings supplies history and storage defaults together. WhatsApp routes only
+`:creds` to the host. Amarula stores the remaining namespaces in a subdirectory
+per profile. Trusted runtime options can supply `:storage_namespaces` and
+`:storage_root` through `:pairing_runtime`
+at sign-in and the matching listener options at startup. Omitted routes retain
+adapter defaults. Engine Connect owns OAuth grants.
+
+Ingress queries the current listener through the shared `:auth_status` protocol.
+For outbound messages the adapter resolves the saved binding through the
+connector's trusted sink, using the same lookup as startup.
+Disabling stops the listener and retains the profile. Archive requests logout
+from the active listener. Offline cleanup removes local data and warns the
+operator that remote logout could not be confirmed.
+
 Shared routing helpers pass normalized incoming envelopes to Engine admission.
 Engine persists the prompt before Agent execution and finalizes the outcome before
 delivery; bridges do not write whole exchanges.
@@ -1036,7 +1073,9 @@ data-source connector refreshes also update capability data and failure state.
 ### Ingress flow
 
 1. The adapter listener calls `from_listener/3` (configured as `sink_mfa` target).
-2. `from_listener/3` ensures the runtime is started and looks up the `State` pid.
+2. `from_listener/3` handles private authentication and storage requests before
+   chat processing. Storage goes directly to Engine via a confidential event.
+   For chat payloads the bridge starts the runtime and looks up the `State` pid.
 3. `State.process_listener_payload/4` branches on the payload shape:
    - **`%Jido.Chat.EventEnvelope{}`** — the adapter's normalized form for inbound events that `transform_incoming/1` has no representation for (reactions today). Handed straight to `Chat.route_event/4`, which classifies `event_type` and fires the matching handler. ZAQ does not classify or normalize these itself.
    - **anything else** — a raw message payload: transformed via `Jido.Chat.Adapter.transform_incoming/2`, annotated with transport mode, and processed through `Chat.process_message/5`.

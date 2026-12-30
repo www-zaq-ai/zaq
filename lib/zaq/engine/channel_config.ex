@@ -23,6 +23,7 @@ defmodule Zaq.Engine.ChannelConfig do
   @smtp_provider "email:smtp"
   @imap_provider "email:imap"
   @valid_kinds ~w(data_source retrieval)
+  @pairing_fields ~w(connect account_id paired_by pairing_attempt_id files_pending)
   @valid_providers ~w(mattermost slack teams google_drive sharepoint email:smtp email:imap telegram discord disk web_widget)
 
   schema "channel_configs" do
@@ -47,7 +48,6 @@ defmodule Zaq.Engine.ChannelConfig do
     config
     |> cast(attrs, [:name, :provider, :kind, :url, :token, :enabled, :settings])
     |> validate_required([:name, :provider, :kind])
-    |> validate_inclusion(:provider, @valid_providers)
     |> validate_inclusion(:kind, @valid_kinds)
     |> maybe_require_connection_fields()
     |> maybe_validate_imap_settings()
@@ -90,6 +90,7 @@ defmodule Zaq.Engine.ChannelConfig do
     case fetch_change(changeset, :settings) do
       {:ok, settings} when is_map(settings) ->
         current = changeset.repo.get!(__MODULE__, id, lock: "FOR UPDATE")
+        settings = preserve_pairing_settings(current, settings)
         settings = Map.delete(settings, "live_updates")
 
         settings =
@@ -103,6 +104,12 @@ defmodule Zaq.Engine.ChannelConfig do
       _ ->
         changeset
     end
+  end
+
+  defp preserve_pairing_settings(current, settings) do
+    if Bridge.linked_device?(current.provider),
+      do: Settings.merge_editable_settings(current, Map.drop(settings, @pairing_fields)),
+      else: settings
   end
 
   defp reject_archived_reactivation(changeset) do
@@ -169,13 +176,19 @@ defmodule Zaq.Engine.ChannelConfig do
   defp maybe_require_connection_fields(changeset) do
     kind = get_field(changeset, :kind)
 
-    case {kind, get_field(changeset, :provider)} do
+    provider = get_field(changeset, :provider)
+    linked = kind == "retrieval" and Bridge.linked_device?(provider)
+
+    changeset =
+      if linked, do: changeset, else: validate_inclusion(changeset, :provider, @valid_providers)
+
+    case {kind, provider} do
       {"data_source", _provider} ->
         changeset
         |> maybe_put_placeholder(:url)
         |> maybe_put_placeholder(:token)
 
-      {"retrieval", "web_widget"} ->
+      {"retrieval", key} when key == "web_widget" or linked ->
         changeset
         |> maybe_put_placeholder(:url)
         |> maybe_put_placeholder(:token)

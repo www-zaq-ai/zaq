@@ -25,7 +25,8 @@ defmodule ZaqWeb.Live.DeviceSignInPolling do
     end
   end
 
-  defp schedule_attempt(socket, id, event) do
+  @doc "Schedules one observation for an active attempt, preserving an existing timer for that attempt."
+  def schedule_attempt(socket, id, event) do
     case socket.private[:device_sign_in_polling] do
       %{attempt_id: ^id} -> socket
       _ -> start_timer(stop(socket), id, event)
@@ -43,7 +44,8 @@ defmodule ZaqWeb.Live.DeviceSignInPolling do
     })
   end
 
-  defp stop(socket) do
+  @doc "Stops observing and invalidates any tick already queued for the current attempt."
+  def stop(socket) do
     if timer = socket.private[:device_sign_in_polling], do: Process.cancel_timer(timer.timer_ref)
     LiveView.put_private(socket, :device_sign_in_polling, nil)
   end

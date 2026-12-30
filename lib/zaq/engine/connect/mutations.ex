@@ -23,6 +23,7 @@ defmodule Zaq.Engine.Connect.Mutations do
   import Ecto.Query
   alias Ecto.Changeset
   alias Zaq.Accounts.Person
+  alias Zaq.Channels.Bridge
   alias Zaq.Engine.Connect
   alias Zaq.Engine.Connect.{Credential, Grant, MutationEvents, Snapshot}
   alias Zaq.Engine.Connect.OAuth.Registry, as: OAuthBehaviourRegistry
@@ -87,7 +88,7 @@ defmodule Zaq.Engine.Connect.Mutations do
     transact(fn ->
       attrs = normalize_attrs(attrs, @config_fields, :invalid_configuration)
       validate_instruction(global)
-      original = if is_nil(ref), do: %Credential{}, else: lock_credential(ref)
+      original = configuration_target(ref, opts)
       {attrs, global} = normalize_no_auth(original, attrs, global)
       candidate = configuration_candidate(original, attrs)
 
@@ -203,7 +204,12 @@ defmodule Zaq.Engine.Connect.Mutations do
   defp configuration_candidate(original, attrs) do
     candidate = Credential.changeset(original, attrs)
     ensure(candidate.valid?, :invalid_configuration)
-    validate_metadata(Changeset.apply_changes(candidate))
+    credential = Changeset.apply_changes(candidate)
+    validate_metadata(credential)
+
+    if credential.access_scope == "linked_device" do
+      ensure(Bridge.linked_device?(credential.provider), :invalid_configuration)
+    end
 
     ensure(
       Enum.all?([:user_level, :scopes], &(not is_nil(Changeset.get_field(candidate, &1)))),
@@ -351,8 +357,21 @@ defmodule Zaq.Engine.Connect.Mutations do
   defp validate_instruction({:replace, material}) when is_map(material), do: :ok
   defp validate_instruction(_), do: Repo.rollback(:invalid_instruction)
 
-  defp persist_configuration(%Credential{id: nil}, attrs) do
-    unwrap(Connect.create_credential(attrs), :invalid_configuration)
+  defp configuration_target(nil, opts) do
+    scope = Keyword.get(opts, :access_scope, "shared")
+    ensure(scope in ["shared", "linked_device"], :invalid_configuration)
+    %Credential{access_scope: scope}
+  end
+
+  defp configuration_target(ref, opts) do
+    credential = lock_credential(ref)
+    scope = credential.access_scope
+    ensure(Keyword.get(opts, :access_scope, scope) == scope, :invalid_configuration)
+    credential
+  end
+
+  defp persist_configuration(%Credential{id: nil, access_scope: scope}, attrs) do
+    unwrap(Connect.create_credential(attrs, access_scope: scope), :invalid_configuration)
   end
 
   defp persist_configuration(credential, attrs) do
@@ -373,7 +392,13 @@ defmodule Zaq.Engine.Connect.Mutations do
   end
 
   defp global_grant(credential, {:replace, material}, opts) do
-    replace(credential, :org, lock_slot(credential.id, :org), material, opts)
+    grant = lock_slot(credential.id, :org)
+
+    if opts[:require_active] do
+      ensure(usable?(grant, credential, now(opts)), :global_grant_unusable)
+    end
+
+    replace(credential, :org, grant, material, opts)
   end
 
   defp validate_auth_change(%Credential{id: nil}, _candidate, _global), do: :ok
@@ -468,7 +493,18 @@ defmodule Zaq.Engine.Connect.Mutations do
     transact(fn ->
       credential = lock_credential(ref)
       grant = lock_slot(credential.id, validate_owner(owner))
-      cleanup_slot(credential.id, grant, action)
+      result = cleanup_slot(credential.id, grant, action)
+
+      if action == :remove and owner == :org and credential.access_scope == "linked_device" do
+        ensure(
+          not Repo.exists?(from g in Grant, where: g.credential_id == ^credential.id),
+          :cleanup_failed
+        )
+
+        unwrap(MutationEvents.delete(credential), :cleanup_failed)
+      end
+
+      result
     end)
   end
 

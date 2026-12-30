@@ -700,6 +700,29 @@ remain available after Oban status expires.
 
 ### Connect storage (`Zaq.Engine.Connect`)
 
+#### Linked-device storage
+
+Connect stores the adapter’s opaque credential record in the encrypted
+`connect_grants.api_key` field of the organization grant. The credential has
+`secret_binding: :grant` and the private `linked_device` access scope.
+The connector stores the credential ID in `settings["connect"]["credential_id"]`.
+The phone number stays out of credential metadata and the grant subject.
+
+On confidential requests, Engine checks the actor, scope and saved connector
+binding. `:resolve_runtime_credential` returns the opaque value by ID.
+`:connect_save_credential_configuration` accepts that value and creates the
+credential and grant atomically or replaces an active key. If a connector save
+fails, a retry can reuse the grant by matching the unique attempt name and
+credential material.
+
+Disabling a connector retains the grant. During archive, Engine requests
+ingress teardown from Channels before saving the archive. Engine verifies
+the current super admin for archive cleanup, including disabled connectors.
+The adapter’s `:clear` request uses `:connect_delete_credential_configuration`
+to delete the organization grant and its credential in one transaction.
+Repeated clears succeed after deletion. If teardown fails, Engine stops the
+archive. Archive persistence runs in a separate transaction.
+
 #### Canonical credential-bound storage (`zaq-jrg.1`)
 
 - `Credential.personal_credential_policy` is `:disabled` (default), `:optional`,
@@ -835,7 +858,8 @@ literal identities without alias normalization or global fallback.
 - `revoke_credential_grant(credential_or_id, owner)` clears secrets, cached expiry
   and metadata while retaining the revoked row. It does not require usable auth.
 - `remove_credential_grant(credential_or_id, owner)` deletes the row, restoring
-  absence semantics. Repeated cleanup of an absent slot succeeds.
+  absence semantics. Removing a linked device’s organization grant also
+  deletes its dedicated credential. Other credentials remain in place.
 
 Owners are explicit `:org` or `{:person, positive_integer_id}`. These are **trusted
 internal APIs**, not browser-authenticated operations. Replacement checks the literal

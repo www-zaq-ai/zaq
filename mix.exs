@@ -150,6 +150,9 @@ defmodule Zaq.MixProject do
       # {:nostrum, "~> 0.10", only: [:dev, :prod]}
       {:jido_chat_telegram,
        github: "agentjido/jido_chat_telegram", ref: "8e456bb3e737563d4c745cf03638a80a457297d1"},
+      {:jido_chat_whatsapp,
+       github: "jat10/jido_chat_whatsapp", branch: "refactor/ram-storage-split"},
+      {:qr_code, "~> 3.2.0"},
       {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
       {:zoi, "~> 0.20.0", override: true},

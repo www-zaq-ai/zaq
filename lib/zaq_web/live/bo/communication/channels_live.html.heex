@@ -75,7 +75,7 @@
       </div>
       <p class="font-mono text-sm font-bold text-black mb-1">No configs yet</p>
       <p class="font-mono text-[0.7rem] text-black/40">
-        Add a Mattermost connection to get started
+        Add a {@provider_label} connection to get started
       </p>
     </div>
 
@@ -1135,13 +1135,21 @@
     :if={@modal in [:new, :edit]}
     id="channel-config-modal"
     cancel_event="close_modal"
-    title={if @modal == :new, do: "New Config", else: "Edit Config"}
+    title={
+      config_modal_title(@modal, @config_auth_mode, @linked_device_presentation, @provider_label)
+    }
     max_width_class="zaq-modal--width-2xl"
   >
-    <h3 class="font-mono text-base font-bold text-black mb-1">
+    <h3
+      :if={@config_auth_mode != :linked_device || @modal != :new}
+      class="font-mono text-base font-bold text-black mb-1"
+    >
       {if @modal == :new, do: "New Config", else: "Edit Config"}
     </h3>
-    <p class="font-mono text-[0.7rem] text-black/40 mb-6">
+    <p
+      :if={@config_auth_mode != :linked_device || @modal != :new}
+      class="font-mono text-[0.7rem] text-black/40 mb-6"
+    >
       {if @modal == :new,
         do:
           if(@kind == :data_source,
@@ -1155,7 +1163,7 @@
       <input :if={@modal == :new} type="hidden" name="form[provider]" value={@provider} />
       <input type="hidden" name="form[kind]" value={Atom.to_string(@live_action)} />
 
-      <div class="mb-4">
+      <div :if={@config_auth_mode != :linked_device || @modal != :new} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Name
         </label>
@@ -1168,7 +1176,7 @@
         />
       </div>
 
-      <div :if={@kind != :data_source} class="mb-4">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Instance URL
         </label>
@@ -1181,7 +1189,7 @@
         />
       </div>
 
-      <div :if={@kind != :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-6">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot Token
         </label>
@@ -1210,7 +1218,7 @@
         </p>
       </div>
 
-      <div :if={@kind == :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :credential} class="mb-6">
         <% claim = oauth_claim_state_for_changeset(@changeset) %>
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Credential
@@ -1267,7 +1275,7 @@
         </p>
       </div>
 
-      <div :if={@kind != :data_source} class="mb-4">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-4">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot Username
         </label>
@@ -1284,7 +1292,7 @@
         </p>
       </div>
 
-      <div :if={@kind != :data_source} class="mb-6">
+      <div :if={@config_auth_mode == :manual_bot} class="mb-6">
         <label class="font-mono text-[0.7rem] text-black/40 uppercase tracking-wider mb-2 block">
           Bot User ID
         </label>
@@ -1303,12 +1311,59 @@
         </p>
       </div>
 
+      <section
+        :if={@config_auth_mode == :linked_device}
+        id="whatsapp-setup"
+        class="zaq-layout-stack"
+      >
+        <ZaqWeb.Live.BO.Communication.WhatsAppSettings.session_storage id="whatsapp-setup" />
+        <ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in
+          :if={@modal == :new}
+          id="whatsapp-sign-in"
+          attempt={@linked_device_presentation}
+          on_action={
+            if BOActor.super_admin?(@current_user) do
+              case @linked_device_presentation.phase do
+                :authenticated ->
+                  "confirm_linked_device"
+
+                phase when phase in [:failed, :cancel_failed, :saved] ->
+                  "authenticate_linked_device"
+
+                _ ->
+                  nil
+              end
+            end
+          }
+          unavailable_message="A super admin can link this account."
+        >
+          <:instructions :if={
+            @linked_device_presentation.phase not in [
+              :saved,
+              :cancelling,
+              :cancel_failed,
+              :begin_unconfirmed
+            ]
+          }>
+            <p>
+              Open WhatsApp on your phone. Under <strong>Linked devices</strong>, choose
+              <strong>Link a device</strong> and scan the QR code.
+            </p>
+            <p class="zaq-text-body-sm">
+              Scanning temporarily links this device. Canceling attempts to unlink it.
+              If it still appears under <strong>Linked devices</strong>, remove it from your phone.
+            </p>
+          </:instructions>
+        </ZaqWeb.Components.DesignSystem.DeviceSignIn.device_sign_in>
+      </section>
+
       <div class="flex items-center gap-3 mb-6">
         <input type="hidden" name="form[enabled]" value="false" />
         <input
           type="checkbox"
           name="form[enabled]"
           id="form_enabled"
+          disabled={@config_auth_mode == :linked_device}
           value="true"
           checked={@form[:enabled].value}
           class="w-4 h-4 rounded border-black/20 accent-[#03b6d4]"
@@ -1340,14 +1395,23 @@
         <button
           type="button"
           phx-click="close_modal"
+          disabled={
+            @config_auth_mode == :linked_device and
+              @linked_device_presentation.phase in [
+                :cancelling,
+                :cancel_failed,
+                :begin_unconfirmed
+              ]
+          }
           class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl border border-black/10 text-black/40 hover:text-black hover:border-black/20 transition-all"
         >
-          Cancel
+          {if @linked_device_presentation.phase == :saved, do: "Close", else: "Cancel"}
         </button>
         <button
           type="submit"
           form="config-form"
-          class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl font-bold bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-all"
+          disabled={@config_auth_mode == :linked_device}
+          class="font-mono text-[0.75rem] tracking-wide px-5 py-2.5 rounded-xl font-bold bg-[#03b6d4] text-white hover:bg-[#03b6d4]/90 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {if @modal == :new, do: "Create", else: "Update"}
         </button>

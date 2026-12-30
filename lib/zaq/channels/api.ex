@@ -24,6 +24,8 @@ defmodule Zaq.Channels.Api do
 
   @behaviour Zaq.InternalBoundaries
 
+  alias Zaq.Accounts.BOActor
+
   alias Zaq.Channels.{
     Bridge,
     CommunicationBridge,
@@ -89,6 +91,34 @@ defmodule Zaq.Channels.Api do
 
   def handle_event(%Event{} = event, :web_ingress, _context),
     do: %{event | response: {:error, :invalid_web_ingress}}
+
+  def handle_event(
+        %Event{request: %{provider: provider, params: params} = request} = event,
+        :auth_handshake,
+        _context
+      )
+      when map_size(request) == 2 and is_map(params) do
+    %{event | request: nil, response: Bridge.auth_handshake({:configured, provider}, params)}
+  end
+
+  def handle_event(%Event{} = event, :auth_handshake, _context) do
+    response =
+      with true <- event.opts[:confidential],
+           %{provider: "bo", user_id: id} when is_integer(id) and id > 0 <- event.actor,
+           owner when is_pid(owner) <- event.opts[:pairing_owner],
+           attempt when is_reference(attempt) <- event.opts[:pairing_attempt],
+           {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(event.actor) do
+        provisional_handshake(
+          event.request,
+          {id, owner, attempt},
+          Keyword.get(event.opts, :pairing_runtime, [])
+        )
+      else
+        _ -> {:error, :unauthorized}
+      end
+
+    %{event | request: nil, response: response}
+  end
 
   def handle_event(
         %Event{
@@ -388,7 +418,8 @@ defmodule Zaq.Channels.Api do
       ) do
     response =
       if Keyword.get(event.opts, :confidential) == true,
-        do: ConnectorRuntime.teardown_ingress(config, event.opts),
+        do:
+          ConnectorRuntime.teardown_ingress(config, Keyword.put(event.opts, :actor, event.actor)),
         else: {:error, :confidential_event_required}
 
     %{event | response: response}
@@ -1048,6 +1079,36 @@ defmodule Zaq.Channels.Api do
   def handle_event(%Event{} = event, action, _context) do
     %{event | response: {:error, {:unsupported_action, action}}}
   end
+
+  defp provisional_handshake(%{op: :begin, provider: provider} = request, owner, runtime_opts)
+       when is_binary(provider) and map_size(request) == 2 and is_list(runtime_opts) do
+    Bridge.auth_handshake({:provisional, provider, owner}, %{
+      op: :begin,
+      runtime_opts: runtime_opts
+    })
+  end
+
+  defp provisional_handshake(
+         %{op: :confirm, provider: provider, session: session, account_id: account} = request,
+         owner,
+         _runtime_opts
+       )
+       when is_binary(provider) and is_pid(session) and is_binary(account) and account != "" and
+              map_size(request) == 4 do
+    Bridge.auth_handshake({:provisional, provider, owner}, Map.delete(request, :provider))
+  end
+
+  defp provisional_handshake(
+         %{op: op, provider: provider, session: session} = request,
+         owner,
+         _runtime_opts
+       )
+       when op in [:status, :retry, :cancel] and is_binary(provider) and is_pid(session) and
+              map_size(request) == 3 do
+    Bridge.auth_handshake({:provisional, provider, owner}, %{op: op, session: session})
+  end
+
+  defp provisional_handshake(_request, _owner, _runtime_opts), do: {:error, :invalid_request}
 
   defp add_export_metadata({:ok, %{} = payload}, provider) do
     formats =
