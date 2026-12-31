@@ -20,6 +20,7 @@ defmodule Zaq.Engine.Extension.ProtocolTest do
 
     assert {:hello, offer} = Protocol.hello("hello").payload
     assert Enum.count(offer.capabilities, &(&1 == "ui.v1")) == 1
+    assert Enum.count(offer.capabilities, &(&1 == "validation.v1")) == 1
     refute "ui.v2" in offer.capabilities
     refute Enum.any?(offer.capabilities, &String.starts_with?(&1, "licensing."))
 

@@ -207,7 +207,7 @@ defmodule Zaq.Agent.RuntimeSync do
     agent_module = Keyword.get(opts, :agent_module, Agent)
     existing = agent_module.get_agent!(id)
 
-    with {:ok, updated} <- agent_module.update_agent(existing, attrs),
+    with {:ok, updated} <- persist_agent(agent_module, existing, attrs, opts[:actor]),
          {:ok, runtime} <- patch_agent_runtime(existing, updated, opts) do
       {:ok, %{agent: updated, runtime: runtime}}
     end
@@ -243,12 +243,18 @@ defmodule Zaq.Agent.RuntimeSync do
     skill = skills_module.get_skill!(id)
     previous_mcp_ids = skill.enabled_mcp_endpoint_ids || []
 
-    with {:ok, updated} <- skills_module.update_skill(skill, attrs),
+    with {:ok, updated} <- persist_skill(skills_module, skill, attrs, opts[:actor]),
          removed_mcp_ids <- previous_mcp_ids -- (updated.enabled_mcp_endpoint_ids || []),
          {:ok, runtime} <- patch_skill_runtime(updated.id, removed_mcp_ids, opts) do
       {:ok, %{skill: updated, runtime: runtime}}
     end
   end
+
+  defp persist_agent(module, agent, attrs, nil), do: module.update_agent(agent, attrs)
+  defp persist_agent(module, agent, attrs, actor), do: module.update_agent(agent, attrs, actor)
+
+  defp persist_skill(module, skill, attrs, nil), do: module.update_skill(skill, attrs)
+  defp persist_skill(module, skill, attrs, actor), do: module.update_skill(skill, attrs, actor)
 
   @doc """
   Deletes an agent skill and re-syncs tools on all active agents that referenced it.

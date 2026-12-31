@@ -2,7 +2,7 @@ defmodule Zaq.Contracts.ExternalAction do
   @moduledoc """
   A reference to a specific provider Action contract approved in ZAQ.
 
-  References survive reconnect within the same operator-bound trust epoch.
+  References survive replacement of the provider when the key, version and contract match.
   Their presence does not authorize either discovery or execution.
   """
 

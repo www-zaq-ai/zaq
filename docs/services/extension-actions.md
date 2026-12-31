@@ -58,17 +58,16 @@ Schema export is descriptive; it does not promise semantic version compatibility
 The optional `actions.providers.v1` capability lets the authenticated Gateway
 publish Action declarations and execute ZAQ-originated calls. It requires
 `actions.v1`, a managed stream, and an envelope limit of at least 64 KiB.
-ZAQ advertises it only when `ZAQ_EXTENSION_ACTION_TRUST_EPOCH` is set to a
-canonical lowercase UUIDv4. Gateways that do not select it keep their existing
-behavior.
+Gateway decides which Actions to publish, including any enrollment, licensing
+and configuration requirements. ZAQ validates the catalog and authorizes each
+use. The capability offer does not grant access.
 
-The epoch identifies one operator-approved Gateway trust deployment for the
-ZAQ database. Use the same value on all Engine nodes and retain it across
-restarts and credential rotation. Before replacing the trusted deployment,
-disable the capability on all Engine nodes, change the deployment, and
-configure a new epoch. Reauthorize any grants, workflow references or
-schedules for the new deployment. The managed channel cannot detect a change
-of trust domain that an operator makes in place.
+An exact declaration keeps its reference across reconnection, credential
+rotation, re-enrollment and Gateway replacement. Remove
+`ZAQ_EXTENSION_ACTION_TRUST_EPOCH` from deployments that used the earlier
+configuration. If saved references came from an owner-scoped development build,
+regrant the Actions to Agents, reselect them in workflows and recreate affected
+schedules. Those references do not retarget automatically.
 
 Gateway publishes complete, increasing catalog revisions only on the active
 stream. An empty revision withdraws the catalog. Entries declare a
@@ -77,6 +76,47 @@ catalog envelope is capped at 64 KiB and 64 entries, with up to 8 KiB per
 schema. The schema profile accepts closed objects, arrays, primitive types
 and string enums. It does not evaluate references, defaults or coercions.
 
+ZAQ retains the normalized contract fingerprint for each accepted key and
+version in the ZAQ database. Withdrawal, reconnect and restart clear live
+availability without clearing those pins. A changed schema needs a new
+version. The ledger admits up to 4,096 distinct key/version pairs. If earlier
+owner-scoped pins disagree, that key and version require a new version before
+publication. Rejecting a snapshot leaves the previous pins intact.
+
+The reverse catalog can declare explicit read-only or mutating access for
+[UI Action bindings](extension-ui.md#provider-action-bindings). This metadata
+is valid only with the binding capability selected. It grants no access and
+does not change native Action discovery.
+
+BO callers discover external Actions through `Zaq.ActionCatalog.browse/1`.
+It checks the current super administrator and returns the live catalog's
+names, descriptions, keys, versions and opaque references. An empty catalog
+is a successful result; an offline catalog and revoked access are errors.
+Persist the reference when granting access. The `gateway.*` key rule belongs
+to the Extension wire adapter, and callers should not infer meaning or
+permissions from a key prefix.
+
+### Provider validation
+
+Every stream selecting `actions.providers.v1` must also select
+[`validation.v1`](extension-ui.md#validation-feedback) exactly once.
+Bare provider failures and `RELAYED` each have a 512-byte envelope limit.
+`safe_message` is a private
+diagnostic of at most 256 UTF-8 bytes. The Engine rechecks the caller and catalog
+revision before returning details. Tools and workflow callbacks receive the
+existing sanitized errors.
+
+A provider can attach up to 32 unique top-level argument
+issues to a pre-dispatch `INVALID_ARGUMENT` with no possible effects. The full
+`GatewayEnvelope` must fit both 16,384 bytes and the selected terminal reply
+limit. An ASYNC rejection uses the terminal reservation and releases the unused
+512-byte relay reservation. Receipting releases the terminal credit. Earlier
+rejections without a terminal reservation still fit 512 bytes.
+
+Malformed optional issues are discarded together. The original code and effects
+remain authoritative. Once dispatched, including after `RELAYED`, failures
+carry possible effects and cannot authorize correction or replay.
+
 The confidential Engine `:external_action` event supports a `:browse`
 request for current super admins. It returns the local references that can
 be granted in `enabled_tool_keys`, saved in a workflow Action node's `module`
@@ -84,8 +124,8 @@ field, or scheduled by an authorized user. Workflow `params` contain only
 business arguments.
 When scheduling, an authorized agent can also use the business key or its
 model-facing alias; ZAQ resolves it to the pinned reference before storage.
-References pin the trust epoch, provider key, version and structural
-contract; install a new grant if any of them changes. Workflow invocations
+References pin the provider key, version and structural contract. A new
+reference requires a new grant. Workflow invocations
 require a current super-admin actor. Configured agents need an explicit
 grant and a current execution actor. The tool registry merges available
 grants with the request's native tools. Disconnect or catalog withdrawal
@@ -101,18 +141,21 @@ boundary; unavailable channel and parent-workflow details are omitted. Existing
 Gateway-originated executions must omit both fields. The provider direction
 has its own correlation, sequence and receipt credits. After dispatch,
 transport loss or a timeout leaves the result unknown; ZAQ does not replay
-the invocation. Jido.AI disables retries for each protected entry while
-native tools retain their retry policy. A resumed workflow does not redispatch an
-already-started external step.
+the invocation. During managed handover, ZAQ reports outstanding calls on the
+predecessor as unknown and still receipts their late terminal replies. Jido.AI
+disables retries for each protected entry while native tools retain their retry
+policy. A resumed workflow does not redispatch an already-started external step.
 
 Gateway can use `workflow.schedule_action` on the same stream to schedule
 one of its currently declared keys. ZAQ stores the exact local reference
 and owner, encrypts the stored business arguments using the system
 configuration encryption key, and checks the owner and target at execution.
-Gateway schedules are capped at 64 pending jobs per trust epoch. Gateway may replace its own pending job by
-schedule ID. It cannot replace a BO user's job or schedule a native
-Action through this service identity. External schedules have one execution
-attempt; reconcile an uncertain outcome before scheduling again.
+Gateway schedules use a fixed service principal and are capped at 64 pending
+jobs. Gateway may replace its own pending job by schedule ID. It cannot replace a BO user's job
+or schedule a native Action through this service identity. Before dispatch,
+the worker checks the persisted due time and whether a successor has replaced
+the job, then records its single dispatch claim. An early job waits without
+claiming a dispatch. Reconcile an uncertain outcome before scheduling again.
 
 ## Gateway configuration and settings
 
@@ -377,6 +420,19 @@ With a matching Gateway revision, the same Rust interoperability suite runs
 `action_probe --system-settings` against an isolated ZAQ database transaction.
 It checks Action discovery, the portal URL, clear and encrypted state, explicit
 decryption, overwrite and Health over the authenticated local stream.
+
+The opt-in provider suite uses the Gateway's `managed_provider_fixture` test
+executable. Set `GATEWAY_PROVIDER_FIXTURE_BINARY` to the built fixture with
+one-shot failure controls, then run:
+
+```shell
+mix test --include managed_provider_fixture \
+  test/zaq/engine/extension/provider_rust_interoperability_test.exs
+```
+
+The tests use disposable local TLS/UDS roots and synthetic Actions. They cover
+configured Agents, persisted Workflows, Oban callbacks and scoped BO
+rendering. They do not run the database consumer or browser acceptance suite.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

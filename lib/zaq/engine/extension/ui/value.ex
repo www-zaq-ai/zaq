@@ -70,6 +70,9 @@ defmodule Zaq.Engine.Extension.UI.Value do
   @spec plain?(term()) :: boolean()
   def plain?(value), do: label?(value) and not Regex.match?(~r/[\p{Cc}<>]/u, value)
 
+  def validation_message?(value),
+    do: is_binary(value) and byte_size(value) <= 256 and plain?(value)
+
   @doc "Checks a bounded, nonempty identifier without interpreting or normalizing it."
   @spec identifier?(term()) :: boolean()
   def identifier?(id) when is_binary(id) and byte_size(id) in 1..@max_identifier_bytes,

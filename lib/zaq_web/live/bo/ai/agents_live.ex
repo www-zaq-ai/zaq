@@ -21,6 +21,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
   alias ZaqWeb.Components.DesignSystem.TokenBudget, as: DSTokenBudget
   alias ZaqWeb.Components.Drawer
+  alias ZaqWeb.Live.BO.AI.BOActor
 
   @budget_fields [
     :model_max_context_tokens,
@@ -45,8 +46,6 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     models_by_credential_id =
       Map.new(credentials, &{&1.id, ProviderModels.models_for_credential(&1)})
 
-    tools = Registry.tools()
-
     socket =
       socket
       |> assign(:current_path, "/bo/agents")
@@ -54,7 +53,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
       |> assign(:credentials, credentials)
       |> assign(:credentials_by_id, credentials_by_id)
       |> assign(:models_by_credential_id, models_by_credential_id)
-      |> assign(:tools, tools)
+      |> assign(:tools, [])
       |> assign(:page, 1)
       |> assign(:per_page, 20)
       |> assign(:mode, :idle)
@@ -106,7 +105,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
   end
 
   def handle_event("open_tools_picker", _params, socket) do
-    {:noreply, assign(socket, :tools_picker_open, true)}
+    {:noreply, socket |> refresh_tool_catalog() |> assign(:tools_picker_open, true)}
   end
 
   def handle_event("close_tools_picker", _params, socket) do
@@ -200,17 +199,15 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     {:noreply, put_selected_mcp_endpoint_ids(socket, next_ids)}
   end
 
-  def handle_event("add_tool_from_picker", %{"tool_key" => ""}, socket) do
-    {:noreply, socket}
-  end
-
   def handle_event("add_tool_from_picker", %{"tool_key" => tool_key}, socket) do
-    selected_keys = selected_tool_keys(socket)
-
-    {:noreply,
-     socket
-     |> put_selected_tools([tool_key | selected_keys])
-     |> assign(:tools_picker_value, "")}
+    if selectable_tool?(socket.assigns.tools, tool_key) do
+      {:noreply,
+       socket
+       |> put_selected_tools([tool_key | selected_tool_keys(socket)])
+       |> assign(:tools_picker_value, "")}
+    else
+      {:noreply, socket}
+    end
   end
 
   def handle_event("remove_tool", %{"key" => tool_key}, socket) do
@@ -245,6 +242,7 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
 
     {:noreply,
      socket
+     |> refresh_tool_catalog()
      |> assign(:mode, :edit)
      |> assign(:job_preview, true)
      |> assign(:selected_agent_id, agent.id)
@@ -341,8 +339,9 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
 
   defp save_new_agent(socket, attrs) do
     event =
-      Event.new(%{module: Agent, function: :create_agent, args: [attrs]}, :agent,
-        opts: [action: :invoke]
+      Event.new(%{attrs: attrs}, :agent,
+        actor: BOActor.session_actor(socket.assigns[:current_user]),
+        opts: [action: :configured_agent_created, confidential: true]
       )
 
     case dispatch_event(socket, event) do
@@ -383,7 +382,10 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
     agent = current_form_agent(socket)
 
     event =
-      Event.new(%{id: agent.id, attrs: attrs}, :agent, opts: [action: :configured_agent_updated])
+      Event.new(%{id: agent.id, attrs: attrs}, :agent,
+        actor: BOActor.session_actor(socket.assigns[:current_user]),
+        opts: [action: :configured_agent_updated, confidential: true]
+      )
 
     case dispatch_event(socket, event) do
       {:ok, %{agent: updated} = payload} ->
@@ -494,9 +496,13 @@ defmodule ZaqWeb.Live.BO.AI.AgentsLive do
 
   defp open_new_form(socket) do
     socket
+    |> refresh_tool_catalog()
     |> reset_form_state(:new)
     |> assign_new_changeset()
   end
+
+  defp refresh_tool_catalog(socket),
+    do: assign(socket, :tools, tool_catalog(socket.assigns[:current_user]))
 
   defp close_form(socket) do
     socket

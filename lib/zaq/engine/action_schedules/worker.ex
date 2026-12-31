@@ -16,13 +16,20 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
   def perform(%Oban.Job{args: %{"schedule_id" => schedule_id, "action_key" => key} = args} = job) do
     with {:ok, actor} <- restore_actor(job),
          {:ok, action, actor} <- ActionSchedules.authorize_action(key, actor),
-         {:ok, params} <- restore_params(args, ActionContract.confidential?(action)) do
+         {:ok, params} <- restore_params(args, ActionContract.confidential?(action)),
+         :ok <- ActionSchedules.claim_provider_job(job) do
       ActionContract.execute(action, params, %{
         actor: actor,
         schedule_id: schedule_id,
         scheduled_action?: true
       })
     else
+      {:snooze, _} = not_due ->
+        not_due
+
+      {:cancel, _} = cancelled ->
+        cancelled
+
       :invalid_job ->
         {:cancel, {:error, {:invalid_params, schedule_id}}}
 

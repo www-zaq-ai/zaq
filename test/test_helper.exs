@@ -9,6 +9,7 @@ ExUnit.start(
     :paradedb,
     :real_browser,
     :commercial_gateway,
+    :managed_provider_fixture,
     :handover_fixture,
     :ui_catalog_fixture,
     :ui_inventory_fixture,

@@ -94,6 +94,11 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLiveTest do
       StorageApi.handle_event(event, Keyword.fetch!(opts, :action), nil)
     end
 
+    def dispatch(%{request: %{attrs: _}, opts: opts} = event)
+        when not is_map_key(event.request, :id) do
+      Zaq.Agent.Api.handle_event(event, Keyword.fetch!(opts, :action), nil)
+    end
+
     def dispatch(%{request: %{module: mod, function: fun, args: args}} = event) do
       %{event | response: apply(mod, fun, args)}
     end

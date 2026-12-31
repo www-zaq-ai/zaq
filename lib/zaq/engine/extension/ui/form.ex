@@ -30,7 +30,8 @@ defmodule Zaq.Engine.Extension.UI.Form do
   end
 
   @doc "Checks a recognized submission against the current control mode and its owner form."
-  @spec validate_submission(submit(), t() | nil, submission()) :: :ok | {:error, atom()}
+  @spec validate_submission(submit(), t() | nil, submission()) ::
+          :ok | {:error, atom() | {:field_errors, map()}}
   def validate_submission(:NO_SUBMISSION, _form, nil), do: :ok
 
   def validate_submission(
@@ -62,6 +63,7 @@ defmodule Zaq.Engine.Extension.UI.Form do
   defp validate_form_values(%{fields: ordinary, protected_text: protected}, bindings)
        when is_list(ordinary) and is_list(protected) do
     with {:ok, ids} <- unique_submission_ids(ordinary, protected),
+         :ok <- declared_rules(ordinary, protected, bindings),
          :ok <- validate_entries(ordinary, bindings, &validate_ordinary/2),
          :ok <- validate_entries(protected, bindings, &validate_protected/2),
          true <-
@@ -76,6 +78,24 @@ defmodule Zaq.Engine.Extension.UI.Form do
   end
 
   defp validate_form_values(_values, _bindings), do: {:error, :invalid_payload}
+
+  defp declared_rules(ordinary, protected, bindings) do
+    values = Map.new(ordinary, &{&1.id, {false, &1.value}})
+
+    values =
+      Enum.reduce(protected, values, fn payload, acc ->
+        Map.put(acc, payload.binding_id, {true, %UiValue{value: {:string_value, payload.data}}})
+      end)
+
+    errors =
+      for {id, %{protected?: protected?} = binding} <- bindings,
+          {^protected?, value} <- [Map.get(values, id, {protected?, nil})],
+          message = Binding.validation_message(binding, value),
+          into: %{},
+          do: {id, message}
+
+    if map_size(errors) == 0, do: :ok, else: {:error, {:field_errors, errors}}
+  end
 
   defp unique_submission_ids(ordinary, protected) do
     count =
@@ -138,9 +158,17 @@ defmodule Zaq.Engine.Extension.UI.Form do
        )
        when is_binary(bytes) and byte_size(bytes) > 0 do
     case Map.fetch(bindings, id) do
-      {:ok, %Binding{wire: %{max_bytes: max_bytes}}} when byte_size(bytes) <= max_bytes -> :ok
-      {:ok, _binding} -> {:error, :too_large}
-      :error -> {:error, :invalid_payload}
+      {:ok, %Binding{wire: %{max_bytes: max_bytes}}} when byte_size(bytes) <= max_bytes ->
+        :ok
+
+      {:ok, binding} ->
+        case Binding.validation_message(binding, bytes) do
+          nil -> {:error, :too_large}
+          message -> {:error, {:field_errors, %{id => message}}}
+        end
+
+      :error ->
+        {:error, :invalid_payload}
     end
   end
 

@@ -115,10 +115,7 @@
     </DSTable.table>
   </div>
 
-  <% unselected_tool_options =
-    @tools
-    |> Enum.reject(&(&1.key in @form_tool_keys))
-    |> Enum.map(&{"#{&1.label} (#{&1.key})", &1.key}) %>
+  <% unselected_tool_options = tool_options(@tools, @form_tool_keys) %>
   <% unselected_mcp_options =
     @mcp_endpoints
     |> Enum.reject(&(&1.id in @form_mcp_endpoint_ids))
@@ -282,6 +279,9 @@
             tools={@tools}
             selected_keys={@form_tool_keys}
           />
+          <p :for={error <- field_errors(@form[:provided_tool_keys])} class="zaq-field-error mt-1">
+            {error}
+          </p>
         </div>
 
         <div>

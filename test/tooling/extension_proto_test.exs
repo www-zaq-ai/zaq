@@ -29,7 +29,7 @@ defmodule Zaq.Scripts.ExtensionProtoTest do
   } do
     assert :ok = ExtensionProto.run(opts)
     original = contents(output)
-    assert map_size(original) == 81
+    assert map_size(original) == 94
     assert :ok = ExtensionProto.run(Keyword.put(opts, :check, true))
     assert :ok = ExtensionProto.run(opts)
     assert contents(output) == original

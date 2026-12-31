@@ -9,6 +9,7 @@ defmodule Zaq.Engine.Extension.ExternalAction do
 
   alias Jido.Action.Catalog.Entry
   alias Zaq.Contracts.ExternalAction, as: Contract
+  alias Zaq.Engine.Extension.ProviderFailure
   alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
@@ -69,6 +70,8 @@ defmodule Zaq.Engine.Extension.ExternalAction do
   end
 
   defp invocation_source(_context), do: {:agent, %{}}
+
+  defp failure(%ProviderFailure{} = detail), do: failure(ProviderFailure.reason(detail))
 
   defp failure(:outcome_unknown) do
     {:error,

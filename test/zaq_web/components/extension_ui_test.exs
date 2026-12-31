@@ -9,6 +9,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   alias Zaq.Accounts
   alias Zaq.Engine.Extension
+  alias Zaq.Engine.Extension.ActionProtocol
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     GatewayEnvelope,
@@ -26,6 +28,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     UiProvider,
     UiRegion,
     UiReply,
+    UiRuleMessage,
     UiTarget,
     UiValue,
     UiVersionedKey,
@@ -174,6 +177,387 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#native button", "Fetch licenses")
   end
 
+  test "an explicit native rejection notice replaces generic feedback without rearming a control",
+       %{conn: conn} do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+
+    push_peer_reply(gateway, interaction_id, %UiReply{
+      mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+      outcome: {:ack, true},
+      notice_content: %UiContent{tone: :ERROR, text: "Choose a different destination."}
+    })
+
+    html = render_async(view, 2_000)
+    assert has_element?(view, "#validation-feedback", "Choose a different destination.")
+    refute html =~ "The change was not submitted."
+    assert has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "native field errors stay inline and the host infers no range for an integer",
+       %{conn: conn} do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+
+    fields =
+      for {id, code, message} <- [
+            {"count", :FIELD_CODE_INVALID, "This value is invalid."},
+            {"secret", :FIELD_CODE_REQUIRED, "This field is required."}
+          ] do
+        %UiOutcome{
+          domain: :OUTCOME_DOMAIN_FIELD,
+          binding_id: id,
+          field_code: code,
+          field_message: message
+        }
+      end
+
+    push_peer_reply(gateway, interaction_id, %UiReply{
+      mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+      outcome: {:validation_present, true},
+      field_outcomes: fields
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, fresh_validation_view()}})
+    html = render_async(view, 2_000)
+    assert has_element?(view, "#validation-main-node-1 input[value='70000']")
+    assert has_element?(view, ".zaq-field-error", "This value is invalid.")
+    assert has_element?(view, ".zaq-field-error", "This field is required.")
+    refute html =~ "Some values could not be submitted."
+    refute html =~ "The change was not submitted."
+    refute html =~ "sensitive-marker"
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "bound validation maps both renamed arguments only onto the submitted form", %{conn: conn} do
+    {view, gateway, id} = submit_bound_form(conn)
+    reject_bound(gateway, id, ["quantity", "ceiling"])
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, bound_view("fresh")}})
+    html = render_async(view, 2_000)
+    refute html =~ "Private diagnostic"
+    refute html =~ "The change was not submitted."
+    refute html =~ "Gateway content is temporarily unavailable."
+    refute has_element?(view, "#validation-main-node-1 .zaq-field-error")
+    assert has_element?(view, "#validation-main-node-5 input[value='70']")
+    assert has_element?(view, "#validation-main-node-5 input[value='40']")
+    assert has_element?(view, "#validation-main-node-6 + .zaq-field-error", "Check quantity.")
+    assert has_element?(view, "#validation-main-node-7 + .zaq-field-error", "Check ceiling.")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+
+    next = submit_bound(view, gateway, "20")
+    assert next != id
+    reply_bound(gateway, next, 2, {:result_json, "{}"})
+    assert render_async(view, 2_000) =~ "Changes applied."
+    assert has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a bound form checks only decorated rules before sending Action arguments", %{conn: conn} do
+    wire = bound_view("limited")
+
+    nodes =
+      Enum.map(wire.nodes, fn
+        %{node_id: id} = node when id in [6, 7] ->
+          binding = %{
+            node.binding
+            | maximum: %UiValue{value: {:integer_value, 30}},
+              rule_messages: [
+                %UiRuleMessage{rule: :MAXIMUM, message: "Lower #{node.binding.id} & retry."}
+              ]
+          }
+
+          %{node | binding: binding}
+
+        node ->
+          node
+      end)
+
+    {view, gateway} = mount_validation_form(conn, %{wire | nodes: nodes})
+    send_bound_values(view, "70")
+    html = render_async(view, 2_000)
+    assert html =~ "Lower count &amp; retry."
+
+    assert has_element?(
+             view,
+             "#validation-main-node-7 + .zaq-field-error",
+             "Lower limit & retry."
+           )
+
+    refute has_element?(view, "#validation-main-node-1 .zaq-field-error")
+    refute has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a pending rejection receipt delays only the recovery render", %{conn: conn} do
+    {server, gateway} = start_validation_peer(:page, :bound)
+    {view, ^gateway} = mount_peer_form(conn, server, gateway, bound_view("original"), nil)
+    id = submit_bound(view, gateway, "70")
+    writer = :sys.get_state(server).writer.pid
+
+    hook = fn owner, event, _state ->
+      if match?({:in, {:"$gen_call", _, {:ui_exchange, _, :render, _, _, _}}}, event),
+        do: send(owner, :render_attempt)
+
+      owner
+    end
+
+    :ok = :sys.install(server, {make_ref(), hook, self()})
+    true = :erlang.suspend_process(writer)
+
+    try do
+      push_bound(gateway, id, 1, bound_failure(["quantity"]))
+      assert_receive :render_attempt, 2_000
+    after
+      :erlang.resume_process(writer)
+    end
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: ^id, payload: {:provider_action_receipt, _}}},
+                   2_000
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, bound_view("fresh")}})
+    render_async(view, 2_000)
+    assert has_element?(view, "#validation-main-node-6 + .zaq-field-error", "Check quantity.")
+    refute has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, _}
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "revocation during the fresh bound render withholds both issues", %{conn: conn} do
+    user = super_admin_fixture(%{must_change_password: false})
+    {view, gateway} = mount_validation_form(conn, bound_view("original"), user)
+    id = submit_bound(view, gateway, "70")
+    reject_bound(gateway, id, ["quantity", "ceiling"])
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    assert {:ok, _} = Accounts.update_user(user, %{role_id: staff_fixture().role_id})
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, bound_view("fresh")}})
+    html = render_async(view, 2_000)
+    refute html =~ "Private diagnostic"
+    refute html =~ "Check quantity."
+    refute html =~ "Check ceiling."
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "an unmapped declared argument cannot fall back to a matching field name", %{conn: conn} do
+    {view, gateway, id} = submit_bound_form(conn)
+    reject_bound(gateway, id, ["quantity", "count"])
+    html = render_async(view, 2_000)
+    refute html =~ "Private diagnostic"
+    refute html =~ "Check quantity."
+    refute html =~ "Check count."
+    assert has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "a changed trigger cannot receive the earlier submission's errors or edits", %{conn: conn} do
+    {view, gateway, id} = submit_bound_form(conn)
+    reject_bound(gateway, id, ["quantity"])
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    wire = bound_view("changed")
+    [a, b] = List.last(wire.action_bindings.triggers).arguments
+    changed = [%{a | argument: b.argument}, %{b | argument: a.argument}]
+
+    wire =
+      update_in(
+        wire.action_bindings.triggers,
+        &List.update_at(&1, -1, fn t -> %{t | arguments: changed} end)
+      )
+
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, wire}})
+    html = render_async(view, 2_000)
+    refute html =~ "Check quantity."
+    assert has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a rejected inline upload clears the file and keeps the Gateway field message", %{
+    conn: conn
+  } do
+    {view, gateway} = mount_validation_form(conn, file_view("original"))
+    form_id = "#validation-main-node-1"
+
+    upload =
+      file_input(view, form_id, upload_input_name(view, form_id), [
+        %{name: "first.txt", content: "private"}
+      ])
+
+    assert render_upload(upload, "first.txt") =~ "first.txt"
+    view |> form(form_id) |> put_submitter("#{form_id} button[type=submit]") |> render_submit()
+
+    assert_receive {:gateway_ui_request, ^gateway, id,
+                    %{operation: {:interact, %{submission: {:file_payload, _}}}}},
+                   2_000
+
+    issue = %UiOutcome{
+      domain: :OUTCOME_DOMAIN_FIELD,
+      binding_id: "attachment",
+      field_code: :FIELD_CODE_INVALID,
+      field_message: "Choose another attachment."
+    }
+
+    push_peer_reply(gateway, id, %{field_rejection() | field_outcomes: [issue]})
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, file_view("fresh")}})
+    html = render_async(view, 2_000)
+    refute html =~ "first.txt"
+    refute html =~ "The change was not submitted."
+
+    assert has_element?(
+             view,
+             "#validation-main-node-1-layout .zaq-field-error",
+             "Choose another attachment."
+           )
+
+    assert has_element?(view, "#{form_id} button[type=submit][disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "selected validation refreshes only the submitted scope before explicit correction", %{
+    conn: conn
+  } do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+    push_peer_reply(gateway, interaction_id, field_rejection())
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, render}}},
+                   2_000
+
+    assert render.target.provider_id == "validation"
+    refute inspect(render) =~ "sensitive-marker"
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, fresh_validation_view()}})
+    html = render_async(view, 2_000)
+
+    assert has_element?(
+             view,
+             "#validation-main-node-1 .zaq-field-error",
+             "Use a different count."
+           )
+
+    assert has_element?(
+             view,
+             "#validation-main-node-1 .zaq-field-error",
+             "Enter a new access value."
+           )
+
+    assert has_element?(view, "#validation-main-node-1 input[value='70000']")
+    refute html =~ "sensitive-marker"
+    refute html =~ "The change was not submitted."
+    refute has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+
+    view
+    |> form("#validation-main-node-1", %{
+      fields: %{"2" => "2"},
+      protected_secret: %{"3" => "changed"}
+    })
+    |> put_submitter("button[type=submit]")
+    |> render_submit()
+
+    assert_receive {:gateway_ui_request, ^gateway, corrected_id,
+                    %{
+                      operation:
+                        {:interact,
+                         %{control_handle: "fresh-submit", submission: {:values, values}}}
+                    }},
+                   2_000
+
+    assert [%{id: "count", value: %{value: {:integer_value, 2}}}] = values.fields
+
+    push_peer_reply(gateway, corrected_id, %UiReply{
+      mutation_status: :MUTATION_STATUS_APPLIED,
+      outcome: {:ack, true}
+    })
+
+    assert render_async(view, 2_000) =~ "Changes applied."
+    refute has_element?(view, ".zaq-field-error")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "a selected replacement notice uses the new control without a second render", %{conn: conn} do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+
+    push_peer_reply(gateway, interaction_id, %UiReply{
+      mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+      outcome: {:replacement, fresh_validation_view()},
+      notice_content: %UiContent{tone: :ERROR, text: "Check the destination."}
+    })
+
+    html = render_async(view, 2_000)
+    assert has_element?(view, "#validation-feedback", "Check the destination.")
+    assert has_element?(view, "#validation-main-node-1 input[value='70000']")
+    refute html =~ "sensitive-marker"
+    refute html =~ "The change was not submitted."
+    refute has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "a denied recovery read withholds the previous fields and any validation detail", %{
+    conn: conn
+  } do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+    push_peer_reply(gateway, interaction_id, field_rejection())
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:error_code, :ERROR_CODE_DENIED}})
+    html = render_async(view, 2_000)
+    refute has_element?(view, "#validation-main-node-1")
+    refute html =~ "Use a different count."
+    refute html =~ "sensitive-marker"
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "a replacement reusing the spent control cannot recover the rejected submission", %{
+    conn: conn
+  } do
+    {view, gateway, interaction_id} = submit_validation_form(conn)
+    push_peer_reply(gateway, interaction_id, field_rejection())
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, validation_view()}})
+    assert render_async(view, 2_000) =~ "The change was not submitted."
+    assert has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "declared limits report Gateway text together before any mutation", %{conn: conn} do
+    [form, number, secret, submit] = validation_view().nodes
+
+    number = %{
+      number
+      | binding: %{
+          number.binding
+          | maximum: %UiValue{value: {:integer_value, 12}},
+            rule_messages: [%UiRuleMessage{rule: :MAXIMUM, message: "Use twelve or fewer."}]
+        }
+    }
+
+    secret = %{
+      secret
+      | binding: %{
+          secret.binding
+          | min_utf8_bytes: 5,
+            rule_messages: [%UiRuleMessage{rule: :MIN_UTF8_BYTES, message: "Use five bytes."}]
+        }
+    }
+
+    {view, gateway} =
+      mount_validation_form(conn, %{
+        validation_view()
+        | nodes: [form, number, secret, submit]
+      })
+
+    view
+    |> form("#validation-main-node-1", %{fields: %{"2" => "13"}, protected_secret: %{"3" => "éé"}})
+    |> put_submitter("button[type=submit]")
+    |> render_submit()
+
+    html = render_async(view, 2_000)
+    assert has_element?(view, ".zaq-field-error", "Use twelve or fewer.")
+    assert has_element?(view, ".zaq-field-error", "Use five bytes.")
+    refute html =~ "éé"
+    refute has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
   test "provider field errors preserve ordinary edits and clear protected inputs", %{conn: conn} do
     {server, gateway} = start_validation_peer()
     user = super_admin_fixture(%{must_change_password: false})
@@ -202,17 +586,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         assert [%{id: "count", value: %{value: {:integer_value, -17}}}] = values.fields
         assert [%{binding_id: "secret", data: ^marker}] = values.protected_text
 
-        push_peer_reply(gateway, interaction_id, %UiReply{
-          mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
-          outcome: {:validation_present, true},
-          field_outcomes: [
-            %UiOutcome{
-              domain: :OUTCOME_DOMAIN_FIELD,
-              binding_id: "secret",
-              field_code: :FIELD_CODE_INVALID
-            }
-          ]
-        })
+        reject_protected_without_refresh(gateway, interaction_id)
 
         refute render_async(view, 2_000) =~ marker
       end)
@@ -1688,17 +2062,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
           "configuration-rejected", state ->
             request_id = assert_browser_submission(gateway, 0)
 
-            push_peer_reply(gateway, request_id, %UiReply{
-              mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
-              outcome: {:validation_present, true},
-              field_outcomes: [
-                %UiOutcome{
-                  domain: :OUTCOME_DOMAIN_FIELD,
-                  binding_id: "secret",
-                  field_code: :FIELD_CODE_INVALID
-                }
-              ]
-            })
+            reject_protected_without_refresh(gateway, request_id)
 
             {%{}, state}
 
@@ -1803,12 +2167,23 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     )
   end
 
-  defp start_validation_peer(mode \\ :page) do
+  defp start_validation_peer(mode \\ :page, selection \\ :native) do
+    keys = ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard)
+    keys = if selection == :bound, do: ["zaq.group.stack" | keys], else: keys
+
+    keys =
+      if selection == :native,
+        do: ~w(zaq.form.inline-file zaq.field.file-picker zaq.button.secondary) ++ keys,
+        else: keys
+
     renderers =
-      for key <- ~w(zaq.form.standard zaq.field.number zaq.field.password zaq.button.standard),
+      for key <- keys,
           do: %UiVersionedKey{key: key, version: 1}
 
     {declarations, slots, placement, name} = validation_placement(mode)
+
+    placement =
+      if selection == :native, do: [file_extensions: [".txt"]] ++ placement, else: placement
 
     manifest = %UiManifest{
       manifest_revision: "validation",
@@ -1820,7 +2195,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       %UiDiscover{slots: slots, renderer_offers: renderers},
       placement,
       manifest,
-      name
+      name,
+      selection
     )
   end
 
@@ -1899,33 +2275,46 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     start_controlled_peer(offers, [editable_slots: [slot.key]], manifest, nil)
   end
 
-  defp start_controlled_peer(offers, placement, manifest, name) do
+  defp start_controlled_peer(offers, placement, manifest, name, selection \\ :native) do
     directory = Path.join(System.tmp_dir!(), "zv-#{System.unique_integer([:positive])}")
     settings = ExtensionGateway.certificates!(directory)
 
-    gateway =
-      ExtensionGateway.start!(directory,
-        hello:
-          {:hello,
-           %GatewayHello{
-             selected_version: 1,
-             capabilities: ~w(health.v1 ui.v1),
-             max_envelope_bytes: 65_536
-           }}
-      )
+    hello = %GatewayHello{
+      selected_version: 1,
+      capabilities: ~w(health.v1 ui.v1 validation.v1),
+      max_envelope_bytes: 65_536
+    }
+
+    hello =
+      case selection do
+        :native ->
+          hello
+
+        :bound ->
+          %{
+            hello
+            | capabilities:
+                hello.capabilities ++
+                  ~w(actions.v1 actions.providers.v1 ui.action-bindings.v1),
+              max_envelope_bytes: 262_144,
+              action_limits: %{ActionProtocol.offer(262_144) | max_unreceipted_bytes: 4_194_304}
+          }
+      end
+
+    gateway = ExtensionGateway.start!(directory, hello: {:hello, hello})
 
     on_exit(fn ->
       ExtensionGateway.stop(gateway)
       File.rm_rf!(directory)
     end)
 
-    runtime =
-      start_supervised!({
-        Extension,
-        name: name, settings: settings, ui_catalog: {offers, placement}
-      })
+    opts = [name: name, settings: settings, ui_catalog: {offers, placement}]
+    runtime = start_supervised!({Extension, opts})
 
+    assert_receive {:gateway_hello, ^gateway, offer}, 2_000
+    assert Enum.count(offer.capabilities, &(&1 == "validation.v1")) == 1
     assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:discover, _}}}, 2_000
+    if selection == :bound, do: advertise_bound(gateway)
     push_peer_reply(gateway, id, %UiReply{outcome: {:manifest, manifest}})
     wait_for_catalog(runtime, 250, fn _context -> true end)
     {runtime, gateway}
@@ -1946,6 +2335,257 @@ defmodule ZaqWeb.Components.ExtensionUITest do
         }
       ]
     }
+  end
+
+  defp reject_protected_without_refresh(gateway, id) do
+    issue = %UiOutcome{
+      domain: :OUTCOME_DOMAIN_FIELD,
+      binding_id: "secret",
+      field_code: :FIELD_CODE_INVALID,
+      field_message: "This value is invalid."
+    }
+
+    push_peer_reply(gateway, id, %{field_rejection() | field_outcomes: [issue]})
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:error_code, :ERROR_CODE_UNAVAILABLE}})
+  end
+
+  defp field_rejection do
+    fields =
+      for {id, message} <- [
+            {"count", "Use a different count."},
+            {"secret", "Enter a new access value."}
+          ] do
+        %UiOutcome{
+          domain: :OUTCOME_DOMAIN_FIELD,
+          binding_id: id,
+          field_code: :FIELD_CODE_INVALID,
+          field_message: message
+        }
+      end
+
+    %UiReply{
+      mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+      outcome: {:validation_present, true},
+      field_outcomes: fields
+    }
+  end
+
+  defp fresh_validation_view do
+    view = validation_view()
+    nodes = List.update_at(view.nodes, -1, &put_in(&1.control.control_handle, "fresh-submit"))
+    %{view | view_handle: "fresh-view", view_revision: "second", nodes: nodes}
+  end
+
+  defp mount_validation_form(conn, wire, user \\ nil) do
+    selection = if wire.action_bindings, do: :bound, else: :native
+    {server, gateway} = start_validation_peer(:page, selection)
+    mount_peer_form(conn, server, gateway, wire, user)
+  end
+
+  defp mount_peer_form(conn, server, gateway, wire, user) do
+    user = user || super_admin_fixture(%{must_change_password: false})
+    mounts = [%{id: "validation", request: page("validation", "form")}]
+    {:ok, view, _html} = render_surface(conn, server, user, mounts)
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, wire}})
+    render_async(view, 2_000)
+    {view, gateway}
+  end
+
+  defp submit_validation_form(conn) do
+    {view, gateway} = mount_validation_form(conn, validation_view())
+
+    view
+    |> form("#validation-main-node-1", %{
+      fields: %{"2" => "70000"},
+      protected_secret: %{"3" => "sensitive-marker"}
+    })
+    |> put_submitter("button[type=submit]")
+    |> render_submit()
+
+    assert_receive {:gateway_ui_request, ^gateway, interaction_id,
+                    %{operation: {:interact, %{submission: {:values, values}}}}},
+                   2_000
+
+    assert [%{id: "count", value: %{value: {:integer_value, 70_000}}}] = values.fields
+    {view, gateway, interaction_id}
+  end
+
+  defp file_view(handle) do
+    nodes = [
+      %UiNode{
+        node_id: 1,
+        renderer_key: "zaq.form.inline-file",
+        regions: [%UiRegion{name: "body", child_ids: [2, 3]}]
+      },
+      %UiNode{
+        node_id: 2,
+        renderer_key: "zaq.field.file-picker",
+        content: %UiContent{label: "Choose attachment"},
+        binding: %UiBinding{
+          id: "attachment",
+          role: :BINDING_ROLE_FILE_INPUT,
+          extension: ".txt",
+          max_bytes: 256,
+          required: true
+        }
+      },
+      %UiNode{
+        node_id: 3,
+        renderer_key: "zaq.button.secondary",
+        content: %UiContent{label: "Import"},
+        control: %UiControl{
+          control_handle: "submit-#{handle}",
+          action: :MUTATE,
+          submit: :FORM_FILE
+        }
+      }
+    ]
+
+    %{validation_view() | nodes: nodes, view_handle: handle}
+  end
+
+  defp advertise_bound(gateway) do
+    schema = %{type: "object", properties: %{}, required: [], additionalProperties: false}
+    fields = Map.new(~w(quantity ceiling count), &{&1, %{type: "integer"}})
+
+    action = %V1.ActionDescription{
+      metadata: %V1.ActionMetadata{
+        key: "gateway.validation.save",
+        version: "1",
+        name: "Save",
+        description: "Save counts"
+      },
+      provider_access: :PROVIDER_ACCESS_MUTATING,
+      input_schema_json:
+        Jason.encode!(%{schema | properties: fields, required: ~w(quantity ceiling)}),
+      output_schema_json: Jason.encode!(schema)
+    }
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: Ecto.UUID.generate(),
+      payload: {:gateway_action_catalog, %V1.GatewayActionCatalog{revision: 1, actions: [action]}}
+    })
+  end
+
+  defp bound_view(handle) do
+    [form, number, _, button] = validation_view().nodes
+
+    root = %UiNode{
+      node_id: 9,
+      renderer_key: "zaq.group.stack",
+      regions: [%UiRegion{name: "body", child_ids: [1, 5]}]
+    }
+
+    nodes =
+      Enum.flat_map([1, 5], fn id ->
+        [
+          %{
+            form
+            | node_id: id,
+              regions: [%UiRegion{name: "body", child_ids: [id + 1, id + 2, id + 3]}]
+          },
+          %{number | node_id: id + 1},
+          %{
+            number
+            | node_id: id + 2,
+              binding: %{number.binding | id: "limit"},
+              content: %UiContent{label: "Limit"}
+          },
+          %{
+            button
+            | node_id: id + 3,
+              control: %{button.control | control_handle: "#{handle}-#{id}"}
+          }
+        ]
+      end)
+
+    triggers =
+      for id <- [4, 8] do
+        %V1.UiActionTrigger{
+          control_node_id: id,
+          action: %V1.UiActionSelector{key: "gateway.validation.save", version: "1"},
+          arguments: [
+            %V1.UiActionArgument{binding_id: "count", argument: "quantity"},
+            %V1.UiActionArgument{binding_id: "limit", argument: "ceiling"}
+          ]
+        }
+      end
+
+    %UiView{
+      manifest_revision: "validation",
+      view_handle: handle,
+      view_revision: handle,
+      root_node_id: 9,
+      nodes: [root | nodes],
+      action_bindings: %V1.UiActionBindings{provider_catalog_revision: 1, triggers: triggers}
+    }
+  end
+
+  defp submit_bound_form(conn) do
+    {view, gateway} = mount_validation_form(conn, bound_view("original"))
+    {view, gateway, submit_bound(view, gateway, "70")}
+  end
+
+  defp send_bound_values(view, value) do
+    view
+    |> form("#validation-main-node-5", %{"provider_action_fields" => %{"6" => value, "7" => "40"}})
+    |> put_submitter("#validation-main-node-5 button[type=submit]")
+    |> render_submit()
+  end
+
+  defp submit_bound(view, gateway, value) do
+    send_bound_values(view, value)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: id,
+                      payload:
+                        {:provider_action_request,
+                         %{operation: {:execute, %{arguments_json: json}}}}
+                    }},
+                   2_000
+
+    assert Jason.decode!(json) == %{"quantity" => String.to_integer(value), "ceiling" => 40}
+    id
+  end
+
+  defp reject_bound(gateway, id, arguments),
+    do: reply_bound(gateway, id, 1, bound_failure(arguments))
+
+  defp bound_failure(arguments) do
+    issues =
+      for name <- arguments,
+          do: %V1.ActionArgumentIssue{argument: name, message: "Check #{name}."}
+
+    {:failure,
+     %V1.ActionFailure{
+       code: :INVALID_ARGUMENT,
+       effects_may_have_occurred: false,
+       safe_message: "Private diagnostic",
+       argument_issues: issues
+     }}
+  end
+
+  defp push_bound(gateway, id, sequence, outcome) do
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: id,
+      payload: {:provider_action_reply, %V1.ActionReply{sequence: sequence, outcome: outcome}}
+    })
+  end
+
+  defp reply_bound(gateway, id, sequence, outcome) do
+    push_bound(gateway, id, sequence, outcome)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: ^id,
+                      payload: {:provider_action_receipt, %{sequence: ^sequence}}
+                    }},
+                   2_000
   end
 
   defp validation_view do

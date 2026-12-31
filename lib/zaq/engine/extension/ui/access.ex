@@ -52,6 +52,7 @@ defmodule Zaq.Engine.Extension.UI.Access do
         provider: target.provider_id,
         mode: mode,
         surface: surface,
+        render: render,
         operator_scope: render.operator_scope,
         view_pid: opts[:view_pid],
         view_options:
@@ -62,8 +63,7 @@ defmodule Zaq.Engine.Extension.UI.Access do
 
       with :ok <- reauthorize(actor, owner, opts),
            {:ok, view} <- rendered_view(result),
-           {:ok, validated} <-
-             View.validate(view, catalog, scope.provider, mode, scope.view_options) do
+           {:ok, validated} <- validate_view(view, catalog, scope, opts) do
         Extension.ui_scope({:open, owner, scope, validated}, opts)
       end
     end
@@ -77,13 +77,27 @@ defmodule Zaq.Engine.Extension.UI.Access do
        ) do
     reserve = {:reserve, owner, instance, gesture, Map.get(request, :submission)}
 
-    with {:ok, token, context, kind, message, reply_scope} <- Extension.ui_scope(reserve, opts),
-         :ok <- reauthorize(actor, owner, opts) do
-      result = Extension.ui_exchange(context, kind, message, [{:reply_scope, reply_scope} | opts])
+    case Extension.ui_scope(reserve, opts) do
+      {:ok, :provider, token} ->
+        provider_call(actor, owner, instance, token, opts)
 
-      with :ok <- reauthorize(actor, owner, opts) do
-        Extension.ui_scope({:complete, owner, instance, token, result}, opts)
-      end
+      {:ok, _, _, _, _, _} = interaction ->
+        ui_interaction(actor, owner, instance, interaction, opts)
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  defp dispatch(
+         %{operation: :table, instance: instance, table: table, page: page},
+         actor,
+         owner,
+         opts
+       ) do
+    with {:ok, :provider, token} <-
+           Extension.ui_scope({:reserve_table, owner, instance, table, page}, opts) do
+      provider_call(actor, owner, instance, token, opts)
     end
   end
 
@@ -100,14 +114,111 @@ defmodule Zaq.Engine.Extension.UI.Access do
 
   defp dispatch(_request, _actor, _owner, _opts), do: {:error, :invalid_argument}
 
-  defp reauthorize(actor, {user_id, _session, nonce} = owner, opts) do
-    case BOActor.current_user(actor) do
-      {:ok, %{id: ^user_id, bo_session_nonce: ^nonce, role: %{name: "super_admin"}}} ->
-        :ok
+  defp ui_interaction(
+         actor,
+         owner,
+         instance,
+         {:ok, token, context, kind, message, reply_scope},
+         opts
+       ) do
+    with :ok <- reauthorize(actor, owner, opts),
+         result =
+           Extension.ui_exchange(context, kind, message, [{:reply_scope, reply_scope} | opts]),
+         result = recover_form(result, actor, owner, instance, token, opts),
+         :ok <- reauthorize(actor, owner, opts) do
+      Extension.ui_scope({:complete, owner, instance, token, result}, opts)
+    end
+  end
+
+  defp recover_form(
+         {:ok, %{effect: {:validation_present, true}} = reply} = result,
+         actor,
+         owner,
+         instance,
+         token,
+         opts
+       ) do
+    case recovery_view(actor, owner, instance, token, opts, [20, 40, 80, 160]) do
+      {:ok, %{effect: {:view, view}}} ->
+        {:ok, %{reply | effect: {:replacement, view}}}
+
+      {:ok, %{effect: {:error_code, code}}}
+      when code in [:ERROR_CODE_DENIED, :ERROR_CODE_STALE] ->
+        {:ok, %{reply | fields: [], effect: {:error_code, code}}}
+
+      {:error, :stale} ->
+        {:ok, %{reply | fields: [], effect: {:error_code, :ERROR_CODE_STALE}}}
 
       _ ->
-        Extension.ui_scope({:revoke, owner}, opts)
-        {:error, :unauthorized}
+        result
+    end
+  end
+
+  defp recover_form(result, _actor, _owner, _instance, _token, _opts), do: result
+
+  # The writer may still be sending the Action receipt. Only local admission
+  # failure can retry this read; a dispatched render or mutation is never retried.
+  defp recovery_view(actor, owner, instance, token, opts, delays) do
+    with :ok <- reauthorize(actor, owner, opts),
+         {:ok, context, render} <-
+           Extension.ui_scope({:recovery_render, owner, instance, token}, opts) do
+      case {Extension.ui_exchange(context, :render, render, opts), delays} do
+        {{:error, :busy}, [delay | rest]} ->
+          Process.sleep(delay)
+          recovery_view(actor, owner, instance, token, opts, rest)
+
+        {result, _} ->
+          result
+      end
+    end
+  end
+
+  defp validate_view(%{action_bindings: nil} = view, catalog, scope, _opts),
+    do: View.validate(view, catalog, scope.provider, scope.mode, scope.view_options)
+
+  defp validate_view(view, catalog, scope, opts) do
+    with {:ok, snapshot} <- Extension.ui_scope({:provider_snapshot, scope.context}, opts) do
+      View.validate(
+        view,
+        catalog,
+        scope.provider,
+        scope.mode,
+        [provider_snapshot: snapshot] ++ scope.view_options
+      )
+    end
+  end
+
+  defp provider_call(actor, owner, instance, token, opts) do
+    with :ok <- reauthorize(actor, owner, opts) do
+      result = Extension.ui_provider_execute(actor, owner, instance, token, opts)
+
+      with :ok <- reauthorize(actor, owner, opts),
+           {:recover, reply} <-
+             Extension.ui_scope({:complete_provider, actor, owner, instance, token, result}, opts),
+           recovered = recover_form({:ok, reply}, actor, owner, instance, token, opts),
+           :ok <- reauthorize(actor, owner, opts) do
+        Extension.ui_scope(
+          {:complete_provider, actor, owner, instance, token, {:recovered, recovered}},
+          opts
+        )
+      end
+    end
+  end
+
+  def authorized?(actor, {user_id, _session, nonce} = owner) do
+    owner(actor) == {:ok, owner} and
+      match?(
+        {:ok, %{id: ^user_id, bo_session_nonce: ^nonce, role: %{name: "super_admin"}}},
+        BOActor.current_user(actor)
+      )
+  end
+
+  defp reauthorize(actor, owner, opts) do
+    if authorized?(actor, owner) do
+      :ok
+    else
+      Extension.ui_scope({:revoke, owner}, opts)
+      {:error, :unauthorized}
     end
   end
 
@@ -140,6 +251,7 @@ defmodule Zaq.Engine.Extension.UI.Access do
   defp render_target(_request, _owner, _context, _catalog, _opts), do: {:error, :invalid_argument}
 
   defp rendered_view({:ok, %{effect: {:view, view}}}), do: {:ok, view}
+
   defp rendered_view({:ok, %{effect: {:error_code, code}}}), do: {:error, code}
   defp rendered_view({:error, _} = error), do: error
 

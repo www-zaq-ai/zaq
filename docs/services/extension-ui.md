@@ -6,6 +6,65 @@ stream. The transport offers and selects `ui.v1` exactly, using the existing
 protocol 1 carriers; a renderer version does not select a wire contract.
 See [Gateway licensing](addons.md#gateway-licensing) for its configuration.
 
+### Provider Action bindings
+
+The additive `ui.action-bindings.v1` capability requires `ui.v1`,
+`actions.v1`, and `actions.providers.v1` on the same active managed stream.
+`UiView.action_bindings` (tag 6) associates triggers and read tables with the
+view's provider catalog revision. `ActionDescription.provider_access` (tag 5)
+is explicit classification from that reverse catalog. `UiControl.READ` does
+not classify an Action as read-only.
+
+ZAQ advertises the capability when the host catalog is configured. Bound controls
+require an Action in the [Gateway provider catalog](extension-actions.md#gateway-provided-actions)
+on the active stream. The Engine resolves each binding against the active catalog
+revision and checks the current BO session and view scope before dispatch and
+again before delivery. A provider mutation reserves its control once; an
+uncertain write is reconciled with an independent authorized read.
+
+The host displays only declared scalar columns, requests one bounded page at a
+time, and keeps cursors in the Engine. It refreshes only the tables declared on
+a successful trigger. A refresh error leaves the confirmed write receipt
+visible. When bindings are unavailable, ZAQ rejects a bound view rather than
+exposing its controls through `UiInteract`. Unbound UI and licensing continue
+to use `ui.v1`.
+
+### Validation feedback
+
+Gateway authors operator notices and field messages. The host displays an
+explicit `notice_content` using its supplied tone. For a `NOT_EXECUTED` receipt
+without item results, a notice or inline errors replace the generic warning.
+The submitting control stays consumed.
+
+ZAQ offers `validation.v1` once whenever it offers `ui.v1` or
+`actions.providers.v1`. Gateway must select it exactly once on a managed
+stream that selects either or both capabilities. ZAQ rejects a missing,
+duplicate or standalone selection before dispatch. Health and forward-only
+Action streams omit the selection.
+
+`UiBinding.rule_messages` can decorate existing applicable constraints only.
+Each `FIELD` outcome needs a unique binding on the submitted form and a
+Gateway-authored `UiOutcome.field_message`. Messages must be nonblank plain
+text of at most 256 UTF-8 bytes. Gateway can return `NOT_EXECUTED` with a replacement and a notice
+for a form-wide error. Field validation uses `validation_present` separately.
+Invalid detail cannot override a valid mutation receipt. A field rejection
+triggers one authorized render of the original target. Recovery requires a
+fresh view and unused control, the same submitting form and control nodes,
+and compatible bindings. The host transfers ordinary edits by binding ID
+within that form and clears protected values. A denied or stale recovery
+read removes the form. Only another explicit submission can send a mutation.
+
+For a bound form, the Engine maps every argument issue through the submitted
+trigger's public bindings. If any argument lacks a mapping, it withholds the
+whole list. It checks the BO session and live catalog revision again after
+the render and requires the same trigger, Action contract and mapping before
+installing the replacement. A rejected write leaves the current page of each
+unchanged table in place. Only a successful write requests its declared refresh.
+Neither `safe_message` nor a matching field name can supply missing feedback.
+
+See [provider validation](extension-actions.md#provider-validation) for Action
+diagnostics, argument issues and credit limits.
+
 ## What ZAQ and Gateway own
 
 Gateway registers providers and composes their views. ZAQ owns supported
@@ -208,6 +267,23 @@ recognized data in those cases.
 Wire checks cover operation tags, typed value presence, correlation and exact
 file bytes. Invalid trees and inputs can still decode successfully. Runtime
 validation belongs after decoding and before rendering or dispatch.
+
+For managed validation pairing, build the matching Gateway fixture with
+`cargo test --locked --features ui-fixture --test provider_fixture --no-run`.
+Set `GATEWAY_PROVIDER_FIXTURE_BINARY` to the absolute path of the executable
+reported by Cargo. In the ZAQ checkout, run:
+
+```sh
+MIX_TEST_PARTITION=_contractref \
+  mix test --include managed_provider_fixture \
+  test/zaq/engine/extension/provider_rust_interoperability_test.exs
+```
+
+Use `--only validation_pair` for the two recovery cases. The fixture serves
+both native and bound forms. Its public bindings `fixture_count` and
+`fixture_enabled` map to the Action arguments `count` and `enabled`.
+The tests check a failure larger than 512 bytes, session isolation, fresh
+controls, single-use submission and the number of committed changes.
 
 With the pinned Gateway inventory launcher in `GATEWAY_UI_INVENTORY_FIXTURE`,
 run the split-node check with:

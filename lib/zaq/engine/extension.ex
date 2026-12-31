@@ -6,6 +6,8 @@ defmodule Zaq.Engine.Extension do
   keep snapshot reads independent of transport stalls. Health requires a recent,
   correlated gateway response on this stream, not merely an open TLS connection.
   Disconnects discard transient correlation; reconnect never replays operations.
+
+  UI and reverse provider Actions require `validation.v1` on the same stream.
   """
 
   use GenServer
@@ -16,10 +18,13 @@ defmodule Zaq.Engine.Extension do
     Client,
     Credentials,
     Enrollment,
+    ExternalActionContext,
     Health,
     Protocol,
     ProviderCatalog,
+    ProviderContracts,
     ProviderExchange,
+    ProviderFailure,
     Reader,
     Writer
   }
@@ -31,12 +36,13 @@ defmodule Zaq.Engine.Extension do
     ReplacementHello
   }
 
-  alias Zaq.Engine.Extension.UI.{CatalogCache, Exchange, Scopes}
+  alias Zaq.Engine.Extension.UI.{Access, CatalogCache, Exchange, Scopes}
 
   @handover_setup_ms 10_000
   @drain_ms 120_000
   @enrollment_timeout_ms 30_000
   @ui_catalog_topic "extension:ui_catalog"
+  @ui_bindings_topic "extension:ui_bindings"
   @provider_call_timeout 60_000
 
   @doc "Starts the node-local stream runtime without waiting for the gateway."
@@ -115,8 +121,25 @@ defmodule Zaq.Engine.Extension do
     :exit, _ -> {:error, :outcome_unknown}
   end
 
+  @doc "Dispatches a reserved BO binding without accepting a caller-supplied target or arguments."
+  def ui_provider_execute(actor, owner, instance, token, opts \\ []) do
+    deadline = System.monotonic_time(:millisecond) + @provider_call_timeout
+
+    GenServer.call(
+      runtime(opts),
+      {:ui_provider_execute, actor, owner, instance, token, deadline},
+      @provider_call_timeout + 1_000
+    )
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> {:error, :outcome_unknown}
+  end
+
   @doc "The PubSub topic for catalog availability changes; notifications carry no catalog data."
   def ui_catalog_topic, do: @ui_catalog_topic
+
+  @doc "Notifies UI hosts that bound views must be refreshed."
+  def ui_bindings_topic, do: @ui_bindings_topic
 
   @doc "Updates ephemeral view state for the authorized Engine adapter."
   def ui_scope(operation, opts \\ []) do
@@ -158,9 +181,11 @@ defmodule Zaq.Engine.Extension do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
-    epoch = Zaq.Config.get(:zaq, :extension_action_trust_epoch, nil, opts)
-    epoch = if ActionProtocol.valid_id?(epoch), do: epoch
-    opts = Keyword.put(opts, :provider_actions, not is_nil(epoch))
+
+    opts =
+      opts
+      |> Keyword.put(:provider_actions, true)
+      |> Keyword.put_new(:ui_action_bindings, not is_nil(opts[:ui_catalog]))
 
     {health, configured?} =
       case Client.settings(opts) do
@@ -184,7 +209,6 @@ defmodule Zaq.Engine.Extension do
       ui: %Exchange{},
       ui_catalog: CatalogCache.new(opts[:ui_catalog]),
       ui_scopes: %{},
-      provider_epoch: epoch,
       provider: %ProviderExchange{},
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
@@ -261,41 +285,21 @@ defmodule Zaq.Engine.Extension do
   def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
 
   def handle_call(:provider_catalog, _from, state) do
-    result =
-      case state do
-        %{phase: :ready, role: :active, provider: %{catalog: %{revision: revision} = catalog}}
-        when revision > 0 ->
-          {:ok, state.provider_epoch, catalog.entries}
-
-        _ ->
-          {:error, :unavailable}
-      end
-
-    {:reply, result, state}
+    {:reply, active_provider_entries(state), state}
   end
 
-  def handle_call({:provider_origin, generation}, _from, state) do
-    case state do
-      %{
-        phase: :ready,
-        role: :active,
-        generation: ^generation,
-        provider: %{limits: limits, catalog: catalog}
-      }
-      when not is_nil(limits) ->
-        {:reply, {:ok, state.provider_epoch, catalog.entries}, state}
+  def handle_call({:provider_origin, generation}, _from, %{generation: generation} = state),
+    do: {:reply, active_provider_entries(state), state}
 
-      _ ->
-        {:reply, {:error, :unavailable}, state}
-    end
-  end
+  def handle_call({:provider_origin, _generation}, _from, state),
+    do: {:reply, {:error, :unavailable}, state}
 
   def handle_call(
-        {:provider_execute, %{owner: owner} = target, params, context, mode, deadline},
+        {:provider_execute, target, params, context, mode, deadline},
         from,
-        %{phase: :ready, role: :active, provider_epoch: owner} = state
+        %{phase: :ready, role: :active, provider: %{catalog: %{revision: revision}}} = state
       )
-      when not is_nil(owner) do
+      when revision > 0 do
     request = {target, params, context, mode, deadline}
 
     case ProviderExchange.enqueue(state.provider, request, from) do
@@ -306,6 +310,19 @@ defmodule Zaq.Engine.Extension do
 
   def handle_call({:provider_execute, _target, _params, _context, _mode, _deadline}, _from, state) do
     {:reply, {:error, :unavailable}, state}
+  end
+
+  def handle_call({:ui_provider_execute, actor, owner, instance, token, deadline}, from, state) do
+    with {:ok, target, args} <- bound_action(state, actor, owner, instance, token),
+         {:ok, context} <- project_bo_context(owner),
+         target <- Map.put(target, :ui_authorization, {actor, owner, instance, token}),
+         request <- {target, args, context, :SYNC, deadline},
+         {:ok, provider} <- ProviderExchange.enqueue(state.provider, request, from),
+         {:ok, scopes} <- Scopes.claim_provider(state.ui_scopes, instance, token) do
+      {:noreply, pump_actions(%{state | provider: provider, ui_scopes: scopes})}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
   end
 
   def handle_call({:ui_scope, operation}, {caller, _tag}, state) do
@@ -408,12 +425,21 @@ defmodule Zaq.Engine.Extension do
   end
 
   defp update_ui_scope(state, _caller, {:open, owner, scope, view}) do
-    case catalog_for(state) do
-      {:ok, context, _catalog} when context == scope.context ->
-        Scopes.open(state.ui_scopes, owner, scope, view)
+    with {:ok, context, _catalog} when context == scope.context <- catalog_for(state),
+         true <- live_bindings?(state, view.action_bindings) do
+      Scopes.open(state.ui_scopes, owner, scope, view)
+    else
+      _ -> {{:error, :stale}, state.ui_scopes}
+    end
+  end
 
-      _ ->
-        {{:error, :stale}, state.ui_scopes}
+  defp update_ui_scope(state, _caller, {:provider_snapshot, context}),
+    do: {provider_snapshot(state, context), state.ui_scopes}
+
+  defp update_ui_scope(state, caller, {:reserve_table, owner, instance, table, page}) do
+    case catalog_for(state) do
+      {:ok, _, _} -> Scopes.reserve_table(state.ui_scopes, owner, instance, table, page, caller)
+      {:error, _} = error -> {error, state.ui_scopes}
     end
   end
 
@@ -427,13 +453,40 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
+  defp update_ui_scope(state, _caller, {:recovery_render, owner, instance, token}) do
+    Scopes.recovery_render(state.ui_scopes, owner, instance, token)
+  end
+
   defp update_ui_scope(state, _caller, {:complete, owner, instance, token, result}) do
     case catalog_for(state) do
       {:ok, _context, catalog} ->
-        Scopes.complete(state.ui_scopes, owner, instance, token, result, catalog)
+        snapshot = if state.ui.bindings?, do: state.provider.catalog
+        Scopes.complete(state.ui_scopes, owner, instance, token, result, catalog, snapshot)
 
       {:error, _} ->
         {Scopes.discard_effect(result), state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(
+         state,
+         caller,
+         {:complete_provider, actor, owner, instance, token, result}
+       ) do
+    case {bound_action(state, actor, owner, instance, token), result} do
+      {{:ok, _, _}, {:recovered, reply}} ->
+        update_ui_scope(state, caller, {:complete, owner, instance, token, reply})
+
+      {{:ok, _, _}, _} ->
+        Scopes.complete_provider(state.ui_scopes, owner, instance, token, result)
+
+      {{:error, _} = error, _} ->
+        reply =
+          if uncertain_provider_result?(result) and Access.authorized?(actor, owner),
+            do: {:error, :outcome_unknown},
+            else: error
+
+        {reply, Scopes.close(state.ui_scopes, owner, instance)}
     end
   end
 
@@ -451,6 +504,53 @@ defmodule Zaq.Engine.Extension do
 
   defp update_ui_scope(state, _caller, _operation),
     do: {{:error, :invalid_argument}, state.ui_scopes}
+
+  defp uncertain_provider_result?({:error, %ProviderFailure{effects_may_have_occurred: true}}),
+    do: true
+
+  defp uncertain_provider_result?(result), do: result == {:error, :outcome_unknown}
+
+  defp provider_snapshot(state, context) do
+    with {:ok, ^context} <- ui_context_for(state),
+         %{ui: %{bindings?: true}, provider: %{catalog: catalog}} <- state,
+         true <- catalog.revision > 0 do
+      {:ok, catalog}
+    else
+      _ -> {:error, :unavailable}
+    end
+  end
+
+  defp active_provider_entries(%{
+         phase: :ready,
+         role: :active,
+         provider: %{catalog: %{revision: revision, entries: entries}}
+       })
+       when revision > 0,
+       do: {:ok, entries}
+
+  defp active_provider_entries(_state), do: {:error, :unavailable}
+
+  defp live_bindings?(_state, nil), do: true
+
+  defp live_bindings?(state, %{revision: revision}),
+    do: state.ui.bindings? and state.provider.catalog.revision == revision
+
+  defp bound_action(state, actor, owner, instance, token) do
+    with true <- Access.authorized?(actor, owner),
+         {:ok, context} <- ui_context_for(state),
+         {:ok, target, args} <-
+           Scopes.provider_request(state.ui_scopes, owner, instance, token, context),
+         true <- live_bindings?(state, %{revision: target.catalog_revision}) do
+      {:ok, target, args}
+    else
+      _ -> {:error, :stale}
+    end
+  end
+
+  defp project_bo_context({user_id, _session, _nonce}) do
+    actor = %{kind: :bo_user, user_id: user_id, subject: Integer.to_string(user_id)}
+    ExternalActionContext.project(actor, :back_office, %{}, %{})
+  end
 
   defp notify_catalog_change(previous, next) do
     case {catalog_for(previous), catalog_for(next)} do
@@ -527,12 +627,19 @@ defmodule Zaq.Engine.Extension do
          {:extension_frame, _generation, frame, _received_at},
          %{phase: :negotiating} = state
        ) do
-    with {:ok, limit} <- Protocol.negotiate(frame, state.hello_id, state.opts[:provider_actions]),
+    with {:ok, limit} <-
+           Protocol.negotiate(
+             frame,
+             state.hello_id,
+             state.opts[:provider_actions],
+             state.opts[:ui_action_bindings] == true
+           ),
          {:hello, hello} <- frame.payload,
          {:ok, managed} <- Protocol.managed(hello, Keyword.get(state.opts, :replacement)),
          {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit),
          {:ok, provider_limits} <- Protocol.provider_limits(hello, action_limits) do
       send(self(), {:probe, state.generation})
+      enrollment_supported = Protocol.enrollment?(hello)
       enrollment_features = Protocol.enrollment_features(hello, action_limits, limit)
 
       actions =
@@ -551,9 +658,12 @@ defmodule Zaq.Engine.Extension do
            actions: actions,
            provider: %ProviderExchange{limits: provider_limits},
            managed: managed,
-           enrollment_supported: Protocol.enrollment?(hello),
+           enrollment_supported: enrollment_supported,
            enrollment_features: enrollment_features,
-           ui: %Exchange{limit: Protocol.ui_limit(hello, limit)}
+           ui: %Exchange{
+             limit: Protocol.ui_limit(hello, limit),
+             bindings?: Protocol.ui_action_bindings?(hello)
+           }
        }}
     else
       {:error, reason} ->
@@ -921,9 +1031,9 @@ defmodule Zaq.Engine.Extension do
       |> Map.merge(%{
         role: :draining,
         ui_catalog: CatalogCache.reset(state.ui_catalog),
-        provider: %{state.provider | catalog: %ProviderCatalog{}},
         ui_scopes: Scopes.clear(state.ui_scopes)
       })
+      |> retire_provider()
 
     next =
       candidate
@@ -1113,10 +1223,14 @@ defmodule Zaq.Engine.Extension do
   defp fail_closed(state) do
     state =
       if state.alternate,
-        do: %{state | alternate: %{state.alternate | role: :draining, control: nil}},
+        do: %{
+          state
+          | alternate: retire_provider(%{state.alternate | role: :draining, control: nil})
+        },
         else: state
 
     %{state | role: :fenced, control: nil}
+    |> retire_provider()
     |> handover_timer(:failed, @drain_ms)
     |> advance_handover()
   end
@@ -1213,10 +1327,14 @@ defmodule Zaq.Engine.Extension do
 
   defp receive_frame(
          %GatewayEnvelope{request_id: id, payload: {:enrollment_reply, reply}},
-         _received_at,
-         %{enrollment: %{id: id, operation: operation}} = state
+         received_at,
+         %{enrollment: %{id: id, operation: operation, deadline: deadline}} = state
        ) do
-    result = Enrollment.reply(reply, operation, state.enrollment_features)
+    result =
+      if received_at < deadline,
+        do: Enrollment.reply(reply, operation, state.enrollment_features),
+        else: {:error, :outcome_unknown}
+
     {:reply, :continue, finish_control(state, :enrollment, result)}
   end
 
@@ -1275,7 +1393,7 @@ defmodule Zaq.Engine.Extension do
     with :ok <- Protocol.validate(frame),
          true <- ActionProtocol.valid_id?(frame.request_id),
          {:ok, provider} <- provider_payload(state, frame, received_at, bytes) do
-      {:reply, :continue, pump_actions(%{state | provider: provider})}
+      {:reply, :continue, state |> install_provider(provider) |> pump_actions()}
     else
       {:error, reason} -> reject_frame(state, reason)
       false -> reject_frame(state, :invalid_envelope)
@@ -1285,28 +1403,60 @@ defmodule Zaq.Engine.Extension do
   defp receive_provider_frame(_frame, _received_at, _bytes, state),
     do: reject_frame(state, :invalid_envelope)
 
+  defp install_provider(state, provider) do
+    changed? = state.provider.catalog.revision != provider.catalog.revision
+    state = %{state | provider: provider}
+    if changed?, do: invalidate_ui_bindings(state), else: state
+  end
+
+  defp invalidate_ui_bindings(%{ui: %{bindings?: true}} = state) do
+    Phoenix.PubSub.broadcast(
+      Zaq.PubSub,
+      @ui_bindings_topic,
+      {:extension_ui_bindings_changed, self()}
+    )
+
+    %{state | ui_scopes: Scopes.invalidate_bindings(state.ui_scopes)}
+  end
+
+  defp invalidate_ui_bindings(state), do: state
+
+  defp retire_provider(state) do
+    %{state | provider: ProviderExchange.retire(state.provider)}
+    |> invalidate_ui_bindings()
+  end
+
   defp provider_payload(%{role: :active}, %{payload: {:gateway_action_catalog, _}}, _, bytes)
        when bytes > 65_536,
        do: {:error, :resource_exhausted}
 
   defp provider_payload(
-         %{role: :active, provider: provider},
+         %{role: :active, provider: provider, ui: ui},
          %{payload: {:gateway_action_catalog, catalog}},
          _,
          _
        ) do
-    with {:ok, catalog} <- ProviderCatalog.replace(provider.catalog, catalog),
+    with {:ok, catalog} <- ProviderCatalog.replace(provider.catalog, catalog, ui.bindings?),
+         :ok <- ProviderContracts.pin(catalog),
          do: {:ok, %{provider | catalog: catalog}}
   end
 
   defp provider_payload(
-         %{role: role, provider: provider},
+         %{role: role, provider: provider} = state,
          %{request_id: id, payload: {:provider_action_reply, reply}},
          received_at,
          bytes
        )
-       when role in [:active, :draining],
-       do: ProviderExchange.receive_reply(provider, id, reply, bytes, received_at)
+       when role in [:active, :draining, :fenced],
+       do:
+         ProviderExchange.receive_reply(
+           provider,
+           id,
+           reply,
+           bytes,
+           received_at,
+           binding_authorization(state)
+         )
 
   defp provider_payload(_, _, _, _), do: {:error, :invalid_envelope}
 
@@ -1333,13 +1483,26 @@ defmodule Zaq.Engine.Extension do
 
   defp pump_actions(state), do: state
 
+  defp binding_authorization(state) do
+    %{
+      authorize_binding: fn {actor, owner, instance, token} ->
+        with {:ok, _, _} <- bound_action(state, actor, owner, instance, token), do: :ok
+      end
+    }
+  end
+
   defp pump_provider_calls(%{provider: %{limits: nil}} = state), do: pump_inbound_actions(state)
 
   defp pump_provider_calls(state) do
     usage =
       if state[:alternate], do: ProviderExchange.usage(state.alternate.provider), else: {0, 0, 0}
 
-    wire = %{generation: state.generation, limit: state.max_envelope_bytes, other_usage: usage}
+    wire =
+      Map.merge(binding_authorization(state), %{
+        generation: state.generation,
+        limit: state.max_envelope_bytes,
+        other_usage: usage
+      })
 
     case ProviderExchange.take_request(state.provider, wire) do
       {nil, provider} ->
@@ -1392,6 +1555,7 @@ defmodule Zaq.Engine.Extension do
     }
 
     send(state.writer.pid, {:write, Protocol.health_request(pending.id)})
+
     state = %{state | pending: pending, writing: true, scheduled: nil, probe_due: false}
     if state.deadline, do: state, else: start_deadline(state)
   end

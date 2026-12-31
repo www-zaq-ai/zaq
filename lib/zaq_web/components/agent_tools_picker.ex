@@ -1,14 +1,13 @@
 defmodule ZaqWeb.Components.AgentToolsPicker do
   @moduledoc """
-  Shared BO components for picking agent capabilities — tools from
-  `Zaq.Agent.Tools.Registry` and MCP endpoints from `Zaq.Agent.MCP`.
+  Shared BO tool discovery and selection for Agents and Skills.
 
   Used by both the configured-agent form (`ZaqWeb.Live.BO.AI.AgentsLive`) and the
   skill form (`ZaqWeb.Live.BO.AI.SkillsLive`) so the selection UX stays identical
   across pages.
 
-  - `selected_tools_panel/1` renders the selected tools with ghost handling for
-    keys no longer registered in code. Emits `"remove_tool"` (`%{"key" => tool_key}`).
+  - `selected_tools_panel/1` renders native and external grants, including
+    unavailable selections. Emits `"remove_tool"` (`%{"key" => tool_key}`).
   - `selected_mcp_panel/1` renders the selected MCP endpoints with an enabled/disabled
     status dot and a fallback for unknown ids. Emits `"remove_mcp"` (`%{"id" => id}`).
 
@@ -19,12 +18,50 @@ defmodule ZaqWeb.Components.AgentToolsPicker do
 
   use ZaqWeb, :html
 
+  alias Zaq.ActionCatalog
+  alias Zaq.Agent.Tools.Registry
+  alias ZaqWeb.Live.BO.AI.BOActor
+
+  @doc "Returns native tools and the external catalog visible to the current editor."
+  def tool_catalog(nil), do: Registry.tools()
+
+  def tool_catalog(user) do
+    external =
+      case ActionCatalog.browse(BOActor.session_actor(user)) do
+        {:ok, actions} -> Enum.map(actions, &external_tool/1)
+        {:error, _} -> []
+      end
+
+    Registry.tools() ++ Enum.sort_by(external, & &1.option_label)
+  end
+
+  defp external_tool(action) do
+    %{
+      key: action.reference,
+      label: action.name,
+      description: action.description,
+      source_label: "External Action · v#{action.version}",
+      option_label: "#{action.name} (#{action.key} · v#{action.version} · External Action)"
+    }
+  end
+
+  @doc "Prepares the same searchable options for both tool pickers."
+  def tool_options(tools, selected) do
+    tools
+    |> Enum.reject(&(&1.key in selected))
+    |> Enum.map(&{Map.get(&1, :option_label) || "#{&1.label} (#{&1.key})", &1.key})
+  end
+
+  @doc "Checks that the picker offered this exact selection."
+  def selectable_tool?(tools, key), do: Enum.any?(tools, &(&1.key == key))
+
   @doc """
   Renders the panel of selected tools.
 
   Expects the full registry `tools` list (maps with `:key`, `:label`,
   `:description`) and the `selected_keys` currently chosen. Keys that are no
-  longer present in `tools` are rendered as "Removed" ghosts.
+  longer present in `tools` are rendered as unavailable external Actions or
+  removed native tools.
   """
   attr :tools, :list, required: true
   attr :selected_keys, :list, required: true
@@ -33,15 +70,7 @@ defmodule ZaqWeb.Components.AgentToolsPicker do
     tool_index = Map.new(assigns.tools, &{&1.key, &1})
 
     selected_tools =
-      Enum.map(assigns.selected_keys, fn key ->
-        Map.get(tool_index, key) ||
-          %{
-            key: key,
-            label: key,
-            description: "This tool has been removed from the system.",
-            ghost: true
-          }
-      end)
+      Enum.map(assigns.selected_keys, &(Map.get(tool_index, &1) || missing_tool(&1)))
 
     assigns = assign(assigns, :selected_tools, selected_tools)
 
@@ -72,6 +101,9 @@ defmodule ZaqWeb.Components.AgentToolsPicker do
               }
             >
               {tool.label}
+              <span :if={Map.get(tool, :source_label)} class="zaq-text-caption">
+                · {tool.source_label}
+              </span>
               <span
                 :if={Map.get(tool, :ghost)}
                 class="ml-1.5 inline-block rounded px-1 py-px font-mono text-[0.58rem]"
@@ -92,6 +124,7 @@ defmodule ZaqWeb.Components.AgentToolsPicker do
             phx-click="remove_tool"
             phx-value-key={tool.key}
             class="zaq-cap-remove w-6 h-6 rounded border"
+            aria-label={"Remove #{tool.label}"}
           >
             <svg
               class="w-3.5 h-3.5 mx-auto"
@@ -107,6 +140,23 @@ defmodule ZaqWeb.Components.AgentToolsPicker do
       </div>
     </div>
     """
+  end
+
+  defp missing_tool(key) do
+    if ActionCatalog.reference?(key) do
+      %{
+        key: key,
+        label: "Unavailable external Action",
+        description: "This grant is retained until you remove it."
+      }
+    else
+      %{
+        key: key,
+        label: key,
+        description: "This tool has been removed from the system.",
+        ghost: true
+      }
+    end
   end
 
   @doc """

@@ -153,14 +153,9 @@ defmodule Zaq.Engine.ActionSchedules do
   defp store_schedule(args, scheduled_at, actor, attempts) do
     {user_id, service_owner, args} = job_owner(actor, args)
 
-    lock_key =
-      if service_owner,
-        do: "service_scheduled_actions:" <> service_owner,
-        else: "scheduled_action:" <> args.schedule_id
-
     Repo.transaction(fn ->
       # The owner lock also serializes quota checks for new service jobs.
-      Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lock_key])
+      lock_schedule(service_owner, args.schedule_id)
       pending = pending_schedules(service_owner)
       job = lock_pending_schedule(pending, args.schedule_id)
 
@@ -169,6 +164,69 @@ defmodule Zaq.Engine.ActionSchedules do
         {:error, reason} -> Repo.rollback(reason)
       end
     end)
+  end
+
+  @doc "Claims a due provider job atomically without holding the schedule lock during dispatch."
+  def claim_provider_job(
+        %Job{meta: %{"provider_owner" => owner}, args: %{"schedule_id" => schedule_id}} = job
+      )
+      when is_integer(job.id) and is_binary(owner) and is_binary(schedule_id) do
+    case Repo.transact(fn ->
+           lock_schedule(owner, schedule_id)
+           claim_provider_job_locked(owner, schedule_id, job)
+         end) do
+      {:ok, _} -> :ok
+      {:error, {:not_due, seconds}} -> {:snooze, seconds}
+      {:error, reason} -> {:cancel, {:error, reason}}
+    end
+  end
+
+  def claim_provider_job(%Job{meta: %{"provider_owner" => _}}),
+    do: {:cancel, {:error, :provider_schedule_superseded}}
+
+  def claim_provider_job(%Job{}), do: :ok
+
+  defp lock_schedule(owner, schedule_id) do
+    key =
+      if owner,
+        do: "service_scheduled_actions:" <> owner,
+        else: "scheduled_action:" <> schedule_id
+
+    Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key])
+  end
+
+  defp claim_provider_job_locked(owner, schedule_id, job) do
+    schedules = owner_schedules(owner)
+
+    with %Job{state: state, args: args, scheduled_at: due, meta: meta} = current
+         when state in ["scheduled", "available", "executing"] and args == job.args <-
+           Repo.one(from j in schedules, where: j.id == ^job.id, lock: "FOR UPDATE"),
+         false <-
+           Repo.exists?(
+             from j in schedules,
+               where: j.id > ^job.id and fragment("?->>'schedule_id' = ?", j.args, ^schedule_id)
+           ) do
+      claim_due_provider_job(current, due, meta)
+    else
+      _ -> {:error, :provider_schedule_superseded}
+    end
+  end
+
+  defp claim_due_provider_job(job, due, meta) do
+    remaining = DateTime.diff(due, DateTime.utc_now(), :microsecond)
+
+    cond do
+      meta["provider_dispatch_claimed"] == true ->
+        {:error, :provider_schedule_already_claimed}
+
+      remaining > 0 ->
+        {:error, {:not_due, div(remaining + 999_999, 1_000_000)}}
+
+      true ->
+        job
+        |> Ecto.Changeset.change(meta: Map.put(meta, "provider_dispatch_claimed", true))
+        |> Repo.update()
+    end
   end
 
   defp job_owner(%{kind: :system, subject: owner}, args), do: {nil, owner, args}
@@ -206,9 +264,15 @@ defmodule Zaq.Engine.ActionSchedules do
     do: {:error, :schedule_not_owned}
 
   defp pending_schedules(service_owner) do
+    from(j in owner_schedules(service_owner),
+      where: j.state == "scheduled",
+      where: fragment("COALESCE(?->>'provider_dispatch_claimed', 'false') = 'false'", j.meta)
+    )
+  end
+
+  defp owner_schedules(service_owner) do
     from(j in Job,
       where: j.worker == ^inspect(Worker) and j.queue == ^to_string(@queue),
-      where: j.state == "scheduled",
       where: fragment("COALESCE(?->>'provider_owner', '') = ?", j.meta, ^(service_owner || "")),
       where: fragment("?->>'step' = 'scheduled_action'", j.meta)
     )

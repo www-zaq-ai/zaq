@@ -31,8 +31,30 @@ defmodule ZaqWeb.Components.ExtensionUI.Submission do
 
   def values(_view, _form_id, _fields, _protected), do: :error
 
+  @doc "Uses a log-filtered namespace for fields of provider-bound forms."
+  def field_namespace(view, form_id) do
+    if form_id in (get_in(view.action_bindings, [:forms]) || []),
+      do: "provider_action_fields",
+      else: "fields"
+  end
+
   @doc "Returns the input nodes belonging to the validated form."
   def inputs(view, form_id), do: collect_fields(view.graph.nodes, form_id, %{})
+
+  @doc "Transfers ordinary edits within a form whose bindings the Engine revalidated."
+  def recovery_edits(old, view, form_id) do
+    previous =
+      for {_, %{node: node}} <- inputs(old.view, form_id),
+          {:ok, value} <- [Map.fetch(old.ordinary_edits, node.node_id)],
+          into: %{},
+          do: {node.binding.id, value}
+
+    for {_, %{node: node}} <- inputs(view, form_id),
+        %{protected?: false} <- [view.forms[form_id].bindings[node.binding.id]],
+        {:ok, value} <- [Map.fetch(previous, node.binding.id)],
+        into: %{},
+        do: {node.node_id, value}
+  end
 
   defp encode_fields(fields, inputs, bindings, protected?) do
     Enum.reduce_while(fields, {:ok, []}, fn {key, value}, {:ok, encoded} ->

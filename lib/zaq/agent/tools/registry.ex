@@ -6,8 +6,10 @@ defmodule Zaq.Agent.Tools.Registry do
   execute arbitrary modules.
   """
 
+  alias Ecto.Changeset
   alias Jido.Action.Catalog.Entry
   alias Jido.AI.ToolRegistry
+  alias Zaq.Accounts.BOActor
   alias Zaq.ActionCatalog
   alias Zaq.Agent.ProviderModels
 
@@ -490,6 +492,71 @@ defmodule Zaq.Agent.Tools.Registry do
     do: native_tool_key?(tool_key) or match?({:ok, _}, ActionCatalog.resolve_reference(tool_key))
 
   def valid_tool_key?(_), do: false
+
+  @doc "Validates selection keys without disclosing whether a referenced Action is live."
+  def validate_tool_keys(%Changeset{data: data} = changeset, field) do
+    keys = Changeset.get_field(changeset, field) || []
+    saved = MapSet.new(Map.get(data, field) || [])
+
+    unknown =
+      keys
+      |> Enum.uniq()
+      |> Enum.reject(fn key ->
+        MapSet.member?(saved, key) or native_tool_key?(key) or ActionCatalog.reference?(key)
+      end)
+
+    case unknown do
+      [] ->
+        changeset
+
+      _ ->
+        Changeset.add_error(
+          changeset,
+          field,
+          "contains unknown tools: #{Enum.join(unknown, ", ")}"
+        )
+    end
+  end
+
+  @doc "Authorizes new or revoked external grants against the current actor and catalog."
+  def authorize_tool_grants(
+        %Changeset{valid?: false} = changeset,
+        _field,
+        _actor,
+        _added,
+        _removed
+      ),
+      do: changeset
+
+  def authorize_tool_grants(%Changeset{} = changeset, field, actor, added, removed) do
+    added = Enum.filter(added, &ActionCatalog.reference?/1)
+    removed = Enum.filter(removed, &ActionCatalog.reference?/1)
+
+    case authorize_external_grants(actor, added, removed) do
+      :ok ->
+        changeset
+
+      {:error, :action_not_authorized} ->
+        Changeset.add_error(
+          changeset,
+          field,
+          "external Action grants require a current super administrator"
+        )
+
+      {:error, :unavailable} ->
+        Changeset.add_error(changeset, field, "one or more external Actions are unavailable")
+    end
+  end
+
+  defp authorize_external_grants(_actor, [], []), do: :ok
+  defp authorize_external_grants(actor, [], _removed), do: BOActor.authorize_super_admin(actor)
+
+  defp authorize_external_grants(actor, added, _removed) do
+    with {:ok, actions} <- ActionCatalog.browse(actor) do
+      available = MapSet.new(actions, & &1.reference)
+      if Enum.all?(added, &MapSet.member?(available, &1)), do: :ok, else: {:error, :unavailable}
+    end
+  end
 
   @doc "Checks whether a key names a code-defined tool."
   def native_tool_key?(key), do: not is_nil(native_module(key))

@@ -230,6 +230,38 @@ message UiView {
   bytes view_revision = 3;
   uint32 root_node_id = 4;
   repeated UiNode nodes = 5;
+  UiActionBindings action_bindings = 6; // Only with ui.action-bindings.v1 selected.
+}
+
+message UiActionBindings {
+  uint64 provider_catalog_revision = 1;
+  repeated UiActionTrigger triggers = 2;
+  repeated UiActionTable tables = 3;
+}
+
+message UiActionSelector {
+  string key = 1;
+  string version = 2;
+}
+
+message UiActionTrigger {
+  uint32 control_node_id = 1;
+  UiActionSelector action = 2;
+  repeated UiActionArgument arguments = 3;
+  repeated uint32 refresh_table_node_ids = 4;
+}
+
+message UiActionArgument {
+  string binding_id = 1;
+  string argument = 2;
+}
+
+message UiActionTable {
+  uint32 table_node_id = 1;
+  UiActionSelector action = 2;
+  repeated string column_properties = 3;
+  uint32 page_size = 4;
+  string rows_property = 5;
 }
 
 message UiNode {
@@ -289,6 +321,24 @@ message UiBinding {
   optional uint32 min_selected = 14;
   optional uint32 max_selected = 15;
   optional uint32 max_bytes = 16;
+  // validation.v1 only. Each message decorates one applicable declared rule.
+  repeated UiRuleMessage rule_messages = 17;
+}
+
+message UiRuleMessage {
+  enum Rule {
+    RULE_UNSPECIFIED = 0;
+    REQUIRED = 1;
+    MIN_UTF8_BYTES = 2;
+    MAX_UTF8_BYTES = 3;
+    MINIMUM = 4;
+    MAXIMUM = 5;
+    MIN_SELECTED = 6;
+    MAX_SELECTED = 7;
+    MAX_BYTES = 8;
+  }
+  Rule rule = 1;
+  string message = 2; // Safe, plain text supplied by Gateway.
 }
 
 message UiSelection {
@@ -379,6 +429,8 @@ message UiOutcome {
   optional FieldCode field_code = 3;
   optional uint32 ordinal = 4; // One-based within this reply, not an identifier.
   optional ItemStatus item_status = 5;
+  // validation.v1 only. Safe plain text for an owned FIELD outcome.
+  optional string field_message = 6;
 }
 
 // A replacement claim is authorized by Ready on the predecessor, not by Hello.
@@ -523,6 +575,13 @@ message ActionDescription {
   ActionMetadata metadata = 1;
   bytes input_schema_json = 2;
   optional bytes output_schema_json = 3;
+  optional ProviderAccess provider_access = 5; // Reverse catalog only with ui.action-bindings.v1 selected.
+}
+
+enum ProviderAccess {
+  PROVIDER_ACCESS_UNSPECIFIED = 0;
+  PROVIDER_ACCESS_READ_ONLY = 1;
+  PROVIDER_ACCESS_MUTATING = 2;
 }
 
 message ActionReply {
@@ -566,6 +625,13 @@ message ActionFailure {
   bool effects_may_have_occurred = 3;
   // Set only for general.http_request failures that prove no HTTP request was sent.
   optional HttpNotDispatchedReason http_not_dispatched_reason = 4;
+  // validation.v1 provider replies only, for INVALID_ARGUMENT before dispatch.
+  repeated ActionArgumentIssue argument_issues = 5;
+}
+
+message ActionArgumentIssue {
+  string argument = 1; // Exact top-level key in the declared input schema.
+  string message = 2; // Safe, plain text supplied by Gateway.
 }
 
 // ZAQ sends these only on a stream with enrollment.v1 and actions.v1 selected.

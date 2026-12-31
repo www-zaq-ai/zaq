@@ -31,7 +31,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
   @ui_hello {:hello,
              %GatewayHello{
                selected_version: 1,
-               capabilities: ~w(health.v1 actions.v1 ui.v1),
+               capabilities: ~w(health.v1 actions.v1 ui.v1 validation.v1),
                max_envelope_bytes: 300_000,
                action_limits: ActionProtocol.offer(300_000)
              }}
@@ -473,6 +473,31 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
         )
       end
     )
+  end
+
+  for capabilities <- [
+        ~w(health.v1 ui.v1),
+        ~w(health.v1 actions.v1 actions.providers.v1),
+        ~w(health.v1 ui.v1 validation.v1 validation.v1)
+      ] do
+    @tag hello:
+           {:hello,
+            %GatewayHello{
+              selected_version: 1,
+              capabilities: capabilities,
+              max_envelope_bytes: 262_144,
+              action_limits: ActionProtocol.offer(262_144)
+            }}
+    test "rejects invalid validation negotiation before dispatch: #{Enum.join(capabilities, " ")}",
+         context do
+      runtime = start_runtime(context, reconnect_interval_ms: 30_000)
+      gateway = context.gateway
+      assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+      assert %{reason: :invalid_envelope} = await_health(runtime, :error)
+      refute_received {:gateway_request, ^gateway, _, _}
+      refute_received {:gateway_ui_request, ^gateway, _, _}
+      refute_received {:gateway_provider_frame, ^gateway, _}
+    end
   end
 
   @tag hello:

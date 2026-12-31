@@ -2,7 +2,14 @@ defmodule Zaq.Engine.Extension.UI.BindingTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiBinding, UiSelection, UiValue, UiVersionedKey}
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    UiBinding,
+    UiRuleMessage,
+    UiSelection,
+    UiValue,
+    UiVersionedKey
+  }
+
   alias Zaq.Engine.Extension.UI.{Binding, Registry}
   alias Zaq.ExtensionGateway.UIVectors
 
@@ -98,6 +105,33 @@ defmodule Zaq.Engine.Extension.UI.BindingTest do
              Binding.validate(%{radio.binding | required: true}, profile, @extensions)
 
     assert {:error, :invalid_value} = Binding.validate_value(required, selection)
+  end
+
+  test "messages can only decorate an explicitly declared applicable constraint once" do
+    profile = profile("zaq.field.number", 1)
+    rule = %UiRuleMessage{rule: :MINIMUM, message: "Use at least one."}
+
+    wire = %UiBinding{
+      id: "count",
+      role: :BINDING_ROLE_VALUE_INPUT,
+      value_kind: :UI_VALUE_KIND_INTEGER,
+      minimum: %UiValue{value: {:integer_value, 1}},
+      rule_messages: [rule]
+    }
+
+    assert {:ok, binding} = Binding.validate(wire, profile, @extensions)
+    assert :ok = Binding.validate_value(binding, %UiValue{value: {:integer_value, 70_000}})
+
+    for bad <- [
+          [rule, rule],
+          [%{rule | rule: :MAXIMUM}],
+          [%{rule | rule: :REQUIRED}],
+          [%{rule | rule: 42}],
+          [%{rule | message: "<tag>"}]
+        ] do
+      assert {:error, :invalid_binding} =
+               Binding.validate(%{wire | rule_messages: bad}, profile, @extensions)
+    end
   end
 
   property "typed integers stay within the inclusive declared bounds without string coercion" do

@@ -1,6 +1,7 @@
 defmodule Zaq.Engine.Extension.UI.ViewTest do
   use ExUnit.Case, async: true
 
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.UiActionBindings
   alias Zaq.Engine.Extension.UI.{Catalog, View}
   alias Zaq.ExtensionGateway.UIVectors
 
@@ -74,6 +75,22 @@ defmodule Zaq.Engine.Extension.UI.ViewTest do
                View.validate(wire_view(vectors, name), catalog, @provider, :editable, @options),
              name
     end
+  end
+
+  test "an unsupported action binding cannot fall back to an ordinary UI control", %{
+    vectors: vectors,
+    catalog: catalog
+  } do
+    wire = wire_view(vectors, "scalar_form")
+
+    assert {:error, :forbidden_capability} =
+             View.validate(
+               %{wire | action_bindings: %UiActionBindings{provider_catalog_revision: 7}},
+               catalog,
+               @provider,
+               :editable,
+               @options
+             )
   end
 
   test "inherits read-only policy in nested views instead of relying on renderer style",

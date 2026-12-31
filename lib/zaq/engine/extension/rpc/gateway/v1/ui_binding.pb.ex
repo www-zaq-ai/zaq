@@ -28,4 +28,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.UiBinding do
   field(:min_selected, 14, proto3_optional: true, type: :uint32, json_name: "minSelected")
   field(:max_selected, 15, proto3_optional: true, type: :uint32, json_name: "maxSelected")
   field(:max_bytes, 16, proto3_optional: true, type: :uint32, json_name: "maxBytes")
+
+  field(:rule_messages, 17,
+    repeated: true,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiRuleMessage,
+    json_name: "ruleMessages"
+  )
 end

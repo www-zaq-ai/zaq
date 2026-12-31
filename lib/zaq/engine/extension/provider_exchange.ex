@@ -6,7 +6,13 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
   correlation. Late terminal replies still have to be validated and receipted.
   """
 
-  alias Zaq.Engine.Extension.{ActionJson, Protocol, ProviderCatalog, ProviderSchema}
+  alias Zaq.Engine.Extension.{
+    ActionJson,
+    Protocol,
+    ProviderCatalog,
+    ProviderFailure,
+    ProviderSchema
+  }
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionFailure,
@@ -19,6 +25,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
   }
 
   @small_reply_bytes 512
+  @validation_reply_bytes 16_384
   @max_sequence 18_446_744_073_709_551_615
   @failure_codes ~w(INVALID_ARGUMENT UNKNOWN_ACTION PERMISSION_DENIED RESOURCE_EXHAUSTED
                     DEADLINE_EXCEEDED ACTION_FAILED RESULT_NOT_SERIALIZABLE RESULT_TOO_LARGE
@@ -66,6 +73,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   defp admit(exchange, request, {caller, _} = from, wire) do
     with true <- Process.alive?(caller),
+         :ok <- authorize(request, wire),
          {:ok, frame, next} <- dispatch(exchange, request, from, wire) do
       {frame, next}
     else
@@ -77,6 +85,17 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
         take_request(exchange, wire)
     end
   end
+
+  defp authorize({target, _, _, _, _}, wire), do: authorize(target, wire)
+
+  defp authorize(%{ui_authorization: auth}, %{authorize_binding: authorize}),
+    do: authorize.(auth)
+
+  defp authorize(%{ui_authorization: _}, _wire),
+    do: {:error, :unavailable}
+
+  defp authorize(%{authorize: authorize}, _wire), do: authorize.()
+  defp authorize(_request, _wire), do: :ok
 
   defp dispatch(
          exchange,
@@ -107,6 +126,9 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
       entry = %{
         schema: entry.output_schema,
+        revision: exchange.catalog.revision,
+        authorization: Map.take(target, [:authorize, :ui_authorization]),
+        properties: entry.input_schema["properties"],
         relay?: false,
         reservation: reservation,
         mode: mode,
@@ -130,12 +152,21 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
   end
 
   @doc "Accepts a reply for the originating stream and queues its exact receipt."
-  def receive_reply(exchange, id, %ActionReply{sequence: sequence, outcome: outcome}, bytes, at) do
+  def receive_reply(
+        exchange,
+        id,
+        %ActionReply{sequence: sequence, outcome: outcome},
+        bytes,
+        at,
+        wire \\ %{}
+      ) do
     with true <- sequence == exchange.sequence + 1 and sequence <= @max_sequence,
          {:ok, call} <- Map.fetch(exchange.pending, id),
          {:ok, settled, result, reservation} <- result(exchange.limits, call, outcome, bytes) do
       receipt =
         Protocol.provider_frame(id, :provider_action_receipt, %ActionReceipt{sequence: sequence})
+
+      exchange = release_unused_credit(exchange, call, settled, reservation)
 
       exchange = %{
         exchange
@@ -143,19 +174,44 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
           receipts: :queue.in({receipt, reservation}, exchange.receipts)
       }
 
-      {:ok, accept_reply(exchange, id, call, settled, result, at)}
+      {:ok, accept_reply(exchange, id, call, settled, result, at, wire)}
     else
       _ -> {:error, :invalid_envelope}
     end
   end
 
-  defp accept_reply(exchange, id, call, true, result, at) do
-    finish(call, if(at >= call.deadline, do: {:error, :outcome_unknown}, else: result))
+  defp release_unused_credit(exchange, %{mode: :ASYNC, relay?: false}, true, {1, _}) do
+    %{exchange | slots: exchange.slots - 1, bytes: exchange.bytes - @small_reply_bytes}
+  end
+
+  defp release_unused_credit(exchange, _call, _settled, _reservation), do: exchange
+
+  defp accept_reply(exchange, id, call, true, result, at, wire) do
+    result =
+      cond do
+        at >= call.deadline -> {:error, :outcome_unknown}
+        is_nil(call.from) -> nil
+        true -> disclose(result, call, exchange.catalog.revision, wire)
+      end
+
+    finish(call, result)
     %{exchange | pending: Map.delete(exchange.pending, id)}
   end
 
-  defp accept_reply(exchange, id, call, false, _result, _at),
+  defp accept_reply(exchange, id, call, false, _result, _at, _wire),
     do: put_in(exchange.pending[id], %{call | relay?: true})
+
+  defp disclose({:error, %ProviderFailure{} = failure}, call, revision, wire) do
+    if call.revision == revision and map_size(call.authorization) > 0 and
+         failure.code not in [:PERMISSION_DENIED, :UNKNOWN_ACTION] and
+         authorize(call.authorization, wire) == :ok do
+      {:error, failure}
+    else
+      {:error, ProviderFailure.reason(failure)}
+    end
+  end
+
+  defp disclose(result, _call, _revision, _wire), do: result
 
   @doc "Hands the next receipt to the stream writer and releases the corresponding reservation."
   def take_receipt(exchange) do
@@ -186,14 +242,23 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
     end
   end
 
-  @doc "Discards all correlation on disconnect. An admitted Action may have run."
-  def disconnect(exchange) do
+  @doc "Releases callers when the stream loses authority while preserving terminal receipts."
+  def retire(exchange) do
     for {_, from} <- :queue.to_list(exchange.waiting),
         do: GenServer.reply(from, {:error, :unavailable})
 
-    for {_id, call} <- exchange.pending, do: finish(call, {:error, :outcome_unknown})
+    exchange = Enum.reduce(Map.keys(exchange.pending), exchange, &expire(&2, &1))
+    %{exchange | waiting: :queue.new(), catalog: %ProviderCatalog{}}
+  end
+
+  @doc "Discards all correlation on disconnect. An admitted Action may have run."
+  def disconnect(exchange) do
+    retire(exchange)
     %__MODULE__{}
   end
+
+  defp resolve(catalog, %{catalog_revision: revision}) when revision != catalog.revision,
+    do: {:error, :unavailable}
 
   defp resolve(catalog, %{key: key, version: version, contract: contract}) do
     case Map.fetch(catalog.entries, key) do
@@ -263,17 +328,22 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
     end
   end
 
-  defp result(limits, call, {:failure, %ActionFailure{} = failure}, bytes)
-       when bytes <= @small_reply_bytes do
-    if valid_failure?(failure) and valid_effects?(call, failure.effects_may_have_occurred) do
-      reason = if failure.effects_may_have_occurred, do: :outcome_unknown, else: failure.code
+  defp result(limits, call, {:failure, %ActionFailure{} = failure}, bytes) do
+    structured? = ProviderFailure.structured?(failure, call)
 
+    limit =
+      if structured?,
+        do: min(@validation_reply_bytes, limits.max_reply_envelope_bytes),
+        else: @small_reply_bytes
+
+    if bytes <= limit and valid_failure?(failure) and
+         valid_effects?(call, failure.effects_may_have_occurred) do
       reservation =
-        if call.mode == :ASYNC and not call.relay?,
+        if call.mode == :ASYNC and not call.relay? and not structured?,
           do: call.reservation,
           else: {1, limits.max_reply_envelope_bytes}
 
-      {:ok, true, {:error, reason}, reservation}
+      {:ok, true, {:error, ProviderFailure.from_wire(failure, call)}, reservation}
     end
   end
 

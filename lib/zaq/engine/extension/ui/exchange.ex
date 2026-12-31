@@ -6,7 +6,7 @@ defmodule Zaq.Engine.Extension.UI.Exchange do
   alias Zaq.Engine.Extension.UI.{Reply, Value}
 
   @max_pending 4
-  defstruct [:limit, revision: 0, pending: %{}]
+  defstruct [:limit, bindings?: false, revision: 0, pending: %{}]
 
   def timeout_ms(:discover, %UiDiscover{}), do: 5_000
   def timeout_ms(:render, %UiRender{}), do: 10_000

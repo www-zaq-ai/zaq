@@ -6,6 +6,7 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
 
   use ZaqWeb, :live_view
 
+  alias Zaq.Engine.Extension
   alias ZaqWeb.Components.BOLayout
   alias ZaqWeb.Components.DesignSystem.CardShell
   alias ZaqWeb.Components.ExtensionUI.{Client, Host, PageRoute}
@@ -14,6 +15,8 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
 
   @impl true
   def mount(_params, _session, socket) do
+    if connected?(socket), do: Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_bindings_topic())
+
     {:ok,
      socket
      |> put_private(:extension_catalog_listener, true)
@@ -45,6 +48,11 @@ defmodule ZaqWeb.Live.BO.ExtensionPageLive do
   end
 
   def handle_info(:extension_page_denied, socket), do: {:noreply, unavailable(socket, nil)}
+
+  def handle_info({:extension_ui_bindings_changed, server}, socket) do
+    send_update(Host, id: @host_id, bindings_changed: server)
+    {:noreply, socket}
+  end
 
   def handle_info({:bo_authorization_changed, _scope}, socket),
     do: {:noreply, resolve_page(socket, :authorization)}

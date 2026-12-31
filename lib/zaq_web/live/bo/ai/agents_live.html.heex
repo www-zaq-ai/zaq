@@ -95,10 +95,7 @@
 
     <% selected_keys = @form[:enabled_tool_keys].value || [] %>
     <% selected_mcp_ids = @form[:enabled_mcp_endpoint_ids].value || [] %>
-    <% unselected_tool_options =
-      @tools
-      |> Enum.reject(&(&1.key in selected_keys))
-      |> Enum.map(&{"#{&1.label} (#{&1.key})", &1.key}) %>
+    <% unselected_tool_options = tool_options(@tools, selected_keys) %>
     <% unselected_mcp_options =
       @mcp_endpoints
       |> Enum.filter(&(&1.status == "enabled"))

@@ -11,4 +11,9 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.UiView do
   field(:view_revision, 3, type: :bytes, json_name: "viewRevision")
   field(:root_node_id, 4, type: :uint32, json_name: "rootNodeId")
   field(:nodes, 5, repeated: true, type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiNode)
+
+  field(:action_bindings, 6,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiActionBindings,
+    json_name: "actionBindings"
+  )
 end

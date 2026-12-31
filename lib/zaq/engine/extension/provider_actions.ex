@@ -1,7 +1,7 @@
 defmodule Zaq.Engine.Extension.ProviderActions do
   @moduledoc """
-  Authorizes exact provider Action references and exposes granted local Jido
-  entries. The peer never chooses the callback or the ZAQ execution principal.
+  Authorizes catalog discovery and exact provider Action references. The peer
+  never chooses the local Jido callback or the ZAQ execution principal.
   """
 
   alias Jido.Action.Catalog.Entry
@@ -20,6 +20,8 @@ defmodule Zaq.Engine.Extension.ProviderActions do
   alias Zaq.Identity.ExecutionActor
   alias Zaq.NodeRouter
 
+  @schedule_subject "gateway"
+
   @doc "Handles confidential Engine requests from the supported host entry points."
   def handle_event(%Event{} = event) do
     response =
@@ -34,10 +36,10 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
   @doc "Pins a scheduled target to the catalog of the authenticated calling stream."
   def schedule_target({runtime, generation}, key, params) do
-    with {:ok, owner, entries} <- Extension.provider_origin(runtime, generation),
+    with {:ok, entries} <- Extension.provider_origin(runtime, generation),
          {:ok, entry} <- Map.fetch(entries, key),
          true <- ProviderSchema.valid?(entry.input_schema, params) do
-      {:ok, owner, reference(owner, key, entry)}
+      {:ok, @schedule_subject, reference(key, entry)}
     else
       _ -> {:error, :action_not_authorized}
     end
@@ -46,30 +48,28 @@ defmodule Zaq.Engine.Extension.ProviderActions do
   def schedule_target(_, _key, _params), do: {:error, :action_not_authorized}
 
   defp request(%{operation: :entries, keys: keys}, _actor) when is_list(keys) do
-    with {:ok, owner, entries} <- Extension.provider_catalog() do
+    with {:ok, entries} <- Extension.provider_catalog() do
       requested = MapSet.new(keys)
 
       tools =
         for {key, entry} <- entries,
-            reference = reference(owner, key, entry),
+            reference = reference(key, entry),
             Enum.any?([reference, key, tool_name(key)], &MapSet.member?(requested, &1)),
-            do: tool(reference, entry, owner)
+            do: tool(reference, entry)
 
       {:ok, tools}
     end
   end
 
   defp request(%{operation: :browse}, actor) do
-    with {:ok, %{role: %{name: "super_admin"}}} <- BOActor.current_user(actor),
-         {:ok, owner, entries} <- Extension.provider_catalog() do
+    with :ok <- BOActor.authorize_super_admin(actor),
+         {:ok, entries} <- Extension.provider_catalog() do
       {:ok,
        Enum.map(entries, fn {key, entry} ->
          entry
-         |> Map.drop([:output_schema, :input_schema])
-         |> Map.put(:reference, reference(owner, key, entry))
+         |> Map.take([:key, :name, :description, :version])
+         |> Map.put(:reference, reference(key, entry))
        end)}
-    else
-      _ -> {:error, :unavailable}
     end
   end
 
@@ -86,25 +86,28 @@ defmodule Zaq.Engine.Extension.ProviderActions do
        )
        when is_map(params) and is_map(lineage) and is_map(provenance) do
     with {:ok, actor} <- ExecutionActor.validate(actor),
-         {:ok, owner, entry} <- lookup(reference),
-         :ok <- authorize(source, reference, actor, owner),
+         {:ok, entry} <- lookup(reference),
+         :ok <- authorize(source, reference, actor),
          {:ok, context} <- ExternalActionContext.project(actor, source, lineage, provenance) do
       target = %{
-        owner: owner,
         key: entry.key,
         version: entry.version,
-        contract: ProviderCatalog.contract(entry)
+        contract: ProviderCatalog.contract(entry),
+        authorize: fn -> authorize(source, reference, actor) end
       }
 
-      Extension.provider_execute(target, params, context)
+      with {:ok, _} = result <- Extension.provider_execute(target, params, context),
+           :ok <- target.authorize.() do
+        result
+      end
     end
   end
 
   defp request(_, _actor), do: {:error, :invalid_argument}
 
-  defp authorize(:schedule, _reference, %{kind: :system, subject: owner}, owner), do: :ok
+  defp authorize(:schedule, _reference, %{kind: :system, subject: @schedule_subject}), do: :ok
 
-  defp authorize(source, reference, actor, _owner) when source in [:agent, :schedule] do
+  defp authorize(source, reference, actor) when source in [:agent, :schedule] do
     if current_actor?(actor) do
       %{response: response} =
         Event.new(%{action_key: reference}, :agent,
@@ -119,14 +122,14 @@ defmodule Zaq.Engine.Extension.ProviderActions do
     end
   end
 
-  defp authorize(:workflow, _reference, actor, _owner) do
+  defp authorize(:workflow, _reference, actor) do
     case BOActor.current_user(actor) do
       {:ok, %{role: %{name: "super_admin"}}} -> :ok
       _ -> {:error, :action_not_authorized}
     end
   end
 
-  defp authorize(_source, _reference, _actor, _owner), do: {:error, :action_not_authorized}
+  defp authorize(_source, _reference, _actor), do: {:error, :action_not_authorized}
 
   defp current_actor?(%{person: %{id: id}}),
     do: not is_nil(People.get_active_literal_person(id))
@@ -139,19 +142,19 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
   defp lookup(reference) do
     with true <- Contract.reference?(reference),
-         {:ok, owner, entries} <- Extension.provider_catalog(),
+         {:ok, entries} <- Extension.provider_catalog(),
          {_key, entry} <-
-           Enum.find(entries, fn {key, entry} -> reference(owner, key, entry) == reference end) do
-      {:ok, owner, entry}
+           Enum.find(entries, fn {key, entry} -> reference(key, entry) == reference end) do
+      {:ok, entry}
     else
       _ -> {:error, :unavailable}
     end
   end
 
-  defp reference(owner, key, entry),
-    do: ProviderCatalog.reference(owner, key, entry.version, ProviderCatalog.contract(entry))
+  defp reference(key, entry),
+    do: ProviderCatalog.reference(key, entry.version, ProviderCatalog.contract(entry))
 
-  defp tool(reference, entry, owner) do
+  defp tool(reference, entry) do
     Entry.from_module!(ExternalAction,
       id: reference,
       name: tool_name(entry.key),
@@ -163,7 +166,7 @@ defmodule Zaq.Engine.Extension.ProviderActions do
       metadata: %{
         single_attempt: true,
         confidential: true,
-        schedule_owner: owner,
+        schedule_owner: @schedule_subject,
         prepare_params: &ProviderSchema.prepare_params/2
       },
       input_schema: entry.input_schema,

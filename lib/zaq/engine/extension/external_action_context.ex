@@ -27,7 +27,9 @@ defmodule Zaq.Engine.Extension.ExternalActionContext do
                  schedule_id)a
 
   @doc "Builds a wire context from a separately authorized actor and trusted facts."
-  def project(actor, source, lineage, provenance) do
+  def project(actor, source, lineage, provenance)
+      when is_map(lineage) and not is_struct(lineage) and is_map(provenance) and
+             not is_struct(provenance) do
     with {:ok, actor} <- ExecutionActor.validate(actor),
          {:ok, {kind, identity}} <- ExecutionActor.identity(actor),
          {:ok, execution_source} <- Map.fetch(@source, source),
@@ -56,9 +58,16 @@ defmodule Zaq.Engine.Extension.ExternalActionContext do
     end
   end
 
+  def project(_, _, _, _), do: {:error, :invalid_argument}
+
   defp invocation(lineage) do
     id = lineage[:tool_call_id]
-    path = lineage[:tool_invocation_path] || []
+
+    path =
+      case lineage[:tool_invocation_path] do
+        nil -> []
+        supplied -> supplied
+      end
 
     if path == [] or valid_path?(path, id) do
       {:ok,

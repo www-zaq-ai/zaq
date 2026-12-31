@@ -20,4 +20,15 @@ defmodule Zaq.Accounts.BOActor do
   end
 
   def current_user(_actor, _opts), do: {:error, :unauthorized}
+
+  @doc "Checks the current super administrator and the session that supplied the actor."
+  def authorize_super_admin(%{user_id: id, bo_session_nonce: nonce} = actor)
+      when id in 1..9_223_372_036_854_775_807 do
+    case current_user(actor) do
+      {:ok, %{bo_session_nonce: ^nonce, role: %{name: "super_admin"}}} -> :ok
+      _ -> {:error, :action_not_authorized}
+    end
+  end
+
+  def authorize_super_admin(_actor), do: {:error, :action_not_authorized}
 end

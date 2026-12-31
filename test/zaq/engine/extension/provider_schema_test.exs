@@ -2,7 +2,9 @@ defmodule Zaq.Engine.Extension.ProviderSchemaTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Zaq.Contracts.ActionInvocation
   alias Zaq.Engine.Extension.{ExternalActionContext, ProviderSchema}
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.ExternalActionContext, as: WireContext
 
   property "required presence distinguishes false and zero from absent or coerced input" do
     schema = %{
@@ -74,5 +76,95 @@ defmodule Zaq.Engine.Extension.ProviderSchemaTest do
 
     assert {:error, :invalid_argument} =
              ExternalActionContext.project(nil, :agent, lineage, provenance)
+  end
+
+  test "projects each additional principal and source without copying private identity metadata" do
+    for {actor, source, actor_type, actor_id, execution_source} <- [
+          {%{person_id: 17}, :agent, :ACTOR_TYPE_PERSON, "17", :EXECUTION_SOURCE_AGENT},
+          {%{kind: :bo_user, subject: "private-subject", user_id: 41}, :back_office,
+           :ACTOR_TYPE_BO_USER, "41", :EXECUTION_SOURCE_BACK_OFFICE},
+          {%{kind: :anonymous, subject: "private-subject"}, :workflow, :ACTOR_TYPE_ANONYMOUS, nil,
+           :EXECUTION_SOURCE_WORKFLOW},
+          {%{kind: :system, subject: "private-subject"}, :schedule, :ACTOR_TYPE_SYSTEM, nil,
+           :EXECUTION_SOURCE_SCHEDULE},
+          {%{kind: :system, subject: "private-subject"}, :system, :ACTOR_TYPE_SYSTEM, nil,
+           :EXECUTION_SOURCE_SYSTEM}
+        ] do
+      assert {:ok,
+              %WireContext{
+                actor_type: ^actor_type,
+                actor_id: ^actor_id,
+                execution_source: ^execution_source
+              }} = ExternalActionContext.project(actor, source, %{}, %{})
+    end
+  end
+
+  property "only allowlisted trusted facts survive context projection" do
+    check all(
+            value <- string(:alphanumeric, min_length: 1),
+            is_dm <- boolean(),
+            index <- integer(0..80)
+          ) do
+      actor = %{person_id: 17, name: value, team_ids: [42]}
+      lineage = %{tool_call_id: "call", tool_invocation_path: ["call"], tool_entry_id: value}
+
+      provenance = %{
+        is_dm: is_dm,
+        workflow_step_index: index,
+        actor_id: value,
+        arguments: %{unexpected: value},
+        callback: fn -> value end,
+        credentials: value
+      }
+
+      assert {:ok,
+              %WireContext{
+                actor_type: :ACTOR_TYPE_PERSON,
+                actor_id: "17",
+                execution_source: :EXECUTION_SOURCE_AGENT,
+                tool_call_id: "call",
+                tool_invocation_path: ["call"],
+                is_dm: is_dm,
+                workflow_step_index: index
+              }} == ExternalActionContext.project(actor, :agent, lineage, provenance)
+    end
+  end
+
+  test "rejects malformed or oversized lineage and bounds the encoded context" do
+    actor = %{person_id: 17}
+    path = [String.duplicate("r", 256) | Enum.map(1..15, fn _ -> Ecto.UUID.generate() end)]
+    tool_call_id = ActionInvocation.id(path)
+    lineage = %{tool_call_id: tool_call_id, tool_invocation_path: path}
+
+    assert {:ok, %WireContext{tool_invocation_path: ^path, tool_call_id: ^tool_call_id}} =
+             ExternalActionContext.project(actor, :agent, lineage, %{})
+
+    for invalid_path <- [false, %{}, ["different"], path ++ [Ecto.UUID.generate()]] do
+      assert {:error, :invalid_argument} =
+               ExternalActionContext.project(
+                 actor,
+                 :agent,
+                 %{lineage | tool_invocation_path: invalid_path},
+                 %{}
+               )
+    end
+
+    assert {:error, :invalid_argument} = ExternalActionContext.project(actor, :agent, [], %{})
+
+    assert {:error, :invalid_argument} =
+             ExternalActionContext.project(actor, :agent, lineage, nil)
+
+    large_value = String.duplicate("a", 256)
+
+    provenance =
+      Map.new(
+        ~w(conversation_id execution_id user_message_id channel_provider channel_config_id channel_id
+           thread_id message_id workflow_id workflow_run_id workflow_step_id workflow_step_name
+           schedule_id)a,
+        &{&1, large_value}
+      )
+
+    assert {:error, :invalid_argument} =
+             ExternalActionContext.project(actor, :agent, lineage, provenance)
   end
 end

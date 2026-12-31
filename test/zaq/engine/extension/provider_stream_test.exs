@@ -1,24 +1,41 @@
 defmodule Zaq.Engine.Extension.ProviderStreamTest do
   use Zaq.DataCase, async: false
 
+  import Phoenix.ConnTest, only: [build_conn: 0, get: 2, init_test_session: 2]
+  import Phoenix.LiveViewTest
   import Zaq.ActionScheduleFixtures
   import Zaq.SystemConfigFixtures, only: [ai_credential_fixture: 1]
 
   alias Jido.AI.Reasoning.ReAct
   alias Jido.AI.Turn
   alias Jido.Tools.Basic.Increment
+  alias Zaq.ActionCatalog
   alias Zaq.Agent.{Factory, ServerManager}
+  alias Zaq.Agent.Skills
   alias Zaq.Agent.Tools.{ActionContract, Registry}
+  alias Zaq.Contracts.ExternalAction, as: ExternalActionContract
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ActionSchedules.Worker
   alias Zaq.Engine.Extension
-  alias Zaq.Engine.Extension.{ActionProtocol, ProviderCatalog, ProviderExchange}
+
+  alias Zaq.Engine.Extension.{
+    ActionProtocol,
+    Credentials,
+    ExternalAction,
+    ProviderCatalog,
+    ProviderExchange
+  }
+
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.StepRunner
+  alias Zaq.Engine.Workflows.Test.{Noop, NotifyThenBlock, OkAction, SignalListener}
   alias Zaq.Event
+  alias Zaq.NodeRouter
+  alias Zaq.Repo
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     ActionDescription,
+    ActionFailure,
     ActionMetadata,
     ActionReceipt,
     ActionReply,
@@ -30,21 +47,19 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     GatewayHello,
     HealthRequest,
     ListActions,
-    Relayed
+    Relayed,
+    TlsRotation
   }
 
   alias Zaq.ExtensionGateway
+  alias Zaq.ExtensionGateway.Certificates
   alias Zaq.TestSupport.{MultiAgentOpenAIStub, OpenAIStub}
 
   @moduletag capture_log: true
-  @epoch "00000000-0000-4000-8000-000000000001"
+  @endpoint ZaqWeb.Endpoint
+  @schedule_subject "gateway"
 
-  defmodule Config do
-    def get(:zaq, :extension_action_trust_epoch, _default, opts), do: opts[:trust_epoch]
-    def get(app, key, default, _opts), do: Application.get_env(app, key, default)
-  end
-
-  setup do
+  setup context do
     directory = Path.join(System.tmp_dir!(), "zp-#{System.unique_integer([:positive])}")
     settings = ExtensionGateway.certificates!(directory)
 
@@ -52,12 +67,18 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
 
     hello = %GatewayHello{
       selected_version: 1,
-      capabilities: ~w(health.v1 actions.v1 actions.providers.v1),
+      capabilities:
+        Map.get(
+          context,
+          :capabilities,
+          ~w(health.v1 actions.v1 actions.providers.v1 validation.v1)
+        ),
       max_envelope_bytes: 262_144,
       action_limits: action_limits
     }
 
-    gateway = ExtensionGateway.start!(directory, hello: {:hello, hello})
+    gateway =
+      ExtensionGateway.start!(directory, hello: {:hello, hello}, notify: {:handover, self()})
 
     on_exit(fn ->
       ExtensionGateway.stop(gateway)
@@ -65,20 +86,423 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     end)
 
     runtime =
-      start_supervised!(
-        {Extension,
-         name: nil,
-         settings: settings,
-         config: Config,
-         trust_epoch: @epoch,
-         poll_interval_ms: 60_000}
-      )
+      start_supervised!({Extension, name: nil, settings: settings, poll_interval_ms: 60_000})
 
     set_runtime(runtime)
     assert_receive {:gateway_connected, ^gateway, handler}, 3_000
     assert_receive {:gateway_request, ^gateway, ^handler, %HealthRequest{}}, 3_000
 
-    %{gateway: gateway, runtime: runtime, handler: handler}
+    %{gateway: gateway, runtime: runtime, handler: handler, settings: settings, hello: hello}
+  end
+
+  test "the authenticated catalog is available without enrollment capability",
+       %{gateway: gateway, runtime: runtime} do
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
+    advertise(gateway, 7, [declaration()])
+    assert %{key: "gateway.test.read"} = target(runtime)
+    refute_received {:gateway_enrollment_request, ^gateway, _, _}
+  end
+
+  test "authorized catalog discovery distinguishes unavailable, empty and advertised Actions",
+       ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    action = declaration()
+
+    assert {:error, :unavailable} = ActionCatalog.browse(actor)
+
+    advertise(ctx.gateway, 1, [action])
+    entry = target(ctx.runtime)
+
+    reference = ProviderCatalog.reference(entry.key, entry.version, entry.contract)
+
+    assert {:ok, [descriptor]} = ActionCatalog.browse(actor)
+
+    assert descriptor == %{
+             reference: reference,
+             key: entry.key,
+             name: "Read",
+             description: "Read test status",
+             version: "1"
+           }
+
+    advertise(ctx.gateway, 2, [])
+    assert :empty = await(fn -> if ActionCatalog.browse(actor) == {:ok, []}, do: :empty end)
+    assert {:error, {:unknown_action, ^reference}} = ActionCatalog.resolve_reference(reference)
+
+    renamed = %{action | metadata: %{action.metadata | name: "Read status"}}
+    advertise(ctx.gateway, 3, [renamed])
+    _ = target(ctx.runtime)
+    assert {:ok, [%{reference: ^reference, name: "Read status"}]} = ActionCatalog.browse(actor)
+  end
+
+  test "catalog discovery preserves distinct references for Actions sharing a display name",
+       ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    action = declaration()
+    other = %{action | metadata: %{action.metadata | key: "gateway.test.other"}}
+
+    advertise(ctx.gateway, 1, [action, other])
+    _ = target(ctx.runtime)
+    assert {:ok, [%{name: "Read"}, %{name: "Read"}] = actions} = ActionCatalog.browse(actor)
+    assert actions |> Enum.map(& &1.reference) |> Enum.uniq() |> length() == 2
+
+    advertise(ctx.gateway, 2, [])
+    assert :empty = await(fn -> if ActionCatalog.browse(actor) == {:ok, []}, do: :empty end)
+    advertise(ctx.gateway, 3, [other, action])
+    _ = target(ctx.runtime)
+    assert {:ok, reordered} = ActionCatalog.browse(actor)
+    assert MapSet.new(reordered) == MapSet.new(actions)
+  end
+
+  test "catalog discovery rechecks the trusted BO identity and role", ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    staff = user_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    advertise(ctx.gateway, 1, [declaration()])
+    _ = target(ctx.runtime)
+
+    for unauthorized <- [
+          nil,
+          %{person_id: nil, skip_permissions: true},
+          %{user_id: admin.id},
+          %{actor | bo_session_nonce: Ecto.UUID.generate()},
+          %{user_id: staff.id, bo_session_nonce: staff.bo_session_nonce, skip_permissions: true}
+        ] do
+      assert {:error, :action_not_authorized} = ActionCatalog.browse(unauthorized)
+    end
+
+    assert {:ok, [_descriptor]} = ActionCatalog.browse(actor)
+
+    non_confidential = ExternalActionContract.event(:browse, %{}, actor)
+
+    non_confidential = %{
+      non_confidential
+      | opts: Keyword.delete(non_confidential.opts, :confidential)
+    }
+
+    assert %{request: nil, response: {:error, :action_not_authorized}} =
+             NodeRouter.dispatch(non_confidential)
+
+    nonce = Ecto.UUID.generate()
+    admin = Repo.update!(Ecto.Changeset.change(admin, bo_session_nonce: nonce))
+    assert {:error, :action_not_authorized} = ActionCatalog.browse(actor)
+    assert {:ok, [_descriptor]} = ActionCatalog.browse(%{actor | bo_session_nonce: nonce})
+
+    Repo.update!(Ecto.Changeset.change(admin, role_id: staff.role_id))
+
+    assert {:error, :action_not_authorized} =
+             ActionCatalog.browse(%{actor | bo_session_nonce: nonce})
+  end
+
+  test "Agent and Skill saves require current authorization for external grants", ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    advertise(ctx.gateway, 1, [declaration()])
+    _ = target(ctx.runtime)
+    assert {:ok, [%{reference: reference}]} = ActionCatalog.browse(actor)
+
+    agent_attrs = %{
+      name: "Catalog Agent",
+      job: "Read a status",
+      model: "test",
+      credential_id: ai_credential_fixture(%{}).id,
+      enabled_tool_keys: [reference]
+    }
+
+    skill_attrs = %{
+      name: "catalog-reader",
+      body: "Read a status",
+      description: "Test status reader",
+      provided_tool_keys: [reference]
+    }
+
+    assert {:error, rejected_agent} = Zaq.Agent.create_agent(agent_attrs)
+    assert errors_on(rejected_agent).enabled_tool_keys != []
+    assert {:error, rejected_skill} = Skills.create_skill(skill_attrs)
+    assert errors_on(rejected_skill).provided_tool_keys != []
+
+    create_agent =
+      Event.new(%{attrs: agent_attrs}, :agent,
+        actor: actor,
+        opts: [action: :configured_agent_created, confidential: true]
+      )
+
+    create_skill =
+      Event.new(%{attrs: skill_attrs}, :agent,
+        actor: actor,
+        opts: [action: :agent_skill_created, confidential: true]
+      )
+
+    assert %{response: {:ok, agent}} = NodeRouter.dispatch(create_agent)
+    assert %{response: {:ok, skill}} = NodeRouter.dispatch(create_skill)
+
+    assert {:ok, native_agent} =
+             Zaq.Agent.create_agent(%{agent_attrs | name: "Native only", enabled_tool_keys: []})
+
+    attrs = %{enabled_skill_ids: [skill.id]}
+    assert {:error, rejected_attachment} = Zaq.Agent.update_agent(native_agent, attrs)
+    assert errors_on(rejected_attachment).enabled_skill_ids != []
+
+    attach =
+      Event.new(%{id: native_agent.id, attrs: attrs}, :agent,
+        actor: actor,
+        opts: [action: :configured_agent_updated, confidential: true]
+      )
+
+    assert %{response: {:ok, %{agent: attached}}} = NodeRouter.dispatch(attach)
+    assert attached.enabled_tool_keys == []
+    assert attached.enabled_skill_ids == [skill.id]
+
+    advertise(ctx.gateway, 2, [])
+    assert :empty = await(fn -> if ActionCatalog.browse(actor) == {:ok, []}, do: :empty end)
+
+    assert {:ok, %{enabled_tool_keys: [^reference]}} =
+             Zaq.Agent.update_agent(agent, %{job: "Read a different status"})
+
+    assert {:ok, %{provided_tool_keys: [^reference]}} =
+             Skills.update_skill(skill, %{description: "Read test status"})
+
+    assert {:error, _} =
+             Zaq.Agent.update_agent(attached, %{enabled_tool_keys: [reference]}, actor)
+
+    assert {:error, _} = Skills.update_skill(skill, %{provided_tool_keys: []})
+
+    assert {:ok, %{provided_tool_keys: []}} =
+             Skills.update_skill(skill, %{provided_tool_keys: []}, actor)
+
+    assert {:error, rejected_stale_save} =
+             Skills.update_skill(skill, %{provided_tool_keys: [reference]})
+
+    assert errors_on(rejected_stale_save).provided_tool_keys != []
+  end
+
+  test "both editors discover and save external Actions through their existing tool picker",
+       ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    conn = init_test_session(build_conn(), actor)
+    advertise(ctx.gateway, 1, [declaration()])
+    _ = target(ctx.runtime)
+    assert {:ok, [%{reference: reference}]} = ActionCatalog.browse(actor)
+    credential = ai_credential_fixture(%{provider: "openai"})
+
+    assert {:ok, agents, _} = live(conn, "/bo/agents")
+    render_click(agents, "new_agent", %{})
+    render_click(agents, "open_tools_picker", %{})
+    assert has_element?(agents, "#agent-tools-picker-form", "Read")
+    render_change(agents, "add_tool_from_picker", %{"tool_key" => "gateway.test.read"})
+    refute has_element?(agents, "[data-selected-tool-key='gateway.test.read']")
+    render_change(agents, "add_tool_from_picker", %{"tool_key" => reference})
+    assert has_element?(agents, "[data-selected-tool-key='#{reference}']", "Read test status")
+
+    agents
+    |> form("#configured-agent-form",
+      configured_agent: %{
+        name: "Catalog editor agent",
+        job: "Read a status",
+        credential_id: credential.id,
+        model: "gpt-4.1-mini"
+      }
+    )
+    |> render_submit()
+
+    assert {:ok, %{enabled_tool_keys: [^reference]}} =
+             Zaq.Agent.get_agent_by_name("Catalog editor agent")
+
+    assert {:ok, skills, _} = live(conn, "/bo/skills")
+    render_click(skills, "new_skill", %{})
+    render_click(skills, "open_tools_picker", %{})
+    assert has_element?(skills, "#skill-tools-picker-form", "Read")
+    render_change(skills, "add_tool_from_picker", %{"tool_key" => reference})
+    assert has_element?(skills, "[data-selected-tool-key='#{reference}']", "Read test status")
+
+    skills
+    |> form("#skill-form",
+      skill: %{name: "catalog-editor-skill", body: "Read a status", description: "Test status"}
+    )
+    |> render_submit()
+
+    assert %{provided_tool_keys: [^reference]} =
+             skill =
+             Skills.get_active_skill_by_name("catalog-editor-skill")
+
+    advertise(ctx.gateway, 2, [])
+    assert :empty = await(fn -> if ActionCatalog.browse(actor) == {:ok, []}, do: :empty end)
+
+    assert render_click(skills, "select_skill", %{"id" => "#{skill.id}"}) =~
+             "Unavailable external Action"
+
+    advertise(ctx.gateway, 3, [declaration()])
+    _ = target(ctx.runtime)
+    render_click(skills, "open_tools_picker", %{})
+    assert has_element?(skills, "[data-selected-tool-key='#{reference}']", "Read test status")
+    render_click(skills, "remove_tool", %{"key" => reference})
+    refute has_element?(skills, "[data-selected-tool-key='#{reference}']")
+
+    skills |> form("#skill-form") |> render_submit()
+    assert %{provided_tool_keys: []} = Skills.get_active_skill_by_name(skill.name)
+  end
+
+  test "restart preserves exact references and rejects the previous stream as a schedule origin",
+       %{gateway: gateway, runtime: runtime, settings: settings} do
+    advertise(gateway, 7, [declaration()])
+    original = target(runtime)
+
+    generation = :sys.get_state(runtime).generation
+    :ok = stop_supervised(Extension)
+    next = start_supervised!({Extension, name: nil, settings: settings, poll_interval_ms: 60_000})
+
+    assert_receive {:gateway_connected, ^gateway, handler}, 3_000
+    assert_receive {:gateway_request, ^gateway, ^handler, %HealthRequest{}}, 3_000
+    advertise(gateway, 7, [declaration()])
+
+    assert ^original = target(next)
+    assert {:error, :unavailable} = Extension.provider_origin(next, generation)
+  end
+
+  test "a replacement Gateway preserves the exact reference and cannot disclose an old reply",
+       %{
+         gateway: gateway,
+         runtime: runtime,
+         handler: handler,
+         settings: [shared_root: root] = settings,
+         hello: hello
+       } do
+    advertise(gateway, 7, [declaration()])
+    original = target(runtime)
+    reference = ProviderCatalog.reference(original.key, original.version, original.contract)
+    agent = scheduling_agent_fixture([reference])
+    generation = :sys.get_state(runtime).generation
+
+    assert {:ok, job} =
+             ActionSchedules.schedule_action(
+               %{
+                 schedule_id: "survives-gateway-replacement",
+                 action_key: original.key,
+                 params: %{},
+                 scheduled_at: DateTime.add(DateTime.utc_now(), 3_600)
+               },
+               %{kind: :system, subject: @schedule_subject}
+             )
+
+    pending =
+      Task.async(fn ->
+        Extension.provider_execute(original, %{}, %ExternalActionContext{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: id, payload: {:provider_action_request, _}}},
+                   3_000
+
+    successor_dir = Path.join(root, "b")
+    successor_settings = Certificates.generate!(successor_dir)
+
+    successor =
+      ExtensionGateway.start!(successor_dir, hello: {:hello, hello}, notify: {:handover, self()})
+
+    Certificates.publish!(settings, successor_settings)
+    {:ok, credentials} = Credentials.load(root)
+
+    push(
+      gateway,
+      Ecto.UUID.generate(),
+      {:tls_rotation, %TlsRotation{credential_generation: credentials.generation}}
+    )
+
+    assert_receive {:gateway_control, ^gateway, ^handler, _, :handover_ready, pair}, 3_000
+    refute_received {:gateway_enrollment_request, ^successor, _, _}
+    push(gateway, Ecto.UUID.generate(), {:handover_commit, pair})
+    assert_receive {:gateway_control, ^successor, _, _, :handover_cutover_ack, ^pair}, 3_000
+    assert {:error, :outcome_unknown} = Task.await(pending)
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
+
+    push(
+      gateway,
+      id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: ^id,
+                      payload: {:provider_action_receipt, %ActionReceipt{sequence: 1}}
+                    }},
+                   3_000
+
+    advertise(successor, 7, [declaration()])
+    assert ^original = target(runtime)
+    assert {:error, :unavailable} = Extension.provider_origin(runtime, generation)
+    assert [%{id: ^reference}] = Registry.resolve_entries(agent.enabled_tool_keys)
+    assert {:ok, ^reference, _} = ActionContract.resolve(reference, :stored)
+
+    refute_received {:gateway_provider_frame, ^successor,
+                     %{payload: {:provider_action_request, _}}}
+
+    job = due_job(Repo.get!(Oban.Job, job.id))
+    callback = Task.async(fn -> Worker.perform(job) end)
+
+    assert_receive {:gateway_provider_frame, ^successor,
+                    %{request_id: callback_id, payload: {:provider_action_request, _}}},
+                   3_000
+
+    push(
+      successor,
+      callback_id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert {:ok, %{"ok" => true}} = Task.await(callback)
+  end
+
+  @tag capabilities: ~w(health.v1 actions.v1)
+  test "normal Engine startup offers validation once and allows forward-only selection", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    assert_received {:gateway_hello, ^gateway, %{capabilities: capabilities}}
+    assert Enum.count(capabilities, &(&1 == "validation.v1")) == 1
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
+  end
+
+  @tag capabilities: ~w(health.v1 actions.v1 actions.providers.v1 validation.v1)
+  test "a provider peer can select validation without UI bindings or startup flags", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    assert_received {:gateway_hello, ^gateway, %{capabilities: capabilities}}
+    assert "validation.v1" in capabilities
+    state = :sys.get_state(runtime)
+    refute state.ui.bindings?
+    advertise(gateway, 1, [declaration()])
+    assert target(runtime).key == "gateway.test.read"
+  end
+
+  @tag capabilities: ~w(health.v1 actions.v1)
+  test "a provider offer the peer did not select leaves legacy Actions enabled", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+
+    assert_received {:gateway_hello, ^gateway, %{capabilities: capabilities}}
+    assert "actions.providers.v1" in capabilities
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
+
+    id = Ecto.UUID.generate()
+
+    push(
+      gateway,
+      id,
+      {:action_request,
+       %ActionRequest{timeout_ms: 1_000, operation: {:list, %ListActions{page_size: 1}}}}
+    )
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %ActionReply{sequence: 1, outcome: {:listed, _}}},
+                   2_000
+
+    push(gateway, id, {:action_receipt, %ActionReceipt{sequence: 1}})
+    advertise(gateway, 7, [declaration()])
+
+    assert_receive {:gateway_rejection, ^gateway, %{code: :UNSUPPORTED_OPERATION}}, 1_000
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
   end
 
   test "renders concurrent inbound Actions while an outbound call awaits its receipt", ctx do
@@ -148,13 +572,13 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
                     }},
                    2_000
 
-    assert {:ok, @epoch, %{}} = Extension.provider_catalog(server: runtime)
+    assert {:ok, %{}} = Extension.provider_catalog(server: runtime)
   end
 
   test "calls waiting for the writer are bounded and rechecked before dispatch", ctx do
     advertise(ctx.gateway, 1, [declaration()])
     target = target(ctx.runtime)
-    {:ok, _, entries} = Extension.provider_catalog(server: ctx.runtime)
+    {:ok, entries} = Extension.provider_catalog(server: ctx.runtime)
     limits = %{ActionProtocol.offer(262_144) | max_concurrent: 1}
     catalog = %ProviderCatalog{revision: 1, entries: entries}
     exchange = %ProviderExchange{catalog: catalog, limits: limits}
@@ -189,6 +613,122 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
              await(fn ->
                if Extension.provider_catalog(server: runtime) == {:error, :unavailable}, do: :ok
              end)
+  end
+
+  test "withdrawal does not allow an incompatible contract to reuse the same version", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    action = declaration()
+    advertise(gateway, 1, [action])
+    _ = target(runtime)
+    advertise(gateway, 2, [])
+
+    assert :ok =
+             await(fn ->
+               if Extension.provider_catalog(server: runtime) == {:ok, %{}}, do: :ok
+             end)
+
+    changed = %{action | input_schema_json: declare_schema(%{"limit" => %{type: "integer"}})}
+    advertise(gateway, 3, [changed])
+
+    assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 1_000
+    assert {:error, :unavailable} = Extension.provider_catalog(server: runtime)
+  end
+
+  test "an authorized caller receives a private diagnostic and the original certainty", ctx do
+    advertise(ctx.gateway, 1, [declaration()])
+    target = Map.put(target(ctx.runtime), :authorize, fn -> :ok end)
+
+    for {mode, effects?, sequence} <- [{:SYNC, false, 1}, {:ASYNC, false, 2}, {:SYNC, true, 3}] do
+      task = start_failure_call(ctx, target, mode)
+      message = String.duplicate("é", 128)
+      assert {:error, detail} = finish_failure_call(ctx, task, sequence, effects?, message)
+
+      assert %{
+               code: :INVALID_ARGUMENT,
+               safe_message: ^message,
+               effects_may_have_occurred: ^effects?
+             } = detail
+
+      refute inspect(detail) =~ message
+    end
+  end
+
+  test "revoked callers and code-only callers never receive diagnostic text", ctx do
+    advertise(ctx.gateway, 1, [declaration()])
+    target = target(ctx.runtime)
+    {:ok, access} = Agent.start_link(fn -> :ok end)
+    authorized = Map.put(target, :authorize, fn -> Agent.get(access, & &1) end)
+    task = start_failure_call(ctx, authorized, :SYNC)
+    Agent.update(access, fn _ -> {:error, :action_not_authorized} end)
+    assert {:error, :outcome_unknown} = finish_failure_call(ctx, task, 1, true, "Private")
+
+    task = start_failure_call(ctx, target, :SYNC)
+    assert {:error, :INVALID_ARGUMENT} = finish_failure_call(ctx, task, 2, false, "Private")
+    Agent.stop(access)
+  end
+
+  test "a changed catalog revision withholds an authorized diagnostic", ctx do
+    advertise(ctx.gateway, 1, [declaration()])
+    target = Map.put(target(ctx.runtime), :authorize, fn -> :ok end)
+    task = start_failure_call(ctx, target, :SYNC)
+    advertise(ctx.gateway, 2, [declaration()])
+    assert {:error, :INVALID_ARGUMENT} = finish_failure_call(ctx, task, 1, false, "Private")
+  end
+
+  test "agent, workflow and schedule callbacks keep private diagnostics out of errors", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    advertise(gateway, 1, [declaration()])
+    target = target(runtime)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    agent = scheduling_agent_fixture([reference])
+    [entry] = Registry.resolve_entries(agent.enabled_tool_keys)
+    user = super_admin_fixture(%{must_change_password: false})
+    operator = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
+
+    calls = [
+      {:EXECUTION_SOURCE_AGENT, %{actor: scheduling_actor(agent)}},
+      {:EXECUTION_SOURCE_WORKFLOW,
+       %{
+         actor: operator,
+         action_entry: entry,
+         workflow_id: "workflow",
+         run_id: "run",
+         workflow_step_id: "step",
+         step_name: "check",
+         step_index: 0
+       }},
+      {:EXECUTION_SOURCE_SCHEDULE,
+       %{
+         actor: %{kind: :system, subject: @schedule_subject},
+         scheduled_action?: true,
+         schedule_id: "check"
+       }}
+    ]
+
+    for {{source, context}, sequence} <- Enum.with_index(calls, 1) do
+      task =
+        Task.async(fn -> ExternalAction.run(%{}, Map.put(context, :tool_entry_id, reference)) end)
+
+      assert_receive {:gateway_provider_frame, ^gateway,
+                      %{
+                        request_id: id,
+                        payload:
+                          {:provider_action_request,
+                           %{operation: {:execute, %{context: %{execution_source: ^source}}}}}
+                      }},
+                     2_000
+
+      effects? = sequence != 1
+      diagnostic = "Private validation detail"
+
+      assert {:error, %{retryable?: false} = error} =
+               finish_failure_call(ctx, {task, id}, sequence, effects?, diagnostic)
+
+      assert error.type == if(effects?, do: :outcome_unknown, else: :external_action_failed)
+      refute inspect(error) =~ diagnostic
+    end
+
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
   test "an ASYNC call receipts the relay and terminal independently", %{
@@ -276,7 +816,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
                    3_000
 
     job = Repo.get!(Oban.Job, Jason.decode!(json)["job_id"])
-    assert job.meta["provider_owner"] == @epoch
+    assert job.meta["provider_owner"] == @schedule_subject
     assert job.max_attempts == 1
     assert "enc:" <> _ = job.args["encrypted_params"]
     refute Map.has_key?(job.args, "params")
@@ -321,7 +861,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     advertise(ctx.gateway, 1, [declaration])
     target(ctx.runtime)
 
-    actor = %{kind: :system, subject: @epoch}
+    actor = %{kind: :system, subject: @schedule_subject}
 
     attrs = %{
       schedule_id: "pinned",
@@ -371,7 +911,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     %{runtime: runtime, gateway: gateway} = ctx
     advertise(gateway, 1, [declaration()])
     target = target(runtime)
-    reference = ProviderCatalog.reference(@epoch, target.key, target.version, target.contract)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
     agent = scheduling_agent_fixture([reference])
     actor = scheduling_actor(agent)
     assert [entry] = Registry.resolve_entries(agent.enabled_tool_keys)
@@ -592,6 +1132,81 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  test "a running Agent gets external tools from active Skills and loses the last grant", ctx do
+    admin = super_admin_fixture(%{must_change_password: false})
+    bo_actor = %{user_id: admin.id, bo_session_nonce: admin.bo_session_nonce}
+    advertise(ctx.gateway, 1, [declaration()])
+    _ = target(ctx.runtime)
+    assert {:ok, reference, entry} = ActionContract.resolve("gateway.test.read", :registered)
+
+    skills =
+      for name <- ~w(reader verifier) do
+        assert {:ok, skill} =
+                 Skills.create_skill(
+                   %{
+                     name: name,
+                     body: "Read a status",
+                     description: "Test status reader",
+                     provided_tool_keys: [reference]
+                   },
+                   bo_actor
+                 )
+
+        skill
+      end
+
+    model = "gpt-4.1-mini"
+    test_pid = self()
+
+    {_stub, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, body ->
+          names = body |> Jason.decode!() |> Map.fetch!("tools") |> Enum.map(& &1["name"])
+          send(test_pid, {:advertised_tools, names})
+          {200, MultiAgentOpenAIStub.text_sse("Done.", model)}
+        end,
+        self()
+      )
+
+    credential =
+      ai_credential_fixture(%{provider: "openai", endpoint: endpoint, api_key: "test-key"})
+
+    agent =
+      scheduling_agent_fixture(["basic.increment"], %{
+        credential_id: credential.id,
+        model: model,
+        enabled_skill_ids: Enum.map(skills, & &1.id),
+        model_max_context_tokens: 32_000
+      })
+
+    actor = scheduling_actor(agent)
+    server_id = "skill-grants-#{agent.id}"
+    on_exit(fn -> ServerManager.stop_server(agent, server_id) end)
+    assert {:ok, server} = ServerManager.ensure_server(agent, server_id, nil, actor: actor)
+
+    ask = fn ->
+      assert {:ok, request} = Factory.ask_with_config(server, "Read", agent)
+      assert {:ok, "Done."} = Factory.await(request, timeout: 10_000)
+      assert_receive {:advertised_tools, names}, 2_000
+      assert Increment.name() in names
+      Enum.count(names, &(&1 == entry.name))
+    end
+
+    assert :ok = Zaq.Agent.authorize_registered_tool(agent.id, reference)
+    assert ask.() == 1
+    [first, second] = skills
+    assert {:ok, _} = Skills.update_skill(first, %{active: false})
+    assert ask.() == 1
+    assert {:ok, _} = Skills.update_skill(second, %{active: false})
+    assert ask.() == 0
+
+    assert {:error, :action_not_authorized} =
+             Zaq.Agent.authorize_registered_tool(agent.id, reference)
+
+    assert {:error, :action_not_authorized} =
+             Factory.ask_with_config(server, "Override", agent, tools: [entry])
+  end
+
   for translator <- [Zaq.Agent.Tools.Workflow.Iterate, Zaq.Agent.Tools.Workflow.Batch] do
     @translator translator
     test "#{inspect(translator)} binds a declared business field without interning its name",
@@ -668,7 +1283,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     %{runtime: runtime, gateway: gateway} = ctx
     advertise(gateway, 1, [declaration()])
     target = target(runtime)
-    reference = ProviderCatalog.reference(@epoch, target.key, target.version, target.contract)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
     user = super_admin_fixture(%{must_change_password: false})
     actor = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
 
@@ -753,6 +1368,222 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  describe "external Action availability in an imported workflow" do
+    setup ctx do
+      action = %{declaration() | input_schema_json: declare_schema(%{"ok" => %{type: "boolean"}})}
+
+      advertise(ctx.gateway, 1, [action])
+      _ = target(ctx.runtime)
+      assert {:ok, reference, _entry} = ActionContract.resolve("gateway.test.read", :registered)
+
+      user = super_admin_fixture(%{must_change_password: false})
+      actor = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
+      source_event = Event.new(%{}, :engine, actor: actor)
+      {first_action, first_output} = Map.get(ctx, :first_step, {Noop, "noop"})
+      test_pid = self()
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event ->
+        if event.name == :workflow, do: send(test_pid, {:workflow_event, event.request})
+        event
+      end)
+
+      assert {:ok, workflow} =
+               Workflows.import_workflow(%{
+                 "name" => "External Action availability",
+                 "nodes" => [
+                   %{
+                     "name" => "prepare",
+                     "type" => "action",
+                     "index" => 0,
+                     "module" => inspect(first_action)
+                   },
+                   %{"name" => "fetch", "type" => "action", "index" => 1, "module" => reference},
+                   %{
+                     "name" => "process",
+                     "type" => "action",
+                     "index" => 2,
+                     "module" => inspect(OkAction)
+                   }
+                 ],
+                 "edges" => [
+                   %{"from" => "prepare", "to" => "fetch", "mapping" => %{"ok" => first_output}},
+                   %{"from" => "fetch", "to" => "process"}
+                 ]
+               })
+
+      %{
+        workflow: workflow,
+        source_event: source_event,
+        user: user,
+        reference: reference,
+        action: action
+      }
+    end
+
+    test "completes all steps and dispatches the external Action once when available", ctx do
+      assert_workflow_completes(ctx)
+    end
+
+    test "withdrawal before run creation fails preparation and explains it in the run view",
+         ctx do
+      withdraw_workflow_action(ctx)
+      run = assert_workflow_preparation_fails(ctx)
+
+      conn =
+        init_test_session(build_conn(), %{
+          user_id: ctx.user.id,
+          bo_session_nonce: ctx.user.bo_session_nonce
+        })
+
+      assert {:ok, view, html} = live(conn, "/bo/workflows/#{ctx.workflow.id}/runs/#{run.id}")
+      assert html =~ "Run failed before any step executed"
+      assert has_element?(view, "pre", run.log_summary["error"])
+    end
+
+    test "an unavailable catalog fails preparation before any step executes", ctx do
+      gateway = ctx.gateway
+      advertise(gateway, 2, [ctx.action, ctx.action])
+      assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 1_000
+      assert {:error, :unavailable} = Extension.provider_catalog(server: ctx.runtime)
+
+      assert_workflow_preparation_fails(ctx)
+    end
+
+    test "withdrawal between run creation and startup fails at the affected step", ctx do
+      assert {:ok, run} = Workflows.create_run(ctx.workflow, ctx.source_event)
+      withdraw_workflow_action(ctx)
+
+      assert {:ok, %{status: "failed"}} = Workflows.start_run(run)
+      assert_workflow_fails_at_external_step(run.id, ctx.gateway)
+    end
+
+    @tag first_step: {NotifyThenBlock, "ok"}
+    test "withdrawal after startup fails at the affected step without dispatch or downstream execution",
+         ctx do
+      start_supervised!(SignalListener)
+      SignalListener.listen(self())
+
+      assert {:ok, run} = Workflows.create_run(ctx.workflow, ctx.source_event)
+      task = Task.async(fn -> Workflows.start_run(run) end)
+      assert_receive {:fork_running, step_pid}, 3_000
+      assert %{status: "running"} = Workflows.get_run!(run.id)
+
+      withdraw_workflow_action(ctx)
+      send(step_pid, :release)
+      assert {:ok, %{status: "failed"}} = Task.await(task)
+
+      assert_workflow_fails_at_external_step(run.id, ctx.gateway)
+    end
+
+    test "a fresh run of the same workflow completes after the exact contract is restored", ctx do
+      withdraw_workflow_action(ctx)
+      assert {:ok, failed_run} = Workflows.create_run(ctx.workflow, ctx.source_event)
+      assert {:error, _reason} = Workflows.start_run(failed_run)
+
+      advertise(ctx.gateway, 3, [ctx.action])
+      reference = ctx.reference
+
+      assert {:ok, ^reference, _entry} =
+               await(fn ->
+                 case ActionContract.resolve(reference, :stored) do
+                   {:ok, _, _} = resolved -> resolved
+                   {:error, _} -> nil
+                 end
+               end)
+
+      assert_workflow_completes(ctx)
+      assert %{status: "failed"} = Workflows.get_run!(failed_run.id)
+    end
+  end
+
+  defp withdraw_workflow_action(%{gateway: gateway, runtime: runtime}) do
+    advertise(gateway, 2, [])
+
+    assert :withdrawn =
+             await(fn ->
+               if Extension.provider_catalog(server: runtime) == {:ok, %{}}, do: :withdrawn
+             end)
+  end
+
+  defp assert_workflow_preparation_fails(%{
+         gateway: gateway,
+         workflow: workflow,
+         source_event: source_event
+       }) do
+    assert {:ok, run} = Workflows.create_run(workflow, source_event)
+    run_id = run.id
+    assert {:error, _reason} = Workflows.start_run(run)
+
+    failed_run = Workflows.get_run!(run_id)
+
+    assert %{
+             status: "failed",
+             log_summary: %{"step_count" => 0, "failed_step_count" => 0, "error" => error}
+           } = failed_run
+
+    assert is_binary(error) and String.trim(error) != ""
+    assert [] == Workflows.list_step_runs(run_id)
+    assert_received {:workflow_event, %{action: "run.failed", run_id: ^run_id}}
+    refute_received {:workflow_event, %{action: "run.started", run_id: ^run_id}}
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+    failed_run
+  end
+
+  defp assert_workflow_fails_at_external_step(run_id, gateway) do
+    assert %{status: "completed"} = Workflows.get_step_run_by_name(run_id, "prepare")
+
+    assert %{status: "failed", errors: %{"reason" => reason}} =
+             Workflows.get_step_run_by_name(run_id, "fetch")
+
+    assert is_binary(reason) and String.trim(reason) != ""
+    assert is_nil(Workflows.get_step_run_by_name(run_id, "process"))
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  defp assert_workflow_completes(%{
+         gateway: gateway,
+         workflow: workflow,
+         source_event: source_event
+       }) do
+    assert {:ok, run} = Workflows.create_run(workflow, source_event)
+    run_id = run.id
+    task = Task.async(fn -> Workflows.start_run(run) end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: request_id,
+                      payload:
+                        {:provider_action_request, %ActionRequest{operation: {:execute, execute}}}
+                    }},
+                   3_000
+
+    assert %ExecuteAction{
+             arguments_json: arguments_json,
+             context: %ExternalActionContext{
+               workflow_run_id: ^run_id,
+               workflow_step_name: "fetch"
+             }
+           } = execute
+
+    assert Jason.decode!(arguments_json) == %{"ok" => true}
+
+    push(
+      gateway,
+      request_id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert {:ok, %{status: "completed"}} = Task.await(task)
+    assert %{status: "completed"} = Workflows.get_step_run_by_name(run_id, "prepare")
+
+    assert %{status: "completed", results: %{"ok" => true}} =
+             Workflows.get_step_run_by_name(run_id, "fetch")
+
+    assert %{status: "completed"} = Workflows.get_step_run_by_name(run_id, "process")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
   defp set_runtime(runtime) do
     old_runtime = Application.get_env(:zaq, :extension_runtime)
     Application.put_env(:zaq, :extension_runtime, runtime)
@@ -764,13 +1595,48 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     end)
   end
 
+  defp start_failure_call(%{runtime: runtime, gateway: gateway}, target, mode) do
+    task =
+      Task.async(fn ->
+        Extension.provider_execute(target, %{}, %ExternalActionContext{},
+          server: runtime,
+          mode: mode
+        )
+      end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: id, payload: {:provider_action_request, _}}},
+                   2_000
+
+    {task, id}
+  end
+
+  defp finish_failure_call(%{gateway: gateway}, {task, id}, sequence, effects?, message) do
+    failure = %ActionFailure{
+      code: :INVALID_ARGUMENT,
+      safe_message: message,
+      effects_may_have_occurred: effects?
+    }
+
+    reply = %ActionReply{sequence: sequence, outcome: {:failure, failure}}
+    push(gateway, id, {:provider_action_reply, reply})
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: ^id,
+                      payload: {:provider_action_receipt, %{sequence: ^sequence}}
+                    }},
+                   2_000
+
+    Task.await(task)
+  end
+
   defp target(runtime) do
     await(fn ->
       case Extension.provider_catalog(server: runtime) do
-        {:ok, @epoch, %{"gateway.test.read" => entry}} ->
+        {:ok, %{"gateway.test.read" => entry}} ->
           %{
             key: entry.key,
-            owner: @epoch,
             version: entry.version,
             contract: ProviderCatalog.contract(entry)
           }

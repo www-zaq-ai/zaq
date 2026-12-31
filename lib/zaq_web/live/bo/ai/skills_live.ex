@@ -30,7 +30,6 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
   alias Zaq.Agent.Skill.Resources
   alias Zaq.Agent.Skills
   alias Zaq.Agent.Skills.Limits
-  alias Zaq.Agent.Tools.Registry
   alias Zaq.Contracts.Record
   alias Zaq.Contracts.Record.Provenance
   alias Zaq.Event
@@ -52,7 +51,7 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
       socket
       |> assign(:current_path, "/bo/skills")
       |> assign(:filters, %{"q" => "", "tag" => ""})
-      |> assign(:tools, Registry.tools())
+      |> assign(:tools, [])
       |> assign(:mcp_endpoints, MCP.list_mcp_endpoints())
       |> assign(:mode, :idle)
       |> assign(:selected_skill, nil)
@@ -95,6 +94,7 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
       # Staged entries belong to whichever skill the form was about. Starting over must
       # not carry the previous attempt's files into this one.
       |> drop_staged_resources()
+      |> refresh_tool_catalog()
       |> assign(:mode, :new)
       |> assign(:selected_skill, nil)
       |> assign(:form_tool_keys, [])
@@ -128,6 +128,7 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
           # the next upload here would consume those entries too and write another
           # skill's files into this one.
           |> drop_staged_resources()
+          |> refresh_tool_catalog()
           |> assign(:mode, :edit)
           |> assign(:selected_skill, skill)
           |> assign(:form_tool_keys, skill.provided_tool_keys || [])
@@ -267,22 +268,20 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
   def handle_event("remove_resource", _params, socket), do: {:noreply, socket}
 
   def handle_event("open_tools_picker", _params, socket) do
-    {:noreply, assign(socket, :tools_picker_open, true)}
+    {:noreply, socket |> refresh_tool_catalog() |> assign(:tools_picker_open, true)}
   end
 
   def handle_event("close_tools_picker", _params, socket) do
     {:noreply, assign(socket, :tools_picker_open, false)}
   end
 
-  def handle_event("add_tool_from_picker", %{"tool_key" => ""}, socket), do: {:noreply, socket}
-
   def handle_event("add_tool_from_picker", %{"tool_key" => tool_key}, socket) do
-    keys = Enum.uniq(socket.assigns.form_tool_keys ++ [tool_key])
-
-    {:noreply,
-     socket
-     |> assign(:form_tool_keys, keys)
-     |> assign(:tools_picker_value, "")}
+    if selectable_tool?(socket.assigns.tools, tool_key) do
+      keys = Enum.uniq(socket.assigns.form_tool_keys ++ [tool_key])
+      {:noreply, socket |> assign(:form_tool_keys, keys) |> assign(:tools_picker_value, "")}
+    else
+      {:noreply, socket}
+    end
   end
 
   def handle_event("remove_tool", %{"key" => tool_key}, socket) do
@@ -357,14 +356,10 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
   end
 
   defp save_skill(%{assigns: %{mode: :new}} = socket, attrs) do
-    # Creation dispatches straight to `Skills.create_skill/1` via `:invoke` rather
-    # than through `RuntimeSync` (as update/delete do): a brand-new skill has no
-    # agent references yet, so there is nothing to fan out to live agent servers.
-    # Runtime propagation only becomes relevant once the skill is attached to an
-    # agent, which happens through the agent form's own sync path.
     event =
-      Event.new(%{module: Skills, function: :create_skill, args: [attrs]}, :agent,
-        opts: [action: :invoke]
+      Event.new(%{attrs: attrs}, :agent,
+        actor: BOActor.session_actor(socket.assigns[:current_user]),
+        opts: [action: :agent_skill_created, confidential: true]
       )
 
     case node_router().dispatch(event).response do
@@ -394,7 +389,10 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
 
   defp save_skill(%{assigns: %{mode: :edit, selected_skill: %Skill{} = skill}} = socket, attrs) do
     event =
-      Event.new(%{id: skill.id, attrs: attrs}, :agent, opts: [action: :agent_skill_updated])
+      Event.new(%{id: skill.id, attrs: attrs}, :agent,
+        actor: BOActor.session_actor(socket.assigns[:current_user]),
+        opts: [action: :agent_skill_updated, confidential: true]
+      )
 
     case node_router().dispatch(event).response do
       {:ok, %{skill: updated}} ->
@@ -892,6 +890,9 @@ defmodule ZaqWeb.Live.BO.AI.SkillsLive do
   end
 
   defp resource_actor(%{assigns: assigns}), do: BOActor.build(Map.get(assigns, :current_user))
+
+  defp refresh_tool_catalog(socket),
+    do: assign(socket, :tools, tool_catalog(socket.assigns[:current_user]))
 
   defp data_source_bridge_module do
     Application.get_env(

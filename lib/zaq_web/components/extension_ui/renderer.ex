@@ -33,7 +33,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     Table
   }
 
-  alias ZaqWeb.Components.ExtensionUI.HostTokens
+  alias ZaqWeb.Components.ExtensionUI.{HostTokens, Submission}
   alias ZaqWeb.Components.{IconRegistry, MasterDetailLayout}
   alias ZaqWeb.Helpers.DateFormat
 
@@ -70,6 +70,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   attr :secret_revision, :integer, default: 0
   attr :field_errors, :map, default: %{}
   attr :ordinary_edits, :map, default: %{}
+  attr :provider_tables, :map, default: %{}
   attr :card_id, :string, default: nil
   attr :card_link, :map, default: nil
   slot :card_status
@@ -90,6 +91,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         :secret_revision,
         :field_errors,
         :ordinary_edits,
+        :provider_tables,
         :card_id,
         :card_link,
         :card_status
@@ -649,6 +651,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp table_node(assigns) do
+    assigns =
+      assign(assigns, :provider_table, assigns.context.provider_tables[assigns.node.node_id])
+
     ~H"""
     <div class="zaq-layout-stack-tight">
       <Table.table id={@dom_id} scrollable>
@@ -656,12 +661,57 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         <:head>
           <.region name="header" node={@node} context={%{@context | header?: true}} />
         </:head>
-        <:body><.region name="body" node={@node} context={@context} /></:body>
+        <:body>
+          <%= if @provider_table do %>
+            <Table.table_row
+              :for={{row, index} <- Enum.with_index(@provider_table.rows)}
+              id={"#{@dom_id}-data-#{index}"}
+            >
+              <Table.table_cell :for={cell <- row}>{provider_cell(cell)}</Table.table_cell>
+            </Table.table_row>
+          <% else %>
+            <.region name="body" node={@node} context={@context} />
+          <% end %>
+        </:body>
       </Table.table>
-      <.region name="footer" node={@node} context={@context} />
+      <%= if @provider_table do %>
+        <.provider_table_footer table={@provider_table} node_id={@node.node_id} context={@context} />
+      <% else %>
+        <.region name="footer" node={@node} context={@context} />
+      <% end %>
     </div>
     """
   end
+
+  defp provider_table_footer(assigns) do
+    ~H"""
+    <div aria-live="polite" class="zaq-layout-stack-tight">
+      <p :if={@table.status == :loading}>{gettext("Loading rows…")}</p>
+      <p :if={@table.status == :ready && @table.rows == []}>{gettext("No rows to display.")}</p>
+      <p :if={@table.status == :error}>{gettext("Could not load rows.")}</p>
+      <Button.button
+        :if={@table.status in [:ready, :error]}
+        variant={:tertiary}
+        disabled={@context.blocked}
+        phx-click={node_event("extension-table", @context, @node_id, %{page: "first"})}
+      >
+        {if @table.status == :error, do: gettext("Retry read"), else: gettext("Refresh")}
+      </Button.button>
+      <Button.button
+        :if={@table.has_next?}
+        variant={:tertiary}
+        disabled={@context.blocked}
+        phx-click={node_event("extension-table", @context, @node_id, %{page: "next"})}
+      >
+        {gettext("Next page")}
+      </Button.button>
+    </div>
+    """
+  end
+
+  defp provider_cell(true), do: gettext("Yes")
+  defp provider_cell(false), do: gettext("No")
+  defp provider_cell(value), do: value
 
   defp table_row_node(assigns) do
     compact? = Map.get(assigns.context, :compact_table?, false)
@@ -791,14 +841,18 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   end
 
   defp form_node(assigns) do
-    mode = assigns.context.view.forms[assigns.node.node_id].submit
-    assigns = assign(assigns, file?: mode == :FORM_FILE)
+    form = assigns.context.view.forms[assigns.node.node_id]
+    rules? = Enum.any?(form.bindings, fn {_, binding} -> binding.wire.rule_messages != [] end)
+    namespace = Submission.field_namespace(assigns.context.view, assigns.node.node_id)
+    context = Map.put(assigns.context, :field_namespace, namespace)
+    assigns = assign(assigns, file?: form.submit == :FORM_FILE, context: context, rules?: rules?)
 
     ~H"""
     <.form
       for={%{}}
       id={@dom_id}
       class="zaq-layout-stack"
+      novalidate={@rules?}
       phx-target={@context.target}
       phx-auto-recover="ignore"
       phx-change={if(@file?, do: node_event("extension-upload-change", @context, @node.node_id))}
@@ -838,7 +892,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         submit_id: submit_id,
         context: context,
         remove: remove,
-        errors: Enum.map(upload_errors(upload), &upload_error/1),
+        errors:
+          Map.get(context.field_errors, picker_id, []) ++
+            Enum.map(upload_errors(upload), &upload_error/1),
         entry_errors:
           if(entry, do: Enum.map(upload_errors(upload, entry), &upload_error/1), else: [])
       )
@@ -874,7 +930,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     <div class="zaq-layout-stack-tight">
       <.checkbox
         id={@dom_id}
-        name={"fields[#{@node.node_id}]"}
+        name={provider_field_name(@context, @node.node_id)}
         label={@node.content.label}
         checked={match?(%{value: {:boolean_value, true}}, @node.binding.initial)}
         disabled={@context.blocked}
@@ -892,7 +948,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     ~H"""
     <Switch.switch
       id={@dom_id}
-      name={"fields[#{@node.node_id}]"}
+      name={provider_field_name(@context, @node.node_id)}
       label={@node.content.label}
       description={@node.content.hint}
       layout={:setting_row}
@@ -911,7 +967,6 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
   defp scalar_field(assigns, type) do
     binding = assigns.node.binding
     protected? = binding.confidential == true
-    namespace = if protected?, do: "protected_secret", else: "fields"
     revision = assigns.context.secret_revision
 
     assigns =
@@ -919,7 +974,11 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
         type: type,
         protected?: protected?,
         input_id: if(protected?, do: "#{assigns.dom_id}-value-#{revision}", else: assigns.dom_id),
-        name: "#{namespace}[#{assigns.node.node_id}]",
+        name:
+          if(protected?,
+            do: "protected_secret[#{assigns.node.node_id}]",
+            else: provider_field_name(assigns.context, assigns.node.node_id)
+          ),
         step: input_step(binding.value_kind)
       )
 
@@ -1054,7 +1113,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       <.select
         :if={@variant == :plain}
         id={@dom_id}
-        name={"fields[#{@node.node_id}]"}
+        name={provider_field_name(@context, @node.node_id)}
         label={@node.content.label}
         value={@selected}
         options={@options}
@@ -1065,7 +1124,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
       <.searchable_select
         :if={@variant == :searchable}
         id={@dom_id}
-        name={"fields[#{@node.node_id}]"}
+        name={provider_field_name(@context, @node.node_id)}
         label={@node.content.label}
         label_position="block"
         value={@selected}
@@ -1086,7 +1145,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     ~H"""
     <MultiSelect.multi_select
       id={@dom_id}
-      name={"fields[#{@node.node_id}][]"}
+      name={provider_field_name(@context, @node.node_id) <> "[]"}
       label={@node.content.label}
       selected={selected_ids(@node.binding)}
       options={choice_options(@node.binding)}
@@ -1111,7 +1170,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     ~H"""
     <RadioGroup.radio_group
       id={@dom_id}
-      name={"fields[#{@node.node_id}]"}
+      name={provider_field_name(@context, @node.node_id)}
       label={@node.content.label}
       options={choice_options(@node.binding)}
       selected={List.first(selected_ids(@node.binding))}
@@ -1124,9 +1183,15 @@ defmodule ZaqWeb.Components.ExtensionUI.Renderer do
     """
   end
 
-  defp node_event(event, context, id) do
-    JS.push(event, target: context.target, value: %{node: id, view: context.token})
+  defp node_event(event, context, id, values \\ %{}) do
+    JS.push(event,
+      target: context.target,
+      value: Map.merge(values, %{node: id, view: context.token})
+    )
   end
+
+  defp provider_field_name(context, id),
+    do: "#{Map.get(context, :field_namespace, "fields")}[#{id}]"
 
   defp scalar(%{value: nil, text: text}, _timezone), do: text
   defp scalar(%{value: %{value: {:boolean_value, true}}}, _timezone), do: gettext("Yes")

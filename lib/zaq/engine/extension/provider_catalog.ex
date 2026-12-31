@@ -12,16 +12,19 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
   defstruct revision: 0, entries: %{}
 
   @doc "Validates an entire newer snapshot and rejects semantic changes under the same version."
-  def replace(%__MODULE__{}, %GatewayActionCatalog{actions: actions})
+  def replace(previous, catalog, bindings? \\ false)
+
+  def replace(%__MODULE__{}, %GatewayActionCatalog{actions: actions}, _bindings?)
       when length(actions) > @max_entries,
       do: {:error, :resource_exhausted}
 
-  def replace(%__MODULE__{} = previous, %GatewayActionCatalog{
-        revision: revision,
-        actions: actions
-      })
+  def replace(
+        %__MODULE__{} = previous,
+        %GatewayActionCatalog{revision: revision, actions: actions},
+        bindings?
+      )
       when revision > previous.revision do
-    with {:ok, entries} <- entries(actions),
+    with {:ok, entries} <- entries(actions, bindings?),
          true <-
            Enum.all?(entries, fn {key, entry} -> compatible?(previous.entries[key], entry) end) do
       {:ok, %__MODULE__{revision: revision, entries: entries}}
@@ -30,11 +33,11 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
     end
   end
 
-  def replace(_previous, _catalog), do: {:error, :invalid_envelope}
+  def replace(_previous, _catalog, _bindings?), do: {:error, :invalid_envelope}
 
-  @doc "Pins a Gateway declaration across reconnects within its operator-bound trust epoch."
-  def reference(owner, key, version, contract) do
-    identity = :erlang.term_to_binary({owner, key, version, contract}, [:deterministic])
+  @doc "Identifies a Gateway Action by its key, version and exact structural contract."
+  def reference(key, version, contract) do
+    identity = :erlang.term_to_binary({key, version, contract}, [:deterministic])
     "external-action:" <> Base.encode16(:crypto.hash(:sha256, identity), case: :lower)
   end
 
@@ -48,9 +51,9 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
 
   defp compatible?(_previous, _entry), do: true
 
-  defp entries(actions) do
+  defp entries(actions, bindings?) do
     Enum.reduce_while(actions, {:ok, %{}}, fn action, {:ok, entries} ->
-      with {:ok, entry} <- entry(action),
+      with {:ok, entry} <- entry(action, bindings?),
            false <- Map.has_key?(entries, entry.key) do
         {:cont, {:ok, Map.put(entries, entry.key, entry)}}
       else
@@ -60,9 +63,11 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
   end
 
   defp entry(
-         %{metadata: %{key: key, name: name, description: description, version: version}} = action
+         %{metadata: %{key: key, name: name, description: description, version: version}} = action,
+         bindings?
        ) do
-    with true <- is_binary(key) and byte_size(key) <= 128 and Regex.match?(@key, key),
+    with {:ok, access} <- access(Map.get(action, :provider_access), bindings?),
+         true <- is_binary(key) and byte_size(key) <= 128 and Regex.match?(@key, key),
          true <- is_binary(version) and Regex.match?(@version, version),
          true <- ProviderSchema.text?(name, 128) and ProviderSchema.text?(description, 512),
          {:ok, input_schema} <- ProviderSchema.decode(action.input_schema_json),
@@ -73,6 +78,7 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
          version: version,
          name: name,
          description: description,
+         access: access,
          input_schema: input_schema,
          output_schema: output_schema
        }}
@@ -81,5 +87,11 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
     end
   end
 
-  defp entry(_), do: {:error, :invalid_envelope}
+  defp entry(_, _), do: {:error, :invalid_envelope}
+
+  defp access(nil, _bindings?), do: {:ok, nil}
+  defp access(:PROVIDER_ACCESS_UNSPECIFIED, true), do: {:ok, nil}
+  defp access(:PROVIDER_ACCESS_READ_ONLY, true), do: {:ok, :read_only}
+  defp access(:PROVIDER_ACCESS_MUTATING, true), do: {:ok, :mutating}
+  defp access(_, _), do: {:error, :invalid_envelope}
 end

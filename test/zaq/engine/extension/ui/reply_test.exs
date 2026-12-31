@@ -1,6 +1,7 @@
 defmodule Zaq.Engine.Extension.UI.ReplyTest do
   use ExUnit.Case, async: true
 
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiContent, UiReply, UiView}
   alias Zaq.Engine.Extension.UI.Reply
   alias Zaq.ExtensionGateway.UIVectors
 
@@ -91,22 +92,85 @@ defmodule Zaq.Engine.Extension.UI.ReplyTest do
     end
 
     for name <- ~w(validation validation_required) do
+      wire = reply(vectors, name)
+
+      assert {:ok, %Reply{effect: {:error, :invalid_validation}, fields: []}} =
+               Reply.validate(wire, :interact_mutation, opts)
+
       assert {:ok, %Reply{effect: {:validation_present, true}, fields: [_field]}} =
-               Reply.validate(reply(vectors, name), :interact_mutation, opts),
+               Reply.validate(with_field_messages(wire), :interact_mutation, opts),
              name
     end
 
     assert {:ok, %Reply{effect: {:error, :invalid_validation}, fields: []}} =
              Reply.validate(
-               reply(vectors, "validation"),
+               with_field_messages(reply(vectors, "validation")),
                :interact_mutation,
                Keyword.put(opts, :submit, :NO_SUBMISSION)
              )
 
     for name <- @bad_validation do
       assert {:ok, %Reply{effect: {:error, _reason}, fields: []}} =
-               Reply.validate(reply(vectors, name), :interact_mutation, opts),
+               Reply.validate(with_field_messages(reply(vectors, name)), :interact_mutation, opts),
              name
+    end
+  end
+
+  defp with_field_messages(wire) do
+    update_in(
+      wire.field_outcomes,
+      &Enum.map(&1, fn field -> %{field | field_message: "Check this input."} end)
+    )
+  end
+
+  test "a rejected form can be replaced with a valid explicit notice" do
+    wire = %UiReply{
+      mutation_status: :MUTATION_STATUS_NOT_EXECUTED,
+      outcome: {:replacement, %UiView{}},
+      notice_content: %UiContent{tone: :ERROR, text: "Choose another destination."}
+    }
+
+    assert {:ok,
+            %Reply{
+              notice: nil,
+              effect: {:error, _},
+              receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED}
+            }} =
+             Reply.validate(
+               %{wire | notice_content: %UiContent{tone: :ERROR}},
+               :interact_mutation,
+               []
+             )
+
+    assert {:ok, %Reply{notice: %{tone: :ERROR}, effect: {:replacement, _}}} =
+             Reply.validate(wire, :interact_mutation, [])
+  end
+
+  test "field detail is bounded and scoped as a set without losing a valid receipt", %{
+    vectors: vectors
+  } do
+    wire = reply(vectors, "validation")
+    [base] = wire.field_outcomes
+    scope = [binding_ids: MapSet.new(~w(active color)), submit: :FORM_VALUES]
+
+    fields =
+      for id <- ~w(active color),
+          do: Map.merge(base, %{binding_id: id, field_message: String.duplicate("é", 128)})
+
+    wire = %{wire | field_outcomes: fields}
+
+    assert {:ok, %Reply{fields: ^fields}} =
+             Reply.validate(wire, :interact_mutation, scope)
+
+    assert {:ok, %Reply{fields: [], receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED}}} =
+             Reply.validate(%{wire | field_outcomes: [base]}, :interact_mutation, scope)
+
+    for bad <- ["", " ", "line\nbreak", "<tag>", String.duplicate("x", 257)] do
+      [first, second] = fields
+      invalid = %{wire | field_outcomes: [first, %{second | field_message: bad}]}
+
+      assert {:ok, %Reply{fields: [], receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED}}} =
+               Reply.validate(invalid, :interact_mutation, scope)
     end
   end
 

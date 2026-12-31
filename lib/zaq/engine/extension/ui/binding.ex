@@ -5,11 +5,21 @@ defmodule Zaq.Engine.Extension.UI.Binding do
   alias Zaq.Engine.Extension.UI.{Fields, Registry, Value}
 
   @binding_fields [:id, :role, :required]
-  @value_fields @binding_fields ++ [:value_kind, :initial]
+  @value_fields @binding_fields ++ [:value_kind, :initial, :rule_messages]
   @text_fields @value_fields ++ [:confidential, :min_utf8_bytes, :max_utf8_bytes]
   @range_fields @value_fields ++ [:confidential, :minimum, :maximum]
   @choice_fields @value_fields ++ [:options, :min_selected, :max_selected]
-  @file_fields @binding_fields ++ [:extension, :max_bytes]
+  @file_fields @binding_fields ++ [:extension, :max_bytes, :rule_messages]
+  @constraints %{
+    REQUIRED: :required,
+    MIN_UTF8_BYTES: :min_utf8_bytes,
+    MAX_UTF8_BYTES: :max_utf8_bytes,
+    MINIMUM: :minimum,
+    MAXIMUM: :maximum,
+    MIN_SELECTED: :min_selected,
+    MAX_SELECTED: :max_selected,
+    MAX_BYTES: :max_bytes
+  }
   @numeric_kinds [:UI_VALUE_KIND_NUMBER, :UI_VALUE_KIND_INTEGER, :UI_VALUE_KIND_UTC_SECONDS]
   @max_options 64
   @max_file_bytes 32_768
@@ -39,6 +49,7 @@ defmodule Zaq.Engine.Extension.UI.Binding do
   def validate(%UiBinding{} = binding, profile, allowed_extensions) do
     with :ok <- validate_common(binding),
          :ok <- validate_profile(binding, profile, allowed_extensions),
+         true <- valid_rules?(binding),
          {:ok, protected?} <- protection(binding, profile),
          true <- valid_initial?(binding, protected?) do
       {:ok, %__MODULE__{wire: binding, protected?: protected?}}
@@ -47,7 +58,65 @@ defmodule Zaq.Engine.Extension.UI.Binding do
     end
   end
 
-  def validate(_binding, _profile, _allowed_extensions), do: {:error, :invalid_binding}
+  def validate(_binding, _profile, _allowed_extensions),
+    do: {:error, :invalid_binding}
+
+  defp valid_rules?(%{rule_messages: rules} = binding) do
+    count = Enum.count_until(rules, map_size(@constraints) + 1)
+
+    count <= map_size(@constraints) and MapSet.size(MapSet.new(rules, & &1.rule)) == count and
+      Enum.all?(rules, fn rule ->
+        field = @constraints[rule.rule]
+
+        not is_nil(field) and Map.get(binding, field) not in [nil, false] and
+          Value.validation_message?(rule.message)
+      end)
+  end
+
+  @doc "Returns the first declared rule message for a typed value, without echoing the value."
+  def validation_message(%__MODULE__{wire: wire}, value) do
+    Enum.find_value(wire.rule_messages, fn rule ->
+      if violated?(rule.rule, wire, value), do: rule.message
+    end)
+  end
+
+  defp violated?(:REQUIRED, _, nil), do: true
+  defp violated?(:REQUIRED, _, %UiValue{value: {:selection, %{option_ids: []}}}), do: true
+  defp violated?(:REQUIRED, _, %UiValue{value: {:string_value, ""}}), do: true
+
+  defp violated?(rule, wire, %UiValue{value: {:string_value, text}})
+       when rule in [:MIN_UTF8_BYTES, :MAX_UTF8_BYTES] and is_binary(text),
+       do: outside?(rule, byte_size(text), Map.fetch!(wire, @constraints[rule]))
+
+  defp violated?(rule, wire, %UiValue{value: {:selection, %{option_ids: ids}}})
+       when rule in [:MIN_SELECTED, :MAX_SELECTED] and is_list(ids),
+       do:
+         outside?(
+           rule,
+           Enum.count_until(ids, @max_options + 1),
+           Map.fetch!(wire, @constraints[rule])
+         )
+
+  defp violated?(rule, wire, value) when rule in [:MINIMUM, :MAXIMUM] do
+    kind = wire.value_kind
+
+    with {:ok, {^kind, scalar}} <- Value.scalar(value),
+         {:ok, limit} <- bound(Map.fetch!(wire, @constraints[rule]), kind) do
+      outside?(rule, scalar, limit)
+    else
+      _ -> false
+    end
+  end
+
+  defp violated?(:MAX_BYTES, wire, bytes) when is_binary(bytes),
+    do: byte_size(bytes) > wire.max_bytes
+
+  defp violated?(_rule, _wire, _value), do: false
+
+  defp outside?(rule, value, limit) when rule in [:MINIMUM, :MIN_UTF8_BYTES, :MIN_SELECTED],
+    do: value < limit
+
+  defp outside?(_rule, value, limit), do: value > limit
 
   @doc "Checks a typed input value. The caller must enforce ordinary vs protected submission scope."
   @spec validate_value(t(), UiValue.t()) :: :ok | {:error, :invalid_value}

@@ -24,4 +24,6 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.UiOutcome do
     json_name: "itemStatus",
     enum: true
   )
+
+  field(:field_message, 6, proto3_optional: true, type: :string, json_name: "fieldMessage")
 end

@@ -29,6 +29,7 @@ defmodule Zaq.Agent.Api do
     RequestControl,
     RuntimeSync,
     ServerManager,
+    Skills,
     Status
   }
 
@@ -64,6 +65,9 @@ defmodule Zaq.Agent.Api do
 
   - `:mcp_test_list_tools` — proxies `MCP.test_list_tools/2` for the BO endpoint
     connectivity check. Expects `event.request` to be `%{endpoint_id: id}`.
+
+  - `:configured_agent_created`, `:agent_skill_created` — accept `%{attrs: attrs}`.
+    Create and update events use `event.actor` for external grant changes.
 
   - `:configured_agent_updated` — delegates to `RuntimeSync.configured_agent_updated/3`.
     Expects `event.request` to carry `:id` (integer) and `:attrs` (map).
@@ -137,6 +141,18 @@ defmodule Zaq.Agent.Api do
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
 
+  def handle_event(%Event{request: %{attrs: attrs}} = event, :configured_agent_created, _context)
+      when is_map(attrs),
+      do: %{event | response: Agent.create_agent(attrs, event.actor)}
+
+  def handle_event(%Event{request: %{attrs: attrs}} = event, :agent_skill_created, _context)
+      when is_map(attrs),
+      do: %{event | response: Skills.create_skill(attrs, event.actor)}
+
+  def handle_event(%Event{} = event, action, _context)
+      when action in [:configured_agent_created, :agent_skill_created],
+      do: invalid_request_response(event, event.request)
+
   def handle_event(%Event{} = event, :connect_credential_mutated, _context) do
     server_manager = Keyword.get(event.opts, :server_manager_module, ServerManager)
 
@@ -169,7 +185,7 @@ defmodule Zaq.Agent.Api do
         %{
           event
           | response:
-              normalize_action_error(runtime_sync_module.configured_agent_updated(id, attrs))
+              normalize_save_error(update_agent(runtime_sync_module, id, attrs, event.actor))
         }
 
       other ->
@@ -214,7 +230,8 @@ defmodule Zaq.Agent.Api do
       {:ok, id, attrs} ->
         %{
           event
-          | response: normalize_action_error(runtime_sync_module.agent_skill_updated(id, attrs))
+          | response:
+              normalize_save_error(update_skill(runtime_sync_module, id, attrs, event.actor))
         }
 
       other ->
@@ -392,6 +409,19 @@ defmodule Zaq.Agent.Api do
       _ -> {:error, :missing_content}
     end
   end
+
+  defp update_agent(module, id, attrs, nil), do: module.configured_agent_updated(id, attrs)
+
+  defp update_agent(module, id, attrs, actor),
+    do: module.configured_agent_updated(id, attrs, actor: actor)
+
+  defp update_skill(module, id, attrs, nil), do: module.agent_skill_updated(id, attrs)
+
+  defp update_skill(module, id, attrs, actor),
+    do: module.agent_skill_updated(id, attrs, actor: actor)
+
+  defp normalize_save_error({:error, %Ecto.Changeset{}} = error), do: error
+  defp normalize_save_error(response), do: normalize_action_error(response)
 
   defp normalize_action_error({:error, {:invalid_request, _} = reason}), do: {:error, reason}
   defp normalize_action_error({:error, reason}), do: {:error, {:action_failed, reason}}

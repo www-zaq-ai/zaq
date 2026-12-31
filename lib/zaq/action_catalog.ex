@@ -1,7 +1,7 @@
 defmodule Zaq.ActionCatalog do
   @moduledoc """
-  Reads runtime Action entries through the owning service boundary. Native
-  Action modules do not need a catalog lookup.
+  Discovers and resolves runtime Action contracts through the owning service
+  boundary. Native Action modules do not need a catalog lookup.
   """
 
   use Boundary, top_level?: true, deps: [Zaq.Contracts, Zaq.NodeRouter]
@@ -12,6 +12,21 @@ defmodule Zaq.ActionCatalog do
 
   @doc "Whether a key pins a catalog contract across reconnects."
   defdelegate reference?(key), to: ExternalAction
+
+  @doc """
+  Lists available external Actions for a trusted, current BO administrator.
+
+  Returns display metadata and opaque references. An empty catalog is distinct
+  from an unavailable provider or an unauthorized actor. Browsing grants no
+  execution access.
+  """
+  def browse(actor) do
+    case request(:browse, %{}, actor) do
+      {:ok, actions} when is_list(actions) -> {:ok, actions}
+      {:error, :action_not_authorized} = error -> error
+      _ -> {:error, :unavailable}
+    end
+  end
 
   @doc "Resolves only the selected keys in the active runtime catalog."
   def entries([]), do: []
@@ -24,13 +39,17 @@ defmodule Zaq.ActionCatalog do
   end
 
   defp lookup(keys) do
-    event = ExternalAction.event(:entries, %{keys: keys})
-    event = %{event | opts: Keyword.put(event.opts, :rpc_timeout_ms, 1_500)}
-
-    case NodeRouter.dispatch(event).response do
+    case request(:entries, %{keys: keys}, nil) do
       {:ok, entries} when is_list(entries) -> {:ok, entries}
       _ -> {:error, :unavailable}
     end
+  end
+
+  defp request(operation, params, actor) do
+    event = ExternalAction.event(operation, params, actor)
+    event = %{event | opts: Keyword.put(event.opts, :rpc_timeout_ms, 1_500)}
+
+    NodeRouter.dispatch(event).response
   end
 
   @doc "Resolves an exact reference or a unique live catalog alias."

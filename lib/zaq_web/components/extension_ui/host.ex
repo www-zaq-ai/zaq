@@ -22,7 +22,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
   def watch_catalog(socket, component_ids) do
-    if connected?(socket), do: Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
+    if connected?(socket) do
+      Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
+      Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_bindings_topic())
+    end
 
     socket
     |> put_private(:extension_catalog_listener, true)
@@ -30,6 +33,13 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       {:extension_ui_catalog_changed, server}, socket ->
         for id <- component_ids do
           send_update(__MODULE__, id: id, catalog_changed: server)
+        end
+
+        {:halt, socket}
+
+      {:extension_ui_bindings_changed, server}, socket ->
+        for id <- component_ids do
+          send_update(__MODULE__, id: id, bindings_changed: server)
         end
 
         {:halt, socket}
@@ -94,6 +104,15 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end
   end
 
+  def update(%{bindings_changed: server}, socket) do
+    with true <- socket.assigns.server in [nil, server] and not is_nil(socket.assigns.actor),
+         true <- Enum.any?([socket.assigns.main, socket.assigns.drawer], &bound_view?/1) do
+      {:ok, reload(socket, socket.assigns.page_request)}
+    else
+      _ -> {:ok, socket}
+    end
+  end
+
   def update(%{request: request, current_user: user} = assigns, socket) do
     socket = assign(socket, id: assigns.id, notify_busy?: Map.get(assigns, :notify_busy?, false))
     actor = Client.actor(user, socket.assigns.ui_session)
@@ -145,6 +164,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
      )}
   end
 
+  defp bound_view?(%{view: %{action_bindings: bindings}}), do: not is_nil(bindings)
+  defp bound_view?(_entry), do: false
+
   @impl true
   def render(assigns) do
     ~H"""
@@ -187,6 +209,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           secret_revision={@main.secret_revision}
           field_errors={@main.field_errors}
           ordinary_edits={@main.ordinary_edits}
+          provider_tables={@main.provider_tables}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
           host_links?={@host_links?}
@@ -230,6 +253,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           secret_revision={@drawer.secret_revision}
           field_errors={@drawer.field_errors}
           ordinary_edits={@drawer.ordinary_edits}
+          provider_tables={@drawer.provider_tables}
           uploads={assigns[:uploads] || %{}}
           timezone={@timezone}
           host_links?={@host_links?}
@@ -462,7 +486,21 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end
   end
 
+  def handle_event("extension-table", params, socket) do
+    with {:ok, surface, entry, id} <- gesture(socket, params),
+         {:ok, table} <- Map.fetch(entry.provider_tables, id),
+         {:ok, page} <- table_page(params["page"], table) do
+      {:noreply, load_provider_tables(socket, surface, [id], page)}
+    else
+      _ -> {:noreply, socket}
+    end
+  end
+
   def handle_event(_event, _params, socket), do: {:noreply, socket}
+
+  defp table_page("first", _table), do: {:ok, :first}
+  defp table_page("next", %{has_next?: true}), do: {:ok, :next}
+  defp table_page(_page, _table), do: :error
 
   @impl true
   def handle_async({:extension_cleanup, _ref}, _result, socket), do: {:noreply, socket}
@@ -478,7 +516,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   defp submission(_socket, entry, form_id, :FORM_VALUES, params) do
-    fields = Map.get(params, "fields", %{})
+    fields = Map.get(params, Submission.field_namespace(entry.view, form_id), %{})
     protected = Map.get(params, "protected_secret", %{})
 
     case Submission.values(entry.view, form_id, fields, protected) do
@@ -567,13 +605,36 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
       submission: submission
     }
 
-    dispatch(socket, request, %{
+    pending = %{
       operation: :interact,
       surface: surface,
       origin: id && Renderer.node_id(surface_id(socket.assigns.id, surface), id),
       node_id: id,
       mutation?: mutation?
-    })
+    }
+
+    socket =
+      if get_in(entry.view.action_bindings, [:triggers, id]) == true,
+        do: spend_control(socket, pending),
+        else: socket
+
+    dispatch(socket, request, pending)
+  end
+
+  defp load_provider_tables(socket, surface, ids, page \\ :first)
+  defp load_provider_tables(socket, _surface, [], _page), do: socket
+
+  defp load_provider_tables(socket, surface, [table | remaining], page) do
+    entry = socket.assigns[surface]
+    request = %{operation: :table, instance: entry.instance, table: table, page: page}
+    pending = %{operation: :table, surface: surface, table: table, remaining: remaining}
+
+    socket
+    |> update(
+      surface,
+      &put_in(&1.provider_tables[table], %{status: :loading, rows: [], has_next?: false})
+    )
+    |> dispatch(request, pending)
   end
 
   defp dispatch(socket, request, pending) do
@@ -612,11 +673,39 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end)
   end
 
+  defp apply_result(socket, %{operation: :table} = pending, result) do
+    table =
+      case result do
+        {:ok,
+         {_, _, _, {:ok, %{binding_effect: :table, table_id: id, rows: rows, has_next?: next?}}}}
+        when id == pending.table ->
+          %{status: :ready, rows: rows, has_next?: next?}
+
+        _ ->
+          %{status: :error, rows: [], has_next?: false}
+      end
+
+    socket
+    |> update(pending.surface, &put_in(&1.provider_tables[pending.table], table))
+    |> load_provider_tables(pending.surface, pending.remaining)
+  end
+
   defp apply_result(socket, pending, {:ok, {_actor, _server, _mount_ref, {:ok, result}}}) do
     case pending.operation do
       :render -> install(socket, pending.surface, result, pending.origin)
       :interact -> apply_reply(socket, pending, result)
     end
+  end
+
+  defp apply_result(
+         socket,
+         %{surface: surface, node_id: id} = pending,
+         {:ok, {_, _, _, {:error, {:field_errors, messages}}}}
+       ) do
+    socket
+    |> update(surface, &%{&1 | spent: MapSet.delete(&1.spent, id)})
+    |> assign(:receipt, nil)
+    |> show_field_errors(pending, messages)
   end
 
   defp apply_result(
@@ -657,16 +746,68 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
           secret_revision: 0,
           field_errors: %{},
           ordinary_edits: %{},
+          provider_tables: %{},
           focus_after_install: nil,
           uploads: uploads
         })
 
-      assign(socket, surface, entry)
+      if entry[:retain_tables?] do
+        assign(socket, surface, %{
+          entry
+          | provider_tables: socket.assigns[surface].provider_tables
+        })
+      else
+        table_ids = get_in(view.action_bindings, [:tables]) || []
+        tables = Map.new(table_ids, &{&1, %{status: :loading, rows: [], has_next?: false}})
+
+        socket
+        |> assign(surface, %{entry | provider_tables: tables})
+        |> load_provider_tables(surface, Enum.sort(table_ids))
+      end
     else
       socket
       |> release_view(entry)
       |> assign(surface, nil)
       |> put_error(:ERROR_CODE_UNSUPPORTED)
+    end
+  end
+
+  defp apply_reply(socket, pending, %{binding_effect: :applied, refresh: refresh}) do
+    socket
+    |> record_receipt(%{status: :MUTATION_STATUS_APPLIED, items: []})
+    |> load_provider_tables(pending.surface, refresh)
+  end
+
+  defp apply_reply(socket, pending, %{binding_effect: :read, refresh: refresh}),
+    do: load_provider_tables(socket, pending.surface, refresh)
+
+  defp apply_reply(
+         socket,
+         %{surface: surface, node_id: id} = pending,
+         %{
+           receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED},
+           effect: {:replacement, entry}
+         } = reply
+       ) do
+    old = socket.assigns[surface]
+    socket = socket |> record_reply_receipt(reply) |> install(surface, entry, old.return_focus)
+
+    if socket.assigns[surface] do
+      socket = put_notice(socket, reply.notice)
+
+      case control(old, id) do
+        {:ok, %{form_id: form_id}} when is_integer(form_id) ->
+          edits = Submission.recovery_edits(old, entry.view, form_id)
+
+          socket
+          |> update(surface, &%{&1 | ordinary_edits: edits})
+          |> put_field_errors(pending, reply.fields)
+
+        _ ->
+          socket
+      end
+    else
+      socket
     end
   end
 
@@ -722,9 +863,6 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp apply_effect(socket, _pending, {:error_code, reason}), do: put_error(socket, reason)
   defp apply_effect(socket, _pending, {:error, reason}), do: put_error(socket, reason)
-
-  defp apply_effect(socket, _pending, {:validation_present, true}),
-    do: put_error(socket, :invalid_argument)
 
   defp apply_effect(socket, _pending, _effect), do: socket
 
@@ -865,30 +1003,39 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp put_field_errors(socket, _pending, []), do: socket
 
-  defp put_field_errors(socket, %{surface: surface, node_id: id}, fields) do
+  defp put_field_errors(socket, pending, fields) do
+    messages = Map.new(fields, &{&1.binding_id, &1.field_message})
+
+    show_field_errors(socket, pending, messages)
+  end
+
+  defp show_field_errors(socket, %{surface: surface, node_id: id}, by_binding) do
     update(socket, surface, fn entry ->
       {:ok, %{form_id: form_id}} = control(entry, id)
-      by_binding = Map.new(fields, &{&1.binding_id, &1.field_code})
 
       errors =
         for %{node: node} <- Map.values(Submission.inputs(entry.view, form_id)),
-            code = Map.get(by_binding, node.binding.id),
+            message = Map.get(by_binding, node.binding.id),
             into: %{} do
-          {node.node_id, [field_error_message(code)]}
+          {node.node_id, [message]}
         end
 
       %{entry | field_errors: errors}
     end)
   end
 
-  defp field_error_message(:FIELD_CODE_REQUIRED), do: gettext("This field is required.")
-  defp field_error_message(:FIELD_CODE_TOO_LARGE), do: gettext("This value is too large.")
-  defp field_error_message(:FIELD_CODE_INVALID), do: gettext("This value is invalid.")
-
   defp retained_receipt(nil, _same_scope?, _retain?), do: nil
   defp retained_receipt(receipt, true, true), do: receipt
   defp retained_receipt(receipt, false, true), do: %{receipt | labels: %{}}
   defp retained_receipt(_receipt, _same_scope?, false), do: nil
+
+  defp record_reply_receipt(socket, %{
+         receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED, items: []},
+         fields: fields,
+         notice: notice
+       })
+       when fields != [] or not is_nil(notice),
+       do: assign(socket, :receipt, nil)
 
   defp record_reply_receipt(socket, %{receipt: receipt, effect: {:replacement, %{view: view}}}) do
     labels = if Renderer.supported?(view), do: view.result_labels, else: %{}

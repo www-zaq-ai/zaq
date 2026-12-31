@@ -90,7 +90,7 @@ defmodule Zaq.Engine.Extension.UI.Reply do
 
     if status in @mutation_statuses and valid_items?(items, limit) and
          consistent_items?(status, items) do
-      {:ok, %{status: status, items: items}}
+      {:ok, %{status: status, items: Enum.map(items, &%{&1 | field_message: nil})}}
     else
       {:error, :invalid_receipt}
     end
@@ -237,6 +237,7 @@ defmodule Zaq.Engine.Extension.UI.Reply do
 
     if Keyword.get(scope, :submit) in [:FORM_VALUES, :FORM_FILE] and count in 1..@max_fields and
          Enum.all?(fields, &valid_field?(&1, binding_ids)) and
+         Enum.all?(fields, &Value.validation_message?(&1.field_message)) and
          MapSet.size(MapSet.new(fields, & &1.binding_id)) == count do
       :ok
     else
@@ -266,8 +267,9 @@ defmodule Zaq.Engine.Extension.UI.Reply do
 
   defp validate_notice(_outcome, nil), do: :ok
 
-  defp validate_notice({effect, _data}, notice) when effect in [:replacement, :ack],
-    do: Content.validate(notice, :notice, [])
+  defp validate_notice({effect, _data}, notice)
+       when effect in [:replacement, :ack],
+       do: Content.validate(notice, :notice, [])
 
   defp validate_notice(_outcome, _notice), do: {:error, :invalid_notice}
 end

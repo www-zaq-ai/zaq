@@ -4,6 +4,7 @@ defmodule Zaq.Engine.Extension.UI.View do
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiControl, UiTarget, UiView}
 
   alias Zaq.Engine.Extension.UI.{
+    ActionBindings,
     Binding,
     Catalog,
     Composition,
@@ -31,7 +32,7 @@ defmodule Zaq.Engine.Extension.UI.View do
   ]
 
   @enforce_keys [:wire, :graph, :controls, :forms]
-  defstruct [:wire, :graph, :controls, :forms, result_labels: %{}]
+  defstruct [:wire, :graph, :controls, :forms, :action_bindings, result_labels: %{}]
 
   @type control_entry :: %{
           node_id: pos_integer(),
@@ -44,6 +45,7 @@ defmodule Zaq.Engine.Extension.UI.View do
           graph: ViewGraph.t(),
           controls: %{binary() => control_entry()},
           forms: %{pos_integer() => Form.t()},
+          action_bindings: map() | nil,
           result_labels: %{pos_integer() => String.t()}
         }
 
@@ -53,20 +55,35 @@ defmodule Zaq.Engine.Extension.UI.View do
   """
   @spec validate(UiView.t(), Catalog.t(), String.t(), :editable | :read_only, keyword()) ::
           {:ok, t()} | {:error, atom()}
-  def validate(%UiView{} = view, %Catalog{} = catalog, provider_id, mode, opts)
+  def validate(
+        %UiView{} = view,
+        %Catalog{} = catalog,
+        provider_id,
+        mode,
+        opts
+      )
       when mode in [:editable, :read_only] do
     with :ok <- validate_identity(view, catalog, provider_id),
          {:ok, graph} <- ViewGraph.build(view, catalog.renderers),
          {:ok, scopes} <- validate_scopes(graph, catalog, provider_id, mode, opts),
          {:ok, forms} <- build_forms(scopes.forms),
          true <- Enum.all?(scopes.controls, &matching_submit_mode?(&1, forms)),
-         {:ok, result_labels} <- result_labels(graph, catalog, opts) do
+         {:ok, result_labels} <- result_labels(graph, catalog, opts),
+         {:ok, action_bindings} <-
+           ActionBindings.validate(
+             view.action_bindings,
+             graph,
+             scopes.controls,
+             forms,
+             opts[:provider_snapshot]
+           ) do
       {:ok,
        %__MODULE__{
          wire: view,
          graph: graph,
          controls: scopes.controls,
          forms: forms,
+         action_bindings: action_bindings,
          result_labels: result_labels
        }}
     else
@@ -186,7 +203,8 @@ defmodule Zaq.Engine.Extension.UI.View do
   defp bind_node(%{profile: %{kind: kind} = profile, node: node}, context, scopes, environment)
        when kind in [:field, :file_picker] do
     with {:ok, bindings} <- Map.fetch(scopes.forms, context.form_id),
-         {:ok, binding} <- Binding.validate(node.binding, profile, environment.file_extensions) do
+         {:ok, binding} <-
+           Binding.validate(node.binding, profile, environment.file_extensions) do
       forms = Map.put(scopes.forms, context.form_id, [binding | bindings])
       {:ok, context, %{scopes | forms: forms}}
     else
