@@ -63,11 +63,7 @@ and configuration requirements. ZAQ validates the catalog and authorizes each
 use. The capability offer does not grant access.
 
 An exact declaration keeps its reference across reconnection, credential
-rotation, re-enrollment and Gateway replacement. Remove
-`ZAQ_EXTENSION_ACTION_TRUST_EPOCH` from deployments that used the earlier
-configuration. If saved references came from an owner-scoped development build,
-regrant the Actions to Agents, reselect them in workflows and recreate affected
-schedules. Those references do not retarget automatically.
+rotation, re-enrollment and Gateway replacement.
 
 Gateway publishes complete, increasing catalog revisions only on the active
 stream. An empty revision withdraws the catalog. Entries declare a
@@ -79,9 +75,8 @@ and string enums. It does not evaluate references, defaults or coercions.
 ZAQ retains the normalized contract fingerprint for each accepted key and
 version in the ZAQ database. Withdrawal, reconnect and restart clear live
 availability without clearing those pins. A changed schema needs a new
-version. The ledger admits up to 4,096 distinct key/version pairs. If earlier
-owner-scoped pins disagree, that key and version require a new version before
-publication. Rejecting a snapshot leaves the previous pins intact.
+version. The ledger admits up to 4,096 distinct key/version pairs. Rejecting a
+snapshot leaves the previous pins intact.
 
 The reverse catalog can declare explicit read-only or mutating access for
 [UI Action bindings](extension-ui.md#provider-action-bindings). This metadata

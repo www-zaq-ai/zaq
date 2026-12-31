@@ -59,7 +59,7 @@ defmodule Zaq.Engine.Extension.UI.ScopesTest do
     }
 
     {{:ok, %{effect: {:confirmation, %{accept_handle: token}}}}, scopes} =
-      Scopes.complete(scopes, owner, instance, first, {:ok, reply}, nil)
+      Scopes.complete(scopes, owner, instance, first, {:ok, reply}, nil, nil)
 
     refute token == "accept-peer"
     accept = {:confirm, token}
@@ -80,7 +80,7 @@ defmodule Zaq.Engine.Extension.UI.ScopesTest do
              Scopes.reserve(scopes, owner, instance, accept, nil, self())
 
     {{:error, :outcome_unknown}, scopes} =
-      Scopes.complete(scopes, owner, instance, accepted, {:error, :outcome_unknown}, nil)
+      Scopes.complete(scopes, owner, instance, accepted, {:error, :outcome_unknown}, nil, nil)
 
     assert {{:error, :stale}, ^scopes} =
              Scopes.reserve(scopes, owner, instance, accept, nil, self())

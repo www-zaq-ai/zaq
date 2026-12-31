@@ -54,29 +54,29 @@ defmodule Zaq.Engine.Extension.Protocol do
   @doc "Validates the gateway's correlated negotiation response and selects the smaller byte limit."
   @spec negotiate(GatewayEnvelope.t(), String.t(), boolean(), boolean()) ::
           {:ok, pos_integer()} | {:error, atom()}
-  def negotiate(frame, id, providers? \\ false, bindings? \\ false)
+  def negotiate(frame, id, providers? \\ false, bindings? \\ false),
+    do: negotiate_offer(frame, hello(id, nil, providers?, bindings?))
 
-  def negotiate(
+  @doc "Validates a response against the actual offer sent on this stream."
+  def negotiate_offer(
         %GatewayEnvelope{
           request_id: id,
           protocol_version: @version,
           payload: {:hello, %GatewayHello{selected_version: @version} = hello}
         },
-        id,
-        providers?,
-        bindings?
+        %ZaqEnvelope{request_id: id, payload: {:hello, %ZaqHello{} = offer}}
       ) do
-    limit = min(hello.max_envelope_bytes, max_envelope_bytes())
+    limit = min(hello.max_envelope_bytes, offer.max_envelope_bytes)
 
     cond do
       "health.v1" not in hello.capabilities or limit < 1_024 ->
         {:error, :incompatible_protocol}
 
-      invalid_provider_selection?(hello, limit, providers?) ->
+      invalid_provider_selection?(hello, limit, @action_providers in offer.capabilities) ->
         {:error, :invalid_envelope}
 
       @ui_action_bindings in hello.capabilities and
-          not valid_ui_action_bindings?(hello, limit, bindings?) ->
+          not valid_ui_action_bindings?(hello, limit, @ui_action_bindings in offer.capabilities) ->
         {:error, :invalid_envelope}
 
       not valid_validation_selection?(hello, limit) ->
@@ -87,8 +87,7 @@ defmodule Zaq.Engine.Extension.Protocol do
     end
   end
 
-  def negotiate(_frame, _id, _providers?, _bindings?),
-    do: {:error, :incompatible_protocol}
+  def negotiate_offer(_frame, _offer), do: {:error, :incompatible_protocol}
 
   defp valid_validation_selection?(hello, limit) do
     ui? = @ui in hello.capabilities
@@ -98,8 +97,8 @@ defmodule Zaq.Engine.Extension.Protocol do
       Enum.count(hello.capabilities, &(&1 == @validation)) == expected
   end
 
-  @doc "Whether the peer selected the outbound Action provider capability."
-  def providers?(%GatewayHello{capabilities: capabilities}), do: @action_providers in capabilities
+  defp providers?(%GatewayHello{capabilities: capabilities}),
+    do: @action_providers in capabilities
 
   @doc "Reads the binding selection after the managed Hello has been validated."
   def ui_action_bindings?(%GatewayHello{capabilities: capabilities}),

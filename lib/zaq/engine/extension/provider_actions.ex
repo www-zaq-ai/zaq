@@ -6,6 +6,7 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
   alias Jido.Action.Catalog.Entry
   alias Zaq.Accounts.{BOActor, People}
+  alias Zaq.Agent.Events, as: AgentEvents
   alias Zaq.Contracts.ExternalAction, as: Contract
   alias Zaq.Engine.Extension
 
@@ -89,12 +90,10 @@ defmodule Zaq.Engine.Extension.ProviderActions do
          {:ok, entry} <- lookup(reference),
          :ok <- authorize(source, reference, actor),
          {:ok, context} <- ExternalActionContext.project(actor, source, lineage, provenance) do
-      target = %{
-        key: entry.key,
-        version: entry.version,
-        contract: ProviderCatalog.contract(entry),
-        authorize: fn -> authorize(source, reference, actor) end
-      }
+      target =
+        entry.key
+        |> ProviderCatalog.target(entry)
+        |> Map.put(:authorize, fn -> authorize(source, reference, actor) end)
 
       with {:ok, _} = result <- Extension.provider_execute(target, params, context),
            :ok <- target.authorize.() do
@@ -109,14 +108,10 @@ defmodule Zaq.Engine.Extension.ProviderActions do
 
   defp authorize(source, reference, actor) when source in [:agent, :schedule] do
     if current_actor?(actor) do
-      %{response: response} =
-        Event.new(%{action_key: reference}, :agent,
-          actor: actor,
-          opts: [action: :authorize_registered_action, confidential: true, rpc_timeout_ms: 3_000]
-        )
-        |> NodeRouter.dispatch()
-
-      response
+      reference
+      |> AgentEvents.registered_action_grant(actor, rpc_timeout_ms: 3_000)
+      |> NodeRouter.dispatch()
+      |> Map.fetch!(:response)
     else
       {:error, :action_not_authorized}
     end

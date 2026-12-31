@@ -31,7 +31,8 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
           expires_at: now() + @lifetime_ms
         })
 
-      {{:ok, %{instance: id, view: public_view(view)}}, Map.put(scopes, id, entry)}
+      {{:ok, %{instance: id, runtime: self(), view: public_view(view)}},
+       Map.put(scopes, id, entry)}
     else
       {{:error, :busy}, scopes}
     end
@@ -304,7 +305,7 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
     end
   end
 
-  def complete(scopes, owner, id, token, result, catalog, snapshot \\ nil) do
+  def complete(scopes, owner, id, token, result, catalog, snapshot) do
     scopes = prune(scopes)
 
     case Map.get(scopes, id) do

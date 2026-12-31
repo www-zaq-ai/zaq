@@ -502,7 +502,7 @@ defmodule Zaq.Agent.Tools.Registry do
       keys
       |> Enum.uniq()
       |> Enum.reject(fn key ->
-        MapSet.member?(saved, key) or native_tool_key?(key) or ActionCatalog.reference?(key)
+        MapSet.member?(saved, key) or persistable_tool_key?(key)
       end)
 
     case unknown do
@@ -560,6 +560,9 @@ defmodule Zaq.Agent.Tools.Registry do
 
   @doc "Checks whether a key names a code-defined tool."
   def native_tool_key?(key), do: not is_nil(native_module(key))
+
+  @doc "Recognizes a native tool key or exact Action reference without resolving availability."
+  def persistable_tool_key?(key), do: native_tool_key?(key) or ActionCatalog.reference?(key)
 
   @doc "Returns the module registered under a native tool key, if any."
   def native_module(key) do

@@ -156,6 +156,33 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     assert MapSet.new(reordered) == MapSet.new(actions)
   end
 
+  test "workflow node validation looks up its exact external Action once", ctx do
+    advertise(ctx.gateway, 1, [declaration()])
+    %{key: key, version: version, contract: contract} = target(ctx.runtime)
+    reference = ProviderCatalog.reference(key, version, contract)
+    owner = self()
+
+    observe_catalog = fn owner, event, _state ->
+      if match?({:in, {:"$gen_call", _, :provider_catalog}}, event) do
+        send(owner, :workflow_catalog_lookup)
+      end
+
+      owner
+    end
+
+    :ok = :sys.install(ctx.runtime, {make_ref(), observe_catalog, owner})
+
+    assert :ok =
+             Workflows.Step.Node.validate_node_map(%{
+               "name" => "read",
+               "type" => "action",
+               "module" => reference
+             })
+
+    assert_received :workflow_catalog_lookup
+    refute_received :workflow_catalog_lookup
+  end
+
   test "catalog discovery rechecks the trusted BO identity and role", ctx do
     admin = super_admin_fixture(%{must_change_password: false})
     staff = user_fixture(%{must_change_password: false})

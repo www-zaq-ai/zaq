@@ -13,9 +13,9 @@ defmodule Zaq.Engine.ActionSchedules do
   alias Oban.Job
   alias Zaq.Accounts.BOActor
   alias Zaq.Accounts.People
+  alias Zaq.Agent.Events, as: AgentEvents
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.ActionSchedules.Worker
-  alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.NodeRouter
   alias Zaq.Oban.JobTracking
@@ -95,14 +95,11 @@ defmodule Zaq.Engine.ActionSchedules do
   end
 
   defp authorize_grant(action_key, actor) do
-    %{response: response} =
-      Event.new(%{action_key: action_key}, :agent,
-        actor: actor,
-        opts: [action: :authorize_scheduled_action, confidential: true]
-      )
-      |> NodeRouter.dispatch()
-
-    response
+    # Older Agent nodes recognize the scheduled Action event during rolling upgrades.
+    action_key
+    |> AgentEvents.registered_action_grant(actor, action: :authorize_scheduled_action)
+    |> NodeRouter.dispatch()
+    |> Map.fetch!(:response)
   end
 
   defp current_actor(actor) do

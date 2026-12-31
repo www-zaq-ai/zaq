@@ -158,7 +158,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
         %ActionReply{sequence: sequence, outcome: outcome},
         bytes,
         at,
-        wire \\ %{}
+        wire
       ) do
     with true <- sequence == exchange.sequence + 1 and sequence <= @max_sequence,
          {:ok, call} <- Map.fetch(exchange.pending, id),

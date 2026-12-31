@@ -192,7 +192,8 @@ defmodule Zaq.Engine.Extension.ProviderValidationTest do
       id,
       reply,
       bytes,
-      System.monotonic_time(:millisecond)
+      System.monotonic_time(:millisecond),
+      %{}
     )
   end
 
@@ -204,7 +205,8 @@ defmodule Zaq.Engine.Extension.ProviderValidationTest do
       id,
       reply,
       bytes,
-      System.monotonic_time(:millisecond)
+      System.monotonic_time(:millisecond),
+      %{}
     )
   end
 end

@@ -124,6 +124,21 @@ defmodule Zaq.Engine.Extension.UI.ActionBindingsTest do
     }
   end
 
+  test "keeps provider target identity independent of UI revision and access", ctx do
+    entry = ctx.snapshot.entries[@write]
+    identity = ProviderCatalog.target(@write, entry)
+
+    assert identity == %{
+             key: @write,
+             version: "1",
+             contract: ProviderCatalog.contract(entry)
+           }
+
+    assert {:ok, %{triggers: %{2 => %{target: target}}}} = validate(ctx)
+    assert target == Map.merge(identity, %{catalog_revision: 7, access: :mutating})
+    assert ProviderCatalog.target(@write, %{entry | access: :read_only}) == identity
+  end
+
   property "only the submitted trigger maps unique issues, regardless of issue order" do
     check all(
             names <-

@@ -57,6 +57,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
 
     {:ok,
      socket
+     |> Host.watch_action_catalog([@extension_host_id])
      |> put_private(:extension_catalog_listener, true)
      |> assign(:current_path, "/bo/system-config")
      |> assign(:page_title, "System Configuration")

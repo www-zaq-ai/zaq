@@ -44,7 +44,12 @@ defmodule Zaq.Engine.Extension.WriterTest do
 
     task =
       Task.Supervisor.async_nolink(context.task_supervisor, fn ->
-        result = Writer.run(owner, generation, "hello", connection_name: name, settings: [])
+        result =
+          Writer.run(owner, generation, Protocol.hello("hello"),
+            connection_name: name,
+            settings: []
+          )
+
         send(owner, {:result, result})
       end)
 
@@ -75,7 +80,10 @@ defmodule Zaq.Engine.Extension.WriterTest do
 
     task =
       Task.Supervisor.async_nolink(context.task_supervisor, fn ->
-        Writer.run(owner, generation, <<255>>, settings: context.settings, connection_name: name)
+        Writer.run(owner, generation, Protocol.hello(<<255>>),
+          settings: context.settings,
+          connection_name: name
+        )
       end)
 
     assert :ok = Task.await(task, 5_000)
@@ -102,7 +110,7 @@ defmodule Zaq.Engine.Extension.WriterTest do
             send(
               owner,
               {:writer_result, self(), generation,
-               Writer.run(owner, generation, <<255>>,
+               Writer.run(owner, generation, Protocol.hello(<<255>>),
                  settings: context.settings,
                  connection_name: name
                )}
@@ -176,7 +184,7 @@ defmodule Zaq.Engine.Extension.WriterTest do
       Task.Supervisor.async_nolink(context.task_supervisor, fn ->
         receive do
           {:run, ^gate} ->
-            Writer.run(owner, generation, "hello",
+            Writer.run(owner, generation, Protocol.hello("hello"),
               settings: context.settings,
               connection_name: name
             )
@@ -205,7 +213,7 @@ defmodule Zaq.Engine.Extension.WriterTest do
         receive do
           {:run, ^gate} ->
             result =
-              Writer.run(owner, generation, "hello",
+              Writer.run(owner, generation, Protocol.hello("hello"),
                 settings: context.settings,
                 connection_name: name
               )

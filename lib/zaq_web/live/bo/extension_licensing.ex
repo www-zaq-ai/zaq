@@ -24,6 +24,7 @@ defmodule ZaqWeb.Live.BO.ExtensionLicensing do
   @doc "Subscribes to catalog changes and resolves the declared requests for the given hosts."
   def attach(socket, hosts) do
     socket
+    |> Host.watch_action_catalog(Enum.map(hosts, &elem(&1, 0)))
     |> assign(
       licensing_requests: %{},
       licensing_catalog_context: nil,

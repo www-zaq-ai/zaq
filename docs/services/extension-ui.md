@@ -29,6 +29,11 @@ visible. When bindings are unavailable, ZAQ rejects a bound view rather than
 exposing its controls through `UiInteract`. Unbound UI and licensing continue
 to use `ui.v1`.
 
+When the external Action catalog changes, ZAQ invalidates stale UI Action
+bindings. Back Office hosts reload affected main views without rediscovering
+the UI manifest or replaying a write. An affected drawer closes; opening it
+again requires a fresh authorized gesture.
+
 ### Validation feedback
 
 Gateway authors operator notices and field messages. The host displays an
@@ -134,8 +139,9 @@ Gateway-initiated manifest invalidation. UI requires an encoded envelope capacit
 of at least 64 KiB and caps each complete UI envelope at the smaller of the
 negotiated limit and 256 KiB. The transport admits up to four exchanges per
 generation and at most one per caller. If the writer is occupied, it returns
-busy before sending. Discover gets five seconds; reads ten; mutations and
-uploads thirty; and Fetch thirty-five.
+busy before sending. Discover gets five seconds, reads get ten, and all
+mutations, including license Fetch and uploads, get thirty. Mutation receipts
+support up to 16 item outcomes. Gateway owns any business limits for Fetch.
 
 The transport fences obsolete results when an invalidation arrives or the stream
 changes. With host renderer and placement offers configured, Extension discovers

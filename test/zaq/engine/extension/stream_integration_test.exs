@@ -128,7 +128,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
 
-    assert {:ok, original} = Extension.ui_context(server: runtime)
+    original = ui_context!(runtime)
 
     discover =
       Task.async(fn ->
@@ -162,7 +162,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     push_ui(gateway, id, {:ui_reply, %UiReply{outcome: {:manifest, %UiManifest{}}}})
 
     assert {:error, :stale} = Task.await(discover)
-    assert {:ok, updated} = Extension.ui_context(server: runtime)
+    updated = ui_context!(runtime)
     refute updated == original
 
     assert {:error, :stale} =
@@ -174,7 +174,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
        %{gateway: gateway} = context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
-    assert {:ok, current} = Extension.ui_context(server: runtime)
+    current = ui_context!(runtime)
 
     mutation =
       Task.async(fn ->
@@ -254,8 +254,6 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
 
-    assert {:error, :unsupported} = Extension.ui_context(server: runtime)
-
     assert {:error, :unsupported} =
              Extension.ui_exchange(:unused, :discover, %UiDiscover{}, server: runtime)
 
@@ -272,7 +270,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
        %{gateway: gateway} = context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
-    assert {:ok, current} = Extension.ui_context(server: runtime)
+    current = ui_context!(runtime)
     bytes = :binary.copy(<<0>>, 262_144)
 
     assert {:error, :too_large} =
@@ -300,7 +298,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
        %{gateway: gateway} = context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
-    assert {:ok, {generation, _revision} = current} = Extension.ui_context(server: runtime)
+    {generation, _revision} = current = ui_context!(runtime)
 
     mutation =
       Task.async(fn ->
@@ -314,7 +312,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     late = %UiReply{mutation_status: :MUTATION_STATUS_APPLIED, outcome: {:ack, true}}
     push_ui(gateway, id, {:ui_reply, late})
     refute_receive {:gateway_ui_request, ^gateway, _, _}
-    assert {:ok, ^current} = Extension.ui_context(server: runtime)
+    assert ^current = ui_context!(runtime)
   end
 
   @tag hello: @ui_hello
@@ -322,7 +320,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
        %{gateway: gateway} = context do
     runtime = start_runtime(context, reconnect_interval_ms: 100)
     await_health(runtime, :healthy)
-    assert {:ok, {generation, _revision} = current} = Extension.ui_context(server: runtime)
+    {generation, _revision} = current = ui_context!(runtime)
 
     :sys.replace_state(runtime, &%{&1 | writing: true})
 
@@ -344,7 +342,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     replacement = ExtensionGateway.start!(context.directory, hello: @ui_hello)
     on_exit(fn -> ExtensionGateway.stop(replacement) end)
     await_health(runtime, :healthy)
-    assert {:ok, {fresh_generation, _revision}} = Extension.ui_context(server: runtime)
+    {fresh_generation, _revision} = ui_context!(runtime)
     refute fresh_generation == generation
 
     late = %GatewayEnvelope{
@@ -370,7 +368,7 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
        %{gateway: gateway} = context do
     runtime = start_runtime(context)
     await_health(runtime, :healthy)
-    assert {:ok, {generation, _revision} = current} = Extension.ui_context(server: runtime)
+    {generation, _revision} = current = ui_context!(runtime)
 
     bytes = :binary.copy(<<0, 255>>, 16_384)
 
@@ -912,6 +910,20 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     assert_receive {:gateway_request, ^gateway, ^handler, _second}, 8_000
     assert %{status: :healthy} = Extension.snapshot(server: runtime)
     refute_received {:gateway_connected, ^gateway, _other}
+  end
+
+  # These exchanges negotiate UI without configuring automatic discovery.
+  defp ui_context!(runtime) do
+    assert %{
+             phase: :ready,
+             role: :active,
+             generation: generation,
+             ui: %{revision: revision, limit: limit}
+           } =
+             :sys.get_state(runtime)
+
+    assert is_integer(limit) and limit > 0
+    {generation, revision}
   end
 
   defp start_runtime(context, opts \\ []) do

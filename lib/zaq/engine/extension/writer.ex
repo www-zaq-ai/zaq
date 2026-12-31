@@ -8,11 +8,11 @@ defmodule Zaq.Engine.Extension.Writer do
   gRPC's reply enumerable blocks while this process must still send probes.
   """
 
-  alias Zaq.Engine.Extension.{Client, Protocol}
+  alias Zaq.Engine.Extension.Client
 
   @doc "Connects, offers negotiation, and handles at most one runtime-issued write at a time."
-  @spec run(pid(), reference(), String.t(), keyword()) :: :ok | {:error, atom()}
-  def run(owner, generation, hello_id, opts) do
+  @spec run(pid(), reference(), struct(), keyword()) :: :ok | {:error, atom()}
+  def run(owner, generation, hello, opts) do
     monitor = Process.monitor(owner)
 
     try do
@@ -20,14 +20,6 @@ defmodule Zaq.Engine.Extension.Writer do
         if stopped?(monitor) do
           :ok
         else
-          hello =
-            Protocol.hello(
-              hello_id,
-              opts[:replacement],
-              opts[:provider_actions] == true,
-              opts[:ui_action_bindings] == true
-            )
-
           stream = GRPC.Stub.send_request(stream, hello)
           send(owner, {:extension_stream, generation, stream})
           write_loop(owner, monitor, generation, stream)

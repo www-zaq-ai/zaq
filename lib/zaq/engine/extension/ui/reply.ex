@@ -61,7 +61,7 @@ defmodule Zaq.Engine.Extension.UI.Reply do
   @spec validate(UiReply.t(), operation(), keyword()) :: {:ok, t()} | {:error, atom()}
   def validate(%UiReply{} = wire, operation, scope)
       when operation in [:discover, :render, :interact_read, :interact_mutation] do
-    with {:ok, receipt} <- validate_receipt(wire, operation, scope) do
+    with {:ok, receipt} <- validate_receipt(wire, operation) do
       case validate_effect(wire, operation, receipt, scope) do
         :ok ->
           {:ok,
@@ -83,12 +83,9 @@ defmodule Zaq.Engine.Extension.UI.Reply do
 
   defp validate_receipt(
          %{mutation_status: status, item_outcomes: items},
-         :interact_mutation,
-         scope
+         :interact_mutation
        ) do
-    limit = min(Keyword.get(scope, :item_limit, @max_items), @max_items)
-
-    if status in @mutation_statuses and valid_items?(items, limit) and
+    if status in @mutation_statuses and valid_items?(items) and
          consistent_items?(status, items) do
       {:ok, %{status: status, items: Enum.map(items, &%{&1 | field_message: nil})}}
     else
@@ -96,32 +93,29 @@ defmodule Zaq.Engine.Extension.UI.Reply do
     end
   end
 
-  defp validate_receipt(%{mutation_status: nil, item_outcomes: []}, operation, _scope)
+  defp validate_receipt(%{mutation_status: nil, item_outcomes: []}, operation)
        when operation != :interact_mutation,
        do: {:ok, nil}
 
-  defp validate_receipt(_wire, _operation, _scope), do: {:error, :invalid_receipt}
+  defp validate_receipt(_wire, _operation), do: {:error, :invalid_receipt}
 
-  defp valid_items?(items, limit) do
-    count = Enum.count_until(items, limit + 1)
+  defp valid_items?(items) do
+    count = Enum.count_until(items, @max_items + 1)
 
-    count <= limit and Enum.all?(items, &valid_item?(&1, limit)) and
+    count <= @max_items and Enum.all?(items, &valid_item?/1) and
       MapSet.size(MapSet.new(items, & &1.ordinal)) == count
   end
 
-  defp valid_item?(
-         %UiOutcome{
-           domain: :OUTCOME_DOMAIN_ITEM,
-           binding_id: nil,
-           field_code: nil,
-           ordinal: ordinal,
-           item_status: status
-         },
-         limit
-       ),
-       do: is_integer(ordinal) and ordinal in 1..limit and status in @item_statuses
+  defp valid_item?(%UiOutcome{
+         domain: :OUTCOME_DOMAIN_ITEM,
+         binding_id: nil,
+         field_code: nil,
+         ordinal: ordinal,
+         item_status: status
+       }),
+       do: is_integer(ordinal) and ordinal in 1..@max_items and status in @item_statuses
 
-  defp valid_item?(_item, _limit), do: false
+  defp valid_item?(_item), do: false
 
   defp consistent_items?(_status, []), do: true
 

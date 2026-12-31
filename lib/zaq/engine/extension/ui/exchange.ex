@@ -12,7 +12,6 @@ defmodule Zaq.Engine.Extension.UI.Exchange do
   def timeout_ms(:render, %UiRender{}), do: 10_000
   def timeout_ms(:interact_read, %UiInteract{}), do: 10_000
   def timeout_ms(:interact_mutation, %UiInteract{}), do: 30_000
-  def timeout_ms(:fetch, %UiInteract{}), do: 35_000
   def timeout_ms(_, _), do: nil
 
   def busy?(exchange, {caller, _tag}) do
@@ -73,12 +72,7 @@ defmodule Zaq.Engine.Extension.UI.Exchange do
   end
 
   defp process_reply(exchange, id, entry, reply, current?) do
-    operation = if mutation?(entry.kind), do: :interact_mutation, else: entry.kind
-
-    scope =
-      if entry.kind == :fetch, do: Keyword.put(entry.scope, :item_limit, 2), else: entry.scope
-
-    case Reply.validate(reply, operation, scope) do
+    case Reply.validate(reply, entry.kind, entry.scope) do
       {:ok, validated} when current? ->
         finish(exchange, id, entry, {:ok, validated})
 
@@ -88,7 +82,7 @@ defmodule Zaq.Engine.Extension.UI.Exchange do
       {:ok, _validated} ->
         finish(exchange, id, entry, {:error, :stale})
 
-      {:error, _reason} when operation == :interact_mutation ->
+      {:error, _reason} when entry.kind == :interact_mutation ->
         finish(exchange, id, entry, {:error, :outcome_unknown})
 
       {:error, :invalid_effect} ->
@@ -130,9 +124,7 @@ defmodule Zaq.Engine.Extension.UI.Exchange do
     do: Enum.any?(exchange.pending, fn {_id, entry} -> entry.monitor == monitor end)
 
   def lost_result(kind, reason),
-    do: {:error, if(mutation?(kind), do: :outcome_unknown, else: reason)}
-
-  defp mutation?(kind), do: kind in [:interact_mutation, :fetch]
+    do: {:error, if(kind == :interact_mutation, do: :outcome_unknown, else: reason)}
 
   defp finish(exchange, id, entry, result) do
     release(entry)

@@ -293,14 +293,12 @@ defmodule Zaq.Engine.Extension.UI.ActionBindings do
     with {:ok, %{version: ^version, access: access} = entry}
          when access in [:read_only, :mutating] <-
            Map.fetch(catalog.entries, key) do
-      {:ok, entry,
-       %{
-         key: key,
-         version: version,
-         contract: ProviderCatalog.contract(entry),
-         catalog_revision: catalog.revision,
-         access: access
-       }}
+      target =
+        key
+        |> ProviderCatalog.target(entry)
+        |> Map.merge(%{catalog_revision: catalog.revision, access: access})
+
+      {:ok, entry, target}
     end
   end
 

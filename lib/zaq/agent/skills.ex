@@ -21,7 +21,6 @@ defmodule Zaq.Agent.Skills do
 
   alias Ecto.Changeset
   alias Jido.AI.Skill.Spec
-  alias Zaq.ActionCatalog
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Agent.MCP
   alias Zaq.Agent.Skill
@@ -85,7 +84,7 @@ defmodule Zaq.Agent.Skills do
     skill_keys =
       skills
       |> Enum.flat_map(&provided_tool_keys/1)
-      |> Enum.filter(&(Registry.native_tool_key?(&1) or ActionCatalog.reference?(&1)))
+      |> Enum.filter(&Registry.persistable_tool_key?/1)
 
     Enum.uniq((agent.enabled_tool_keys || []) ++ skill_keys)
   end

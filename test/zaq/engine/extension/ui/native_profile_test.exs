@@ -214,7 +214,7 @@ defmodule Zaq.Engine.Extension.UI.NativeProfileTest do
     reply = %Reply{receipt: receipt, effect: {:replacement, replacement}}
 
     assert {{:ok, %Reply{receipt: ^receipt, effect: nil}}, scopes} =
-             Scopes.complete(scopes, owner, instance, token, {:ok, reply}, catalog)
+             Scopes.complete(scopes, owner, instance, token, {:ok, reply}, catalog, nil)
 
     assert {{:error, :stale}, ^scopes} =
              Scopes.reserve(scopes, owner, instance, {:node, 1}, nil, self())

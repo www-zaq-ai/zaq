@@ -13,6 +13,17 @@ defmodule Zaq.Engine.Extension.ProviderContractsTest do
   @empty ~s({"type":"object","properties":{},"required":[],"additionalProperties":false})
   @changed ~s({"type":"object","properties":{"limit":{"type":"integer"}},"required":[],"additionalProperties":false})
 
+  test "the ledger accepts only the singleton row" do
+    assert {:error, %Postgrex.Error{postgres: %{code: :check_violation}}} =
+             Zaq.Repo.query(
+               "INSERT INTO extension_provider_contracts (id) VALUES (2)",
+               [],
+               mode: :savepoint
+             )
+
+    assert :ok = ProviderContracts.pin(catalog(declaration(@key, "1", @empty)))
+  end
+
   test "retains an exact contract after withdrawal and a fresh directory" do
     initial = declaration(@key, "1", @empty)
     edited = declaration(@key, "1", @changed)
@@ -47,10 +58,11 @@ defmodule Zaq.Engine.Extension.ProviderContractsTest do
 
   defp catalog(actions) do
     {:ok, catalog} =
-      ProviderCatalog.replace(%ProviderCatalog{}, %GatewayActionCatalog{
-        revision: 1,
-        actions: List.wrap(actions)
-      })
+      ProviderCatalog.replace(
+        %ProviderCatalog{},
+        %GatewayActionCatalog{revision: 1, actions: List.wrap(actions)},
+        false
+      )
 
     catalog
   end

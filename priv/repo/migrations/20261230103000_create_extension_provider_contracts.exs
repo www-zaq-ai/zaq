@@ -3,8 +3,12 @@ defmodule Zaq.Repo.Migrations.CreateExtensionProviderContracts do
 
   def change do
     create table(:extension_provider_contracts, primary_key: false) do
-      add :owner, :uuid, primary_key: true
+      add :id, :integer, primary_key: true
       add :contracts, :map, null: false, default: %{}
     end
+
+    create constraint(:extension_provider_contracts, :extension_provider_contracts_id_check,
+             check: "id = 1"
+           )
   end
 end

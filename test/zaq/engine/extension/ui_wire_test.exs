@@ -532,7 +532,7 @@ defmodule Zaq.Engine.Extension.UIWireTest do
             }} =
              stale_reply.payload
 
-    assert %{payload: {:ui_request, %UiRequest{timeout_ms: 35_000}}, request_id: fetch_id} =
+    assert %{payload: {:ui_request, %UiRequest{timeout_ms: 30_000}}, request_id: fetch_id} =
              frames["fetch_dispatched"]
 
     refute frames["manifest_invalidated"].request_id == fetch_id

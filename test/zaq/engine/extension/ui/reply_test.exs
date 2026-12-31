@@ -8,7 +8,7 @@ defmodule Zaq.Engine.Extension.UI.ReplyTest do
   @bad_validation ~w(validation_false validation_empty validation_applied validation_duplicate
     validation_foreign validation_missing_code validation_unknown_code validation_zero_code
     validation_item validation_mixed validation_unknown_domain validation_over_limit)
-  @bad_receipts ~w(fetch_contradictory_outcome fetch_duplicate_ordinal fetch_item_limit
+  @bad_receipts ~w(fetch_contradictory_outcome fetch_duplicate_ordinal
     fetch_orphan_items fetch_zero_ordinal fetch_missing_ordinal fetch_mixed_item fetch_field_as_item
     fetch_unknown_item fetch_unknown_status fetch_zero_status)
   @bad_read_effects ~w(ack_false close_false notice_only notice_on_error notice_forbidden_value)
@@ -20,6 +20,7 @@ defmodule Zaq.Engine.Extension.UI.ReplyTest do
         @bad_read_effects ++
         ~w(manifest dashboard_read_only ack ack_unchanged drawer_close receipt_only
           bad_effect_known_receipt fetch_unknown fetch_stale fetch_partial_known fetch_partial_unknown
+          fetch_three_item_receipt
           validation validation_required confirmation_offer confirmation_default
           confirmation_after_submit confirmation_no_handle confirmation_applied_early)
 
@@ -73,13 +74,35 @@ defmodule Zaq.Engine.Extension.UI.ReplyTest do
                   status: :MUTATION_STATUS_PARTIAL,
                   items: [%{ordinal: 1}, %{ordinal: 2, item_status: ^status}]
                 }
-              }} = Reply.validate(reply(vectors, name), :interact_mutation, item_limit: 2)
+              }} = Reply.validate(reply(vectors, name), :interact_mutation, [])
     end
 
     for name <- @bad_receipts do
       assert {:error, :invalid_receipt} =
-               Reply.validate(reply(vectors, name), :interact_mutation, item_limit: 2),
+               Reply.validate(reply(vectors, name), :interact_mutation, []),
              name
+    end
+  end
+
+  test "accepts up to 16 mutation items and rejects overflow or invalid ordinals", %{
+    vectors: vectors
+  } do
+    wire = reply(vectors, "fetch_three_item_receipt")
+
+    assert {:ok, %Reply{receipt: %{items: [_, _, _]}}} =
+             Reply.validate(wire, :interact_mutation, [])
+
+    [first, blocked, _third] = wire.item_outcomes
+    items = [first | Enum.map(2..16, &%{blocked | ordinal: &1})]
+
+    assert {:ok, %Reply{receipt: %{items: ^items}}} =
+             Reply.validate(%{wire | item_outcomes: items}, :interact_mutation, [])
+
+    overflow = %{blocked | ordinal: 17}
+
+    for rejected <- [items ++ [overflow], [first, overflow]] do
+      assert {:error, :invalid_receipt} =
+               Reply.validate(%{wire | item_outcomes: rejected}, :interact_mutation, [])
     end
   end
 
@@ -183,14 +206,14 @@ defmodule Zaq.Engine.Extension.UI.ReplyTest do
               effect: {:error_code, :ERROR_CODE_OUTCOME_UNKNOWN},
               receipt: %{status: :MUTATION_STATUS_OUTCOME_UNKNOWN}
             }} =
-             Reply.validate(reply(vectors, "fetch_unknown"), :interact_mutation, item_limit: 2)
+             Reply.validate(reply(vectors, "fetch_unknown"), :interact_mutation, [])
 
     assert {:ok,
             %Reply{
               effect: {:error_code, :ERROR_CODE_STALE},
               receipt: %{status: :MUTATION_STATUS_NOT_EXECUTED}
             }} =
-             Reply.validate(reply(vectors, "fetch_stale"), :interact_mutation, item_limit: 2)
+             Reply.validate(reply(vectors, "fetch_stale"), :interact_mutation, [])
   end
 
   test "checks confirmation eligibility before handing the accept handle to runtime",

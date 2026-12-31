@@ -20,41 +20,31 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   alias ZaqWeb.Components.ExtensionUI.{Client, PageRoute, Renderer, Submission, Uploads}
   alias ZaqWeb.Live.BO.AI.BOActor
 
-  @doc "Refreshes the named host components when the Engine replaces or drops its catalog."
-  def watch_catalog(socket, component_ids) do
+  @doc "Forwards provider catalog changes to this LiveView's extension hosts."
+  def watch_action_catalog(socket, component_ids) do
     if connected?(socket) do
-      Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
       Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_bindings_topic())
+
+      attach_hook(
+        socket,
+        :extension_ui_action_catalog,
+        :handle_info,
+        &forward_action_catalog(&1, &2, component_ids)
+      )
+    else
+      socket
+    end
+  end
+
+  defp forward_action_catalog({:extension_ui_bindings_changed, server}, socket, component_ids) do
+    for id <- component_ids do
+      send_update(__MODULE__, id: id, action_catalog_changed: server)
     end
 
-    socket
-    |> put_private(:extension_catalog_listener, true)
-    |> attach_hook(:extension_ui_catalog, :handle_info, fn
-      {:extension_ui_catalog_changed, server}, socket ->
-        for id <- component_ids do
-          send_update(__MODULE__, id: id, catalog_changed: server)
-        end
-
-        {:halt, socket}
-
-      {:extension_ui_bindings_changed, server}, socket ->
-        for id <- component_ids do
-          send_update(__MODULE__, id: id, bindings_changed: server)
-        end
-
-        {:halt, socket}
-
-      {:bo_authorization_changed, _scope}, socket ->
-        for id <- component_ids do
-          send_update(__MODULE__, id: id, catalog_changed: nil)
-        end
-
-        {:halt, socket}
-
-      _message, socket ->
-        {:cont, socket}
-    end)
+    {:halt, socket}
   end
+
+  defp forward_action_catalog(_message, socket, _component_ids), do: {:cont, socket}
 
   @impl true
   def mount(socket) do
@@ -104,13 +94,16 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     end
   end
 
-  def update(%{bindings_changed: server}, socket) do
-    with true <- socket.assigns.server in [nil, server] and not is_nil(socket.assigns.actor),
-         true <- Enum.any?([socket.assigns.main, socket.assigns.drawer], &bound_view?/1) do
-      {:ok, reload(socket, socket.assigns.page_request)}
-    else
-      _ -> {:ok, socket}
-    end
+  def update(%{action_catalog_changed: server}, socket) do
+    next =
+      cond do
+        is_nil(socket.assigns.actor) -> socket
+        action_bound?(socket.assigns.main, server) -> reload(socket, socket.assigns.page_request)
+        action_bound?(socket.assigns.drawer, server) -> close_drawer(socket)
+        true -> socket
+      end
+
+    {:ok, next}
   end
 
   def update(%{request: request, current_user: user} = assigns, socket) do
@@ -164,8 +157,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
      )}
   end
 
-  defp bound_view?(%{view: %{action_bindings: bindings}}), do: not is_nil(bindings)
-  defp bound_view?(_entry), do: false
+  defp action_bound?(%{runtime: runtime, view: %{action_bindings: bindings}}, runtime),
+    do: not is_nil(bindings)
+
+  defp action_bound?(_entry, _runtime), do: false
 
   @impl true
   def render(assigns) do

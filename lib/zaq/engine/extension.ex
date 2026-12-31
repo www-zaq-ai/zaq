@@ -76,13 +76,6 @@ defmodule Zaq.Engine.Extension do
     :exit, _ -> {:error, :outcome_unknown}
   end
 
-  @doc "Returns the active UI generation and invalidation revision for the Engine adapter."
-  def ui_context(opts \\ []) do
-    GenServer.call(runtime(opts), :ui_context, 500)
-  catch
-    :exit, _ -> {:error, :unavailable}
-  end
-
   @doc "Reads the validated catalog for the current Engine stream without starting discovery."
   def ui_catalog(opts \\ []) do
     GenServer.call(runtime(opts), :ui_catalog, 500)
@@ -182,11 +175,6 @@ defmodule Zaq.Engine.Extension do
   def init(opts) do
     Process.flag(:trap_exit, true)
 
-    opts =
-      opts
-      |> Keyword.put(:provider_actions, true)
-      |> Keyword.put_new(:ui_action_bindings, not is_nil(opts[:ui_catalog]))
-
     {health, configured?} =
       case Client.settings(opts) do
         {:ok, _} -> {%Health{status: :checking}, true}
@@ -216,7 +204,7 @@ defmodule Zaq.Engine.Extension do
       cleanup: nil,
       connection_name: nil,
       generation: nil,
-      hello_id: nil,
+      hello_offer: nil,
       pending: nil,
       first_probe: true,
       started_at_us: nil,
@@ -281,7 +269,6 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
-  def handle_call(:ui_context, _from, state), do: {:reply, ui_context_for(state), state}
   def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
 
   def handle_call(:provider_catalog, _from, state) do
@@ -627,13 +614,7 @@ defmodule Zaq.Engine.Extension do
          {:extension_frame, _generation, frame, _received_at},
          %{phase: :negotiating} = state
        ) do
-    with {:ok, limit} <-
-           Protocol.negotiate(
-             frame,
-             state.hello_id,
-             state.opts[:provider_actions],
-             state.opts[:ui_action_bindings] == true
-           ),
+    with {:ok, limit} <- Protocol.negotiate_offer(frame, state.hello_offer),
          {:hello, hello} <- frame.payload,
          {:ok, managed} <- Protocol.managed(hello, Keyword.get(state.opts, :replacement)),
          {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit),
@@ -737,13 +718,17 @@ defmodule Zaq.Engine.Extension do
     owner = self()
     generation = make_ref()
     name = make_ref()
-    hello_id = Ecto.UUID.generate()
     opts = Keyword.put(state.opts, :connection_name, name)
+    action_bindings? = Keyword.get(opts, :ui_action_bindings, not is_nil(opts[:ui_catalog]))
+
+    hello =
+      Protocol.hello(Ecto.UUID.generate(), opts[:replacement], true, action_bindings? == true)
+
     started_at_us = state.response_clock.()
 
     writer =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
-        Writer.run(owner, generation, hello_id, opts)
+        Writer.run(owner, generation, hello, opts)
       end)
 
     state = %{
@@ -751,7 +736,7 @@ defmodule Zaq.Engine.Extension do
       | writer: writer,
         generation: generation,
         connection_name: name,
-        hello_id: hello_id,
+        hello_offer: hello,
         started_at_us: started_at_us,
         first_probe: true,
         scheduled: nil,

@@ -12,8 +12,6 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
   defstruct revision: 0, entries: %{}
 
   @doc "Validates an entire newer snapshot and rejects semantic changes under the same version."
-  def replace(previous, catalog, bindings? \\ false)
-
   def replace(%__MODULE__{}, %GatewayActionCatalog{actions: actions}, _bindings?)
       when length(actions) > @max_entries,
       do: {:error, :resource_exhausted}
@@ -45,6 +43,10 @@ defmodule Zaq.Engine.Extension.ProviderCatalog do
   def contract(entry),
     do:
       {ProviderSchema.contract(entry.input_schema), ProviderSchema.contract(entry.output_schema)}
+
+  @doc "Projects a target's structural identity without granting authority to execute it."
+  def target(key, entry),
+    do: %{key: key, version: entry.version, contract: contract(entry)}
 
   defp compatible?(%{version: version} = previous, %{version: version} = entry),
     do: contract(previous) == contract(entry)

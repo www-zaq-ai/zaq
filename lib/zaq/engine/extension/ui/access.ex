@@ -6,7 +6,17 @@ defmodule Zaq.Engine.Extension.UI.Access do
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiRender, UiTarget}
   alias Zaq.Engine.Extension.UI.{Catalog, View}
 
+  @render_retry_delays [20, 40, 80, 160]
+
+  def request(actor, %{operation: :render} = request, opts) do
+    retry_render(fn -> authorized_request(actor, request, opts) end, @render_retry_delays)
+  end
+
   def request(actor, request, opts) do
+    authorized_request(actor, request, opts)
+  end
+
+  defp authorized_request(actor, request, opts) do
     runtime = Keyword.take(opts, [:server, :view_pid])
 
     with true <- opts[:confidential] == true,
@@ -138,7 +148,9 @@ defmodule Zaq.Engine.Extension.UI.Access do
          token,
          opts
        ) do
-    case recovery_view(actor, owner, instance, token, opts, [20, 40, 80, 160]) do
+    render = fn -> recovery_view(actor, owner, instance, token, opts) end
+
+    case retry_render(render, @render_retry_delays) do
       {:ok, %{effect: {:view, view}}} ->
         {:ok, %{reply | effect: {:replacement, view}}}
 
@@ -156,20 +168,23 @@ defmodule Zaq.Engine.Extension.UI.Access do
 
   defp recover_form(result, _actor, _owner, _instance, _token, _opts), do: result
 
-  # The writer may still be sending the Action receipt. Only local admission
-  # failure can retry this read; a dispatched render or mutation is never retried.
-  defp recovery_view(actor, owner, instance, token, opts, delays) do
+  defp recovery_view(actor, owner, instance, token, opts) do
     with :ok <- reauthorize(actor, owner, opts),
          {:ok, context, render} <-
            Extension.ui_scope({:recovery_render, owner, instance, token}, opts) do
-      case {Extension.ui_exchange(context, :render, render, opts), delays} do
-        {{:error, :busy}, [delay | rest]} ->
-          Process.sleep(delay)
-          recovery_view(actor, owner, instance, token, opts, rest)
+      Extension.ui_exchange(context, :render, render, opts)
+    end
+  end
 
-        {result, _} ->
-          result
-      end
+  # :busy means the stream declined the render before it was sent.
+  defp retry_render(render, delays) do
+    case {render.(), delays} do
+      {{:error, :busy}, [delay | rest]} ->
+        Process.sleep(delay)
+        retry_render(render, rest)
+
+      {result, _} ->
+        result
     end
   end
 

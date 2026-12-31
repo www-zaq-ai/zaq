@@ -27,6 +27,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     UiOutcome,
     UiProvider,
     UiRegion,
+    UiRender,
     UiReply,
     UiRuleMessage,
     UiTarget,
@@ -53,8 +54,28 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
     @impl true
     def mount(_params, session, socket) do
+      if connected?(socket),
+        do: Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
+
       socket = assign(socket, session["assigns"])
-      {:ok, Host.watch_catalog(socket, Enum.map(socket.assigns.mounts, & &1.id))}
+      {:ok, Host.watch_action_catalog(socket, Enum.map(socket.assigns.mounts, & &1.id))}
+    end
+
+    @impl true
+    def handle_info({:extension_ui_catalog_changed, server}, socket) do
+      refresh_mounts(socket, server)
+    end
+
+    def handle_info({:bo_authorization_changed, _scope}, socket) do
+      refresh_mounts(socket, nil)
+    end
+
+    defp refresh_mounts(socket, server) do
+      for mount <- socket.assigns.mounts do
+        send_update(Host, id: mount.id, catalog_changed: server)
+      end
+
+      {:noreply, socket}
     end
 
     @impl true
@@ -253,6 +274,62 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  for {placement, path, host} <- [
+        {:named_page, "/bo/extensions/validation/form", "extension-page-content"},
+        {:configuration, "/bo/system-config?tab=ext.validation.settings",
+         "system-configuration-extension"}
+      ] do
+    test "#{placement} refreshes its bound view on an external Action catalog change", %{
+      conn: conn
+    } do
+      suspend_default_extension()
+      {_server, gateway} = start_validation_peer(unquote(placement), :bound)
+      user = super_admin_fixture(%{must_change_password: false})
+      conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+      {:ok, view, _html} = live(conn, unquote(path))
+
+      assert_receive {:gateway_ui_request, ^gateway, first, %{operation: {:render, _}}}, 2_000
+      original = bound_view("original")
+      push_peer_reply(gateway, first, %UiReply{outcome: {:view, original}})
+
+      selector = "##{unquote(host)}-main-node-5 button"
+      render_async(view, 2_000)
+      assert has_element?(view, selector, "Submit")
+
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        Extension.ui_bindings_topic(),
+        {:extension_ui_bindings_changed, self()}
+      )
+
+      refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}
+
+      advertise_bound(gateway, 2)
+
+      assert_receive {:gateway_ui_request, ^gateway, refresh, %{operation: {:render, _}}}, 2_000
+      assert refresh != first
+      replacement = bound_view("refreshed")
+      replacement = put_in(replacement.action_bindings.provider_catalog_revision, 2)
+
+      replacement =
+        update_in(replacement.nodes, fn nodes ->
+          Enum.map(nodes, fn
+            %{node_id: 8} = button -> put_in(button.content.label, "Refreshed submit")
+            node -> node
+          end)
+        end)
+
+      push_peer_reply(gateway, refresh, %UiReply{outcome: {:view, replacement}})
+      render_async(view, 2_000)
+      assert has_element?(view, selector, "Refreshed submit")
+      refute_received {:gateway_ui_request, ^gateway, _, %{operation: {:discover, _}}}
+      refute_received {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}
+
+      refute_received {:gateway_provider_frame, ^gateway,
+                       %{payload: {:provider_action_request, _}}}
+    end
+  end
+
   test "a bound form checks only decorated rules before sending Action arguments", %{conn: conn} do
     wire = bound_view("limited")
 
@@ -323,6 +400,58 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute has_element?(view, "#validation-main-node-5 button[disabled]")
     refute_received {:gateway_provider_frame, ^gateway, _}
     refute_received {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "an initial render retries local writer contention without sending duplicate renders", %{
+    conn: conn
+  } do
+    {server, gateway} = start_validation_peer()
+    user = super_admin_fixture(%{must_change_password: false})
+    {:ok, context, _catalog} = Extension.ui_catalog(server: server)
+    writer = :sys.get_state(server).writer.pid
+
+    observe_render = fn owner, event, _state ->
+      if match?({:in, {:"$gen_call", _, {:ui_exchange, _, :render, _, _, _}}}, event),
+        do: send(owner, :render_attempt)
+
+      owner
+    end
+
+    :ok = :sys.install(server, {make_ref(), observe_render, self()})
+    true = :erlang.suspend_process(writer)
+
+    {view, blocking_render} =
+      try do
+        blocking_render =
+          Task.async(fn ->
+            Extension.ui_exchange(context, :render, %UiRender{}, server: server)
+          end)
+
+        assert_receive :render_attempt, 2_000
+
+        {:ok, view, _html} =
+          render_surface(conn, server, user, [
+            %{
+              id: "validation",
+              request: page("validation", "form")
+            }
+          ])
+
+        assert_receive :render_attempt, 2_000
+        {view, blocking_render}
+      after
+        :erlang.resume_process(writer)
+      end
+
+    assert_receive {:gateway_ui_request, ^gateway, blocking_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, blocking_id, %UiReply{outcome: {:view, validation_view()}})
+    assert {:ok, _reply} = Task.await(blocking_render)
+
+    assert_receive {:gateway_ui_request, ^gateway, render_id, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, render_id, %UiReply{outcome: {:view, validation_view()}})
+    render_async(view, 2_000)
+    assert has_element?(view, "#validation-main-node-1 button", "Submit")
+    refute_received {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}
   end
 
   test "revocation during the fresh bound render withholds both issues", %{conn: conn} do
@@ -614,7 +743,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     render_async(addons, 2_000)
 
     addons |> element("#addons-extension-content button", "Fetch licenses") |> render_click()
-    assert_receive {:gateway_ui_request, ^gateway, interaction_id, %{operation: {:interact, _}}}
+
+    assert_receive {:gateway_ui_request, ^gateway, interaction_id,
+                    %{operation: {:interact, _}, timeout_ms: timeout}}
+
+    assert timeout in 1..30_000
 
     ExtensionGateway.push(gateway, %GatewayEnvelope{
       protocol_version: 1,
@@ -2205,6 +2338,11 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     {[declaration], [], [], nil}
   end
 
+  defp validation_placement(:named_page) do
+    {declarations, slots, placement, nil} = validation_placement(:page)
+    {declarations, slots, placement, Extension}
+  end
+
   defp validation_placement(:configuration) do
     slot = %UiVersionedKey{key: "system-config.tabs", version: 1}
     contribution = %UiDeclaration{id: "form", role: :DECLARATION_ROLE_CONTRIBUTION, slot: slot}
@@ -2446,7 +2584,7 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     %{validation_view() | nodes: nodes, view_handle: handle}
   end
 
-  defp advertise_bound(gateway) do
+  defp advertise_bound(gateway, revision \\ 1) do
     schema = %{type: "object", properties: %{}, required: [], additionalProperties: false}
     fields = Map.new(~w(quantity ceiling count), &{&1, %{type: "integer"}})
 
@@ -2466,7 +2604,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     ExtensionGateway.push(gateway, %GatewayEnvelope{
       protocol_version: 1,
       request_id: Ecto.UUID.generate(),
-      payload: {:gateway_action_catalog, %V1.GatewayActionCatalog{revision: 1, actions: [action]}}
+      payload:
+        {:gateway_action_catalog, %V1.GatewayActionCatalog{revision: revision, actions: [action]}}
     })
   end
 
