@@ -1,5 +1,6 @@
 defmodule ZaqWeb.Components.ExtensionUIPlacementsTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
     UiDeclaration,
@@ -32,6 +33,33 @@ defmodule ZaqWeb.Components.ExtensionUIPlacementsTest do
              {"Albatross", "/bo/extensions/two/home"},
              {"Antelope", "/bo/extensions/one/home"}
            ]
+  end
+
+  property "chooses the same menu for a duplicate destination regardless of declaration order" do
+    sections = [
+      menu("b", "Contacts"),
+      %{menu("a", "contacts") | section_key: "data", icon_key: "users"}
+    ]
+
+    check all(ordered_menus <- shuffle(sections)) do
+      catalog = catalog([provider("one", [page() | ordered_menus])])
+
+      assert [%{section_id: "section-data", icon_namespace: "nav", icon: "users"}] =
+               Placements.menu(catalog)
+    end
+  end
+
+  test "section and icon are resolved independently, with legacy defaults" do
+    catalog =
+      catalog([
+        provider("one", [page(), %{menu("one", "Customers") | section_key: "data"}]),
+        provider("two", [page(), %{menu("two", "Audit") | icon_key: "history"}])
+      ])
+
+    assert [
+             %{section_id: "section-extensions", icon_namespace: "nav", icon: "history"},
+             %{section_id: "section-data", icon_namespace: "section", icon: "system"}
+           ] = Placements.menu(catalog)
   end
 
   test "configuration tabs do not resolve an ambiguous spelling to either provider" do

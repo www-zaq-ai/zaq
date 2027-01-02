@@ -382,7 +382,8 @@ function restoreLayout() {
     .filter(Boolean)
 
   sectionIds.forEach(function (id) {
-    const state = localStorage.getItem('section-' + id)
+    const activeExtension = document.getElementById(id)?.dataset.extensionActive
+    const state = activeExtension ? 'open' : localStorage.getItem('section-' + id)
     if (!state) return
     const items = document.getElementById(id + '-items')
     const chevron = document.getElementById(id + '-chevron')

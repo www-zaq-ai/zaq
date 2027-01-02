@@ -117,6 +117,13 @@ requesting a view. It decodes parameters using their declared scalar types;
 or unauthorized page reveals no provider title. Following a named link
 renders the destination under a new view scope.
 
+For a sidebar link, declare `MENU` with a label and the ID of a same-provider
+`PAGE` that needs no arguments. For example, a Customers link can set
+`page_id: "customers"`, `section_key: "data"` and `icon_key: "users"`. The
+supported categories are AI (`ai`), Data (`data`), Communication
+(`communication`) and System extensions (`system`). Choose an icon key from
+the discovery offer; ZAQ renders it with the existing sidebar icon registry.
+
 System Configuration lists authorized declarations from `system-config.tabs`.
 A link such as `/bo/system-config?tab=ext.analytics.settings` mounts the
 registered contribution for that provider. Switching tabs closes the view

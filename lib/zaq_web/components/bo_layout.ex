@@ -315,31 +315,19 @@ defmodule ZaqWeb.Components.BOLayout do
           </div>
 
           <!-- Sections -->
-          <%= for section <- @nav_sections do %>
-            <.nav_section
-              id={section.id}
-              label={section.label}
-              icon={section.icon}
+          <%= if match?(%Zaq.Accounts.User{}, @current_user) do %>
+            <.live_component
+              module={Sidebar}
+              id="extension-sidebar"
+              current_user={@current_user}
               current_path={@current_path}
-              active={section.active}
-              open={section.open}
-            >
-              <:item
-                :for={item <- section.items}
-                href={item.href}
-                icon={item.icon}
-                label={item.label}
-                active={item.active}
-              />
-            </.nav_section>
+              sections={@nav_sections}
+            />
+          <% else %>
+            <div id="bo-sidebar-sections">
+              <.sidebar_navigation sections={@nav_sections} entries={[]} current_path={@current_path} />
+            </div>
           <% end %>
-          <.live_component
-            :if={match?(%Zaq.Accounts.User{}, @current_user)}
-            module={Sidebar}
-            id="extension-sidebar"
-            current_user={@current_user}
-            current_path={@current_path}
-          />
         </nav>
 
         <div class="zaq-sidebar-footer p-3 flex-shrink-0 space-y-3">
@@ -676,32 +664,42 @@ defmodule ZaqWeb.Components.BOLayout do
   end
 
   # ── Nav Section with dropdown ────────────────────────────────────────
+  attr :sections, :list, required: true
   attr :entries, :list, required: true
   attr :current_path, :string, required: true
 
-  def extension_navigation(assigns) do
-    active? = Enum.any?(assigns.entries, &nav_path_active?(&1.href, assigns.current_path))
-    assigns = assign(assigns, :active?, active?)
+  @doc "Renders native sidebar sections with the operator's authorized extension links."
+  def sidebar_navigation(assigns) do
+    by_section =
+      Enum.group_by(assigns.entries, & &1.section_id, fn entry ->
+        Map.put(entry, :active, nav_path_active?(entry.href, assigns.current_path))
+      end)
+
+    assigns = assign(assigns, :by_section, by_section)
 
     ~H"""
     <.nav_section
-      :if={@entries != []}
-      id={Placements.menu_section_id("system")}
-      label={Gettext.dgettext(ZaqWeb.Gettext, "default", "System extensions")}
-      icon="system"
-      current_path={@current_path}
-      active={@active?}
-      open
+      :for={section <- @sections}
+      id={section.id}
+      label={section.label}
+      icon={section.icon}
+      active={section.active}
+      open={section.open}
+      items={section.items}
+      extension_items={Map.get(@by_section, section.id, [])}
+    />
+    <div
+      :if={legacy_items = @by_section[Placements.menu_section_id("system")]}
+      id="extension-sidebar"
     >
-      <:item
-        :for={item <- @entries}
-        href={item.href}
-        icon={item.icon}
-        icon_namespace="section"
-        label={item.label}
-        active={nav_path_active?(item.href, @current_path)}
+      <.nav_section
+        id={Placements.menu_section_id("system")}
+        label={Gettext.dgettext(ZaqWeb.Gettext, "default", "System extensions")}
+        icon="system"
+        open
+        extension_items={legacy_items}
       />
-    </.nav_section>
+    </div>
     """
   end
 
@@ -709,20 +707,21 @@ defmodule ZaqWeb.Components.BOLayout do
 
   attr :id, :string, required: true
   attr :label, :string, required: true
-  attr :current_path, :string, required: true
   attr :open, :boolean, default: false
   attr :icon, :string, required: true
   attr :active, :boolean, default: false
-
-  slot :item do
-    attr :href, :string, required: true
-    attr :icon, :string, required: true
-    attr :icon_namespace, :string
-    attr :label, :string, required: true
-    attr :active, :boolean
-  end
+  attr :items, :list, default: []
+  attr :extension_items, :list, default: []
 
   defp nav_section(assigns) do
+    extension_active? = Enum.any?(assigns.extension_items, & &1.active)
+
+    assigns =
+      assigns
+      |> assign(:extension_active, extension_active? && "true")
+      |> assign(:active, assigns.active or extension_active?)
+      |> assign(:open, assigns.open or extension_active?)
+
     ~H"""
     <div
       class={[
@@ -733,6 +732,7 @@ defmodule ZaqWeb.Components.BOLayout do
         )
       ]}
       id={@id}
+      data-extension-active={@extension_active}
     >
       <%!-- Section header / toggle --%>
       <button
@@ -751,6 +751,8 @@ defmodule ZaqWeb.Components.BOLayout do
         </div>
         <svg
           id={@id <> "-chevron"}
+          data-sidebar-section={@id}
+          data-extension-active={@extension_active}
           class={"section-chevron w-3 h-3 flex-shrink-0 section-header-text #{if @open, do: "open", else: ""}"}
           fill="none"
           stroke="currentColor"
@@ -762,8 +764,13 @@ defmodule ZaqWeb.Components.BOLayout do
       </button>
 
       <%!-- Items --%>
-      <div id={@id <> "-items"} class={"section-items #{if !@open, do: "closed", else: ""}"}>
-        <%= for item <- @item do %>
+      <div
+        id={@id <> "-items"}
+        class={"section-items #{if !@open, do: "closed", else: ""}"}
+        data-sidebar-section={@id}
+        data-extension-active={@extension_active}
+      >
+        <%= for item <- @items ++ @extension_items do %>
           <div class="nav-item-wrap">
             <a
               href={item.href}

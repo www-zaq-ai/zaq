@@ -6,6 +6,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{UiDiscover, UiTarget, UiVersionedKey}
   alias ZaqWeb.Components.ExtensionUI.PageRoute
+  alias ZaqWeb.Components.IconRegistry
 
   @configuration_slot "system-config.tabs"
   @drawer_slot "addons.drawer"
@@ -30,13 +31,14 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
 
     discover = %UiDiscover{
       slots: Enum.map(slots, &%UiVersionedKey{key: &1, version: 1}),
-      renderer_offers: renderer_offers
+      renderer_offers: renderer_offers,
+      menu_section_keys: menu_section_keys(),
+      menu_icon_keys: IconRegistry.menu_icon_keys()
     }
 
     {discover,
      [
        static_slots: @static_slots,
-       sections: ["system"],
        icons: ["settings"],
        drawer_slots: [@drawer_slot],
        editable_slots: @editable_slots,
@@ -44,7 +46,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
      ]}
   end
 
-  @doc "Returns extension sidebar entries for the host's System section."
+  @doc "Returns authorized extension sidebar links in stable order, once per destination."
   def menu(catalog) do
     catalog.declarations
     |> Enum.flat_map(&menu_entry(&1, catalog.declarations))
@@ -105,13 +107,23 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
   defp menu_entry({{provider, :DECLARATION_ROLE_MENU, id}, declaration}, declarations) do
     target = %UiTarget{provider_id: provider, destination: {:page_id, declaration.page_id}}
 
-    with true <- declaration.section_key in [nil, "system"],
-         true <- declaration.icon_key in [nil, "settings"],
+    with section_id when is_binary(section_id) <-
+           menu_section_id(declaration.section_key || "system"),
+         {icon_namespace, icon} <- IconRegistry.menu_icon(declaration.icon_key || "settings"),
          {:ok, page} <-
            Map.fetch(declarations, {provider, :DECLARATION_ROLE_PAGE, declaration.page_id}),
          false <- Enum.any?(page.parameters, &(&1.required == true)),
          {:ok, href} <- PageRoute.path(target) do
-      [%{id: id, href: href, label: declaration.label, icon: "system"}]
+      [
+        %{
+          id: id,
+          href: href,
+          label: declaration.label,
+          section_id: section_id,
+          icon_namespace: icon_namespace,
+          icon: icon
+        }
+      ]
     else
       _unavailable -> []
     end

@@ -1,6 +1,6 @@
 defmodule ZaqWeb.Components.ExtensionUI.Sidebar do
   @moduledoc """
-  Loads the current operator's extension links outside layout rendering.
+  Loads the current operator's extension links for the shared sidebar.
   Catalog and account changes clear old links before loading new ones.
   """
 
@@ -29,9 +29,9 @@ defmodule ZaqWeb.Components.ExtensionUI.Sidebar do
   @impl true
   def update(%{refresh: true}, socket), do: {:ok, load(socket, socket.assigns.actor)}
 
-  def update(%{current_user: user, current_path: path}, socket) do
+  def update(%{current_user: user, current_path: path, sections: sections}, socket) do
     actor = Client.actor(user, socket.assigns.ui_session)
-    socket = assign(socket, :current_path, path)
+    socket = assign(socket, current_path: path, sections: sections)
 
     if actor == socket.assigns.actor,
       do: {:ok, socket},
@@ -47,8 +47,12 @@ defmodule ZaqWeb.Components.ExtensionUI.Sidebar do
   @impl true
   def render(assigns) do
     ~H"""
-    <div id={@id} hidden={@entries == []}>
-      <BOLayout.extension_navigation entries={@entries} current_path={@current_path} />
+    <div id="bo-sidebar-sections">
+      <BOLayout.sidebar_navigation
+        sections={@sections}
+        entries={@entries}
+        current_path={@current_path}
+      />
     </div>
     """
   end
