@@ -325,6 +325,13 @@ The check sends confidential BO client requests from a separate Erlang node.
 The Engine uses its real managed Gateway stream, rejects a gesture from a
 different BO session, and drops view scopes when the originating node stops.
 
+With the same launcher, the sidebar cases opt into `ZAQ_UI_MENU_FIXTURE=1`
+on their own fixture process and cover both current and legacy discovery:
+
+```sh
+mix test --include ui_inventory_fixture test/zaq_web/components/extension_ui_test.exs
+```
+
 The [isolated browser matrix](../e2e-testing.md#extension-ui-and-licensing-isolated-no-reset)
 exercises these scopes through the native BO routes with synthetic Gateway fixtures.
 

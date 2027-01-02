@@ -43,7 +43,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
   alias Zaq.System.Actions.WriteSetting
   alias Zaq.System.Config, as: SystemConfig
   alias Zaq.TestSupport.HistoryBrowser
-  alias ZaqWeb.Components.ExtensionUI.{Host, Renderer}
+  alias ZaqWeb.Components.ExtensionUI.{Host, Placements, Renderer}
+  alias ZaqWeb.Components.IconRegistry
 
   @inventory "checkpoint.inventory-b"
   @licensing "gateway.licensing"
@@ -1096,6 +1097,129 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     assert has_element?(detail, "[role=status]", "This extension page is unavailable.")
     refute has_element?(detail, "#extension-page-content h2", "Inventory item")
     refute has_element?(detail, "#extension-sidebar a")
+  end
+
+  @tag :ui_inventory_fixture
+  test "managed sidebar places the chosen icon and link under Data and removes stale links", %{
+    conn: conn
+  } do
+    {server, gateway, _root} =
+      start_named_peer(:inventory, menu_fixture?: true, menu_offers?: true)
+
+    await_gateway(gateway, "UI inventory ready")
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    url = "/bo/extensions/#{@inventory}/inventory"
+    audit_url = "/bo/extensions/checkpoint.audit-b/inventory"
+
+    assert {:ok, {generation, revision}, catalog} = Extension.ui_catalog(server: server)
+
+    assert %{section_key: "data", icon_key: "users"} =
+             catalog.declarations[{@inventory, :DECLARATION_ROLE_MENU, "inventory"}]
+
+    assert Map.has_key?(
+             catalog.declarations,
+             {@inventory, :DECLARATION_ROLE_MENU, "inventory-copy"}
+           )
+
+    refute Map.has_key?(catalog.declarations, {@inventory, :DECLARATION_ROLE_MENU, "unoffered"})
+
+    {:ok, view, _html} = live(conn, url)
+    html = render_async(view, 2_000)
+    data_links = html |> LazyHTML.from_document() |> LazyHTML.query("#section-data a")
+    assert LazyHTML.attribute(data_links, "href") == ["/bo/ingestion", "/bo/people", url]
+    assert has_element?(view, "#section-data[data-extension-active=true]")
+    assert has_element?(view, "#section-data a[aria-current=page][href='#{url}']", "Inventory")
+    refute has_element?(view, "#section-data-items.closed")
+    refute has_element?(view, "#bo-sidebar a", "Inventory copy")
+    assert has_element?(view, "#extension-sidebar a[href='#{audit_url}']", "Audit log")
+    assert has_element?(view, "#extension-page-content a", "Item 7")
+    menu_icon = view |> element("#section-data a[href='#{url}']") |> render()
+
+    icon =
+      render_component(&IconRegistry.icon/1,
+        namespace: "nav",
+        name: "users",
+        class: "w-[18px] h-[18px] flex-shrink-0"
+      )
+
+    assert svg_paths(menu_icon) == svg_paths(icon)
+
+    staff = staff_fixture(%{must_change_password: false})
+
+    staff_conn =
+      init_test_session(build_conn(), %{
+        user_id: staff.id,
+        bo_session_nonce: staff.bo_session_nonce
+      })
+
+    {:ok, denied, _html} = live(staff_conn, url)
+    render_async(denied, 2_000)
+    refute has_element?(denied, "#bo-sidebar a[href='#{url}']")
+    assert has_element?(denied, "[role=status]", "This extension page is unavailable.")
+
+    assert Rust.invalidate_catalog(gateway)
+    await_gateway(gateway, "UI inventory replaced")
+    wait_for_catalog(server, 250, &match?({^generation, current} when current > revision, &1))
+
+    render_async(view, 2_000)
+    refute has_element?(view, "#bo-sidebar a[href='#{url}']")
+    assert has_element?(view, "#extension-sidebar a[href='#{audit_url}']")
+    assert has_element?(view, "#extension-page-content a", "Item 7")
+
+    %{reader: reader} = :sys.get_state(server)
+    Process.exit(reader.pid, :kill)
+
+    wait_for_catalog(server, 250, fn {current_generation, _} ->
+      current_generation != generation
+    end)
+
+    render_async(view, 2_000)
+
+    refute has_element?(view, "#bo-sidebar a[href='#{url}']")
+    assert has_element?(view, "#extension-sidebar a[href='#{audit_url}']")
+
+    assert :ok = Rust.stop(gateway)
+    wait_for_gateway_outage(server, 250)
+    render_async(view, 2_000)
+    refute has_element?(view, "#extension-sidebar a")
+    assert has_element?(view, "#section-data a[href='/bo/people']", "People Directory")
+  end
+
+  @tag :ui_inventory_fixture
+  test "the navigation fixture keeps legacy discovery peers on the System extensions section", %{
+    conn: conn
+  } do
+    {server, gateway, _root} = start_named_peer(:inventory, menu_fixture?: true)
+    await_gateway(gateway, "UI inventory ready")
+
+    assert {:ok, _context, catalog} = Extension.ui_catalog(server: server)
+
+    assert %{section_key: "system", icon_key: "settings"} =
+             catalog.declarations[{@inventory, :DECLARATION_ROLE_MENU, "inventory"}]
+
+    refute Map.has_key?(
+             catalog.declarations,
+             {@inventory, :DECLARATION_ROLE_MENU, "inventory-copy"}
+           )
+
+    refute Map.has_key?(catalog.declarations, {@inventory, :DECLARATION_ROLE_MENU, "unoffered"})
+
+    user = super_admin_fixture(%{must_change_password: false})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+    url = "/bo/extensions/#{@inventory}/inventory"
+    {:ok, view, _html} = live(conn, url)
+    render_async(view, 2_000)
+
+    assert has_element?(
+             view,
+             "#extension-sidebar a[aria-current=page][href='#{url}']",
+             "Inventory"
+           )
+
+    refute has_element?(view, "#section-data a[href='#{url}']")
+    assert has_element?(view, "#extension-page-content a", "Item 7")
   end
 
   @tag :ui_inventory_fixture
@@ -2868,9 +2992,9 @@ defmodule ZaqWeb.Components.ExtensionUITest do
 
   defp start_named_inventory, do: start_named_peer(:inventory)
 
-  defp start_named_peer(checkpoint) do
+  defp start_named_peer(checkpoint, opts \\ []) do
     suspend_default_extension()
-    start_peer(Renderer.offers(), checkpoint, Extension)
+    start_peer(Renderer.offers(), checkpoint, Extension, opts)
   end
 
   defp suspend_default_extension do
@@ -2889,6 +3013,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       Rust.start!(root,
         binary: System.fetch_env!(fixture),
         args: ["--ignored", "--exact", test, "--nocapture"],
+        env:
+          if(Keyword.get(opts, :menu_fixture?), do: [{~c"ZAQ_UI_MENU_FIXTURE", ~c"1"}], else: []),
         notify: self()
       )
 
@@ -2918,9 +3044,14 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       file_extensions: [".zaqlic"]
     ]
 
+    ui_catalog =
+      if Keyword.get(opts, :menu_offers?),
+        do: Placements.discovery(offers),
+        else: {discover, placement}
+
     server =
       start_supervised!(
-        {Extension, name: name, settings: [shared_root: root], ui_catalog: {discover, placement}},
+        {Extension, name: name, settings: [shared_root: root], ui_catalog: ui_catalog},
         id: root
       )
 
@@ -3051,6 +3182,13 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     after
       2_000 -> flunk("Gateway did not report #{marker}")
     end
+  end
+
+  defp svg_paths(html) do
+    html
+    |> LazyHTML.from_document()
+    |> LazyHTML.query("svg path")
+    |> LazyHTML.attribute("d")
   end
 
   defp page(provider, page_id) do
