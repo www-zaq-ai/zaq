@@ -14,7 +14,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   alias Jido.Chat.Telegram.Adapter, as: TelegramAdapter
   alias Zaq.Agent.{MCP, ServerManager}
   alias Zaq.Agent.Tools.DataSource.DownloadDocument
-  alias Zaq.Channels.Bridge
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Channels.JidoChatBridge.State
   alias Zaq.Channels.RetrievalChannel
@@ -122,27 +121,19 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     def dispatch(event), do: %{event | response: :unexpected}
   end
 
-  defmodule StubRouter do
-    def deliver(%Outgoing{} = outgoing) do
-      (Process.whereis(:bridge_test_observer) || self())
-      |> then(&send(&1, {:router_deliver, outgoing}))
-
-      :ok
-    end
-  end
-
-  defmodule FailingRouter do
-    def deliver(_outgoing), do: {:error, :timeout}
-  end
-
   defmodule StubNodeRouter do
     alias Zaq.Engine.Messages.Outgoing
+    alias Zaq.TestSupport.RoutingTimeoutConfig
 
     def dispatch(event) do
       response =
         case event.opts[:action] do
           :route_incoming_message ->
-            StubPipeline.run(event.request, event.opts[:pipeline_opts] || [])
+            case route_disposition(event) do
+              :silent -> :ok
+              :none -> :ok
+              :agent -> StubPipeline.run(event.request, event.opts[:pipeline_opts] || [])
+            end
 
           :run_pipeline ->
             %Outgoing{
@@ -153,10 +144,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
             }
 
           :deliver_outgoing ->
+            send(self(), :unexpected_delivery_dispatch)
             :ok
-
-          :receive_incoming_message ->
-            {:ok, %{message_id: "stored"}}
 
           _ ->
             {:error, :unsupported}
@@ -164,12 +153,19 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       %{event | response: response}
     end
+
+    def route_disposition(%{request: incoming, opts: opts}) do
+      assert opts[:chat_eligibility] == true and opts[:confidential] == true
+      opts = Keyword.put(opts, :config, RoutingTimeoutConfig)
+      IncomingMessageRouting.resolve(incoming, opts).mode
+    end
   end
 
   defmodule PassiveCaptureRouter do
     def dispatch(event) do
+      assert StubNodeRouter.route_disposition(event) == :silent
       send(self(), {:passive_history_event, event})
-      %{event | response: {:ok, %{message_id: "stored"}}}
+      %{event | response: :ok}
     end
   end
 
@@ -652,7 +648,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
   setup do
     Application.put_env(:zaq, :pipeline_hooks_module, StubHooks)
-    Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
     Application.put_env(:zaq, :chat_bridge_accounts_module, StubAccounts)
     Application.put_env(:zaq, :chat_bridge_permissions_module, StubPermissions)
     Application.put_env(:zaq, :communication_bridge_identity_resolver, UnresolvedIdentityResolver)
@@ -663,7 +658,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     on_exit(fn ->
       Application.delete_env(:zaq, :pipeline_hooks_module)
-      Application.delete_env(:zaq, :chat_bridge_router_module)
       Application.delete_env(:zaq, :chat_bridge_accounts_module)
       Application.delete_env(:zaq, :chat_bridge_permissions_module)
       Application.delete_env(:zaq, :communication_bridge_identity_resolver)
@@ -721,6 +715,24 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       msg = JidoChatBridge.to_internal(incoming, :slack)
       assert msg.provider == :slack
+    end
+
+    test "maps reply IDs independently of provider, thread and current message IDs" do
+      incoming = %ChatIncoming{
+        text: "reply",
+        external_room_id: "room1",
+        external_thread_id: "thread1",
+        external_message_id: "msg1",
+        external_reply_to_id: 42
+      }
+
+      for provider <- [:telegram, :mattermost, :discord] do
+        assert %Incoming{message_id: "msg1", thread_id: "thread1", reply_to_message_id: "42"} =
+                 JidoChatBridge.to_internal(incoming, provider)
+
+        assert %Incoming{message_id: "msg1", thread_id: "thread1", reply_to_message_id: nil} =
+                 JidoChatBridge.to_internal(%{incoming | external_reply_to_id: nil}, provider)
+      end
     end
 
     test "maps nil author to nil author fields" do
@@ -836,6 +848,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       assert document.id == "file-2"
       assert is_binary(document.materialization_handle)
+
+      assert_current_voice_record()
+      assert_reply_to_voice_note()
     end
 
     test "uses empty attachments for non-list media" do
@@ -1105,43 +1120,18 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
   end
 
-  # ── handle_from_listener/3 ────────────────────────────────────────────
-
-  describe "handle_from_listener/3" do
-    @config %{url: "https://mm.example.com", token: "tok", bot_name: "zaq", bot_user_id: "bot-1"}
-
-    test "thread reply dispatches :reply_received hook and returns :ok" do
-      incoming = %ChatIncoming{
-        text: "The answer is 42",
-        external_room_id: "chan-1",
-        external_thread_id: "root-post-id",
-        external_message_id: "reply-post-id",
-        author: %Author{user_id: "sme-1", user_name: "alice"},
-        metadata: %{}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-
-      assert_received {:reply_received,
-                       %{root_id: "root-post-id", user_id: "sme-1", message: "The answer is 42"}}
-    end
-
-    test "non-reply message runs the pipeline through NodeRouter path" do
-      incoming = %ChatIncoming{
-        text: "What is the capital of France?",
-        external_room_id: "chan-1",
-        external_thread_id: nil,
-        external_message_id: "msg-1",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-      assert_received {:pipeline_run, "What is the capital of France?", _opts}
-      refute_received {:router_deliver, _}
-    end
+  describe "registered Mattermost ingress" do
+    @config %{
+      provider: "mattermost",
+      url: "https://mm.example.com",
+      token: "tok",
+      bot_name: "zaq",
+      bot_user_id: "bot-1"
+    }
 
     test "non-reply message with empty external_thread_id runs the pipeline" do
+      configure_pipeline_destination()
+
       incoming = %ChatIncoming{
         text: "Another question",
         external_room_id: "chan-1",
@@ -1151,47 +1141,34 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         metadata: %{}
       }
 
-      JidoChatBridge.handle_from_listener(@config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(@config, incoming)
       assert_received {:pipeline_run, "Another question", _opts}
     end
 
-    test "non-reply message treats nil pipeline result as :ok" do
-      Application.put_env(:zaq, :chat_bridge_node_router_module, NilPipeline)
+    test "successful pipeline response variants emit processed telemetry" do
+      configure_pipeline_destination()
 
-      on_exit(fn ->
-        Application.put_env(:zaq, :chat_bridge_node_router_module, StubNodeRouter)
-      end)
+      telemetry_ref =
+        :telemetry_test.attach_event_handlers(self(), [[:zaq, :chat_bridge, :message, :processed]])
 
-      incoming = %ChatIncoming{
-        text: "Nil result question",
-        external_room_id: "chan-1",
-        external_thread_id: nil,
-        external_message_id: "msg-nil",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{}
-      }
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
 
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-      refute_received {:router_deliver, _}
-    end
+      Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
 
-    test "non-reply message accepts {:ok, _} pipeline result" do
-      Application.put_env(:zaq, :chat_bridge_node_router_module, OkTuplePipeline)
+      for router <- [StubNodeRouter, NilPipeline, OkTuplePipeline] do
+        stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+          send(self(), {:routing_dispatch, event.opts[:action]})
+          router.dispatch(event)
+        end)
 
-      on_exit(fn ->
-        Application.put_env(:zaq, :chat_bridge_node_router_module, StubNodeRouter)
-      end)
+        assert {:ok, _, _} = process_mattermost_message(@config, telegram_reply())
 
-      incoming = %ChatIncoming{
-        text: "ok tuple result",
-        external_room_id: "chan-1",
-        external_thread_id: nil,
-        external_message_id: "msg-ok-tuple",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{}
-      }
+        assert_received {[:zaq, :chat_bridge, :message, :processed], ^telemetry_ref, %{count: 1},
+                         %{provider: :mattermost}}
 
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
+        assert_received {:routing_dispatch, :route_incoming_message}
+        refute_received {:routing_dispatch, _}
+      end
     end
 
     test "non-reply message emits failed telemetry/log for pipeline errors and invalid responses" do
@@ -1217,73 +1194,30 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       on_exit(fn -> :telemetry.detach("jido-chat-bridge-failed-telemetry") end)
 
-      Application.put_env(:zaq, :chat_bridge_node_router_module, ErrorTuplePipeline)
+      for {router, reason} <- [
+            {ErrorTuplePipeline, :pipeline_failed},
+            {InvalidPipeline, {:unexpected_response, :unexpected}}
+          ] do
+        Application.put_env(:zaq, :chat_bridge_node_router_module, router)
 
-      error_log =
-        capture_log(fn ->
-          assert {:error, :pipeline_failed} =
-                   JidoChatBridge.handle_from_listener(@config, incoming, [])
-        end)
+        log =
+          capture_log(fn ->
+            assert {:ok, _, _} = process_mattermost_message(@config, incoming)
+          end)
 
-      assert_received {:failed_telemetry, [:zaq, :chat_bridge, :message, :failed], metadata}
-      assert metadata.provider == :mattermost
-      assert error_log =~ "Failed to process message"
-      assert error_log =~ "channel=chan-1"
+        assert_received {:failed_telemetry, [:zaq, :chat_bridge, :message, :failed],
+                         %{provider: :mattermost, reason: failed_reason}}
 
-      Application.put_env(:zaq, :chat_bridge_node_router_module, InvalidPipeline)
-
-      invalid_log =
-        capture_log(fn ->
-          assert {:error, {:unexpected_response, :unexpected}} =
-                   JidoChatBridge.handle_from_listener(@config, incoming, [])
-        end)
-
-      assert_received {:failed_telemetry, [:zaq, :chat_bridge, :message, :failed], invalid_meta}
-      assert invalid_meta.provider == :mattermost
-      assert invalid_log =~ "Failed to process message"
-
-      Application.put_env(:zaq, :chat_bridge_node_router_module, StubNodeRouter)
-    end
-
-    test "thread reply does NOT run the pipeline" do
-      incoming = %ChatIncoming{
-        text: "SME reply",
-        external_room_id: "chan-1",
-        external_thread_id: "root-post-id",
-        external_message_id: "reply-1",
-        author: %Author{user_id: "sme-1", user_name: "alice"},
-        metadata: %{}
-      }
-
-      JidoChatBridge.handle_from_listener(@config, incoming, [])
-
-      refute_received {:pipeline_run, _, _}
-    end
-
-    test "does not depend on Router override for delivery orchestration" do
-      Application.put_env(:zaq, :chat_bridge_router_module, FailingRouter)
-
-      on_exit(fn ->
-        Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      end)
-
-      incoming = %ChatIncoming{
-        text: "question",
-        external_room_id: "room1",
-        external_thread_id: nil,
-        external_message_id: "msg1",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
+        assert failed_reason == inspect(reason)
+        assert log =~ "Failed to process message"
+        assert log =~ "channel=chan-1"
+      end
     end
 
     test "mcp timeout inside ask/3 fails gracefully and next message recovers" do
       {mcp_child_spec, mcp_endpoint} = mcp_timeout_server(self())
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealRunPipelineNodeRouter)
 
       {child_spec, endpoint} =
@@ -1386,7 +1320,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         metadata: %{}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
 
       recovery_incoming = %ChatIncoming{
         incoming
@@ -1394,15 +1328,13 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           external_message_id: "msg-ok-#{System.unique_integer([:positive, :monotonic])}"
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, recovery_incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, recovery_incoming)
     end
 
     test "persists full tool_calls metadata after a tool-call pipeline run" do
       {mcp_child_spec, mcp_endpoint} = mcp_server(self(), timeout_ms: 0, tool_name: "lookup_tool")
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealAllActionsNodeRouter)
       Application.delete_env(:zaq, :pipeline_hooks_module)
 
@@ -1501,7 +1433,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           metadata: %{}
         })
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
 
       assert_receive {:openai_request, "POST", _path1, "", body1}, 5_000
       refute String.contains?(body1, "function_call_output")
@@ -1548,8 +1480,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       {mcp_child_spec, mcp_endpoint} = mcp_server(self(), timeout_ms: 0, tool_name: "lookup_tool")
       start_supervised!(mcp_child_spec)
 
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, RealAllActionsNodeRouter)
       Application.delete_env(:zaq, :pipeline_hooks_module)
 
@@ -1647,7 +1577,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           metadata: %{"request_id" => ""}
         })
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
 
       assert_receive {:openai_request, "POST", _path1, "", _body1}, 5_000
       assert_receive {:mcp_request, "tools/call", _tool_payload}, 1_000
@@ -1682,27 +1612,15 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute assistant_message.trace == []
     end
 
-    test "uses NodeRouter dispatch path when bridge modules are defaults" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
-      Application.put_env(:zaq, :chat_bridge_node_router_module, StubNodeRouter)
-
-      incoming = %ChatIncoming{
-        text: "node-router",
-        external_room_id: "room1",
-        external_thread_id: nil,
-        external_message_id: "msg1",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-    end
-
     test "run_pipeline event carries normalized actor" do
-      :ok = Zaq.System.set_global_default_agent_id(insert_configured_agent(true).id)
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
+      agent = insert_configured_agent(true)
+
+      {:ok, _} =
+        IncomingMessageRouting.upsert_rule(%{}, %{
+          routing_mode: :agent,
+          configured_agent_id: agent.id
+        })
+
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       Application.put_env(
@@ -1720,7 +1638,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         metadata: %{}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(@config, incoming)
       assert_received {:node_router_run_pipeline_event, event}
 
       assert event.actor.id == "u-actor"
@@ -1728,12 +1646,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "channel assignment wins over provider and global defaults in NodeRouter dispatch" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       channel_agent = insert_configured_agent(true)
@@ -1757,7 +1673,11 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       insert_channel_routing_rule(retrieval_channel, channel_agent)
 
-      :ok = Zaq.System.set_global_default_agent_id(global_agent.id)
+      {:ok, _} =
+        IncomingMessageRouting.upsert_rule(%{}, %{
+          routing_mode: :agent,
+          configured_agent_id: global_agent.id
+        })
 
       incoming = %ChatIncoming{
         text: "route me",
@@ -1769,7 +1689,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         channel_meta: %{adapter_name: :mattermost, is_dm: false}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
       assert_received {:node_router_run_pipeline_event, event}
 
       selected_id = get_in(event.assigns, ["agent_selection", "agent_id"])
@@ -1777,12 +1697,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "falls back to provider default when channel assignment agent is inactive" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       inactive_channel_agent = insert_configured_agent(false)
@@ -1815,7 +1733,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         channel_meta: %{adapter_name: :mattermost, is_dm: false}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
       assert_received {:node_router_run_pipeline_event, event}
 
       selected_id = get_in(event.assigns, ["agent_selection", "agent_id"])
@@ -1823,12 +1741,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "falls back to provider default when channel assignment is conversation-disabled" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       channel_agent = insert_configured_agent(true, false)
@@ -1861,7 +1777,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         channel_meta: %{adapter_name: :mattermost, is_dm: false}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
       assert_received {:node_router_run_pipeline_event, event}
 
       selected_id = get_in(event.assigns, ["agent_selection", "agent_id"])
@@ -1869,15 +1785,13 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "routes to none when no explicit or inherited configured agent is available" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
-      :ok = Zaq.System.set_global_default_agent_id(nil)
+      {:ok, _} = IncomingMessageRouting.delete_rule(%{})
 
       config =
         insert_channel_config(%{
@@ -1895,7 +1809,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         channel_meta: %{adapter_name: :mattermost, is_dm: false}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
       assert_received {:node_router_fire_event, event}
       assert get_in(event.assigns, ["incoming_message_routing", "source"]) == "no_matching_rule"
       assert get_in(event.assigns, ["incoming_message_routing", "mode"]) == "none"
@@ -1904,12 +1818,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "channel assignment populates routing context without agent dispatch in Channels" do
-      Application.put_env(:zaq, :chat_bridge_router_module, StubRouter)
-      Application.put_env(:zaq, :chat_bridge_conversations_module, Zaq.Engine.Conversations)
       Application.put_env(:zaq, :chat_bridge_node_router_module, CapturingNodeRouter)
 
       on_exit(fn ->
-        :ok = Zaq.System.set_global_default_agent_id(nil)
+        {:ok, _} = IncomingMessageRouting.delete_rule(%{})
       end)
 
       config =
@@ -1935,7 +1847,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         channel_meta: %{adapter_name: :mattermost, is_dm: false}
       }
 
-      assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
+      assert {:ok, _, _} = process_mattermost_message(config, incoming)
       assert_received {:node_router_route_incoming_event, event}
       assert event.request.content == "trigger only"
       assert event.name == :incoming_message_routing_requested
@@ -1948,37 +1860,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert routed_event.request.routing_context.retrieval_channel_id == retrieval_channel.id
       refute Map.has_key?(routed_event.assigns || %{}, "agent_selection")
       refute_received {:node_router_run_pipeline_event, _}
-    end
-
-    test "uses incoming channel adapter when present, even if unsupported" do
-      incoming = %ChatIncoming{
-        text: "question",
-        external_room_id: "room1",
-        external_thread_id: nil,
-        external_message_id: "msg1",
-        author: %Author{user_id: "u1", user_name: "alice"},
-        metadata: %{},
-        channel_meta: %{adapter_name: :no_such_adapter, is_dm: false}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-      assert_received {:pipeline_run, "question", _opts}
-    end
-
-    test "ignores self-authored messages" do
-      incoming = %ChatIncoming{
-        text: "bot echo",
-        external_room_id: "room1",
-        external_thread_id: nil,
-        external_message_id: "msg1",
-        author: %Author{user_id: "bot-1", user_name: "zaq", is_me: true},
-        metadata: %{},
-        channel_meta: %{adapter_name: :mattermost, is_dm: false}
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(@config, incoming, [])
-      refute_received {:pipeline_run, _, _}
-      refute_received {:router_deliver, _}
     end
   end
 
@@ -3170,6 +3051,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
   describe "from_listener/3 raw payload path" do
     setup do
+      configure_pipeline_destination()
       Process.register(self(), :bridge_test_observer)
 
       previous = Application.get_env(:zaq, :channels, %{})
@@ -3235,6 +3117,32 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:pipeline_run, _, _}
     end
 
+    test "listener replay emits one subscription hook and one response per connector", %{
+      config: first_config,
+      bridge_id: first_bridge
+    } do
+      second_config = %{first_config | id: System.unique_integer([:positive])}
+      second_bridge = JidoChatBridge.runtime_bridge_id(second_config)
+      {state_spec, listeners} = JidoChatBridge.runtime_specs(second_config, second_bridge, [])
+      assert {:ok, _runtime} = Supervisor.start_runtime(second_bridge, state_spec, listeners)
+      on_exit(fn -> Supervisor.stop_bridge_runtime(second_config, second_bridge) end)
+
+      for {config, bridge_id} <- [{first_config, first_bridge}, {second_config, second_bridge}] do
+        assert {:ok, pid} = Supervisor.lookup_state_pid(bridge_id)
+        assert :ok = State.subscribe_thread(pid, :mattermost, "chan-1", "chan-1")
+
+        payload = %{"type" => "message", "text" => "hello raw"}
+        assert :ok = JidoChatBridge.from_listener(config, payload, bridge_id: bridge_id)
+        assert :ok = JidoChatBridge.from_listener(config, payload, bridge_id: bridge_id)
+
+        assert_receive first
+        assert {:reply_received, %{root_id: nil, message: "hello raw"}} = first
+        assert_received {:pipeline_run, "hello raw", _opts}
+        refute_received {:pipeline_run, _, _}
+        refute_received {:reply_received, _}
+      end
+    end
+
     test "reaction payload is silently dropped (async processing, unsupported events are not propagated)",
          %{
            config: config,
@@ -3271,6 +3179,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   describe "Telegram normalized reply evidence" do
+    setup :configure_pipeline_destination
+
     @describetag :telegram_reply
 
     test "mention delivery retains the supplied Chat identity" do
@@ -3297,7 +3207,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:passive_history_event,
                        %Zaq.Event{request: %Incoming{content: "follow-up question"}} = event}
 
-      assert event.opts[:action] == :receive_incoming_message
+      assert event.opts[:action] == :route_incoming_message
       refute_received {:passive_history_event, _}
       refute_received {:pipeline_run, _, _}
     end
@@ -3434,8 +3344,9 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   describe "subscribed Mattermost rooms" do
-    test "mentions of other users are captured once after the hook" do
-      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+    setup :configure_pipeline_destination
+
+    test "an adapter-reported mention routes once after the hook" do
       config = %{telegram_reply_config() | provider: "mattermost"}
 
       {:ok, incoming} =
@@ -3454,17 +3365,42 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       process_telegram_reply(incoming, config, subscribed: true)
       assert_receive hook
       assert {:reply_received, %{root_id: nil, user_id: "alice"}} = hook
+      assert_received {:pipeline_run, "@other help", _}
+      refute_received {:pipeline_run, _, _}
+      refute_received {:reply_received, _}
+    end
+
+    test "a post without an eligibility trigger is captured once after the hook" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+      config = %{telegram_reply_config() | provider: "mattermost"}
+
+      {:ok, incoming} =
+        Chat.Adapter.transform_incoming(Chat.Mattermost.Adapter, %{
+          "channel_type" => "O",
+          "post" => %{
+            "channel_id" => "room",
+            "id" => "post",
+            "user_id" => "alice",
+            "message" => "Routine update"
+          }
+        })
+
+      process_telegram_reply(incoming, config, subscribed: true)
+      assert_receive hook
+      assert {:reply_received, %{root_id: nil, user_id: "alice"}} = hook
       assert_received {:passive_history_event, event}
-      assert event.opts[:action] == :receive_incoming_message
+      assert event.opts[:action] == :route_incoming_message
       refute_received {:passive_history_event, _}
       refute_received {:reply_received, _}
     end
   end
 
   describe "subscribed DM admission" do
+    setup :configure_pipeline_destination
+
     @describetag :subscribed_dm_regression
 
-    test "subscribed Mattermost DMs keep the hook without responding, while ordinary DMs respond" do
+    test "subscribed and ordinary Mattermost DMs both respond without a verified reply" do
       config = %{telegram_reply_config() | provider: "mattermost"}
 
       incoming = %{
@@ -3480,19 +3416,27 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_received {:reply_received,
                        %{root_id: "watched-thread", message: "follow-up question"}}
 
+      assert_received {:pipeline_run, "follow-up question", _opts}
       refute_received {:reply_received, _}
       refute_received {:pipeline_run, _, _}
-      refute_received {:router_deliver, _}
+      refute_received :unexpected_delivery_dispatch
 
       process_telegram_reply(incoming, config)
 
       assert_received {:pipeline_run, "follow-up question", _opts}
       refute_received {:pipeline_run, _, _}
       refute_received {:reply_received, _}
+      refute_received :unexpected_delivery_dispatch
     end
 
-    test "subscribed Mattermost DMs capture history once after the hook through both ingress paths" do
-      Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
+    test "subscribed Mattermost DMs route once after the hook" do
+      Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        send(self(), {:routing_request, event})
+        %{event | response: :ok}
+      end)
+
       config = %{telegram_reply_config() | provider: "mattermost"}
 
       incoming = %{
@@ -3503,33 +3447,28 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           channel_meta: %ChannelMeta{adapter_name: :mattermost, is_dm: true}
       }
 
-      for ingress <- [:registered, :legacy] do
-        case ingress do
-          :registered -> process_telegram_reply(incoming, config, subscribed: true)
-          :legacy -> assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
-        end
+      process_telegram_reply(incoming, config, subscribed: true)
 
-        assert_receive first
-        assert {:reply_received, %{root_id: "watched-thread"}} = first
-        assert_receive second
+      assert_receive first
+      assert {:reply_received, %{root_id: "watched-thread"}} = first
+      assert_receive second
 
-        assert {:passive_history_event,
-                %Zaq.Event{request: %Incoming{is_dm: true, thread_id: "watched-thread"}} = event} =
-                 second
+      assert {:routing_request,
+              %Zaq.Event{request: %Incoming{is_dm: true, thread_id: "watched-thread"}} = event} =
+               second
 
-        assert event.opts[:action] == :receive_incoming_message
-        refute_received {:reply_received, _}
-        refute_received {:passive_history_event, _}
-        refute_received {:pipeline_run, _, _}
-        refute_received {:router_deliver, _}
-      end
+      assert event.opts[:action] == :route_incoming_message
+      refute_received {:reply_received, _}
+      refute_received {:routing_request, _}
     end
   end
 
   describe "Telegram reply callback integration" do
+    setup :configure_pipeline_destination
+
     @describetag :telegram_reply
 
-    test "listener admits a structured mention only for the addressed connector" do
+    test "registered ingress admits a structured mention only for the addressed connector" do
       incoming = %{
         telegram_reply()
         | text: "Operations Bot, can you help?",
@@ -3549,13 +3488,13 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       config_a = put_in(telegram_reply_config(), [:settings, "jido_chat", "bot_name"], nil)
       config_b = put_in(config_a, [:settings, "jido_chat", "bot_user_id"], "bot-2")
 
-      assert :ok = JidoChatBridge.handle_from_listener(config_a, incoming, [])
+      assert {:ok, _, _} = process_telegram_reply(incoming, config_a)
       assert_received {:pipeline_run, "Operations Bot, can you help?", _opts}
       refute_received {:pipeline_run, _, _}
 
       Application.put_env(:zaq, :chat_bridge_node_router_module, PassiveCaptureRouter)
 
-      assert :ok = JidoChatBridge.handle_from_listener(config_b, incoming, [])
+      assert {:ok, _, _} = process_telegram_reply(incoming, config_b)
 
       assert_received {:passive_history_event,
                        %Zaq.Event{
@@ -3565,7 +3504,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
                          }
                        } = event}
 
-      assert event.opts[:action] == :receive_incoming_message
+      assert event.opts[:action] == :route_incoming_message
       refute_received {:passive_history_event, _}
       refute_received {:pipeline_run, _, _}
     end
@@ -3583,13 +3522,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       process_telegram_reply(incoming, config)
       assert_received {:pipeline_run, "follow-up question", _opts}
       refute_received {:pipeline_run, _, _}
-
-      Application.put_env(:zaq, :chat_bridge_node_router_module, ErrorTuplePipeline)
-
-      assert capture_log(fn ->
-               assert {:error, :pipeline_failed} =
-                        JidoChatBridge.handle_from_listener(config, incoming, [])
-             end) =~ "Failed to process message"
     end
 
     @tag :telegram_review
@@ -3666,7 +3598,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       Application.put_env(:zaq, :chat_bridge_node_router_module, Zaq.NodeRouterMock)
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
-        if event.opts[:action] == :receive_incoming_message do
+        if StubNodeRouter.route_disposition(event) == :silent do
           PassiveCaptureRouter.dispatch(event)
         else
           StubNodeRouter.dispatch(event)
@@ -3734,96 +3666,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     @tag :telegram_review
-    test "legacy normalized Telegram admission preserves direct processing failures" do
-      Application.put_env(:zaq, :chat_bridge_node_router_module, ErrorTuplePipeline)
-      incoming = %{telegram_reply() | was_mentioned: true}
-
-      assert capture_log(fn ->
-               assert {:error, :pipeline_failed} =
-                        JidoChatBridge.handle_from_listener(telegram_reply_config(), incoming, [])
-             end) =~ "Failed to process message"
-    end
-
-    @tag :telegram_review
-    test "legacy errors and invalid responses propagate through direct and shared incoming routes" do
-      config = telegram_reply_config()
-
-      for {pipeline, expected} <- [
-            {ErrorTuplePipeline, {:error, :pipeline_failed}},
-            {InvalidPipeline, {:error, {:unexpected_response, :unexpected}}}
-          ] do
-        Application.put_env(:zaq, :chat_bridge_node_router_module, pipeline)
-
-        log =
-          capture_log(fn ->
-            for topic <- [nil, "topic-17"] do
-              incoming = %{telegram_reply() | was_mentioned: true, external_thread_id: topic}
-              assert ^expected = JidoChatBridge.handle_from_listener(config, incoming, [])
-              assert ^expected = Bridge.route_incoming(JidoChatBridge, config, incoming, [])
-
-              if topic do
-                assert_received {:reply_received, %{root_id: "topic-17"}}
-                assert_received {:reply_received, %{root_id: "topic-17"}}
-              end
-            end
-          end)
-
-        assert log =~ "Failed to process message"
-        assert log =~ "channel=group-1 provider=telegram"
-      end
-    end
-
-    @tag :telegram_review
-    test "legacy successful outgoing, nil and ok tuple responses retain their acknowledgement contract" do
-      config = telegram_reply_config()
-      incoming = telegram_reply()
-
-      for pipeline <- [StubNodeRouter, NilPipeline, OkTuplePipeline] do
-        Application.put_env(:zaq, :chat_bridge_node_router_module, pipeline)
-        assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
-        assert :ok = Bridge.route_incoming(JidoChatBridge, config, incoming, [])
-
-        if pipeline == StubNodeRouter do
-          assert_received {:pipeline_run, "follow-up question", _opts}
-          assert_received {:pipeline_run, "follow-up question", _opts}
-        end
-
-        refute_received {:pipeline_run, _, _}
-      end
-    end
-
-    @tag :telegram_review
-    test "legacy ignored inputs return ok without invoking processing and retain thread hooks" do
-      config = telegram_reply_config("other-bot")
-      incoming = telegram_reply()
-
-      for topic <- [nil, "topic-17"] do
-        message = %{incoming | external_thread_id: topic}
-        assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
-        assert :ok = Bridge.route_incoming(JidoChatBridge, config, message, [])
-
-        if topic do
-          assert_received {:reply_received, %{root_id: "topic-17"}}
-          assert_received {:reply_received, %{root_id: "topic-17"}}
-        end
-      end
-
-      self_message = %{
-        incoming
-        | author: %{incoming.author | user_id: "bot-1"},
-          was_mentioned: true
-      }
-
-      assert :ok = JidoChatBridge.handle_from_listener(telegram_reply_config(), self_message, [])
-
-      assert :ok =
-               Bridge.route_incoming(JidoChatBridge, telegram_reply_config(), self_message, [])
-
-      refute_received {:pipeline_run, _, _}
-    end
-
-    @tag :telegram_review
-    test "legacy admission preserves independent normalized mentions, text mentions, DMs and patterns" do
+    test "registered admission preserves independent mentions, DMs and patterns" do
       incoming = telegram_reply()
 
       incoming = %{
@@ -3843,18 +3686,14 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
             {config, %{incoming | channel_meta: %{incoming.channel_meta | is_dm: true}}},
             {pattern_config, incoming}
           ] do
-        assert :ok = JidoChatBridge.handle_from_listener(receiving_config, message, [])
+        assert {:ok, _, _} = process_telegram_reply(message, receiving_config)
         content = message.text
         assert_received {:pipeline_run, ^content, _opts}
         refute_received {:pipeline_run, _, _}
       end
 
-      assert :ok =
-               JidoChatBridge.handle_from_listener(
-                 config,
-                 %{incoming | text: "not@zaq or @zaquarium"},
-                 []
-               )
+      assert {:ok, _, _} =
+               process_telegram_reply(%{incoming | text: "not@zaq or @zaquarium"}, config)
 
       refute_received {:pipeline_run, _, _}
     end
@@ -3937,11 +3776,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       config_b = telegram_reply_config("bot-2")
 
-      for ingress <- [:registered, :listener], config <- [config_a, config_b] do
-        case ingress do
-          :registered -> process_telegram_reply(incoming, config, subscribed: true)
-          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, incoming, [])
-        end
+      for config <- [config_a, config_b] do
+        process_telegram_reply(incoming, config, subscribed: true)
 
         assert_received {:reply_received, %{root_id: "topic-17"}}
         assert_received {:pipeline_run, "follow-up question", _opts}
@@ -3968,7 +3804,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:pipeline_run, _, _}
     end
 
-    test "valid normalized Discord reply evidence qualifies through both ingress paths" do
+    test "valid normalized Discord reply evidence qualifies in rooms and threads" do
       config = %{telegram_reply_config() | provider: "discord"}
 
       incoming = %{
@@ -3976,13 +3812,10 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         | channel_meta: %ChannelMeta{adapter_name: :discord, is_dm: false}
       }
 
-      for ingress <- [:registered, :listener], thread_id <- [nil, "thread-17"] do
+      for thread_id <- [nil, "thread-17"] do
         message = %{incoming | external_thread_id: thread_id}
 
-        case ingress do
-          :registered -> process_telegram_reply(message, config, subscribed: thread_id != nil)
-          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
-        end
+        process_telegram_reply(message, config, subscribed: thread_id != nil)
 
         if thread_id do
           assert_receive first
@@ -4006,8 +3839,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         | author: %{incoming.reply_context.author | user_id: "human"}
       }
 
-      for ingress <- [:registered, :listener],
-          message <- [
+      for message <- [
             %{incoming | external_reply_to_id: nil, reply_context: nil},
             %{incoming | author: nil},
             %{incoming | reply_context: nil},
@@ -4017,45 +3849,13 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
             %{incoming | channel_meta: %{channel_meta | adapter_name: nil}},
             %{incoming | channel_meta: %{channel_meta | adapter_name: :telegram}}
           ] do
-        case ingress do
-          :registered -> process_telegram_reply(message, config)
-          :listener -> assert :ok = JidoChatBridge.handle_from_listener(config, message, [])
-        end
+        process_telegram_reply(message, config)
 
         assert_received {:passive_history_event, %Zaq.Event{opts: opts}}
-        assert opts[:action] == :receive_incoming_message
+        assert opts[:action] == :route_incoming_message
         refute_received {:passive_history_event, _}
         refute_received {:pipeline_run, _, _}
       end
-    end
-
-    test "legacy normalized ingress uses the same Telegram eligibility and hooks" do
-      incoming = telegram_reply()
-      forum_incoming = %{incoming | external_thread_id: "topic-17"}
-
-      assert :ok =
-               JidoChatBridge.handle_from_listener(telegram_reply_config(), forum_incoming, [])
-
-      assert_received {:reply_received, %{root_id: "topic-17"}}
-      assert_received {:pipeline_run, "follow-up question", _opts}
-      refute_received {:pipeline_run, _, _}
-
-      assert :ok =
-               JidoChatBridge.handle_from_listener(
-                 telegram_reply_config("other-bot"),
-                 incoming,
-                 []
-               )
-
-      assert :ok =
-               JidoChatBridge.handle_from_listener(
-                 telegram_reply_config("other-bot"),
-                 forum_incoming,
-                 []
-               )
-
-      assert_received {:reply_received, %{root_id: "topic-17"}}
-      refute_received {:pipeline_run, _, _}
     end
   end
 
@@ -4070,12 +3870,12 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       stub(Zaq.NodeRouterMock, :dispatch, fn
         %Zaq.Event{name: :incoming_message_routing_requested, request: %Incoming{}} = event ->
           assert event.opts[:action] == :route_incoming_message
-          send(observer, {:telegram_reply_routed, event})
-          %{event | response: :ok}
 
-        %Zaq.Event{opts: opts} = event ->
-          assert opts[:action] == :receive_incoming_message
-          %{event | response: {:ok, %{message_id: "stored"}}}
+          if StubNodeRouter.route_disposition(event) != :silent do
+            send(observer, {:telegram_reply_routed, event})
+          end
+
+          %{event | response: :ok}
       end)
 
       :ok
@@ -4110,7 +3910,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         |> put_in([:settings, "jido_chat", "bot_name"], "helper_bot")
         |> Map.put(:id, 10_202)
 
-      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      reply = telegram_topic_reply_update(17, %{"text" => "yes"})
       process_telegram_webhook(bot_b, reply)
       refute_received {:telegram_reply_routed, _}
 
@@ -4186,16 +3986,12 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         update =
           telegram_reply_update(%{
             "message_thread_id" => topic,
+            "is_topic_message" => not is_nil(topic),
             "message_id" => message_id,
             "text" => "@zaq help"
           })
 
         assert {:ok, _} = State.process_webhook_request(pid, unnamed, %{"payload" => update})
-        if topic, do: assert_received({:reply_received, %{root_id: "17"}})
-        refute_received {:telegram_reply_routed, _}
-
-        assert {:ok, incoming} = TelegramAdapter.transform_incoming(update)
-        assert :ok = JidoChatBridge.handle_from_listener(unnamed, incoming, [])
         if topic, do: assert_received({:reply_received, %{root_id: "17"}})
         refute_received {:telegram_reply_routed, _}
       end
@@ -4218,7 +4014,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       allow(Zaq.NodeRouterMock, self(), pid)
       assert :ok = State.subscribe_thread(pid, :telegram, "-1001", "17")
-      update = telegram_reply_update(%{"message_thread_id" => 17})
+      update = telegram_topic_reply_update(17)
 
       assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
       assert_received {:reply_received, %{root_id: "17"}}
@@ -4292,8 +4088,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           {config, pid}
         end
 
-      update =
-        telegram_reply_update(%{"message_thread_id" => 17, "text" => "@zaq follow-up question"})
+      update = telegram_topic_reply_update(17, %{"text" => "@zaq follow-up question"})
 
       for {config, pid} <- states do
         assert {:ok, _} = State.process_webhook_request(pid, config, %{"payload" => update})
@@ -4309,8 +4104,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         refute_received {:reply_received, _}
       end
 
-      unmentioned_update =
-        telegram_reply_update(%{"message_thread_id" => 17, "message_id" => 1002})
+      unmentioned_update = telegram_topic_reply_update(17, %{"message_id" => 1002})
 
       for {config, pid} <- states do
         assert {:ok, _} =
@@ -4378,7 +4172,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       assert_receive hook
       assert {:reply_received, %{root_id: nil, user_id: "303"}} = hook
       assert_received {:passive_history_event, captured}
-      assert captured.opts[:action] == :receive_incoming_message
+      assert captured.opts[:action] == :route_incoming_message
       assert captured.request.message_id == "1002"
       assert captured.request.routing_context.channel_config_id == second.id
       refute_received {:passive_history_event, _}
@@ -4387,7 +4181,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       process_telegram_webhook(second, update)
       assert_received {:passive_history_event, unsubscribed_capture}
-      assert unsubscribed_capture.opts[:action] == :receive_incoming_message
+      assert unsubscribed_capture.opts[:action] == :route_incoming_message
       assert unsubscribed_capture.request.message_id == "1002"
       assert unsubscribed_capture.request.routing_context.channel_config_id == second.id
       refute_received {:passive_history_event, _}
@@ -4526,11 +4320,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     end
 
     test "a real forum mention processes an exact reply without using its target as the topic" do
-      update =
-        telegram_reply_update(%{
-          "message_thread_id" => 17,
-          "text" => "@zaq follow-up question"
-        })
+      update = telegram_topic_reply_update(17, %{"text" => "@zaq follow-up question"})
 
       process_telegram_webhook(telegram_reply_config(101), update)
 
@@ -4546,7 +4336,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
           "deploy"
         ])
 
-      reply = telegram_reply_update(%{"message_thread_id" => 17, "text" => "yes"})
+      reply = telegram_topic_reply_update(17, %{"text" => "yes"})
       process_telegram_webhook(config, reply)
 
       assert_received {:telegram_reply_routed,
@@ -4555,11 +4345,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       refute_received {:telegram_reply_routed, _}
 
       topic_post =
-        telegram_reply_update(%{
-          "message_thread_id" => 17,
-          "message_id" => 1002,
-          "text" => "deploy tomorrow"
-        })
+        telegram_topic_reply_update(17, %{"message_id" => 1002, "text" => "deploy tomorrow"})
 
       process_telegram_webhook(
         config,
@@ -4619,7 +4405,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       end)
 
       config = telegram_reply_config("101")
-      process_telegram_webhook(config, telegram_reply_update(%{"message_thread_id" => 43}))
+      process_telegram_webhook(config, telegram_topic_reply_update(43))
       assert_received {:telegram_reply_routed, event}
 
       outgoing = Outgoing.from_pipeline_result(event.request, %{answer: "Topic answer"})
@@ -4630,7 +4416,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     property "real forum normalization keeps topic and target IDs independent" do
       check all(topic_id <- positive_integer(), distance <- positive_integer()) do
         target_id = topic_id + distance
-        update = telegram_reply_update(%{"message_thread_id" => topic_id})
+        update = telegram_topic_reply_update(topic_id)
         update = put_in(update, ["message", "reply_to_message", "message_id"], target_id)
 
         assert {:ok, incoming} = TelegramAdapter.transform_incoming(update)
@@ -4648,6 +4434,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   describe "register_handlers/3" do
+    setup :configure_pipeline_destination
+
     test "default handler opts path handles DM and configured channel pattern" do
       config = %{
         id: System.unique_integer([:positive]),
@@ -5176,6 +4964,8 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
   end
 
   describe "register_handlers/3 skipped paths" do
+    setup :configure_pipeline_destination
+
     @config %{
       provider: "mattermost",
       url: "https://mm.example.com",
@@ -5210,7 +5000,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
                Chat.process_message(chat, :mattermost, "mattermost:chan-1", post, [])
 
       assert_received {:passive_history_event, event}
-      assert event.opts[:action] == :receive_incoming_message
+      assert event.opts[:action] == :route_incoming_message
       assert event.request.routing_context.conversation_type == :room
       assert event.request.routing_context.channel_config_id == 42
       refute_received {:pipeline_run, _, _}
@@ -5401,7 +5191,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
       actions =
         for provider <- [:mattermost, :discord],
-            ingress <- [:registered, :registered_subscribed, :legacy] do
+            ingress <- [:registered, :registered_subscribed] do
           config = %{config | provider: Atom.to_string(provider)}
 
           chat =
@@ -5424,9 +5214,6 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
             :registered_subscribed ->
               subscribed_chat = Chat.subscribe(chat, thread_id)
               Chat.process_message(subscribed_chat, provider, thread_id, matching_reply, [])
-
-            :legacy ->
-              JidoChatBridge.handle_from_listener(config, matching_reply, [])
           end
 
           assert_received {:fetch_thread_root, "chan-1", "root-post-id"}
@@ -5446,7 +5233,7 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
         end
 
       assert Enum.reject(actions, fn {_delivery, action} ->
-               action == :receive_incoming_message
+               action == :route_incoming_message
              end) == []
     end
 
@@ -7040,6 +6827,18 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     })
   end
 
+  defp configure_pipeline_destination(_context \\ %{}) do
+    agent = insert_configured_agent(true)
+
+    assert {:ok, _} =
+             IncomingMessageRouting.upsert_rule(%{}, %{
+               routing_mode: :agent,
+               configured_agent_id: agent.id
+             })
+
+    :ok
+  end
+
   defp insert_configured_agent(active, conversation_enabled \\ true) do
     unique = System.unique_integer([:positive, :monotonic])
 
@@ -7192,6 +6991,78 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
     }
   end
 
+  @voice %{"file_id" => "voice-2014", "mime_type" => "audio/ogg", "duration" => 4}
+  @voice_url "telegram://file/voice-2014"
+
+  defp assert_reply_to_voice_note do
+    incoming = telegram_reply(%{"text" => "What about 2018?"}, %{"voice" => @voice})
+
+    assert incoming.text == "What about 2018?"
+    assert incoming.media == []
+    assert incoming.external_reply_to_id == 20
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{
+             message_id: "22",
+             reply_to_message_id: "20",
+             content: "What about 2018?",
+             attachments: []
+           } = message
+  end
+
+  defp assert_current_voice_record do
+    incoming = telegram_reply(%{"voice" => @voice}, %{"text" => "Which tournament?"})
+
+    assert [%{kind: :audio, audio_role: :voice_note, url: @voice_url}] = incoming.media
+    assert incoming.external_reply_to_id == 20
+    assert %{external_message_id: 20, text: "Which tournament?"} = incoming.reply_context
+
+    message = JidoChatBridge.to_internal(incoming, %{provider: :telegram, id: 7})
+
+    assert %Incoming{message_id: "22", reply_to_message_id: "20", attachments: [record]} = message
+    assert_voice_record(record, "22", "11")
+  end
+
+  defp assert_voice_record(record, message_id, author_id) do
+    assert %Record{
+             kind: :file,
+             id: @voice_url,
+             mime_type: "audio/ogg",
+             attributes: %{
+               "media_kind" => "audio",
+               "source_message_id" => ^message_id,
+               "source_author_id" => ^author_id
+             },
+             materialization_handle: handle
+           } = record
+
+    assert {:ok, %{locator: locator}} = Handle.verify(handle)
+    assert locator["reference"] == @voice_url
+    assert to_string(locator["source_message_id"]) == message_id
+    assert to_string(locator["source_author_id"]) == author_id
+  end
+
+  defp telegram_reply(reply, original) do
+    chat = %{"id" => 123, "type" => "private"}
+    sender = %{"id" => 11, "first_name" => "Sam"}
+    quoted_author = %{"id" => 33, "first_name" => "Alex"}
+    quoted = Map.merge(original, %{"message_id" => 20, "chat" => chat, "from" => quoted_author})
+
+    message =
+      Map.merge(reply, %{
+        "message_id" => 22,
+        "chat" => chat,
+        "from" => sender,
+        "reply_to_message" => quoted
+      })
+
+    assert {:ok, incoming} =
+             Chat.Adapter.transform_incoming(TelegramAdapter, %{"message" => message})
+
+    incoming
+  end
+
   defp telegram_reply do
     %ChatIncoming{
       text: "follow-up question",
@@ -7205,6 +7076,21 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
       author: %Author{user_id: "u1", user_name: "alice", is_me: false},
       channel_meta: %ChannelMeta{adapter_name: :telegram, is_dm: false}
     }
+  end
+
+  defp process_mattermost_message(config, incoming) do
+    incoming = %{
+      incoming
+      | was_mentioned: true,
+        channel_meta: %ChannelMeta{
+          adapter_name: :mattermost,
+          external_room_id: incoming.external_room_id,
+          chat_type: :public,
+          is_dm: false
+        }
+    }
+
+    process_telegram_reply(incoming, config)
   end
 
   defp process_telegram_reply(incoming, config, opts \\ []) do
@@ -7252,6 +7138,15 @@ defmodule Zaq.Channels.JidoChatBridgeTest do
 
     assert {:ok, %Chat{}, _incoming, _response} = result
     result
+  end
+
+  defp telegram_topic_reply_update(topic_id, overrides \\ %{}) do
+    telegram_reply_update(
+      Map.merge(overrides, %{
+        "message_thread_id" => topic_id,
+        "is_topic_message" => true
+      })
+    )
   end
 
   defp telegram_reply_update(message_overrides \\ %{}) do

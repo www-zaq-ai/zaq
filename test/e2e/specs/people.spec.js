@@ -349,7 +349,7 @@ test.describe("People", () => {
 
     expect(registered.sort()).toEqual([
       "AutoExpand", "ChartTooltip", "ContentFilter", "CopyToClipboard",
-      "CronCountdown", "DetailsKeepOpen", "DownloadFile", "FlashAutoDismiss",
+      "CronCountdown", "DetailsKeepOpen", "DialogOverlay", "DownloadFile", "FlashAutoDismiss",
       "FocusAndSelect", "FocusInput", "FolderDrop", "JsonTree",
       "LoadingActionButton", "MarkdownHighlight", "OAuthPopupListener", "OntologyTree",
       "PeopleAuthForm", "PeopleBulkDeleteDialog", "PeopleOTP", "PeoplePermissions", "ScrollBottom", "ScrollToFirstError", "SearchableSelect",
@@ -361,7 +361,6 @@ test.describe("People", () => {
       "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange", "liveViewHooks",
     ].sort())
     expect(registered).not.toContain("DetectTimezone")
-    expect(registered).not.toContain("DialogOverlay")
   })
 
   test("cross-page selection supports keyboard, mixed state and scoped deletion", { tag: "@ui-parity" }, async ({ page }) => {
@@ -625,7 +624,7 @@ test.describe("People", () => {
     await page.locator(SEL.saveChannelButton).click()
     await expect(page.locator("#channel-modal-form")).toContainText("This channel identifier is already assigned.")
     await expect(page.locator(SEL.channelIdentifierInput)).toHaveValue(loserEmail)
-    await page.locator("#channel-modal-form").getByRole("button", { name: "Cancel", exact: true }).click()
+    await page.locator(SEL.modalOverlay).getByRole("button", { name: "Cancel", exact: true }).click()
     await expect(page.locator(SEL.modalOverlay)).not.toBeVisible()
     await expect(emailChannel).toHaveCount(0)
     await expect(page.locator("#people-detail-pane")).not.toContainText(`MERGE-LOSER-${ts}@EXAMPLE.COM`)

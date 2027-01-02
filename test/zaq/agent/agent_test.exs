@@ -13,7 +13,6 @@ defmodule Zaq.AgentTest do
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Engine.IncomingMessageRoutingRule
   alias Zaq.Repo
-  alias Zaq.System, as: ZaqSystem
   alias Zaq.System.AIProviderCredential
 
   property "authorize_registered_tool denies invalid agent IDs" do
@@ -741,7 +740,11 @@ defmodule Zaq.AgentTest do
         }
       )
 
-    :ok = ZaqSystem.set_global_default_agent_id(agent.id)
+    {:ok, _} =
+      IncomingMessageRouting.upsert_rule(%{}, %{
+        routing_mode: :agent,
+        configured_agent_id: agent.id
+      })
 
     assert {:error, changeset} = Agent.delete_agent(agent)
 

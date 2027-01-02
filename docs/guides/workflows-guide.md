@@ -135,9 +135,29 @@ So a node's `"input"` can be a template that pulls from mapped data:
 
 ## 4. The Condition node
 
-`Zaq.Agent.Tools.Workflow.Condition` checks that **all** of a list of conditions
-hold on an input map, then reports the outcome as a `passed` boolean. Use it to
-branch inside the graph (combine it with edge conditions in §6).
+Incoming routing has a focused Condition builder under **Manage rules**. Group
+comparisons using **All conditions (AND)** or **Any condition (OR)**, then pick
+a field, operator, and value. The field determines which operators and values
+are available. A presence test can check whether a fact is missing without
+treating an explicit `false` as missing.
+
+To route a captionless audio message, use **Has text is False** and
+**Attachment media categories Contains `audio`**, then select a destination.
+Messages with a caption do not match this rule. The destination's skills
+determine how it processes the attachment.
+
+The builder creates a routing-managed Condition workflow. To reuse an eligible
+workflow, choose **Existing workflow**; routing locks it while a rule
+references it. Choose **Always** for an unconditional fallback at the end of
+the list. Expand **Preview rules**, choose a message type, and add sample facts
+from the same field list as the builder. Omitted facts are unknown. **Run preview**
+evaluates the draft without saving it or sending a reply. See
+[Incoming message routing](../services/engine.md#incoming-message-routing) for
+scope precedence and rollout.
+
+`Zaq.Agent.Tools.Workflow.Condition` matches comparisons against an input map
+and reports the outcome as a `passed` boolean. Use it to branch inside the graph
+(combine it with edge conditions in §6). Define Condition steps in the workflow JSON.
 
 ```elixir
 %{
@@ -156,18 +176,49 @@ branch inside the graph (combine it with edge conditions in §6).
 }
 ```
 
-**Condition format** — each entry has a `"key"`, a `"value"`, and an optional
-`"op"` (defaults to `eq`). Supported ops:
-`eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`.
+**Condition format** — each comparison has a `"key"`, an optional `"op"` (defaults
+to `eq`), and a `"value"` unless the operator is `empty` or `not_empty`. Supported
+operators: `eq`, `neq`, `gt`, `lt`, `gte`, `lte`, `not_empty`, `empty`, `in`,
+and `contains`. Use `in` to check a fact against a list of expected values, or
+`contains` to check whether a list-valued fact includes an expected string,
+number or boolean. `contains` does not match an empty or non-list fact.
+
+Use `input: "start"` to read the workflow's original input map in a downstream
+Condition, or use `start.<field>` in an individual comparison key.
+
+The outer `match` defaults to `"all"` (AND); use `"any"` for OR. A nested group
+has its own `"match"` and a non-empty `"conditions"` list. An empty outer AND
+passes; an empty outer OR does not. Missing fields do not match without an
+explicit non-null `"default"`; an explicitly null field can match `empty` but
+does not establish inequality.
+
+For example, these JSON parameters match an active lead or a priority lead whose
+sequence is below 4:
+
+```json
+{
+  "match": "any",
+  "conditions": [
+    {"key": "active", "value": true},
+    {
+      "match": "all",
+      "conditions": [
+        {"key": "priority", "value": true},
+        {"key": "sequence", "op": "lt", "value": 4}
+      ]
+    }
+  ],
+  "on_fail": "continue"
+}
+```
 
 **`on_fail` behaviour:**
 
-- `"halt"` *(default)* — if any condition fails, the step returns an error and
-  the path stops (`condition_failed:<keys>`). Good for "stop unless valid".
-- `"continue"` — always succeeds, returning `%{passed: false, failed_conditions: [...]}`,
-  so a downstream **edge condition** can branch on `passed`.
-
-**Output:** `%{passed: boolean, input: <original map>, failed_conditions: [...]}`.
+- `"halt"` *(default)* — a match returns `%{passed: true, input: input}`; a
+  non-match stops the step with an explanation.
+- `"continue"` — returns `%{passed: true}` on a match or
+  `%{passed: false, failed_conditions: [...]}` on a non-match, so an edge can
+  branch on `passed`. Malformed definitions fail validation in either mode.
 
 > **Two kinds of "condition" — don't confuse them:**
 > - **Condition *node*** (this section) — an action that *computes* `passed`.

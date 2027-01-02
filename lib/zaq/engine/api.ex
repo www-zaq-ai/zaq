@@ -12,6 +12,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Actions.ManageLiveUpdateSettings
   alias Zaq.Engine.Actions.ManageWidgetConnector
+  alias Zaq.Engine.Actions.PreviewIncomingRouting
+  alias Zaq.Engine.Actions.RemoveRetrievalChannel
   alias Zaq.Engine.Actions.SaveEmailConnector
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ChannelConfig
@@ -45,14 +47,15 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.PeopleGateway
   alias Zaq.Engine.ResourceLifecycle
   alias Zaq.Engine.Resources.Query, as: ResourcesQuery
+  alias Zaq.Engine.RoutingRuleSettings
   alias Zaq.Engine.Telemetry
+  alias Zaq.Engine.WorkflowEvents
   alias Zaq.Engine.Workflows
   alias Zaq.Event
   alias Zaq.Identity.ExecutionActor
   alias Zaq.InternalBoundaries
   alias Zaq.Oban.JobTracking
   alias Zaq.People.IdentityResolver
-  alias Zaq.Permissions
   alias Zaq.ResourceLifecycle.Events, as: ResourceEvents
   alias Zaq.System
 
@@ -292,17 +295,6 @@ defmodule Zaq.Engine.Api do
 
     %{event | response: response, next_hop: nil}
   end
-
-  def handle_event(
-        %Event{request: %Incoming{} = incoming} = event,
-        :capture_incoming_history,
-        _context
-      ) do
-    %{event | response: HistoryIngress.capture(incoming), next_hop: nil}
-  end
-
-  def handle_event(%Event{} = event, :capture_incoming_history, _context),
-    do: %{event | response: {:error, :invalid_request}, next_hop: nil}
 
   def handle_event(%Event{request: delivered} = event, :capture_delivered_history, _context)
       when is_map(delivered) do
@@ -567,31 +559,31 @@ defmodule Zaq.Engine.Api do
     do: %{event | response: {:error, {:invalid_request, event.request}}}
 
   def handle_event(%Event{} = event, :upsert_incoming_message_routing_rules, _context) do
-    case event.request do
-      %{rules: rules} = params ->
-        opts = [
-          raw_errors: Map.get(params, :raw_errors, false) || Map.get(params, "raw_errors", false)
-        ]
-
-        %{event | response: IncomingMessageRouting.apply_rule_commands(rules, opts)}
-
-      other ->
-        %{event | response: {:error, {:invalid_request, other}}}
-    end
+    %{event | response: RoutingRuleSettings.write(event)}
   end
 
   def handle_event(
-        %Event{request: %{scopes: scopes}} = event,
+        %Event{request: %{operation: operation}} = event,
         :get_incoming_message_routing_rules,
         _context
       )
-      when is_list(scopes) and length(scopes) <= 100 do
-    rules = Enum.map(scopes, &%{scope: &1, rule: IncomingMessageRouting.get_rule(&1)})
-    %{event | response: {:ok, rules}}
+      when operation in [:counts, :scope] do
+    %{event | response: RoutingRuleSettings.read(event)}
   end
 
   def handle_event(%Event{} = event, :get_incoming_message_routing_rules, _context),
     do: %{event | response: {:error, :invalid_request}}
+
+  def handle_event(%Event{} = event, :preview_incoming_message_routing, _context) do
+    run_routing_action(event, PreviewIncomingRouting, :routing_preview_failed, [])
+  end
+
+  def handle_event(%Event{} = event, :remove_retrieval_channel, _context) do
+    # Keep deletion in the dispatch process so it can join an existing transaction.
+    run_routing_action(event, RemoveRetrievalChannel, :retrieval_channel_removal_failed,
+      timeout: 0
+    )
+  end
 
   def handle_event(%Event{} = event, :invoke, _context),
     do: InternalBoundaries.invoke_request(event)
@@ -962,18 +954,6 @@ defmodule Zaq.Engine.Api do
     end
   end
 
-  def handle_event(%Event{} = event, :system_config_get_global_default_agent_id, _context) do
-    include_none = is_map(event.request) and Map.get(event.request, :include_none, false) == true
-    %{event | response: System.get_global_default_agent_id(include_none: include_none)}
-  end
-
-  def handle_event(%Event{} = event, :system_config_set_global_default_agent_id, _context) do
-    case event.request do
-      %{id: id} -> %{event | response: System.set_global_default_agent_id(id)}
-      other -> %{event | response: {:error, {:invalid_request, other}}}
-    end
-  end
-
   def handle_event(%Event{} = event, :extension_action, _context),
     do: ExtensionActions.handle_event(event)
 
@@ -1283,27 +1263,15 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :workflow, _context) do
     case event.request do
-      %{action: "run.approve", run_id: run_id, person_id: person_id} = req ->
-        decision = Map.get(req, :decision, %{})
-        approved_by = to_string(person_id || "admin")
+      %{action: "run.locate_owner"} ->
+        %{event | response: WorkflowEvents.owner(event)}
 
-        %{
-          event
-          | response:
-              handle_workflow_approve(run_id, person_id, decision, approved_by, event.opts)
-        }
+      %{action: "run.audit"} ->
+        %{event | response: WorkflowEvents.audit(event)}
 
-      %{action: "run.reject", run_id: run_id, person_id: person_id} = req ->
-        reason = Map.get(req, :reason, "rejected")
-        approved_by = to_string(person_id || "admin")
-
-        %{
-          event
-          | response: handle_workflow_reject(run_id, person_id, reason, approved_by, event.opts)
-        }
-
-      %{action: action} when action in ["run.approve", "run.reject"] ->
-        %{event | response: {:error, {:invalid_request, event.request}}}
+      %{action: action}
+      when action in ["run.approve", "run.reject", "run.pause", "run.resume", "run.cancel"] ->
+        %{event | response: WorkflowEvents.control(event)}
 
       %{action: action, run_id: run_id}
       when action in [
@@ -1717,38 +1685,20 @@ defmodule Zaq.Engine.Api do
     {:error, {:invalid_request, %{message_ref: other}}}
   end
 
-  defp handle_workflow_approve(run_id, person_id, decision, approved_by, opts) do
-    with run when not is_nil(run) <- Workflows.get_run(run_id),
-         true <- permission_granted?(person_id, run, opts),
-         approval when not is_nil(approval) <- Workflows.get_pending_approval(run.id) do
-      Workflows.approve_step(run, approval, decision, approved_by)
-    else
-      false -> {:error, :unauthorized}
-      nil -> {:error, {:invalid_request, %{run_id: run_id}}}
-    end
-  end
-
-  defp handle_workflow_reject(run_id, person_id, reason, approved_by, opts) do
-    with run when not is_nil(run) <- Workflows.get_run(run_id),
-         true <- permission_granted?(person_id, run, opts),
-         approval when not is_nil(approval) <- Workflows.get_pending_approval(run.id) do
-      Workflows.reject_step(run, approval, reason, approved_by)
-    else
-      false -> {:error, :unauthorized}
-      nil -> {:error, {:invalid_request, %{run_id: run_id}}}
-    end
-  end
-
-  defp permission_granted?(nil, _run, opts), do: Keyword.get(opts, :skip_permissions, false)
-
-  defp permission_granted?(person_id, run, _opts) do
-    workflow = Workflows.get_workflow!(run.workflow_id)
-    person = People.get_person(person_id)
-    person != nil and Permissions.can?(person, :run, workflow)
-  end
-
   defp confidential_email_settings_event?(%Event{actor: actor, opts: opts}) do
     Keyword.get(opts, :confidential) == true and match?({:ok, _}, BOActor.current_user(actor))
+  end
+
+  defp run_routing_action(event, action, error, opts) do
+    opts = [max_retries: 0, log_level: :emergency, telemetry: :silent] ++ opts
+
+    response =
+      case Jido.Exec.run(action, %{event: event}, %{}, opts) do
+        {:ok, %{result: result}} -> result
+        {:error, _reason} -> {:error, error}
+      end
+
+    %{event | response: response}
   end
 
   defp device_request(%{op: :start, credential_id: id, attrs: attrs}, opts)

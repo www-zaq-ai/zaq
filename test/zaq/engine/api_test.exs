@@ -398,14 +398,21 @@ defmodule Zaq.Engine.ApiTest do
     assert result.response == event.response
   end
 
-  test "handles incoming routing rule upsert action" do
+  test "sets and clears a global fallback through the explicit write operation" do
     agent = insert_agent!()
 
     event =
       Event.new(
-        %{rules: [%{routing_mode: :agent, configured_agent_id: agent.id}]},
+        %{
+          operation: :upsert_fallback,
+          rules: [%{routing_mode: :agent, configured_agent_id: agent.id}]
+        },
         :engine,
-        opts: [action: :upsert_incoming_message_routing_rules]
+        opts: [
+          action: :upsert_incoming_message_routing_rules,
+          confidential: true,
+          skip_permissions: true
+        ]
       )
 
     assert %{response: {:ok, %{count: 1}}} =
@@ -415,6 +422,13 @@ defmodule Zaq.Engine.ApiTest do
              IncomingMessageRouting.get_rule(%{})
 
     assert configured_agent_id == agent.id
+
+    clear = %{event | request: %{operation: :upsert_fallback, rules: [%{routing_mode: :clear}]}}
+
+    assert %{response: {:ok, %{results: [%{status: "deleted"}]}}} =
+             Api.handle_event(clear, :upsert_incoming_message_routing_rules, %{})
+
+    assert IncomingMessageRouting.get_rule(%{}) == nil
   end
 
   test "returns invalid request for an incoming route with a non-Incoming request" do
@@ -427,14 +441,107 @@ defmodule Zaq.Engine.ApiTest do
     assert result == %{event | response: {:error, {:invalid_request, request}}}
   end
 
-  test "returns invalid request when incoming routing rules are missing" do
-    request = %{raw_errors: true}
+  test "rejects routing writes without an explicit operation" do
+    request = %{rules: [%{routing_mode: :none}]}
     event = Event.new(request, :engine, assigns: %{source: "routing"})
 
     result = Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
 
-    assert result.response == {:error, {:invalid_request, request}}
-    assert result == %{event | response: {:error, {:invalid_request, request}}}
+    assert result == %{event | response: {:error, :invalid_routing_request}}
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
+  test "invalid scoped routing operations cannot fall through to a global write" do
+    agent = insert_agent!()
+    rules = [%{routing_mode: :agent, configured_agent_id: agent.id}]
+
+    for operation <- [
+          %{operation: "replace_scope"},
+          %{"operation" => :replace_scope},
+          %{operation: :unknown},
+          %{:operation => :replace_scope, "operation" => :upsert_fallback},
+          %{operation: nil},
+          %{}
+        ] do
+      request = Map.merge(operation, %{scope: %{}, revision: "invalid", rules: rules})
+      event = Event.new(request, :engine)
+
+      assert %{response: {:error, _}} =
+               Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
+
+      assert IncomingMessageRouting.list_rules(%{}) == []
+    end
+  end
+
+  test "fallback writes need explicit authorization and reject malformed coordinates atomically" do
+    agent = insert_agent!()
+    rule = %{routing_mode: :agent, configured_agent_id: agent.id}
+    request = %{"operation" => "upsert_fallback", "rules" => [rule]}
+
+    dispatch = fn request, opts ->
+      request
+      |> Event.new(:engine, opts: opts)
+      |> Api.handle_event(:upsert_incoming_message_routing_rules, %{})
+      |> Map.fetch!(:response)
+    end
+
+    assert {:error, :unauthorized} = dispatch.(request, confidential: true)
+
+    assert {:error, :invalid_routing_scope} =
+             dispatch.(%{request | "rules" => [rule, Map.put(rule, :person_id, "invalid")]},
+               confidential: true,
+               skip_permissions: true
+             )
+
+    assert {:error, :invalid_routing_request} =
+             dispatch.(Map.put(request, "scope", %{}), confidential: true, skip_permissions: true)
+
+    assert IncomingMessageRouting.list_rules(%{}) == []
+
+    assert {:ok, %{results: [%{status: "upserted"}]}} =
+             dispatch.(request, confidential: true, skip_permissions: true)
+
+    assert %{configured_agent_id: id} = IncomingMessageRouting.get_rule(%{})
+    assert id == agent.id
+  end
+
+  test "a later ineligible destination rolls back the entire fallback batch" do
+    agent =
+      insert_agent!()
+      |> Ecto.Changeset.change(conversation_enabled: false)
+      |> Repo.update!()
+
+    event =
+      Event.new(
+        %{
+          operation: :upsert_fallback,
+          rules: [
+            %{routing_mode: :none},
+            %{routing_mode: :agent, configured_agent_id: agent.id}
+          ]
+        },
+        :engine,
+        opts: [confidential: true, skip_permissions: true]
+      )
+
+    assert %{response: {:error, %{configured_agent_id: ["must be conversation-enabled"]}}} =
+             Api.handle_event(event, :upsert_incoming_message_routing_rules, %{})
+
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+  end
+
+  test "only the trusted provisioner can initialize a global fallback" do
+    agent = insert_agent!()
+    request = %{operation: :insert_if_absent, configured_agent_id: agent.id}
+    event = Event.new(request, :engine, opts: [confidential: true, skip_permissions: true])
+    dispatch = &Api.handle_event(&1, :upsert_incoming_message_routing_rules, %{})
+
+    assert %{response: {:error, :unauthorized}} = dispatch.(event)
+    assert IncomingMessageRouting.get_rule(%{}) == nil
+
+    event = %{event | actor: %{kind: :system, subject: "user-portal-provisioner"}}
+    assert %{response: {:ok, %{results: [%{status: "inserted"}]}}} = dispatch.(event)
+    assert %{response: {:ok, %{results: [%{status: "noop"}]}}} = dispatch.(event)
   end
 
   test "returns unsupported action" do
@@ -883,7 +990,6 @@ defmodule Zaq.Engine.ApiTest do
 
   describe "handle_event/3 — :workflow events" do
     alias Zaq.Accounts.People
-    alias Zaq.Engine.Workflows.WorkflowRunAgent
     alias Zaq.Permissions
 
     @source_event %{
@@ -912,132 +1018,95 @@ defmodule Zaq.Engine.ApiTest do
     defp create_waiting_run do
       wf = api_hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
-      {:ok, waiting_run} = WorkflowRunAgent.execute(run)
+      {:ok, waiting_run} = Workflows.start_run(run)
       assert waiting_run.status == "waiting"
       approval = Workflows.get_pending_approval(waiting_run.id)
       %{run: waiting_run, wf: wf, approval: approval}
     end
 
-    test "run.approve with nil person_id and skip_permissions succeeds" do
-      %{run: run} = create_waiting_run()
-
-      request = %{
-        action: "run.approve",
-        run_id: run.id,
-        person_id: nil,
-        decision: %{"notes" => "looks good"}
-      }
-
-      result =
-        Api.handle_event(
-          Event.new(request, :engine, opts: [skip_permissions: true]),
-          :workflow,
-          nil
-        )
-
-      assert {:ok, completed_run} = result.response
-      assert completed_run.status == "completed"
+    defp dispatch_review(request, actor, opts \\ []) do
+      event = Event.new(request, :engine, actor: actor, opts: [confidential: true] ++ opts)
+      Api.handle_event(event, :workflow, nil).response
     end
 
-    test "run.approve with nil person_id and no skip_permissions returns unauthorized" do
-      %{run: run} = create_waiting_run()
-
-      request = %{action: "run.approve", run_id: run.id, person_id: nil, decision: %{}}
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert result.response == {:error, :unauthorized}
+    defp bo_reviewer do
+      user = user_fixture()
+      {:ok, user} = Zaq.Accounts.change_password(user, %{password: "StrongPass1!"})
+      %{provider: "bo", user_id: user.id}
     end
 
-    test "run.approve with unknown person_id returns unauthorized" do
-      %{run: run} = create_waiting_run()
+    for {action, status, attrs} <- [
+          {"run.approve", "completed", %{decision: %{"notes" => "looks good"}}},
+          {"run.reject", "failed", %{reason: "not approved"}}
+        ] do
+      @tag review_action: action, expected_status: status, review_attrs: attrs
+      test "#{action} accepts an authenticated Back Office actor with skip_permissions",
+           context do
+        %{run: run, approval: approval} = create_waiting_run()
 
-      request = %{action: "run.approve", run_id: run.id, person_id: -1, decision: %{}}
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert result.response == {:error, :unauthorized}
+        request =
+          Map.merge(context.review_attrs, %{
+            action: context.review_action,
+            run_id: run.id,
+            approval_id: approval.id
+          })
+
+        assert {:ok, decided_run} =
+                 dispatch_review(request, bo_reviewer(), skip_permissions: true)
+
+        assert decided_run.status == context.expected_status
+      end
+
+      @tag review_action: action
+      test "#{action} denies missing and unknown actors", %{review_action: action} do
+        %{run: run, approval: approval} = create_waiting_run()
+        request = %{action: action, run_id: run.id, approval_id: approval.id}
+
+        assert {:error, :unauthorized} = dispatch_review(request, nil)
+        assert {:error, :unauthorized} = dispatch_review(request, %{person: %{id: -1}})
+        assert Workflows.get_pending_approval(run.id).id == approval.id
+      end
+
+      @tag review_action: action, expected_status: status, review_attrs: attrs
+      test "#{action} accepts a person with run permission", context do
+        %{run: run, wf: workflow, approval: approval} = create_waiting_run()
+        unique = System.unique_integer([:positive])
+
+        {:ok, person} =
+          People.create_person(%{
+            full_name: "Reviewer #{unique}",
+            email: "reviewer#{unique}@test.com"
+          })
+
+        assert {:ok, _} =
+                 Permissions.grant(workflow, %{person_id: person.id, access_rights: ["run"]})
+
+        request =
+          Map.merge(context.review_attrs, %{
+            action: context.review_action,
+            run_id: run.id,
+            approval_id: approval.id
+          })
+
+        assert {:ok, decided_run} = dispatch_review(request, %{person: %{id: person.id}})
+        assert decided_run.status == context.expected_status
+      end
     end
 
-    test "run.approve with authorized person_id succeeds" do
-      %{run: run, wf: wf} = create_waiting_run()
-      unique = System.unique_integer([:positive])
+    test "review requires a confidential event with a valid approval ID" do
+      %{run: run, approval: approval} = create_waiting_run()
+      actor = bo_reviewer()
+      request = %{action: "run.approve", run_id: run.id, approval_id: approval.id}
+      event = Event.new(request, :engine, actor: actor, opts: [skip_permissions: true])
 
-      {:ok, person} =
-        People.create_person(%{
-          full_name: "Approver #{unique}",
-          email: "approver#{unique}@test.com"
-        })
+      assert Api.handle_event(event, :workflow, nil).response == {:error, :unauthorized}
 
-      {:ok, _} = Permissions.grant(wf, %{person_id: person.id, access_rights: ["run"]})
+      for invalid_request <- [Map.delete(request, :approval_id), %{request | approval_id: "bad"}] do
+        assert {:error, :invalid_approval_id} =
+                 dispatch_review(invalid_request, actor, skip_permissions: true)
+      end
 
-      request = %{
-        action: "run.approve",
-        run_id: run.id,
-        person_id: person.id,
-        decision: %{"notes" => "approved by person"}
-      }
-
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert {:ok, completed_run} = result.response
-      assert completed_run.status == "completed"
-    end
-
-    test "run.reject with nil person_id and skip_permissions returns failed run" do
-      %{run: run} = create_waiting_run()
-
-      request = %{
-        action: "run.reject",
-        run_id: run.id,
-        person_id: nil,
-        reason: "not approved"
-      }
-
-      result =
-        Api.handle_event(
-          Event.new(request, :engine, opts: [skip_permissions: true]),
-          :workflow,
-          nil
-        )
-
-      assert {:ok, failed_run} = result.response
-      assert failed_run.status == "failed"
-    end
-
-    test "run.reject with nil person_id and no skip_permissions returns unauthorized" do
-      %{run: run} = create_waiting_run()
-
-      request = %{action: "run.reject", run_id: run.id, person_id: nil, reason: "denied"}
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert result.response == {:error, :unauthorized}
-    end
-
-    test "run.reject with unknown person_id returns unauthorized" do
-      %{run: run} = create_waiting_run()
-
-      request = %{action: "run.reject", run_id: run.id, person_id: -1, reason: "denied"}
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert result.response == {:error, :unauthorized}
-    end
-
-    test "run.reject with authorized person_id returns failed run" do
-      %{run: run, wf: wf} = create_waiting_run()
-      unique = System.unique_integer([:positive])
-
-      {:ok, person} =
-        People.create_person(%{
-          full_name: "Rejecter #{unique}",
-          email: "rejecter#{unique}@test.com"
-        })
-
-      {:ok, _} = Permissions.grant(wf, %{person_id: person.id, access_rights: ["run"]})
-
-      request = %{
-        action: "run.reject",
-        run_id: run.id,
-        person_id: person.id,
-        reason: "rejected by person"
-      }
-
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert {:ok, failed_run} = result.response
-      assert failed_run.status == "failed"
+      assert Workflows.get_pending_approval(run.id).id == approval.id
     end
 
     test "unknown action passes through event unchanged" do
@@ -1048,9 +1117,8 @@ defmodule Zaq.Engine.ApiTest do
     end
 
     test "missing run_id returns invalid_request" do
-      request = %{action: "run.approve", person_id: nil}
-      result = Api.handle_event(Event.new(request, :engine), :workflow, nil)
-      assert {:error, {:invalid_request, _}} = result.response
+      request = %{action: "run.approve", approval_id: Ecto.UUID.generate()}
+      assert {:error, {:invalid_request, _}} = dispatch_review(request, bo_reviewer())
     end
   end
 
@@ -1069,7 +1137,6 @@ defmodule Zaq.Engine.ApiTest do
       {:system_config_update_http_credential_provider, %{provider: :test, attrs: :bad}},
       {:system_config_delete_http_credential_provider, %{}},
       {:system_config_save_telemetry_config, %{}},
-      {:system_config_set_global_default_agent_id, %{}},
       {:system_config_save_embedding_config, %{}},
       {:system_config_save_retrieval_config, "bad"},
       {:system_config_save_image_to_text_config, %{}},
@@ -1089,18 +1156,6 @@ defmodule Zaq.Engine.ApiTest do
       result = Api.handle_event(Event.new(request, :engine), action, nil)
       assert result.response == {:error, {:invalid_request, request}}
     end)
-  end
-
-  test "sets and persists a valid global default agent id" do
-    agent = insert_agent!()
-    request = %{id: agent.id}
-    event = Event.new(request, :engine, assigns: %{source: "system-config"})
-
-    result = Api.handle_event(event, :system_config_set_global_default_agent_id, nil)
-
-    assert result.response == :ok
-    assert Zaq.System.get_global_default_agent_id() == agent.id
-    assert result == %{event | response: :ok}
   end
 
   test "engine API gets and saves skill resource config" do
@@ -1252,8 +1307,11 @@ defmodule Zaq.Engine.ApiTest do
       event = Event.new(%{action: "assign_workflow", trigger: t, workflow: w}, :engine)
       result = Api.handle_event(event, :trigger, nil)
       assert {:ok, _} = result.response
-      linked = Workflows.list_workflows_for_trigger(t.event_name)
-      assert Enum.any?(linked, &(&1.id == w.id))
+      linked = Workflows.list_trigger_workflows(t.event_name)
+
+      assert Enum.any?(linked, fn {trigger, workflow} ->
+               trigger.id == t.id and workflow.id == w.id
+             end)
     end
 
     test "remove_workflow unlinks workflow from trigger" do

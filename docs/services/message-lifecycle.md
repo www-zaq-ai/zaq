@@ -122,21 +122,22 @@ sequenceDiagram
     participant E as Engine.API / IncomingMessageRouter
     participant A as Agent.Api
 
-    alt Response-requesting path
+    alt Unified chat routing or response-requesting email and web
         C->>N: route_incoming_message event (sync Engine hop)
         N->>E: route
-        E->>E: Resolve author, select routing, capture history
+        E->>E: Resolve author and capture supported history
+        E->>E: Evaluate ordered rules and default chat eligibility
         alt Agent selected and execution admitted
             E->>E: Admit incoming execution; check duplicate
             E-->>N: Event: next_hop Agent, action run_pipeline
             N->>N: Schedule Agent hop (async by default)
             N-->>C: Dispatch result, not generated answer
             N->>A: run_pipeline in scheduled task
-        else No Agent selected, duplicate, or error
-            E-->>N: Terminal event without Agent hop
+        else Workflow-only, silent capture, duplicate, or error
+            E-->>N: Routing outcome without Agent hop
             N-->>C: Routing result
         end
-    else Passive receipt
+    else Explicit capture request (such as automatic email replies)
         C->>N: receive_incoming_message event
         N->>E: Capture supported history
         E-->>N: Terminal capture result

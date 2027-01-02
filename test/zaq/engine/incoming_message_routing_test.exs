@@ -6,9 +6,130 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
   alias Zaq.Accounts.{People, Person}
   alias Zaq.Agent.ConfiguredAgent
   alias Zaq.Channels.RetrievalChannel
-  alias Zaq.Engine.{ChannelConfig, IncomingMessageRouting, IncomingMessageRoutingRule}
+
+  alias Zaq.Engine.{
+    ChannelConfig,
+    IncomingMessageRouting,
+    IncomingMessageRoutingRule,
+    RoutingRuleSettings
+  }
+
   alias Zaq.Engine.Messages.Incoming
+  alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Event
   alias Zaq.SystemConfigFixtures
+
+  describe "ordered rule storage" do
+    property "exact counts agree with list and fallback reads for mixed coordinate representations" do
+      person = insert_person!()
+      person_scope = %{person_id: person.id}
+
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(person_scope, %{routing_mode: :none})
+
+      check all(
+              scopes <-
+                list_of(
+                  member_of([
+                    %{},
+                    person_scope,
+                    %{"person_id" => person.id},
+                    %{person_id: person.id + 100_000}
+                  ]),
+                  max_length: 8
+                ),
+              max_runs: 20
+            ) do
+        rows = IncomingMessageRouting.count_rules(scopes)
+        assert Enum.map(rows, & &1.scope) == scopes
+
+        for %{scope: scope, count: count} <- rows do
+          rules = IncomingMessageRouting.list_rules(scope)
+          assert count == length(rules)
+          assert IncomingMessageRouting.get_rule(scope) == List.first(rules)
+        end
+      end
+    end
+
+    test "lists conditional rules in order before the compatibility rule" do
+      workflow = Repo.insert!(%Workflow{name: "Routing condition"})
+      {:ok, fallback} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+
+      attrs = %{
+        condition_mode: :workflow,
+        condition_workflow_id: workflow.id,
+        routing_mode: :none
+      }
+
+      {:ok, second} =
+        IncomingMessageRouting.upsert_rule(
+          %IncomingMessageRoutingRule{},
+          Map.put(attrs, :position, 2)
+        )
+
+      {:ok, first} =
+        IncomingMessageRouting.upsert_rule(
+          %IncomingMessageRoutingRule{},
+          Map.put(attrs, :position, 1)
+        )
+
+      person = insert_person!()
+
+      assert {:ok, _} =
+               IncomingMessageRouting.upsert_rule(
+                 %IncomingMessageRoutingRule{},
+                 Map.merge(attrs, %{position: 1, person_id: person.id})
+               )
+
+      assert IncomingMessageRouting.list_rules(%{}) == [first, second, fallback]
+      assert IncomingMessageRouting.get_rule(%{}) == fallback
+
+      assert {:ok, _} = IncomingMessageRouting.delete_rule(%{})
+      assert IncomingMessageRouting.list_rules(%{}) == [first, second]
+      assert IncomingMessageRouting.get_rule(%{}) == nil
+    end
+
+    test "rejects duplicate positions, duplicate fallbacks and incomplete conditions" do
+      workflow = Repo.insert!(%Workflow{name: "Routing condition"})
+      rule = %IncomingMessageRoutingRule{}
+
+      attrs = %{
+        condition_mode: :workflow,
+        condition_workflow_id: workflow.id,
+        position: 1,
+        routing_mode: :none
+      }
+
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(rule, attrs)
+
+      assert {:error, changeset} =
+               Repo.transaction(fn ->
+                 case IncomingMessageRouting.upsert_rule(rule, attrs) do
+                   {:error, changeset} -> Repo.rollback(changeset)
+                 end
+               end)
+
+      assert errors_on(changeset).position == ["has already been taken"]
+      assert {:ok, _} = IncomingMessageRouting.upsert_rule(rule, %{routing_mode: :none})
+
+      assert {:error, changeset} =
+               Repo.transaction(fn ->
+                 case IncomingMessageRouting.upsert_rule(rule, %{
+                        routing_mode: :none,
+                        condition_mode: :always
+                      }) do
+                   {:error, changeset} -> Repo.rollback(changeset)
+                 end
+               end)
+
+      assert errors_on(changeset).person_id == ["has already been taken"]
+
+      changeset =
+        IncomingMessageRouting.change_rule(rule, %{routing_mode: :none, condition_mode: :workflow})
+
+      assert errors_on(changeset).condition_workflow_id == ["can't be blank"]
+      assert errors_on(changeset).position == ["can't be blank"]
+    end
+  end
 
   describe "insert-if-absent commands" do
     test "the existing upsert operation exposes an atomic keep-existing policy" do
@@ -55,15 +176,10 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
     test "inserts once through Engine and preserves the existing global rule" do
       agent = insert_agent!()
 
-      command = %{
-        routing_mode: "agent",
-        configured_agent_id: agent.id,
-        write_mode: "insert_if_absent"
-      }
-
       event =
-        Zaq.Event.new(%{rules: [command]}, :engine,
-          opts: [action: :upsert_incoming_message_routing_rules]
+        Zaq.Event.new(%{operation: :insert_if_absent, configured_agent_id: agent.id}, :engine,
+          actor: %{kind: :system, subject: "user-portal-provisioner"},
+          opts: [action: :upsert_incoming_message_routing_rules, confidential: true]
         )
 
       assert %{response: {:ok, %{results: [%{status: "inserted"}]}}} =
@@ -72,14 +188,14 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
       original = IncomingMessageRouting.get_rule(%{})
 
       assert {:ok, %{results: [%{status: "noop"}]}} =
-               IncomingMessageRouting.apply_rule_commands([command])
+               RoutingRuleSettings.write(event)
 
       assert IncomingMessageRouting.get_rule(%{}) == original
     end
 
     test "returns a retry error when a conflicting winner disappears before the read" do
-      person = insert_person!()
-      scope = %{person_id: person.id}
+      scope = %{}
+      agent = insert_agent!()
       assert {:ok, winner} = IncomingMessageRouting.upsert_rule(scope, %{routing_mode: :none})
 
       test_pid = self()
@@ -106,14 +222,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
 
       on_exit(fn -> :telemetry.detach(handler_id) end)
 
-      result =
-        IncomingMessageRouting.apply_rule_commands([
-          %{
-            person_id: person.id,
-            routing_mode: "none",
-            write_mode: "insert_if_absent"
-          }
-        ])
+      result = initialize_fallback(agent)
 
       assert result == {:error, :routing_conflict_retry}
 
@@ -131,9 +240,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
 
         for _ <- 1..repeats do
           assert {:ok, %{results: [%{status: "noop"}]}} =
-                   IncomingMessageRouting.apply_rule_commands([
-                     %{routing_mode: "none", write_mode: "insert_if_absent"}
-                   ])
+                   initialize_fallback(agent)
 
           assert IncomingMessageRouting.get_rule(%{}) == original
         end
@@ -142,28 +249,19 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
 
     test "rejects unknown write modes, insert-only clears and ineligible agents" do
       assert {:error, _} =
-               IncomingMessageRouting.apply_rule_commands([
+               write_fallbacks([
                  %{routing_mode: "none", write_mode: "overwrite_anything"}
                ])
 
       assert {:error, _} =
-               IncomingMessageRouting.apply_rule_commands([
+               write_fallbacks([
                  %{routing_mode: "clear", write_mode: "insert_if_absent"}
                ])
 
       agent = insert_agent!(conversation_enabled: false)
 
-      assert {:error, %Ecto.Changeset{}} =
-               IncomingMessageRouting.apply_rule_commands(
-                 [
-                   %{
-                     routing_mode: "agent",
-                     configured_agent_id: agent.id,
-                     write_mode: "insert_if_absent"
-                   }
-                 ],
-                 raw_errors: true
-               )
+      assert {:error, %{configured_agent_id: ["must be conversation-enabled"]}} =
+               initialize_fallback(agent)
 
       assert IncomingMessageRouting.get_rule(%{}) == nil
     end
@@ -690,6 +788,36 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
   end
 
   describe "resolve/2" do
+    property "a Person rule only outranks connector routing for its own Person" do
+      owner = insert_person!()
+      other = insert_person!()
+      config = insert_channel_config!()
+      {:ok, global} = IncomingMessageRouting.upsert_rule(%{}, %{routing_mode: :none})
+
+      {:ok, connector} =
+        IncomingMessageRouting.upsert_rule(%{channel_config_id: config.id}, %{routing_mode: :none})
+
+      {:ok, personal} =
+        IncomingMessageRouting.upsert_rule(%{person_id: owner.id}, %{routing_mode: :none})
+
+      check all(
+              person <- member_of([nil, %{id: owner.id}, %{id: other.id}]),
+              connector_id <- member_of([nil, config.id])
+            ) do
+        expected =
+          cond do
+            person && person.id == owner.id -> personal
+            connector_id == config.id -> connector
+            true -> global
+          end
+
+        assert %{rule: ^expected} =
+                 IncomingMessageRouting.resolve(
+                   incoming(person: person, channel_config_id: connector_id)
+                 )
+      end
+    end
+
     test "uses transient incoming configured agent before persisted rules" do
       config = insert_channel_config!()
       provider_agent = insert_agent!()
@@ -974,7 +1102,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
                  )
 
         assert {:ok, _} =
-                 IncomingMessageRouting.apply_rule_commands([
+                 write_fallbacks([
                    Map.put(scope, :routing_mode, :clear)
                  ])
 
@@ -990,12 +1118,12 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
     end
   end
 
-  describe "apply_rule_commands/2" do
+  describe "fallback writes" do
     test "creates an agent routing rule through existing upsert validation" do
       agent = insert_agent!()
 
       assert {:ok, %{count: 1, results: [%{status: "upserted", rule: rule}]}} =
-               IncomingMessageRouting.apply_rule_commands([
+               write_fallbacks([
                  %{routing_mode: :agent, configured_agent_id: agent.id}
                ])
 
@@ -1008,24 +1136,20 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
       assert configured_agent_id == agent.id
     end
 
-    test "blank topic command values are ignored when building scope" do
+    test "rejects a blank topic rather than writing at connector scope" do
       config = insert_channel_config!()
 
-      assert {:ok, %{count: 1, results: [%{status: "upserted", rule: rule}]}} =
-               IncomingMessageRouting.apply_rule_commands([
+      assert {:error, :invalid_routing_scope} =
+               write_fallbacks([
                  %{channel_config_id: config.id, topic_id: "   ", routing_mode: :none}
                ])
 
-      assert rule.topic_id == nil
-      assert rule.channel_config_id == config.id
-
-      assert %{routing_mode: :none, topic_id: nil} =
-               IncomingMessageRouting.get_rule(%{channel_config_id: config.id})
+      assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}) == nil
     end
 
-    test "formats none-routing command changeset errors" do
-      assert {:error, %{channel_config_id: ["is required for channel rules"]}} =
-               IncomingMessageRouting.apply_rule_commands([
+    test "rejects a mailbox scope without its connector" do
+      assert {:error, :invalid_routing_scope} =
+               write_fallbacks([
                  %{retrieval_channel_id: 123, routing_mode: :none}
                ])
     end
@@ -1042,7 +1166,7 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
         )
 
       assert {:ok, %{count: 3, results: results}} =
-               IncomingMessageRouting.apply_rule_commands([
+               write_fallbacks([
                  %{
                    channel_config_id: config.id,
                    retrieval_channel_id: channel.id,
@@ -1080,32 +1204,47 @@ defmodule Zaq.Engine.IncomingMessageRoutingTest do
 
     test "returns noop when clearing an absent rule" do
       assert {:ok, %{count: 1, results: [%{status: "noop", rule: nil}]}} =
-               IncomingMessageRouting.apply_rule_commands([%{routing_mode: :clear}])
+               write_fallbacks([%{routing_mode: :clear}])
     end
 
     test "rejects invalid commands" do
-      assert {:error, "rules must be a list"} = IncomingMessageRouting.apply_rule_commands(%{})
+      assert {:error, :invalid_routing_request} = write_fallbacks(%{})
+      assert {:error, :invalid_routing_request} = write_fallbacks([:bad])
 
-      assert {:error, "each rule must be a map"} =
-               IncomingMessageRouting.apply_rule_commands([:bad])
+      for command <- [
+            %{},
+            %{routing_mode: "bad"},
+            %{routing_mode: :agent},
+            %{routing_mode: :default}
+          ] do
+        assert {:error, :invalid_routing_destination} = write_fallbacks([command])
+      end
 
-      assert {:error, "invalid routing_mode \"bad\""} =
-               IncomingMessageRouting.apply_rule_commands([%{routing_mode: "bad"}])
-
-      assert {:error, "configured_agent_id is required for agent routing"} =
-               IncomingMessageRouting.apply_rule_commands([%{routing_mode: :agent}])
+      assert {:error, :invalid_routing_request} = write_fallbacks([%{mode: :clear}])
     end
 
-    test "formats changeset errors safely unless raw errors are requested" do
+    test "formats changeset errors safely" do
       agent = insert_agent!(conversation_enabled: false)
       command = [%{routing_mode: :agent, configured_agent_id: agent.id}]
 
       assert {:error, %{configured_agent_id: ["must be conversation-enabled"]}} =
-               IncomingMessageRouting.apply_rule_commands(command)
-
-      assert {:error, %Ecto.Changeset{}} =
-               IncomingMessageRouting.apply_rule_commands(command, raw_errors: true)
+               write_fallbacks(command)
     end
+  end
+
+  defp write_fallbacks(rules) do
+    Event.new(%{operation: :upsert_fallback, rules: rules}, :engine,
+      opts: [confidential: true, skip_permissions: true]
+    )
+    |> RoutingRuleSettings.write()
+  end
+
+  defp initialize_fallback(agent) do
+    Event.new(%{operation: :insert_if_absent, configured_agent_id: agent.id}, :engine,
+      actor: %{kind: :system, subject: "user-portal-provisioner"},
+      opts: [confidential: true]
+    )
+    |> RoutingRuleSettings.write()
   end
 
   defp incoming(attrs \\ []) do

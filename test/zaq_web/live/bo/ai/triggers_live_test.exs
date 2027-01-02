@@ -85,6 +85,65 @@ defmodule ZaqWeb.Live.BO.AI.TriggersLiveTest do
   # --- create ---
 
   describe "create trigger" do
+    test "saves ephemeral event settings and reopens them for editing", %{conn: conn} do
+      {:ok, lv, _html} = live(conn, ~p"/bo/triggers")
+      lv |> element("button", "+ New Trigger") |> render_click()
+      render_click(lv, "set_event_name", %{"name" => "email.ephemeral"})
+
+      render_submit(lv, "create_trigger", %{
+        "trigger" => %{
+          "event_name" => "email.ephemeral",
+          "execution_mode" => "ephemeral",
+          "audit_destination" => "none"
+        }
+      })
+
+      assert [trigger] = Workflows.list_triggers()
+      assert %{execution_mode: :ephemeral, audit_destination: :none} = trigger
+      render_click(lv, "open_edit", %{"trigger_id" => trigger.id})
+      assert has_element?(lv, "input[name='trigger[execution_mode]'][value='ephemeral']")
+      assert has_element?(lv, "input[name='trigger[audit_destination]'][value='none']")
+    end
+
+    test "keeps Database audit when switching a cron trigger to ephemeral and can restore inheritance",
+         %{conn: conn} do
+      {:ok, trigger} =
+        Workflows.create_trigger(%{
+          event_name: "cron.execution",
+          trigger_type: "cron",
+          cron_schedule: "0 * * * *",
+          audit_destination: :database
+        })
+
+      {:ok, lv, _html} = live(conn, ~p"/bo/triggers")
+      render_click(lv, "open_edit", %{"trigger_id" => trigger.id})
+
+      params = %{
+        "event_name" => "cron.execution",
+        "trigger_type" => "cron",
+        "cron_schedule" => "0 * * * *",
+        "execution_mode" => "ephemeral"
+      }
+
+      render_submit(lv, "update_trigger", %{
+        "trigger_id" => trigger.id,
+        "trigger" => Map.put(params, "audit_destination", "database")
+      })
+
+      assert %{execution_mode: :ephemeral, audit_destination: :database} =
+               Workflows.get_trigger(trigger.id)
+
+      render_click(lv, "open_edit", %{"trigger_id" => trigger.id})
+
+      render_submit(lv, "update_trigger", %{
+        "trigger_id" => trigger.id,
+        "trigger" => Map.put(params, "audit_destination", "")
+      })
+
+      assert %{execution_mode: :ephemeral, audit_destination: nil} =
+               Workflows.get_trigger(trigger.id)
+    end
+
     test "opens create modal", %{conn: conn} do
       {:ok, lv, _html} = live(conn, ~p"/bo/triggers")
       lv |> element("button", "+ New Trigger") |> render_click()

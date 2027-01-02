@@ -33,6 +33,7 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
     :role,
     :content,
     :external_message_id,
+    :external_reply_to_message_id,
     :author_id,
     :author_name,
     :history_context,
@@ -780,8 +781,18 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
   defp present_messages(messages) do
     messages
     |> MessageAuthor.project()
-    |> Enum.map(&(&1 |> Map.drop([:history_context, :metadata]) |> sanitize_attachments()))
+    |> Enum.map(fn message ->
+      message
+      |> Map.drop([:history_context, :metadata])
+      |> omit_unknown_reply_identity()
+      |> sanitize_attachments()
+    end)
   end
+
+  defp omit_unknown_reply_identity(%{external_reply_to_message_id: nil} = message),
+    do: Map.delete(message, :external_reply_to_message_id)
+
+  defp omit_unknown_reply_identity(message), do: message
 
   defp message_projection(id) do
     from placement in TranscriptMessage,
@@ -793,6 +804,7 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
         position: placement.position,
         role: message.role,
         content: message.content,
+        external_reply_to_message_id: message.external_reply_to_message_id,
         author_id: message.author_id,
         author_name: message.author_name,
         provider_sent_at: message.provider_sent_at,
@@ -1176,17 +1188,26 @@ defmodule Zaq.Engine.Conversations.TranscriptHistory do
   defp matching_attachment_replay?(_stored, _incoming), do: false
 
   defp reuse_matching_message(message, candidate, transcript) do
+    reply_id = candidate.external_reply_to_message_id || message.external_reply_to_message_id
+
     cond do
       not same_message?(message, candidate) or not same_placement_scope?(message, transcript) ->
         {:error, :source_conflict}
 
-      message.attachments == candidate.attachments ->
+      message.attachments == candidate.attachments and
+          message.external_reply_to_message_id == reply_id ->
         {:ok, message}
 
       true ->
-        message
-        |> Message.canonical_changeset(%{attachments: candidate.attachments})
-        |> Repo.update()
+        changeset =
+          Message.canonical_changeset(message, %{
+            attachments: candidate.attachments,
+            external_reply_to_message_id: reply_id
+          })
+
+        if Keyword.has_key?(changeset.errors, :external_reply_to_message_id),
+          do: {:error, :source_conflict},
+          else: Repo.update(changeset)
     end
   end
 

@@ -4,6 +4,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
   import Phoenix.ConnTest, only: [build_conn: 0, get: 2, init_test_session: 2]
   import Phoenix.LiveViewTest
   import Zaq.ActionScheduleFixtures
+  import Zaq.TestSupport.WorkflowExecutionFixtures, only: [run_step: 2]
   import Zaq.SystemConfigFixtures, only: [ai_credential_fixture: 1]
 
   alias Jido.Action.Error
@@ -33,7 +34,8 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
   }
 
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.StepRunner
+  alias Zaq.Engine.Workflows.ExecutionStore
+  alias Zaq.Engine.Workflows.Test.{CaptureValue, ContextCaptureAction, ContextProbe}
   alias Zaq.Engine.Workflows.Test.{Noop, NotifyThenBlock, OkAction, SignalListener}
   alias Zaq.Event
   alias Zaq.NodeRouter
@@ -1929,7 +1931,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
       })
 
     assert {:error, :outcome_unknown} =
-             StepRunner.run(
+             run_step(
                %{
                  wrapped_module: entry.module,
                  run_id: interrupted.id,
@@ -1940,6 +1942,140 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
              )
 
     refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "an ephemeral workflow returns output from a Gateway Action without persisting execution",
+       %{gateway: gateway, runtime: runtime} do
+    start_supervised!(ContextProbe)
+
+    action = %{
+      declaration()
+      | input_schema_json: declare_schema(%{"approved" => %{type: "boolean"}})
+    }
+
+    advertise(gateway, 1, [action])
+    %{key: key, version: version, contract: contract} = target(runtime)
+    reference = ProviderCatalog.reference(key, version, contract)
+    user = super_admin_fixture(%{must_change_password: false})
+    actor_id = Integer.to_string(user.id)
+    actor = %{kind: :bo_user, subject: actor_id, user_id: user.id}
+    stub(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event -> event end)
+
+    assert {:ok, workflow} =
+             Workflows.create_workflow(%{
+               name: "Ephemeral Gateway output",
+               status: "draft",
+               nodes: [
+                 %{
+                   name: "prepare",
+                   type: "action",
+                   index: 0,
+                   module: inspect(ContextCaptureAction)
+                 },
+                 %{name: "read", type: "action", index: 1, module: reference},
+                 %{name: "finish", type: "action", index: 2, module: inspect(CaptureValue)}
+               ],
+               edges: [
+                 %{from: "prepare", to: "read", mapping: %{"approved" => "captured"}},
+                 %{from: "read", to: "finish", mapping: %{"value" => "ok"}}
+               ]
+             })
+
+    event = Event.new(%{}, :engine, actor: actor)
+    assert {:ok, run} = Workflows.create_run(workflow, event, %{}, mode: :ephemeral)
+    run_id = run.id
+    workflow_id = workflow.id
+    task = Task.async(fn -> Workflows.start_run(run, return: :output) end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      request_id: request_id,
+                      payload:
+                        {:provider_action_request,
+                         %ActionRequest{
+                           provider_catalog_revision: 1,
+                           operation: {:execute, execute}
+                         }}
+                    }},
+                   3_000
+
+    assert %ExecuteAction{
+             key: ^key,
+             arguments_json: arguments_json,
+             context: %ExternalActionContext{
+               actor_type: :ACTOR_TYPE_BO_USER,
+               actor_id: ^actor_id,
+               execution_source: :EXECUTION_SOURCE_WORKFLOW,
+               workflow_id: ^workflow_id,
+               workflow_run_id: ^run_id,
+               workflow_step_id: step_id,
+               workflow_step_name: "read",
+               workflow_step_index: 1
+             }
+           } = execute
+
+    assert Jason.decode!(arguments_json) == %{"approved" => true}
+    assert %{workflow_execution: %{store: store}} = ContextProbe.get_context()
+
+    assert %{id: ^step_id, status: "running", input: stored_input} =
+             ExecutionStore.find_step(store, "read")
+
+    assert stored_input == %{}
+
+    push(
+      gateway,
+      request_id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":false})}}}
+    )
+
+    assert {:ok, %{"captured" => false}} = Task.await(task)
+
+    refute_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      payload:
+                        {:provider_action_request, %ActionRequest{operation: {:execute, _}}}
+                    }}
+
+    assert Workflows.get_run(run_id) == nil
+    assert Workflows.list_step_runs(run_id) == []
+  end
+
+  test "an ephemeral workflow does not redispatch an interrupted Gateway step", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    advertise(gateway, 1, [declaration()])
+    target = target(runtime)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    user = super_admin_fixture(%{must_change_password: false})
+    actor = %{kind: :bo_user, subject: Integer.to_string(user.id), user_id: user.id}
+    stub(Zaq.NodeRouterMock, :dispatch, fn %Event{} = event -> event end)
+
+    {:ok, workflow} =
+      Workflows.create_workflow(%{
+        name: "Interrupted Gateway Action",
+        status: "draft",
+        nodes: [%{name: "status", type: "action", index: 0, module: reference, params: %{}}],
+        edges: []
+      })
+
+    event = Event.new(%{}, :engine, actor: actor)
+    assert {:ok, run} = Workflows.create_run(workflow, event, %{}, mode: :ephemeral)
+    assert :ok = Workflows.start_run_async(run)
+    run_id = run.id
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{
+                      payload:
+                        {:provider_action_request,
+                         %{operation: {:execute, %{context: %{workflow_run_id: ^run_id}}}}}
+                    }},
+                   3_000
+
+    assert {:ok, %{status: "paused"} = paused} = Workflows.pause_run(run)
+    assert {:error, {:incomplete, %{id: ^run_id}}} = Workflows.resume_run(paused, return: :output)
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+    assert Workflows.get_run(run_id) == nil
+    assert Workflows.list_step_runs(run_id) == []
   end
 
   describe "external Action availability in an imported workflow" do

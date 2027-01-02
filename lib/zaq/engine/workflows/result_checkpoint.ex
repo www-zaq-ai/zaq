@@ -2,21 +2,74 @@ defmodule Zaq.Engine.Workflows.ResultCheckpoint do
   @moduledoc """
   Tracks native Records separately from a completed step's JSON results.
 
-  Version 1 mirrors the paths to Records as a tree of JSON object keys and
-  stringified list indices. A `true` leaf marks a Record. Only the server-written
-  checkpoint column supplies type information; result fields are never tags.
+  Version 1 records paths to native Records and flags output keys that collide
+  during JSON serialization. Only the server-written checkpoint supplies type
+  information; result fields are never tags.
   """
 
   alias Zaq.Contracts.Record
 
-  @doc "Captures Record locations before the step results are serialized."
-  @spec metadata(map()) :: map() | nil
-  def metadata(results) do
-    case record_locations(results) do
-      locations when map_size(locations) > 0 -> %{"version" => 1, "records" => locations}
-      _ -> nil
+  @terminal_bookkeeping [:__cascade__, "__cascade__", :__map_index__, "__map_index__"]
+
+  @doc "Captures information that JSON serialization would otherwise lose."
+  @spec metadata(term()) :: map() | nil
+  def metadata(results) when is_map(results) do
+    records = record_locations(results)
+
+    case terminal_output(results, nil) do
+      {:error, {:ambiguous_terminal_output_key, key}} ->
+        %{"version" => 1, "records" => records, "ambiguous_output_key" => key}
+
+      _output when map_size(records) > 0 ->
+        %{"version" => 1, "records" => records}
+
+      _output ->
+        nil
     end
   end
+
+  def metadata(_results), do: nil
+
+  @doc "Returns a caller-facing step result after removing executor bookkeeping."
+  def terminal_output(_results, %{"ambiguous_output_key" => key}),
+    do: {:error, {:ambiguous_terminal_output_key, key}}
+
+  def terminal_output(results, _metadata) do
+    results
+    |> Map.drop(@terminal_bookkeeping)
+    |> normalize_output()
+  end
+
+  defp normalize_output(%Record{} = record), do: {:ok, record}
+
+  defp normalize_output(values) when is_map(values) and not is_struct(values) do
+    Enum.reduce_while(values, {:ok, %{}}, fn {key, value}, {:ok, normalized} ->
+      key = to_string(key)
+
+      with false <- Map.has_key?(normalized, key),
+           {:ok, value} <- normalize_output(value) do
+        {:cont, {:ok, Map.put(normalized, key, value)}}
+      else
+        true -> {:halt, {:error, {:ambiguous_terminal_output_key, key}}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp normalize_output(values) when is_list(values) do
+    Enum.reduce_while(values, {:ok, []}, fn value, {:ok, normalized} ->
+      case normalize_output(value) do
+        {:ok, value} -> {:cont, {:ok, [value | normalized]}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, normalized} -> {:ok, Enum.reverse(normalized)}
+      error -> error
+    end
+  end
+
+  defp normalize_output(value), do: {:ok, value}
 
   @doc "Restores marked Records in JSON results read from a completed step."
   @spec restore(map(), map() | nil) :: map()

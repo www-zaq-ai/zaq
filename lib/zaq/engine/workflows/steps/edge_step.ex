@@ -47,11 +47,11 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
 
   use Jido.Action, name: "zaq_edge_step", schema: []
 
-  alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Conditions.ConditionNotMet
   alias Zaq.Engine.Workflows.EdgeCondition
+  alias Zaq.Engine.Workflows.Execution
+  alias Zaq.Engine.Workflows.ExecutionStore
   alias Zaq.Engine.Workflows.FactLookup
-  alias Zaq.Engine.Workflows.WorkflowRun
 
   @edge_keys [
     :__edge_condition__,
@@ -67,23 +67,23 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
     mapping = Map.get(params, :__edge_mapping__) || %{}
     edge_name = Map.get(params, :__edge_name__, "edge")
     run_id = Map.get(params, :run_id)
+    store = trace_store(run_id, context)
     source_index = Map.get(params, :__edge_source_index__, 0)
 
     fact = Map.drop(params, @edge_keys)
 
     try do
-      maybe_check_condition(condition, fact, edge_name, run_id, source_index, context[:config])
+      maybe_check_condition(condition, fact, edge_name, store, source_index, context[:config])
       # Compute the mapped output BEFORE writing the "completed" row — a crash
       # here must never leave a `completed` StepRun row for an edge that
       # produced no fact (see the `rescue` clause below).
       output = apply_mapping(fact, mapping)
-      write_pass_trace(run_id, edge_name, source_index)
+      write_trace(store, edge_name, source_index, {:completed, %{}, []})
 
       {:ok, output}
     rescue
       e in ConditionNotMet ->
-        # Existing skip semantics: write_skip_trace/5 already ran inside
-        # maybe_check_condition/6 — reraise unchanged.
+        # The condition check already recorded the skip.
         reraise e, __STACKTRACE__
 
       e ->
@@ -92,15 +92,16 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
         # no failed row and no log. Write a failed StepRun row so `finalize/2`
         # marks the run `"failed"` (with this edge in `failed_steps`) instead of
         # a silent `"incomplete"`, then reraise — Runic still prunes downstream.
-        write_fail_trace(run_id, edge_name, source_index, e)
+        outcome = {:failed, %{reason: Exception.message(e)}, [], []}
+        write_trace(store, edge_name, source_index, outcome)
 
         reraise e, __STACKTRACE__
     end
   end
 
-  defp maybe_check_condition(nil, _fact, _name, _run_id, _source_index, _config), do: :ok
+  defp maybe_check_condition(nil, _fact, _name, _store, _source_index, _config), do: :ok
 
-  defp maybe_check_condition(condition, fact, edge_name, run_id, source_index, config) do
+  defp maybe_check_condition(condition, fact, edge_name, store, source_index, config) do
     field = condition["field"] || condition[:field]
     op = to_op(condition["op"] || condition[:op])
     expected = Map.get(condition, "value", Map.get(condition, :value))
@@ -108,7 +109,14 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
     actual = lookup(fact, field)
 
     unless EdgeCondition.evaluate(op, actual, expected, type: type, config: config) do
-      write_skip_trace(run_id, edge_name, source_index, field, op, actual, expected)
+      evidence = %{
+        field: field,
+        op: to_string(op),
+        actual: inspect(actual),
+        expected: inspect(expected)
+      }
+
+      write_trace(store, edge_name, source_index, {:skipped, evidence})
 
       raise ConditionNotMet,
         condition_name: edge_name,
@@ -119,62 +127,22 @@ defmodule Zaq.Engine.Workflows.Steps.EdgeStep do
     end
   end
 
-  # Writes a Step.Run row with status "completed" when a condition passes (or no
-  # condition). Idempotent — Jido may retry, so we skip if a row already exists.
-  defp write_pass_trace(nil, _edge_name, _source_index), do: :ok
+  defp trace_store(nil, _context), do: nil
+  defp trace_store(_run_id, context), do: Execution.from_context(context).store
 
-  defp write_pass_trace(run_id, edge_name, source_index) do
-    unless Workflows.get_step_run_by_name(run_id, edge_name) do
+  defp write_trace(nil, _edge_name, _source_index, _outcome), do: :ok
+
+  # A guard evaluated again on replay keeps the original step record.
+  defp write_trace(store, edge_name, source_index, outcome) do
+    unless ExecutionStore.find_step(store, edge_name) do
       {:ok, step_run} =
-        Workflows.create_step_run(%WorkflowRun{id: run_id}, %{
+        ExecutionStore.start_step(store, %{
           step_name: edge_name,
           step_index: source_index,
           status: "running"
         })
 
-      Workflows.complete_step_run(step_run, %{})
-    end
-  end
-
-  # Writes a Step.Run row with status "skipped" when a condition fails and the
-  # run is instrumented (run_id present). Idempotent — Jido may retry on failure,
-  # so we only write if no row already exists for this edge name.
-  defp write_skip_trace(nil, _edge_name, _source_index, _field, _op, _actual, _expected), do: :ok
-
-  defp write_skip_trace(run_id, edge_name, source_index, field, op, actual, expected) do
-    unless Workflows.get_step_run_by_name(run_id, edge_name) do
-      {:ok, step_run} =
-        Workflows.create_step_run(%WorkflowRun{id: run_id}, %{
-          step_name: edge_name,
-          step_index: source_index,
-          status: "running"
-        })
-
-      Workflows.skip_step_run(step_run, %{
-        field: field,
-        op: to_string(op),
-        actual: inspect(actual),
-        expected: inspect(expected)
-      })
-    end
-  end
-
-  # Writes a Step.Run row with status "failed" when the condition check or
-  # mapping raises unexpectedly. Idempotent — Jido may retry, so we skip if a
-  # row already exists for this edge name (same guard as write_pass_trace /
-  # write_skip_trace). No-op without a run_id (uninstrumented run).
-  defp write_fail_trace(nil, _edge_name, _source_index, _exception), do: :ok
-
-  defp write_fail_trace(run_id, edge_name, source_index, exception) do
-    unless Workflows.get_step_run_by_name(run_id, edge_name) do
-      {:ok, step_run} =
-        Workflows.create_step_run(%WorkflowRun{id: run_id}, %{
-          step_name: edge_name,
-          step_index: source_index,
-          status: "running"
-        })
-
-      Workflows.fail_step_run(step_run, %{reason: Exception.message(exception)})
+      ExecutionStore.finish_step(store, step_run, outcome)
     end
   end
 

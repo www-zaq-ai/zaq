@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
   import Phoenix.LiveViewTest
   import Zaq.ChannelCapabilityFixtures
   import Zaq.AccountsFixtures
+  import ZaqWeb.RoutingRulesHelpers
 
   test "capability failures retry on open and recovered snapshots stay cached", %{conn: conn} do
     channels = remove_capability_bridge(:email)
@@ -33,11 +34,9 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
   import Zaq.SystemConfigFixtures
 
   alias Zaq.Accounts
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Engine.ChannelConfig
   alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
-  alias ZaqWeb.Live.BO.Communication.NotificationImapLive
 
   defmodule RouterStubOk do
     def list_mailboxes("email:imap", _config), do: {:ok, ["INBOX", "Support", "Sales"]}
@@ -120,18 +119,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     def call(_role, _mod, _fun, _args), do: {:error, :unexpected_call_path}
   end
 
-  defmodule RoutingDeniedDispatchStub do
-    def dispatch(%Zaq.Event{opts: opts} = event) do
-      if Keyword.get(opts, :action) == :upsert_incoming_message_routing_rules do
-        %{event | response: {:error, :routing_denied}}
-      else
-        NodeRouterDispatchStub.dispatch(event)
-      end
-    end
-
-    def dispatch(event), do: NodeRouterDispatchStub.dispatch(event)
-  end
-
   defmodule StatusSaveErrorDispatchStub do
     def dispatch(%Zaq.Event{opts: opts, request: %{op: :save}} = event) do
       if Keyword.get(opts, :action) == :email_connector_settings do
@@ -142,16 +129,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     end
 
     def dispatch(event), do: NodeRouterDispatchStub.dispatch(event)
-  end
-
-  defmodule RoutingReadErrorDispatchStub do
-    def dispatch(%Zaq.Event{opts: opts} = event) do
-      if Keyword.get(opts, :action) == :get_incoming_message_routing_rules do
-        %{event | response: {:error, :routing_unavailable}}
-      else
-        NodeRouterDispatchStub.dispatch(event)
-      end
-    end
   end
 
   setup :verify_on_exit!
@@ -169,7 +146,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
       end
     end)
 
-    user = user_fixture(%{username: "testadmin"})
+    user = user_fixture(%{username: "testadmin", role: role_fixture(%{name: "admin"})})
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
 
     conn = init_test_session(conn, %{user_id: user.id})
@@ -235,16 +212,9 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     assert Repo.get!(ChannelConfig, channel.id).url == "current.example.com"
   end
 
-  test "routing failure reports saved configuration without persisting routing", %{conn: conn} do
-    previous = Application.get_env(:zaq, :notification_imap_node_router_module)
-    Application.put_env(:zaq, :notification_imap_node_router_module, RoutingDeniedDispatchStub)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:zaq, :notification_imap_node_router_module, previous),
-        else: Application.delete_env(:zaq, :notification_imap_node_router_module)
-    end)
-
+  test "a stale routing save reports a conflict without affecting saved IMAP settings", %{
+    conn: conn
+  } do
     agent = create_conversation_agent(true, "imap-routing-denied")
 
     channel =
@@ -261,15 +231,19 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
         "url" => "saved.example.com",
         "username" => "zaq@example.com",
         "password" => "secret",
-        "selected_mailboxes" => ["INBOX"],
-        "provider_default_agent_id" => to_string(agent.id)
+        "selected_mailboxes" => ["INBOX"]
       }
     })
 
+    scope = %{channel_config_id: channel.id}
+    editor = routing_editor(view, "imap-connector-routing-#{channel.id}")
+    add_always(editor, agent.id)
+    assert {:ok, other_rule} = IncomingMessageRouting.upsert_rule(scope, %{routing_mode: :none})
+    assert render_click(editor, "save_rules") =~ "These rules changed since you opened them"
+
     assert Repo.get!(ChannelConfig, channel.id).url == "saved.example.com"
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: channel.id}) == nil
-    assert render(view) =~ "IMAP settings saved, but routing update failed"
-    assert has_element?(view, "#save-status-error")
+    assert IncomingMessageRouting.list_rules(scope) == [other_rule]
+    assert has_element?(view, "#save-status-ok")
   end
 
   test "activate reports status save errors and leaves connector disabled", %{conn: conn} do
@@ -301,15 +275,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
   test "routing read failure renders mailbox routing fallback without changing stored rule", %{
     conn: conn
   } do
-    previous = Application.get_env(:zaq, :notification_imap_node_router_module)
-    Application.put_env(:zaq, :notification_imap_node_router_module, RoutingReadErrorDispatchStub)
-
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:zaq, :notification_imap_node_router_module, previous),
-        else: Application.delete_env(:zaq, :notification_imap_node_router_module)
-    end)
-
     agent = create_conversation_agent(true, "imap-routing-read")
 
     channel =
@@ -329,16 +294,13 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
 
     assert has_element?(view, "#imap-config-form")
 
-    assert has_element?(
-             view,
-             "select[name='imap_config[mailbox_agent_ids][INBOX]'] option[value=''][selected]",
-             "Use fallback"
-           )
+    channel
+    |> Ecto.Changeset.change(archived_at: DateTime.utc_now() |> DateTime.truncate(:second))
+    |> Repo.update!()
 
-    refute has_element?(
-             view,
-             "select[name='imap_config[mailbox_agent_ids][INBOX]'] option[value='#{agent.id}'][selected]"
-           )
+    routing_editor(view, mailbox_routing_id(channel, "INBOX"))
+    assert render(view) =~ "Could not load routing rules for this scope."
+    refute render(view) =~ "Save rules"
 
     assert IncomingMessageRouting.get_rule(%{channel_config_id: channel.id, topic_id: "INBOX"}).configured_agent_id ==
              agent.id
@@ -424,27 +386,30 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     assert render(view) =~ "invalid_smtp_connector"
   end
 
-  test "renders mailbox and provider agent routing controls", %{conn: conn} do
+  test "routing controls require a saved IMAP connector", %{conn: conn} do
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
+    assert render(view) =~ "Save the connector before configuring its routing rules."
+    refute has_element?(view, "#imap-mailbox-routing")
 
-    assert has_element?(view, "#imap-provider-default-agent-select")
-    assert has_element?(view, "#imap-mailbox-agent-assignments")
-  end
-
-  test "mailbox_agent_value falls back to blank for malformed assignment maps" do
-    assert NotificationImapLive.mailbox_agent_value(nil, "INBOX") == ""
+    channel = insert_imap_channel(%{settings: %{"imap" => %{"selected_mailboxes" => ["INBOX"]}}})
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
+    assert has_element?(view, "#imap-connector-routing-#{channel.id}", "0 rules")
+    assert has_element?(view, "##{mailbox_routing_id(channel, "INBOX")}", "0 rules")
   end
 
   test "agent routing options exclude conversation-disabled agents", %{conn: conn} do
-    _enabled_agent = create_conversation_agent(true, "imap-enabled")
+    enabled_agent = create_conversation_agent(true, "imap-enabled")
     disabled_agent = create_conversation_agent(false, "imap-disabled")
-
-    {:ok, _view, html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
-
+    channel = insert_imap_channel(%{})
+    {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
+    editor = routing_editor(view, "imap-connector-routing-#{channel.id}")
+    html = render_click(editor, "new_rule")
+    assert html =~ enabled_agent.name
     refute html =~ disabled_agent.name
   end
 
   test "mailbox assignment controls track selected mailboxes only", %{conn: conn} do
+    channel = insert_imap_channel(%{settings: %{"imap" => %{"selected_mailboxes" => ["INBOX"]}}})
     Application.put_env(:zaq, :notification_imap_router_module, RouterStubOk)
 
     on_exit(fn ->
@@ -470,8 +435,8 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
       has_element?(view, "#imap-selected-mailboxes option[value='Support']")
     end)
 
-    assert has_element?(view, "select[name='imap_config[mailbox_agent_ids][INBOX]']")
-    refute has_element?(view, "select[name='imap_config[mailbox_agent_ids][Support]']")
+    assert has_element?(view, "##{mailbox_routing_id(channel, "INBOX")}")
+    refute has_element?(view, "##{mailbox_routing_id(channel, "Support")}")
 
     view
     |> element("#imap-config-form")
@@ -484,7 +449,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
       }
     })
 
-    assert has_element?(view, "select[name='imap_config[mailbox_agent_ids][Support]']")
+    refute has_element?(view, "##{mailbox_routing_id(channel, "Support")}")
 
     view
     |> element("#imap-config-form")
@@ -497,7 +462,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
       }
     })
 
-    refute has_element?(view, "select[name='imap_config[mailbox_agent_ids][Support]']")
+    refute has_element?(view, "##{mailbox_routing_id(channel, "Support")}")
   end
 
   test "save persists IMAP provider configuration", %{conn: conn} do
@@ -635,13 +600,13 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
              "#imap-config-form input[name='imap_config[idle_timeout]'][value='900000']"
            )
 
-    assert has_element?(
-             view,
-             "select[name='imap_config[mailbox_agent_ids][INBOX]'] option[value='#{AgentRouting.none_value()}'][selected]"
-           )
+    id = mailbox_routing_id(channel, "INBOX")
+    assert has_element?(view, "##{id}", "1 rule")
+    routing_editor(view, id)
+    assert render(view) =~ "Default eligibility → None"
   end
 
-  test "save persists provider default, filters mailbox agent ids, and mounts with decrypted fallback defaults",
+  test "mailbox routing remains exact when IMAP saves with stale routing params and invalid stored settings",
        %{conn: conn} do
     insert_smtp_enabled()
     enabled_agent = create_conversation_agent(true, "imap-save-enabled")
@@ -691,7 +656,16 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     })
 
     updated = Repo.get!(ChannelConfig, channel.id)
-    assert ChannelConfig.get_provider_default_agent_id(updated) == nil
+    assert IncomingMessageRouting.list_rules(%{channel_config_id: updated.id}) == []
+
+    assert IncomingMessageRouting.list_rules(%{channel_config_id: updated.id, topic_id: "INBOX"}) ==
+             []
+
+    refute has_element?(view, "##{mailbox_routing_id(channel, "Support")}")
+
+    editor = routing_editor(view, mailbox_routing_id(channel, "INBOX"))
+    add_always(editor, enabled_agent.id)
+    render_click(editor, "save_rules")
 
     assert %{routing_mode: :agent, configured_agent_id: configured_agent_id} =
              IncomingMessageRouting.get_rule(%{channel_config_id: updated.id, topic_id: "INBOX"})
@@ -700,7 +674,9 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     assert get_in(updated.settings, ["imap", "agent_routing"]) == nil
   end
 
-  test "save ignores malformed mailbox agent params", %{conn: conn} do
+  test "save ignores malformed mailbox params and leaves connector routing to its modal", %{
+    conn: conn
+  } do
     enabled_agent = create_conversation_agent(true, "imap-default-enabled")
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
@@ -726,7 +702,16 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     })
 
     channel = ChannelConfig.get_any_by_provider("email:imap")
-    assert ChannelConfig.get_provider_default_agent_id(channel) == enabled_agent.id
+    scope = %{channel_config_id: channel.id}
+    assert IncomingMessageRouting.list_rules(scope) == []
+    editor = routing_editor(view, "imap-connector-routing-#{channel.id}")
+    add_always(editor, enabled_agent.id)
+    render_click(editor, "save_rules")
+
+    assert [%{routing_mode: :agent, configured_agent_id: agent_id}] =
+             IncomingMessageRouting.list_rules(scope)
+
+    assert agent_id == enabled_agent.id
 
     assert IncomingMessageRouting.get_rule(%{channel_config_id: channel.id, topic_id: "INBOX"}) ==
              nil
@@ -734,7 +719,7 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
     assert get_in(channel.settings, ["imap", "agent_routing"]) == nil
   end
 
-  test "save ignores blank mailbox keys and persists mailbox NONE route", %{conn: conn} do
+  test "routing saves independent None and agent rules for persisted mailboxes", %{conn: conn} do
     enabled_agent = create_conversation_agent(true, "imap-mailbox-none-enabled")
 
     {:ok, view, _html} = live(conn, ~p"/bo/channels/retrieval/email/imap")
@@ -750,11 +735,6 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
         "ssl" => "true",
         "username" => "zaq@example.com",
         "password" => "secret",
-        "mailbox_agent_ids" => %{
-          "" => to_string(enabled_agent.id),
-          "INBOX" => AgentRouting.none_value(),
-          "Support" => to_string(enabled_agent.id)
-        },
         "selected_mailboxes" => ["INBOX", "Support"],
         "mark_as_read" => "true",
         "poll_interval" => "30000",
@@ -766,6 +746,13 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
 
     assert has_element?(view, "#save-status-ok")
     assert IncomingMessageRouting.get_rule(%{channel_config_id: channel.id}) == nil
+
+    for {mailbox, destination} <- [{"INBOX", :none}, {"Support", enabled_agent.id}] do
+      editor = routing_editor(view, mailbox_routing_id(channel, mailbox))
+      add_always(editor, destination)
+      render_click(editor, "save_rules")
+      render_click(editor, "close_rules")
+    end
 
     assert %{routing_mode: :none, configured_agent_id: nil} =
              IncomingMessageRouting.get_rule(%{
@@ -780,6 +767,10 @@ defmodule ZaqWeb.Live.BO.Communication.NotificationImapLiveTest do
              })
 
     assert configured_agent_id == enabled_agent.id
+  end
+
+  defp mailbox_routing_id(channel, mailbox) do
+    "imap-mailbox-routing-#{channel.id}-#{Base.url_encode64(mailbox, padding: false)}"
   end
 
   # Unreachable missed lines from the current public LiveView contract:

@@ -1,0 +1,159 @@
+defmodule Zaq.Channels.JidoChatBridge.StateLifecycleTest do
+  use ExUnit.Case, async: true
+
+  alias Zaq.Channels.JidoChatBridge
+  alias Zaq.Channels.JidoChatBridge.State
+
+  setup do
+    config = %{
+      provider: "mattermost",
+      url: "https://mm.example.com",
+      settings: %{"jido_chat" => %{"bot_name" => "zaq", "bot_user_id" => "bot-1"}}
+    }
+
+    pid =
+      start_supervised!({State, bridge_id: "mattermost_1", config: config, provider: :mattermost})
+
+    %{pid: pid, config: config}
+  end
+
+  test "record_ingress_status/2 stores status with timestamp", %{pid: pid} do
+    status = %{status: :pending, summary: "connecting"}
+
+    assert :ok = State.record_ingress_status(pid, status)
+    :sys.get_state(pid)
+
+    assert %{status: :pending, summary: "connecting", updated_at: %DateTime{}} =
+             State.ingress_status(pid)
+  end
+
+  test "monitor_listeners/2 records normalized listener crash errors", %{pid: pid} do
+    listener =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    State.monitor_listeners(pid, [listener])
+    :sys.get_state(pid)
+
+    Process.exit(listener, {:auth_failed, :invalid_token})
+
+    assert_eventually(fn ->
+      assert %{status: :error, reason: :invalid_token, summary: summary} =
+               State.ingress_status(pid)
+
+      assert summary =~ "authentication failed"
+    end)
+  end
+
+  test "subscribe_thread/4 and unsubscribe_thread/4 mutate subscriptions", %{pid: pid} do
+    assert :ok = State.subscribe_thread(pid, :mattermost, "chan-1", "thread-1")
+
+    state = :sys.get_state(pid)
+    key = JidoChatBridge.thread_key(:mattermost, "chan-1", "thread-1")
+    assert MapSet.member?(state.chat.subscriptions, key)
+
+    assert :ok = State.unsubscribe_thread(pid, :mattermost, "chan-1", "thread-1")
+    state = :sys.get_state(pid)
+    refute MapSet.member?(state.chat.subscriptions, key)
+  end
+
+  test "refresh_config/2 preserves runtime subscriptions", %{pid: pid, config: config} do
+    assert :ok = State.subscribe_thread(pid, :mattermost, "chan-1", "thread-1")
+
+    new_config =
+      Map.put(config, :settings, %{
+        "jido_chat" => %{"bot_name" => "zaq-v2", "bot_user_id" => "bot-2"}
+      })
+
+    assert :ok = State.refresh_config(pid, new_config)
+
+    state = :sys.get_state(pid)
+    key = JidoChatBridge.thread_key(:mattermost, "chan-1", "thread-1")
+    assert state.chat.user_name == "zaq-v2"
+    assert MapSet.member?(state.chat.subscriptions, key)
+  end
+
+  test "process_webhook_request/3 returns unsupported_provider when provider cannot be atomized",
+       %{pid: pid, config: config} do
+    unsupported_config = %{config | provider: "no-such-provider"}
+
+    payload = %{"method" => "POST", "path" => "/channels/webhook/conversation/no-such-provider"}
+
+    before_state = :sys.get_state(pid)
+
+    assert {:error, :unsupported_provider} =
+             State.process_webhook_request(pid, unsupported_config, payload)
+
+    assert :sys.get_state(pid).chat == before_state.chat
+  end
+
+  test "process_webhook_request/3 returns adapter error for atom provider without adapter",
+       %{pid: pid, config: config} do
+    unsupported_adapter_config = %{config | provider: :no_such_provider}
+
+    payload = %{"method" => "POST", "path" => "/channels/webhook/conversation/no_such_provider"}
+
+    before_state = :sys.get_state(pid)
+
+    assert {:error, :unsupported_provider} =
+             State.process_webhook_request(pid, unsupported_adapter_config, payload)
+
+    assert :sys.get_state(pid).chat == before_state.chat
+  end
+
+  test "refresh_config/2 returns provider resolution error without replacing state", %{
+    pid: pid,
+    config: config
+  } do
+    bad_config = %{config | provider: "no-such-provider"}
+
+    before_state = :sys.get_state(pid)
+
+    assert {:error, :missing_provider_atom} = State.refresh_config(pid, bad_config)
+
+    after_state = :sys.get_state(pid)
+    assert after_state.config == before_state.config
+    assert after_state.chat == before_state.chat
+    assert after_state.ingress_status == before_state.ingress_status
+  end
+
+  test "monitor_listeners/2 ignores non-pid values", %{pid: pid} do
+    invalid_listeners = [:not_a_pid, "listener", nil]
+
+    before_state = :sys.get_state(pid)
+
+    State.monitor_listeners(pid, invalid_listeners)
+    :sys.get_state(pid)
+
+    after_state = :sys.get_state(pid)
+    assert after_state.listener_monitors == before_state.listener_monitors
+  end
+
+  test "handle_info/2 ignores DOWN messages for unknown monitor refs", %{pid: pid} do
+    unknown_ref = make_ref()
+
+    before_state = :sys.get_state(pid)
+
+    send(pid, {:DOWN, unknown_ref, :process, self(), :normal})
+
+    after_state = :sys.get_state(pid)
+    assert after_state.listener_monitors == before_state.listener_monitors
+    assert after_state.ingress_status == before_state.ingress_status
+    assert after_state.chat == before_state.chat
+  end
+
+  defp assert_eventually(fun, deadline \\ System.monotonic_time(:millisecond) + 500) do
+    fun.()
+  rescue
+    error in [ExUnit.AssertionError] ->
+      if System.monotonic_time(:millisecond) >= deadline do
+        reraise error, __STACKTRACE__
+      else
+        Process.sleep(10)
+        assert_eventually(fun, deadline)
+      end
+  end
+end

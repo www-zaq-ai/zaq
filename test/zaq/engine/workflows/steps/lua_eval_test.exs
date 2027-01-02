@@ -2,7 +2,6 @@ defmodule Zaq.Engine.Workflows.Steps.LuaEvalTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   # These scenarios verify output persistence, not the Lua execution deadline.
   @eval_timeout_ms 10_000
@@ -14,7 +13,7 @@ defmodule Zaq.Engine.Workflows.Steps.LuaEvalTest do
         event
 
       %Zaq.Event{request: {:broadcast, "workflow:" <> _id, {notification, _run}}} = event
-      when notification in [:run_created, :run_finished] ->
+      when notification in [:run_created, :run_started, :run_finished] ->
         event
 
       %Zaq.Event{request: {:broadcast, "workflow_run:" <> _id, {notification, _record}}} = event
@@ -57,7 +56,7 @@ defmodule Zaq.Engine.Workflows.Steps.LuaEvalTest do
                  "trace_id" => Ecto.UUID.generate()
                })
 
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       [step] = Workflows.list_step_runs(run.id)
 
       assert step.status == "completed", "Lua execution failed: #{inspect(step.errors)}"
@@ -107,7 +106,7 @@ defmodule Zaq.Engine.Workflows.Steps.LuaEvalTest do
                  "trace_id" => Ecto.UUID.generate()
                })
 
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       assert finished.status == "failed"
       assert Workflows.get_run!(run.id).status == "failed"
       assert finished.finished_at != nil

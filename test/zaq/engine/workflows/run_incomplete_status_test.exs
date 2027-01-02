@@ -32,7 +32,6 @@ defmodule Zaq.Engine.Workflows.RunIncompleteStatusTest do
   use Zaq.DataCase, async: true
 
   alias Zaq.Engine.Workflows
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @ok_module "Zaq.Engine.Workflows.Test.OkAction"
   @noop_module "Zaq.Engine.Workflows.Test.Noop"
@@ -71,7 +70,7 @@ defmodule Zaq.Engine.Workflows.RunIncompleteStatusTest do
     test "finalizes as incomplete, not completed" do
       run = linear_pruned_run()
 
-      {:ok, finished} = WorkflowRunAgent.execute(run)
+      {:ok, finished} = Workflows.start_run(run)
 
       # Sanity: this is the silent-prune shape — `a` ran, the terminal leaf `b`
       # never wrote a row. If either of these is false the scenario is wrong and

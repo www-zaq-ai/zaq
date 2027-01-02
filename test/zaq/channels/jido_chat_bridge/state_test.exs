@@ -1,12 +1,14 @@
 defmodule Zaq.Channels.JidoChatBridge.StateTest do
   use ExUnit.Case, async: false
 
+  alias Ecto.Adapters.SQL.Sandbox
   alias Jido.Chat.EventEnvelope
   alias Jido.Chat.Incoming, as: ChatIncoming
   alias Jido.Chat.ReactionEvent
   alias Zaq.Channels.JidoChatBridge
   alias Zaq.Channels.JidoChatBridge.State
   alias Zaq.Engine.Messages.Outgoing
+  alias Zaq.Repo
 
   # Observes what `Jido.Chat` hands the registered `on_reaction` callback, while
   # delegating everything else the state process needs to the real bridge.
@@ -144,156 +146,52 @@ defmodule Zaq.Channels.JidoChatBridge.StateTest do
     })
   end
 
-  test "process_listener_payload/4 updates state atomically", %{pid: pid, config: config} do
-    assert :ok =
-             State.process_listener_payload(pid, config, %{"event" => "posted"},
-               transport: :websocket
-             )
+  describe "process_listener_payload/4 with an authorless message" do
+    @routing_failed [:zaq, :chat_bridge, :message, :failed]
 
-    state = :sys.get_state(pid)
-    assert state.config.provider == "mattermost"
-    assert state.bridge_id == "mattermost_1"
-  end
+    setup %{pid: pid} do
+      owner = Sandbox.start_owner!(Repo, shared: false)
+      on_exit(fn -> Sandbox.stop_owner(owner) end)
+      :ok = Sandbox.allow(Repo, owner, pid)
 
-  test "process_listener_payload/4 marks ingress ok after usable payload", %{
-    pid: pid,
-    config: config
-  } do
-    assert :ok =
-             State.process_listener_payload(pid, config, %{"event" => "posted"},
-               transport: :websocket
-             )
+      telemetry_ref = :telemetry_test.attach_event_handlers(self(), [@routing_failed])
+      on_exit(fn -> :telemetry.detach(telemetry_ref) end)
+      %{telemetry_ref: telemetry_ref}
+    end
 
-    assert %{status: :ok} = State.ingress_status(pid)
-  end
+    test "keeps the bridge config and identity when routing fails", %{
+      pid: pid,
+      config: config,
+      telemetry_ref: telemetry_ref
+    } do
+      assert :ok =
+               State.process_listener_payload(pid, config, %{"event" => "posted"},
+                 transport: :websocket
+               )
 
-  test "record_ingress_status/2 stores status with timestamp", %{pid: pid} do
-    status = %{status: :pending, summary: "connecting"}
+      state = :sys.get_state(pid)
+      assert state.config.provider == "mattermost"
+      assert state.bridge_id == "mattermost_1"
 
-    assert :ok = State.record_ingress_status(pid, status)
-    :sys.get_state(pid)
+      assert_received {@routing_failed, ^telemetry_ref, %{count: 1},
+                       %{provider: :mattermost, reason: ":invalid_execution_actor"}}
+    end
 
-    assert %{status: :pending, summary: "connecting", updated_at: %DateTime{}} =
-             State.ingress_status(pid)
-  end
+    test "marks ingress ok even when routing fails", %{
+      pid: pid,
+      config: config,
+      telemetry_ref: telemetry_ref
+    } do
+      assert :ok =
+               State.process_listener_payload(pid, config, %{"event" => "posted"},
+                 transport: :websocket
+               )
 
-  test "monitor_listeners/2 records normalized listener crash errors", %{pid: pid} do
-    listener =
-      spawn(fn ->
-        receive do
-          :stop -> :ok
-        end
-      end)
+      assert %{status: :ok} = State.ingress_status(pid)
 
-    State.monitor_listeners(pid, [listener])
-    :sys.get_state(pid)
-
-    Process.exit(listener, {:auth_failed, :invalid_token})
-
-    assert_eventually(fn ->
-      assert %{status: :error, reason: :invalid_token, summary: summary} =
-               State.ingress_status(pid)
-
-      assert summary =~ "authentication failed"
-    end)
-  end
-
-  test "subscribe_thread/4 and unsubscribe_thread/4 mutate subscriptions", %{pid: pid} do
-    assert :ok = State.subscribe_thread(pid, :mattermost, "chan-1", "thread-1")
-
-    state = :sys.get_state(pid)
-    key = JidoChatBridge.thread_key(:mattermost, "chan-1", "thread-1")
-    assert MapSet.member?(state.chat.subscriptions, key)
-
-    assert :ok = State.unsubscribe_thread(pid, :mattermost, "chan-1", "thread-1")
-    state = :sys.get_state(pid)
-    refute MapSet.member?(state.chat.subscriptions, key)
-  end
-
-  test "refresh_config/2 preserves runtime subscriptions", %{pid: pid, config: config} do
-    assert :ok = State.subscribe_thread(pid, :mattermost, "chan-1", "thread-1")
-
-    new_config =
-      Map.put(config, :settings, %{
-        "jido_chat" => %{"bot_name" => "zaq-v2", "bot_user_id" => "bot-2"}
-      })
-
-    assert :ok = State.refresh_config(pid, new_config)
-
-    state = :sys.get_state(pid)
-    key = JidoChatBridge.thread_key(:mattermost, "chan-1", "thread-1")
-    assert state.chat.user_name == "zaq-v2"
-    assert MapSet.member?(state.chat.subscriptions, key)
-  end
-
-  test "process_webhook_request/3 returns unsupported_provider when provider cannot be atomized",
-       %{pid: pid, config: config} do
-    unsupported_config = %{config | provider: "no-such-provider"}
-
-    payload = %{"method" => "POST", "path" => "/channels/webhook/conversation/no-such-provider"}
-
-    before_state = :sys.get_state(pid)
-
-    assert {:error, :unsupported_provider} =
-             State.process_webhook_request(pid, unsupported_config, payload)
-
-    assert :sys.get_state(pid).chat == before_state.chat
-  end
-
-  test "process_webhook_request/3 returns adapter error for atom provider without adapter",
-       %{pid: pid, config: config} do
-    unsupported_adapter_config = %{config | provider: :no_such_provider}
-
-    payload = %{"method" => "POST", "path" => "/channels/webhook/conversation/no_such_provider"}
-
-    before_state = :sys.get_state(pid)
-
-    assert {:error, :unsupported_provider} =
-             State.process_webhook_request(pid, unsupported_adapter_config, payload)
-
-    assert :sys.get_state(pid).chat == before_state.chat
-  end
-
-  test "refresh_config/2 returns provider resolution error without replacing state", %{
-    pid: pid,
-    config: config
-  } do
-    bad_config = %{config | provider: "no-such-provider"}
-
-    before_state = :sys.get_state(pid)
-
-    assert {:error, :missing_provider_atom} = State.refresh_config(pid, bad_config)
-
-    after_state = :sys.get_state(pid)
-    assert after_state.config == before_state.config
-    assert after_state.chat == before_state.chat
-    assert after_state.ingress_status == before_state.ingress_status
-  end
-
-  test "monitor_listeners/2 ignores non-pid values", %{pid: pid} do
-    invalid_listeners = [:not_a_pid, "listener", nil]
-
-    before_state = :sys.get_state(pid)
-
-    State.monitor_listeners(pid, invalid_listeners)
-    :sys.get_state(pid)
-
-    after_state = :sys.get_state(pid)
-    assert after_state.listener_monitors == before_state.listener_monitors
-  end
-
-  test "handle_info/2 ignores DOWN messages for unknown monitor refs", %{pid: pid} do
-    unknown_ref = make_ref()
-
-    before_state = :sys.get_state(pid)
-
-    send(pid, {:DOWN, unknown_ref, :process, self(), :normal})
-
-    after_state = :sys.get_state(pid)
-
-    assert after_state.listener_monitors == before_state.listener_monitors
-    assert after_state.ingress_status == before_state.ingress_status
-    assert after_state.chat == before_state.chat
+      assert_received {@routing_failed, ^telemetry_ref, %{count: 1},
+                       %{provider: :mattermost, reason: ":invalid_execution_actor"}}
+    end
   end
 
   test "send_typing/4 delegates through bridge outbound API", %{pid: pid} do
@@ -498,17 +396,5 @@ defmodule Zaq.Channels.JidoChatBridge.StateTest do
 
     after_state = :sys.get_state(pid)
     assert after_state.chat == before_state.chat
-  end
-
-  defp assert_eventually(fun, deadline \\ System.monotonic_time(:millisecond) + 500) do
-    fun.()
-  rescue
-    error in [ExUnit.AssertionError] ->
-      if System.monotonic_time(:millisecond) >= deadline do
-        reraise error, __STACKTRACE__
-      else
-        Process.sleep(10)
-        assert_eventually(fun, deadline)
-      end
   end
 end

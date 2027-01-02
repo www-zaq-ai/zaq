@@ -199,28 +199,13 @@
     </form>
 
     <div :if={@selected_config_id} class="bg-white rounded-xl border border-black/10 p-4 mb-4">
-      <label class="font-mono text-[0.68rem] font-semibold text-black/60 uppercase tracking-wider block mb-2">
-        Provider Default Agent
-      </label>
-      <form id="provider-default-agent-form" phx-change="set_provider_default_agent">
-        <input type="hidden" name="config_id" value={@selected_config_id} />
-        <select
-          id="provider-default-agent-select"
-          name="configured_agent_id"
-          class="w-full font-mono text-[0.8rem] text-black border border-black/10 rounded-lg h-10 px-3 bg-[#fafafa] focus:outline-none focus:ring-2 focus:ring-[#03b6d4]/20"
-        >
-          <option value="" selected={@provider_default_agent_value == ""}>
-            No default agent
-          </option>
-          <option
-            :for={{name, id} <- @agent_options}
-            value={id}
-            selected={@provider_default_agent_value == to_string(id)}
-          >
-            {name}
-          </option>
-        </select>
-      </form>
+      <.live_component
+        module={ZaqWeb.Components.RoutingRules}
+        id={"connector-routing-#{@selected_config_id}"}
+        label="Connector routing"
+        scope={%{channel_config_id: @selected_config_id}}
+        current_user={@current_user}
+      />
     </div>
 
     <!-- Currently Selected Channels -->
@@ -266,28 +251,13 @@
           </div>
         </div>
         <div class="flex items-center gap-2">
-          <form
-            id={"retrieval-channel-agent-form-#{rc.id}"}
-            phx-change="set_retrieval_channel_agent"
-          >
-            <input type="hidden" name="retrieval_channel_id" value={rc.id} />
-            <select
-              id={"retrieval-channel-agent-select-#{rc.id}"}
-              name="configured_agent_id"
-              class="font-mono text-[0.65rem] px-2 py-1.5 rounded-lg border border-black/10 text-black/60 bg-[#fafafa]"
-            >
-              <option value="" selected={retrieval_channel_agent_value(rc) == ""}>
-                Use fallback
-              </option>
-              <option
-                :for={{name, id} <- @agent_options}
-                value={id}
-                selected={retrieval_channel_agent_value(rc) == to_string(id)}
-              >
-                {name}
-              </option>
-            </select>
-          </form>
+          <.live_component
+            module={ZaqWeb.Components.RoutingRules}
+            id={"retrieval-routing-#{rc.id}"}
+            label={rc.channel_name}
+            scope={%{channel_config_id: rc.channel_config_id, retrieval_channel_id: rc.id}}
+            current_user={@current_user}
+          />
           <button
             id={"toggle-retrieval-channel-#{rc.id}"}
             phx-click="toggle_channel_active"

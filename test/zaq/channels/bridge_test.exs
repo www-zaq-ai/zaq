@@ -1,7 +1,6 @@
 defmodule Zaq.Channels.BridgeTest do
   use Zaq.DataCase, async: false
 
-  alias Zaq.Channels.AgentRouting
   alias Zaq.Channels.Bridge
   alias Zaq.Channels.DataSourceBridge
   alias Zaq.Engine.ChannelConfig
@@ -13,12 +12,6 @@ defmodule Zaq.Channels.BridgeTest do
       send(self(), {:dispatch_called, event})
       %{event | response: :ok}
     end
-  end
-
-  defmodule StubAgentSelection do
-    def get_conversation_enabled_agent(10), do: {:error, :conversation_disabled}
-    def get_conversation_enabled_agent(20), do: {:ok, %{id: 20}}
-    def get_conversation_enabled_agent(_), do: {:error, :agent_not_found}
   end
 
   defmodule PassThroughBridge do
@@ -232,17 +225,6 @@ defmodule Zaq.Channels.BridgeTest do
     def runtime_supervisor_module, do: RuntimeSupervisorAlreadyRunning
     def runtime_bridge_id(config), do: "bridge-#{config[:id] || config["id"]}"
     def build_runtime_specs(_config), do: {:ok, {%{state: :ok}, []}}
-  end
-
-  test "first_active_selection/2 returns first conversation-enabled candidate" do
-    candidates = [
-      {:channel_assignment, 10},
-      {:provider_default, 20},
-      {:global_default, 30}
-    ]
-
-    assert %{"agent_id" => 20, "source" => "provider_default"} =
-             AgentRouting.first_active_selection(candidates, StubAgentSelection)
   end
 
   test "route_incoming/4 default hooks pass through inputs" do

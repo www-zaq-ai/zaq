@@ -1,12 +1,10 @@
 defmodule Zaq.Engine.ChannelConfigTest do
   use Zaq.DataCase, async: false
 
-  alias Zaq.Channels.{AgentRouting, Bridge, DiskBridge, RetrievalChannel}
+  alias Zaq.Channels.{Bridge, DiskBridge, RetrievalChannel}
   alias Zaq.Engine.ChannelConfig
-  alias Zaq.Engine.IncomingMessageRouting
   alias Zaq.Repo
   alias Zaq.System.SecretConfig
-  alias Zaq.SystemConfigFixtures
 
   # ── Token encryption ────────────────────────────────────────────────────
 
@@ -486,8 +484,8 @@ defmodule Zaq.Engine.ChannelConfigTest do
     assert ChannelConfig.list_enabled_by_kind(:retrieval, nil) == []
   end
 
-  test "list_incoming_routing_configs_for_platform/1 maps email to enabled imap config only" do
-    assert {:ok, _smtp} =
+  test "person channel targets list SMTP as sending-only and IMAP as receiving" do
+    assert {:ok, smtp} =
              ChannelConfig.upsert_by_provider("email:smtp", %{
                name: "Email SMTP",
                kind: "retrieval",
@@ -497,10 +495,13 @@ defmodule Zaq.Engine.ChannelConfigTest do
 
     imap = upsert_imap_config(enabled: true, mailbox: "INBOX")
 
-    result = ChannelConfig.list_incoming_routing_configs_for_platform("email")
+    targets = Map.new(ChannelConfig.list_person_channel_targets(), &{&1.config.id, &1})
 
-    assert Enum.map(result, & &1.id) == [imap.id]
-    assert Enum.map(result, & &1.provider) == ["email:imap"]
+    assert %{platform: "email", incoming?: false, topics: [], retrieval_channels: []} =
+             Map.fetch!(targets, smtp.id)
+
+    assert %{platform: "email", incoming?: true, topics: ["INBOX"], config: %{enabled: true}} =
+             Map.fetch!(targets, imap.id)
   end
 
   test "get_by_provider/1 ignores disabled configs" do
@@ -716,91 +717,6 @@ defmodule Zaq.Engine.ChannelConfigTest do
     assert ChannelConfig.imap_settings(%{settings: %{"imap" => "bad"}}) == %{}
   end
 
-  test "set_provider_default_agent_id/2 persists provider default agent id as routing rule" do
-    config = insert_channel_config(%{provider: "mattermost", settings: %{}})
-    agent = insert_configured_agent()
-
-    assert {:ok, updated} = ChannelConfig.set_provider_default_agent_id(config, agent.id)
-    assert ChannelConfig.get_provider_default_agent_id(updated) == agent.id
-
-    reloaded = Repo.get!(ChannelConfig, config.id)
-    assert ChannelConfig.get_provider_default_agent_id(reloaded) == agent.id
-
-    assert %{routing_mode: :agent, configured_agent_id: configured_agent_id} =
-             IncomingMessageRouting.get_rule(%{channel_config_id: config.id})
-
-    assert configured_agent_id == agent.id
-  end
-
-  test "set_provider_default_agent_id/2 clears provider default agent id with nil" do
-    config = insert_channel_config(%{provider: "discord", settings: %{}})
-    agent = insert_configured_agent()
-
-    assert {:ok, updated} = ChannelConfig.set_provider_default_agent_id(config, agent.id)
-    assert {:ok, cleared} = ChannelConfig.set_provider_default_agent_id(updated, nil)
-
-    assert ChannelConfig.get_provider_default_agent_id(cleared) == nil
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}) == nil
-  end
-
-  test "set_provider_default_agent_id/2 persists NONE as provider agent choice" do
-    config = insert_channel_config(%{provider: "discord", settings: %{}})
-
-    assert {:ok, updated} =
-             ChannelConfig.set_provider_default_agent_id(
-               config,
-               AgentRouting.none_value()
-             )
-
-    assert ChannelConfig.get_provider_default_agent_id(updated) == nil
-
-    assert ChannelConfig.get_provider_agent_choice(updated) ==
-             AgentRouting.none_value()
-
-    reloaded = Repo.get!(ChannelConfig, config.id)
-
-    assert ChannelConfig.get_provider_agent_choice(reloaded) ==
-             AgentRouting.none_value()
-
-    assert %{routing_mode: :none, configured_agent_id: nil} =
-             IncomingMessageRouting.get_rule(%{channel_config_id: config.id})
-  end
-
-  test "set_provider_default_agent_id/2 rejects agents without conversations enabled" do
-    config = insert_channel_config(%{provider: "mattermost", settings: %{}})
-    agent = insert_configured_agent(%{conversation_enabled: false})
-
-    assert {:error, changeset} = ChannelConfig.set_provider_default_agent_id(config, agent.id)
-    assert "must be conversation-enabled" in errors_on(changeset).configured_agent_id
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}) == nil
-  end
-
-  test "get_provider_default_agent_id/1 returns nil for invalid value" do
-    config =
-      insert_channel_config(%{
-        provider: "mattermost",
-        settings: %{"routing" => %{"default_agent_id" => "oops"}}
-      })
-
-    assert ChannelConfig.get_provider_default_agent_id(config) == nil
-  end
-
-  test "get_provider_default_agent_id/1 returns nil when settings is not a map" do
-    assert ChannelConfig.get_provider_default_agent_id(%{settings: "bad"}) == nil
-  end
-
-  test "set_provider_default_agent_id/2 deletes provider routing rule when clearing" do
-    config =
-      insert_channel_config(%{
-        provider: "discord",
-        settings: %{"routing" => %{"default_agent_id" => 12}}
-      })
-
-    assert {:ok, cleared} = ChannelConfig.set_provider_default_agent_id(config, nil)
-    assert ChannelConfig.get_provider_agent_choice(cleared) == nil
-    assert IncomingMessageRouting.get_rule(%{channel_config_id: config.id}) == nil
-  end
-
   test "imap and jido_chat helpers normalize non-map payloads" do
     config =
       insert_channel_config(%{
@@ -824,7 +740,6 @@ defmodule Zaq.Engine.ChannelConfigTest do
            }) == %{"selected_mailboxes" => ["INBOX"]}
 
     assert ChannelConfig.imap_settings(nil) == %{}
-    assert ChannelConfig.get_provider_default_agent_id(nil) == nil
 
     {:ok, smtp} =
       ChannelConfig.upsert_by_provider("email:smtp", %{
@@ -896,35 +811,6 @@ defmodule Zaq.Engine.ChannelConfigTest do
 
         updated
     end
-  end
-
-  defp insert_configured_agent(overrides \\ %{}) do
-    credential =
-      SystemConfigFixtures.ai_credential_fixture(%{
-        provider: "openai",
-        endpoint: "https://api.openai.com/v1"
-      })
-
-    attrs =
-      Map.merge(
-        %{
-          name: "Provider Default Agent #{System.unique_integer([:positive, :monotonic])}",
-          description: "",
-          job: "Route provider traffic",
-          model: "gpt-4.1-mini",
-          credential_id: credential.id,
-          strategy: "react",
-          enabled_tool_keys: [],
-          conversation_enabled: true,
-          active: true,
-          advanced_options: %{}
-        },
-        overrides
-      )
-
-    {:ok, agent} = Zaq.Agent.create_agent(attrs)
-
-    agent
   end
 
   defp with_encrypted_string_stub(fun) when is_function(fun, 0) do

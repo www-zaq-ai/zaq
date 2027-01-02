@@ -17,11 +17,10 @@ defmodule Zaq.Engine.Workflows.Steps.BatchSequentialTimingTest do
   Note: chunk *order* is hash-based, not item-index order, so we assert on the
   set/sizes of chunks, never on which chunk runs first.
   """
-  use Zaq.DataCase, async: false
+  use Zaq.DataCase, async: true
 
   alias Zaq.Engine.Workflows
   alias Zaq.Engine.Workflows.Test.TimeRecorder
-  alias Zaq.Engine.Workflows.WorkflowRunAgent
 
   @emit_module "Zaq.Engine.Workflows.Test.EmitIndexedItems"
   @batch_module "Zaq.Agent.Tools.Workflow.Batch"
@@ -82,7 +81,7 @@ defmodule Zaq.Engine.Workflows.Steps.BatchSequentialTimingTest do
       })
 
     {:ok, run} = Workflows.create_run(wf, @source_event)
-    {:ok, finished} = WorkflowRunAgent.execute(run)
+    {:ok, finished} = Workflows.start_run(run)
     assert finished.status == "completed"
 
     # Marks in execution order: [{chunk_indices, monotonic_ms}, ...]

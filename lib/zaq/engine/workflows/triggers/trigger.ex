@@ -24,7 +24,7 @@ defmodule Zaq.Engine.Workflows.Trigger do
   use Ecto.Schema
   import Ecto.Changeset
 
-  alias Zaq.Engine.Workflows.Workflow
+  alias Zaq.Engine.Workflows.{Execution, Workflow}
 
   @primary_key {:id, :binary_id, autogenerate: true}
   @foreign_key_type :binary_id
@@ -41,6 +41,8 @@ defmodule Zaq.Engine.Workflows.Trigger do
     field :enabled, :boolean, default: true
     field :trigger_type, :string, default: "event"
     field :cron_schedule, :string
+    field :execution_mode, Ecto.Enum, values: [:persisted, :ephemeral], default: :persisted
+    field :audit_destination, Ecto.Enum, values: [:database, :none]
 
     many_to_many :workflows, Workflow,
       join_through: "trigger_workflows",
@@ -51,13 +53,37 @@ defmodule Zaq.Engine.Workflows.Trigger do
 
   def changeset(trigger, attrs) do
     trigger
-    |> cast(attrs, [:event_name, :enabled, :trigger_type, :cron_schedule])
+    |> cast(attrs, [
+      :event_name,
+      :enabled,
+      :trigger_type,
+      :cron_schedule,
+      :execution_mode,
+      :audit_destination
+    ])
     |> normalize_event_name()
-    |> validate_required([:event_name])
+    |> validate_required([:event_name, :execution_mode])
     |> validate_length(:event_name, min: 1)
     |> validate_format(:event_name, ~r/\S/, message: "can't be blank")
     |> validate_inclusion(:trigger_type, @valid_types)
     |> validate_cron_fields()
+    |> validate_execution_settings()
+  end
+
+  defp validate_execution_settings(%Ecto.Changeset{valid?: false} = changeset), do: changeset
+
+  defp validate_execution_settings(changeset) do
+    mode = get_field(changeset, :execution_mode)
+    audit = get_field(changeset, :audit_destination)
+    opts = if is_nil(audit), do: [], else: [audit_destination: audit]
+
+    case Execution.audit_destination(mode, opts) do
+      {:ok, _destination} ->
+        changeset
+
+      {:error, _reason} ->
+        add_error(changeset, :audit_destination, "is not supported for this execution mode")
+    end
   end
 
   # ---------------------------------------------------------------------------

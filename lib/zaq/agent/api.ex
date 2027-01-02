@@ -350,15 +350,6 @@ defmodule Zaq.Agent.Api do
     end
   end
 
-  defp normalize_selected_agent_attachment_input(
-         %Incoming{content: nil, attachments: [_ | _]} = incoming,
-         assigns
-       ) do
-    if selected_agent_id(assigns), do: %{incoming | content: ""}, else: incoming
-  end
-
-  defp normalize_selected_agent_attachment_input(%Incoming{} = incoming, _assigns), do: incoming
-
   defp mcp_test_opts(opts) when is_list(opts) do
     case Keyword.get(opts, :mcp_test_opts, []) do
       list when is_list(list) -> list
@@ -431,44 +422,43 @@ defmodule Zaq.Agent.Api do
     status_mod = Keyword.get(event.opts, :status_module, Status)
     node_router_mod = Keyword.get(event.opts, :node_router, Zaq.NodeRouter)
 
-    incoming = normalize_selected_agent_attachment_input(incoming, event.assigns)
     prompt_guard_mod = Keyword.get(event.opts, :prompt_guard, PromptGuard)
 
-    case prompt_guard_mod.validate(incoming.content) do
-      {:error, _reason} ->
+    with true <- Incoming.valid_content?(incoming),
+         {:ok, _} <- prompt_guard_mod.validate(incoming.content) do
+      case RequestControl.queue_incoming(
+             event,
+             incoming,
+             projection,
+             conversation_binding(event.assigns),
+             selected_agent_id(event.assigns)
+           ) do
+        :not_active ->
+          incoming =
+            status_mod.broadcast(
+              incoming,
+              :validating,
+              "Checking your request…",
+              node_router_mod
+            )
+
+          dispatch_pipeline(event, incoming)
+
+        {:queued, outgoing} ->
+          %{event | response: outgoing, next_hop: nil}
+
+        {:followup, disposition} ->
+          dispatch_followup_session(event, incoming, disposition)
+
+        {:error, reason} ->
+          %{event | response: {:error, reason}, next_hop: nil}
+      end
+    else
+      _ ->
         incoming =
           status_mod.broadcast(incoming, :validating, "Checking your request…", node_router_mod)
 
         maybe_dispatch_return_hop(event, incoming, guard_error_outgoing(incoming))
-
-      {:ok, _} ->
-        case RequestControl.queue_incoming(
-               event,
-               incoming,
-               projection,
-               conversation_binding(event.assigns),
-               selected_agent_id(event.assigns)
-             ) do
-          :not_active ->
-            incoming =
-              status_mod.broadcast(
-                incoming,
-                :validating,
-                "Checking your request…",
-                node_router_mod
-              )
-
-            dispatch_pipeline(event, incoming)
-
-          {:queued, outgoing} ->
-            %{event | response: outgoing, next_hop: nil}
-
-          {:followup, disposition} ->
-            dispatch_followup_session(event, incoming, disposition)
-
-          {:error, reason} ->
-            %{event | response: {:error, reason}, next_hop: nil}
-        end
     end
   end
 
@@ -494,6 +484,9 @@ defmodule Zaq.Agent.Api do
   defp sanitize_admission_response(response), do: response
 
   defp admit_pipeline(event, incoming) do
+    incoming = Incoming.normalize_content(incoming)
+    event = %{event | request: incoming}
+
     with {:ok, actor} <- ExecutionActor.from_event_request(event),
          {:ok, projection} <- validate_admission(%{event | actor: actor}, incoming) do
       event = %{event | actor: actor}

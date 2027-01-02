@@ -1,8 +1,9 @@
 defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
-  use Zaq.DataCase, async: false
+  use Zaq.DataCase, async: true
   use Oban.Testing, repo: Zaq.Repo
 
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.DatabaseState
   alias Zaq.Engine.Workflows.RunRecoveryWorker
 
   setup do
@@ -44,6 +45,19 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
   end
 
   describe "perform/1" do
+    test "leaves a claimed attempt fenced when there is no evidence that the driver stopped" do
+      pending = create_run(create_workflow(), "pending")
+      attempt = pending.prepared_dag_attempt
+      assert {:ok, claimed} = DatabaseState.claim(pending, attempt)
+
+      Oban.Testing.with_testing_mode(:manual, fn ->
+        assert 0 = RunRecoveryWorker.enqueue_all()
+      end)
+
+      assert :ok = perform_job(RunRecoveryWorker, %{run_id: claimed.id})
+      assert %{status: "running", execution_attempt: ^attempt} = Workflows.get_run!(claimed.id)
+    end
+
     test "interrupts a stuck run with the honest unplanned_termination reason" do
       run = create_run(create_workflow(), "running")
 
@@ -69,23 +83,6 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
 
     test "is a no-op for a run that no longer exists" do
       assert :ok = perform_job(RunRecoveryWorker, %{run_id: Ecto.UUID.generate()})
-    end
-
-    test "returns {:error, reason} when interrupt_run fails (job will retry)" do
-      run = create_run(create_workflow(), "running")
-
-      defmodule FailingWorkflows do
-        alias Zaq.Engine.Workflows
-        def list_stale_runs, do: Workflows.list_stale_runs()
-        def interrupt_run(_run, _opts), do: {:error, :forced_test_failure}
-      end
-
-      Application.put_env(:zaq, :startup_recovery_workflows_mod, FailingWorkflows)
-      on_exit(fn -> Application.delete_env(:zaq, :startup_recovery_workflows_mod) end)
-
-      assert {:error, :forced_test_failure} = perform_job(RunRecoveryWorker, %{run_id: run.id})
-      # Run is left untouched so the retry can recover it
-      assert Workflows.get_run!(run.id).status == "running"
     end
   end
 
@@ -130,17 +127,15 @@ defmodule Zaq.Engine.Workflows.RunRecoveryWorkerTest do
     end
 
     test "does not count stale runs whose recovery job cannot be inserted" do
-      defmodule OneStaleRunWorkflows do
-        def list_stale_runs, do: [%{id: Ecto.UUID.generate()}]
-      end
-
-      Application.put_env(:zaq, :startup_recovery_workflows_mod, OneStaleRunWorkflows)
-      on_exit(fn -> Application.delete_env(:zaq, :startup_recovery_workflows_mod) end)
+      run = create_run(create_workflow(), "running")
 
       Oban.Testing.with_testing_mode(:manual, fn ->
         assert 0 =
                  RunRecoveryWorker.enqueue_all(
-                   insert_fun: fn %Ecto.Changeset{} -> {:error, :down} end
+                   insert_fun: fn %Ecto.Changeset{} = changeset ->
+                     assert changeset.changes.args.run_id == run.id
+                     {:error, :down}
+                   end
                  )
 
         assert all_enqueued(worker: RunRecoveryWorker) == []

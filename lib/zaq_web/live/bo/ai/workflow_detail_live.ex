@@ -130,6 +130,11 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
     {:noreply, socket}
   end
 
+  def handle_event(event, _params, %{assigns: %{workflow: %{locked: true}}} = socket)
+      when event in ["open_edit", "open_delete", "save_edit", "toggle_status", "delete"] do
+    {:noreply, show_workflow_locked(socket)}
+  end
+
   def handle_event("open_delete", _params, socket) do
     {:noreply, assign(socket, delete_modal_open: true)}
   end
@@ -155,6 +160,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
          socket
          |> put_flash(:info, "Workflow deleted.")
          |> push_navigate(to: ~p"/bo/workflows")}
+
+      {:error, :workflow_locked} ->
+        {:noreply, show_workflow_locked(socket)}
 
       _ ->
         {:noreply,
@@ -210,6 +218,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       case node_router().dispatch(event).response do
         {:ok, updated_workflow} ->
           {:noreply, assign(socket, workflow: updated_workflow)}
+
+        {:error, :workflow_locked} ->
+          {:noreply, show_workflow_locked(socket)}
 
         _ ->
           {:noreply, put_flash(socket, :error, "Failed to update workflow status.")}
@@ -272,6 +283,9 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
            |> assign(workflow: updated_workflow, edit_modal_open: false)
            |> put_flash(:info, "Workflow updated.")}
 
+        {:error, :workflow_locked} ->
+          {:noreply, show_workflow_locked(socket)}
+
         _ ->
           {:noreply, put_flash(socket, :error, "Failed to update workflow.")}
       end
@@ -293,6 +307,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       current_path={@current_path}
     >
       <:page_tag>
+        <.workflow_lock_indicator :if={@workflow.locked} />
         <.workflow_status_badge status={@workflow.status} />
       </:page_tag>
       <div id="workflow-detail" phx-hook="WorkflowExport">
@@ -304,6 +319,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
         <%!-- Page actions --%>
         <div class="flex items-center justify-end gap-2 mb-6">
           <DSButton.button
+            :if={Zaq.Engine.Workflows.Workflow.persisted_run_allowed?(@workflow)}
             variant={:primary}
             icon="hero-play"
             phx-click="run_workflow"
@@ -315,10 +331,11 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
           <DSButton.button variant={:secondary} phx-click="export">
             Export
           </DSButton.button>
-          <DSButton.button variant={:secondary} phx-click="toggle_status">
+          <DSButton.button :if={!@workflow.locked} variant={:secondary} phx-click="toggle_status">
             {toggle_status_label(@workflow.status)}
           </DSButton.button>
           <DSButton.button
+            :if={!@workflow.locked}
             variant={:secondary}
             icon="hero-pencil-square"
             icon_only
@@ -327,6 +344,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
             phx-click="open_edit"
           />
           <DSButton.button
+            :if={!@workflow.locked}
             variant={:tertiary}
             danger
             icon="hero-trash"
@@ -593,6 +611,24 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   end
 
   # ── Helpers ─────────────────────────────────────────────────────
+
+  defp show_workflow_locked(socket) do
+    current = socket.assigns.workflow
+
+    refreshed =
+      case fetch_workflow(current.id, socket) do
+        {:ok, workflow} -> workflow
+        :error -> %{current | locked: true}
+      end
+
+    socket
+    |> assign(
+      workflow: refreshed,
+      edit_modal_open: false,
+      delete_modal_open: false
+    )
+    |> put_flash(:error, "This workflow is locked and cannot be edited.")
+  end
 
   defp fetch_workflow(id, _socket) do
     event =

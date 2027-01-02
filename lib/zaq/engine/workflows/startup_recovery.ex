@@ -2,11 +2,9 @@ defmodule Zaq.Engine.Workflows.StartupRecovery do
   @moduledoc """
   One-shot task that runs when the engine node starts.
 
-  Finds all `WorkflowRun` rows stuck in `"running"` or `"pending"` status —
-  meaning the node was restarted while they were in flight — and enqueues one
-  `Zaq.Engine.Workflows.RunRecoveryWorker` job per run. The actual recovery
-  (marking each run `"interrupted"`) happens in the worker, so the work is
-  tracked and retryable rather than swept inline.
+  Enqueues a `RunRecoveryWorker` job for each unclaimed `"running"` or
+  `"pending"` run. A claim stays fenced when the Engine cannot tell whether
+  its driver stopped or is on an unreachable peer.
   """
 
   use Task, restart: :transient

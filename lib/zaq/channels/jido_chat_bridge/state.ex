@@ -134,14 +134,12 @@ defmodule Zaq.Channels.JidoChatBridge.State do
     # `event_type` and fires the handlers registered in
     # `JidoChatBridge.register_handlers/3` — the same path webhook-mode ingress
     # already takes. ZAQ must not classify or normalize these itself.
-    #
-    # The routed chat is discarded to match the message branch below, which also
-    # drops `Chat.process_message/5`'s result.
     adapter_name = envelope.adapter_name || JidoChatBridge.provider_to_atom(config.provider)
 
-    chat_module().route_event(state.chat, adapter_name, envelope, [])
-
-    {:reply, :ok, state}
+    case chat_module().route_event(state.chat, adapter_name, envelope, []) do
+      {:ok, %{chat: %Chat{} = chat}} -> {:reply, :ok, %{state | chat: chat}}
+      _ -> {:reply, :ok, state}
+    end
   end
 
   def handle_call({:process_listener_payload, config, payload, sink_opts}, _from, state) do
@@ -155,16 +153,16 @@ defmodule Zaq.Channels.JidoChatBridge.State do
              incoming.channel_meta.adapter_name,
              incoming.external_room_id,
              incoming.external_thread_id || incoming.external_room_id
+           ),
+         {:ok, chat, _incoming} <-
+           Chat.process_message(
+             state.chat,
+             incoming.channel_meta.adapter_name,
+             thread_id,
+             incoming,
+             []
            ) do
-      Chat.process_message(
-        state.chat,
-        incoming.channel_meta.adapter_name,
-        thread_id,
-        incoming,
-        []
-      )
-
-      {:reply, :ok, %{state | ingress_status: ok_ingress_status()}}
+      {:reply, :ok, %{state | chat: chat, ingress_status: ok_ingress_status()}}
     else
       _ ->
         {:reply, :ok, state}

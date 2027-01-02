@@ -626,6 +626,8 @@ defmodule Zaq.Engine.Conversations do
   def prepare_channel_input(person, incoming, initial_context \\ nil)
 
   def prepare_channel_input(person, %Incoming{} = incoming, initial_context) do
+    incoming = Incoming.normalize_content(incoming)
+
     scope = %{
       provider: to_string(incoming.provider),
       channel_config_id: incoming.routing_context.channel_config_id,
@@ -661,7 +663,7 @@ defmodule Zaq.Engine.Conversations do
 
   defp validate_channel_input(incoming, context) do
     if valid_channel_identity?(incoming) and
-         valid_channel_content?(incoming.content) and
+         Incoming.valid_content?(incoming) and byte_size(incoming.content) <= 100_000 and
          (is_nil(context) or valid_channel_content?(context)) do
       :ok
     else
@@ -686,7 +688,7 @@ defmodule Zaq.Engine.Conversations do
   end
 
   defp valid_channel_content?(content),
-    do: is_binary(content) and String.trim(content) != "" and byte_size(content) <= 100_000
+    do: Incoming.text_present?(content) and byte_size(content) <= 100_000
 
   defp prepare_channel_conversation(person, scope, incoming, context) do
     case incoming.routing_context.conversation_id do
@@ -977,13 +979,15 @@ defmodule Zaq.Engine.Conversations do
              finalization_token: String.t() | nil
            }}
           | {:error, term()}
-  def admit_incoming(%Incoming{routing_context: %{source_scope: :invalid}}),
+  def admit_incoming(%Incoming{} = msg), do: admit_normalized(Incoming.normalize_content(msg))
+
+  defp admit_normalized(%Incoming{routing_context: %{source_scope: :invalid}}),
     do: {:error, :invalid_history_source}
 
-  def admit_incoming(%Incoming{routing_context: %{conversation_type: nil}} = msg),
+  defp admit_normalized(%Incoming{routing_context: %{conversation_type: nil}} = msg),
     do: admit_unlocked(msg, :none)
 
-  def admit_incoming(%Incoming{message_id: id} = msg) when is_binary(id) and id != "" do
+  defp admit_normalized(%Incoming{message_id: id} = msg) when is_binary(id) and id != "" do
     Repo.transaction(fn ->
       lock_admission_source(msg)
       source = canonical_admission_source(msg)
@@ -1002,7 +1006,7 @@ defmodule Zaq.Engine.Conversations do
     end)
   end
 
-  def admit_incoming(%Incoming{} = msg), do: admit_unlocked(msg, :none)
+  defp admit_normalized(%Incoming{} = msg), do: admit_unlocked(msg, :none)
 
   defp lock_admission_source(%Incoming{message_id: id, routing_context: context} = msg) do
     if is_binary(id) and id != "" and not is_nil(context.conversation_type) and
@@ -1133,7 +1137,7 @@ defmodule Zaq.Engine.Conversations do
         :error -> nil
       end
 
-    message.role == "user" and message.content == (msg.content || "") and
+    Incoming.valid_content?(msg) and message.role == "user" and message.content == msg.content and
       message.author_id == msg.author_id and
       Map.get(message.metadata || %{}, "history_source") == expected_source
   end
@@ -1213,7 +1217,8 @@ defmodule Zaq.Engine.Conversations do
   defp attach_canonical_admission(_conv, _msg, nil), do: {:error, :source_conflict}
 
   defp matching_canonical_admission?(message, msg) do
-    message.content == msg.content and message.author_id == msg.author_id and
+    Incoming.valid_content?(msg) and message.content == msg.content and
+      message.author_id == msg.author_id and
       matching_canonical_placement?(message.id, msg)
   end
 
@@ -1307,8 +1312,9 @@ defmodule Zaq.Engine.Conversations do
     attrs = %{
       conversation_id: conv.id,
       role: "user",
-      content: msg.content || "",
+      content: msg.content,
       author_id: msg.author_id,
+      external_reply_to_message_id: msg.reply_to_message_id,
       metadata: metadata
     }
 

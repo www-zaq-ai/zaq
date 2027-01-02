@@ -193,9 +193,7 @@
         person_sessions={@person_sessions}
         person_sessions_status={@person_sessions_status}
         teams={@teams}
-        agent_options={@agent_options}
-        routing_targets={@routing_targets}
-        routing_values={@routing_values}
+        current_user={@current_user}
       />
     </:detail>
   </ZaqWeb.Components.MasterDetailLayout.master_detail>
@@ -209,10 +207,7 @@
     merge_loser={@merge_loser}
     merge_search={@merge_search}
     merge_candidates={@merge_candidates}
-    selected_person={@selected_person}
-    agent_options={@agent_options}
+    current_user={@current_user}
     routing_targets={@routing_targets}
-    routing_values={@routing_values}
-    modal_routing_values={@modal_routing_values}
   />
 </ZaqWeb.Components.BOLayout.bo_layout>

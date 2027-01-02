@@ -1,14 +1,16 @@
 defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
-  use Zaq.DataCase, async: false
+  use Zaq.DataCase, async: true
 
   import Ecto.Query
 
   alias Zaq.Accounts.People
   alias Zaq.Engine.Workflows
+  alias Zaq.Engine.Workflows.PersistedDriver
   alias Zaq.Engine.Workflows.Test.{ParamCapture, PauseSignal}
-  alias Zaq.Engine.Workflows.{WorkflowRun, WorkflowRunAgent}
+  alias Zaq.Engine.Workflows.WorkflowRun
   alias Zaq.Event
   alias Zaq.Repo
+
   @waiting_module "Zaq.Engine.Workflows.Steps.HumanInTheLoop"
 
   @ok_module "Zaq.Engine.Workflows.Test.OkAction"
@@ -86,11 +88,11 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     }
   end
 
-  describe "execute/1 — happy path" do
+  describe "start_run/1 — happy path" do
     test "transitions WorkflowRun to completed" do
       run = create_run()
 
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "completed"
       assert updated.started_at != nil
       assert updated.finished_at != nil
@@ -99,7 +101,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     test "writes a completed ActionResult row for the step" do
       run = create_run()
 
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
       results = Workflows.list_step_runs(updated.id)
 
       assert length(results) == 1
@@ -113,16 +115,16 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       run = create_run()
       assert run.status == "pending"
 
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "completed"
     end
   end
 
-  describe "execute/1 — step failure" do
+  describe "start_run/1 — step failure" do
     test "transitions WorkflowRun to failed when a step errors" do
       run = create_run(@error_module)
 
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "failed"
       assert updated.finished_at != nil
     end
@@ -130,7 +132,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     test "ActionResult row for failing step is marked failed" do
       run = create_run(@error_module)
 
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
       [ar] = Workflows.list_step_runs(updated.id)
 
       assert ar.status == "failed"
@@ -174,7 +176,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     test "history tool data-layer errors fail the step and workflow run" do
       # An Elixir integer one above PostgreSQL's bigint range passes the Action schema.
       run = history_run(9_223_372_036_854_775_808)
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "failed"
 
       assert [%{status: "failed", errors: %{"reason" => reason}}] =
@@ -185,7 +187,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
     test "invalid history limits fail Action validation" do
       run = history_run("not-an-integer")
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "failed"
 
       assert [%{status: "failed", errors: %{"reason" => reason}}] =
@@ -217,12 +219,14 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/2 — executes the prepared DAG only (Task 15)" do
+  describe "execute_prepared/2" do
     test "runs run.prepared_dag and ignores steps_snapshot entirely" do
       run = create_run()
       # Garbage snapshot: if the agent rebuilt from it, the run would fail. It must
       # run the prepared DAG carried on the struct instead.
-      assert {:ok, updated} = WorkflowRunAgent.execute(%{run | steps_snapshot: %{"junk" => true}})
+      assert {:ok, updated} =
+               PersistedDriver.execute_prepared(%{run | steps_snapshot: %{"junk" => true}}, [])
+
       assert updated.status == "completed"
     end
 
@@ -230,7 +234,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       run = create_run()
 
       assert {:error, :missing_prepared_dag} =
-               WorkflowRunAgent.execute(%{run | prepared_dag: nil})
+               PersistedDriver.execute_prepared(%{run | prepared_dag: nil}, [])
     end
   end
 
@@ -255,7 +259,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — multi-step workflow" do
+  describe "start_run/1 — multi-step workflow" do
     test "writes one ActionResult per action step" do
       {:ok, wf} =
         Workflows.create_workflow(%{
@@ -270,7 +274,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "completed"
 
       results = Workflows.list_step_runs(updated.id)
@@ -279,13 +283,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — Step 2: payload reaches the first action as params.event.payload" do
+  describe "start_run/1 — payload reaches the first action as params.event.payload" do
     test "synchronous path (atom-keyed source_event): payload reaches the action" do
       payload = %{"user_id" => 123, "email" => "test@example.com"}
       wf = probe_workflow()
 
       {:ok, run} = Workflows.create_run(wf, event_source(payload))
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
       params = ParamCapture.get_params()
@@ -317,7 +321,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
       # @source_event has trigger_type but no :input key
       {:ok, run} = Workflows.create_run(wf, @source_event)
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
       params = ParamCapture.get_params()
@@ -331,7 +335,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
       source_event = event_source(payload, %{internal_flag: "should_not_leak"})
       {:ok, run} = Workflows.create_run(wf, source_event)
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
       params = ParamCapture.get_params()
@@ -347,7 +351,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = probe_workflow()
 
       {:ok, run} = Workflows.create_run(wf, event_source(payload))
-      {:ok, _updated} = WorkflowRunAgent.execute(run)
+      {:ok, _updated} = Workflows.start_run(run)
 
       params = ParamCapture.get_params()
       assert params[:event][:name] == :email_received
@@ -356,7 +360,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — log and defensive paths" do
+  describe "start_run/1 — log and defensive paths" do
     test "evaluates run-started/run-completed log metadata when info logging is enabled" do
       # Test env sets Logger level to :warning, which suppresses Logger.info
       # argument evaluation. Enabling :info exercises the run-started and
@@ -368,7 +372,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = probe_workflow()
 
       {:ok, run} = Workflows.create_run(wf, event_source(payload))
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
     end
@@ -385,13 +389,13 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       }
 
       {:ok, run} = Workflows.create_run(wf, source_event)
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
     end
   end
 
-  describe "execute/1 — cross-step edge conditions (cascade)" do
+  describe "start_run/1 — cross-step edge conditions" do
     # Workflow: A → B → C → D  (if A.gender == "female")
     #                    C → E  (if A.gender == "male")
     defp cascade_workflow(gender) do
@@ -426,7 +430,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
     test "female: D runs, E is pruned" do
       run = cascade_workflow("female")
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       assert finished.status == "completed"
 
       step_runs = Workflows.list_step_runs(run.id)
@@ -441,7 +445,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
 
     test "male: E runs, D is pruned" do
       run = cascade_workflow("male")
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       assert finished.status == "completed"
 
       step_runs = Workflows.list_step_runs(run.id)
@@ -469,7 +473,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
         })
 
       {:ok, run} = Workflows.create_run(wf, @source_event)
-      assert {:ok, finished} = WorkflowRunAgent.execute(run)
+      assert {:ok, finished} = Workflows.start_run(run)
       # B is the sole leaf and it was pruned: no terminal step completed, so the
       # run is "incomplete" rather than a silent "completed".
       assert finished.status == "incomplete"
@@ -481,7 +485,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — pause / resume" do
+  describe "start_run/1 — pause and resume" do
     defp two_step_workflow(step0_module, step1_module) do
       {:ok, wf} =
         Workflows.create_workflow(%{
@@ -502,7 +506,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       {:ok, run} = Workflows.create_run(wf, @source_event)
       PauseSignal.put_run_id(run.id)
 
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "paused"
 
       step_runs = Workflows.list_step_runs(run.id)
@@ -518,7 +522,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = two_step_workflow(@ok_module, @ok_module)
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "completed"
 
       step_runs = Workflows.list_step_runs(run.id)
@@ -531,7 +535,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       {:ok, run} = Workflows.create_run(wf, @source_event)
       PauseSignal.put_run_id(run.id)
 
-      {:ok, paused_run} = WorkflowRunAgent.execute(run)
+      {:ok, paused_run} = Workflows.start_run(run)
       assert paused_run.status == "paused"
 
       PauseSignal.reset()
@@ -583,7 +587,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
-      {:ok, waiting_run} = WorkflowRunAgent.execute(run)
+      {:ok, waiting_run} = Workflows.start_run(run)
       assert waiting_run.status == "waiting"
     end
 
@@ -591,7 +595,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
-      {:ok, _waiting_run} = WorkflowRunAgent.execute(run)
+      {:ok, _waiting_run} = Workflows.start_run(run)
 
       step_runs = Workflows.list_step_runs(run.id)
       by_name = Map.new(step_runs, &{&1.step_name, &1})
@@ -605,7 +609,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       wf = hitl_workflow()
       {:ok, run} = Workflows.create_run(wf, @source_event)
 
-      result = WorkflowRunAgent.execute(run)
+      result = Workflows.start_run(run)
       assert {:ok, %{status: "waiting"}} = result
     end
   end
@@ -641,7 +645,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       run = create_run()
       flush_dispatched()
 
-      assert {:ok, _} = WorkflowRunAgent.execute(run)
+      assert {:ok, _} = Workflows.start_run(run)
 
       assert_received {:dispatched, started}
       assert started.request[:action] == "run.started"
@@ -660,7 +664,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       run = create_run(@error_module)
       flush_dispatched()
 
-      assert {:ok, _} = WorkflowRunAgent.execute(run)
+      assert {:ok, _} = Workflows.start_run(run)
 
       assert_received {:dispatched, started}
       assert started.request[:action] == "run.started"
@@ -689,7 +693,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       {:ok, run} = Workflows.create_run(wf, @source_event)
       flush_dispatched()
 
-      assert {:ok, %{status: "incomplete"}} = WorkflowRunAgent.execute(run)
+      assert {:ok, %{status: "incomplete"}} = Workflows.start_run(run)
 
       assert_received {:dispatched, started}
       assert started.request[:action] == "run.started"
@@ -744,7 +748,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       PauseSignal.put_run_id(run.id)
       flush_dispatched()
 
-      assert {:ok, paused} = WorkflowRunAgent.execute(run)
+      assert {:ok, paused} = Workflows.start_run(run)
       assert paused.status == "paused"
 
       assert_received {:dispatched, started}
@@ -754,27 +758,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — update_run failure at start (lines 110-116)" do
-    test "returns {:error, reason} when the initial status transition fails" do
-      run = create_run()
-
-      # Inject a stub workflows module that returns {:error, :forced} for the
-      # first update_run call (status transition to "running").
-      defmodule FailingStartWorkflows do
-        alias Zaq.Engine.Workflows
-        def update_run(_run, %{status: "running"} = _attrs), do: {:error, :start_blocked}
-        def update_run(run, attrs), do: Workflows.update_run(run, attrs)
-        def list_step_runs(id), do: Workflows.list_step_runs(id)
-      end
-
-      Application.put_env(:zaq, :workflow_run_agent_workflows_mod, FailingStartWorkflows)
-      on_exit(fn -> Application.delete_env(:zaq, :workflow_run_agent_workflows_mod) end)
-
-      assert {:error, :start_blocked} = WorkflowRunAgent.execute(run)
-    end
-  end
-
-  describe "execute/1 — fetch_input nil source_event (line 269)" do
+  describe "start_run/1 — missing source input" do
     test "defaults to empty fact when source_event struct has nil assigns" do
       wf = probe_workflow()
 
@@ -791,7 +775,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       }
 
       {:ok, run} = Workflows.create_run(wf, source_event_no_input)
-      {:ok, updated} = WorkflowRunAgent.execute(run)
+      {:ok, updated} = Workflows.start_run(run)
 
       assert updated.status == "completed"
       params = ParamCapture.get_params()
@@ -799,7 +783,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
     end
   end
 
-  describe "execute/1 — waiting state Logger.info (lines 151-152)" do
+  describe "start_run/1 — waiting state logging" do
     test "logs waiting state at info level" do
       Logger.configure(level: :info)
       on_exit(fn -> Logger.configure(level: :warning) end)
@@ -816,7 +800,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
         })
 
       {:ok, run} = Workflows.create_run(wf, @source_event)
-      {:ok, waiting_run} = WorkflowRunAgent.execute(run)
+      {:ok, waiting_run} = Workflows.start_run(run)
       assert waiting_run.status == "waiting"
     end
   end
@@ -1034,7 +1018,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
   # because no `start` mapping renames `position` -> `current_position`.
   # EXPECTED TO FAIL until the mapping feature lands.
   # ---------------------------------------------------------------------------
-  describe "execute/1 — maps a renamed trigger field onto the first node (issue #508)" do
+  describe "start_run/1 — maps a renamed trigger field onto the first node" do
     test "condition as first node passes against a start-mapped renamed field" do
       {:ok, wf} =
         Workflows.create_workflow(%{
@@ -1067,7 +1051,7 @@ defmodule Zaq.Engine.Workflows.WorkflowRunAgentTest do
       source = flat_trigger_source(%{"name" => "Jad", "age" => 32, "position" => "CTO"})
       {:ok, run} = Workflows.create_run(wf, source)
 
-      assert {:ok, updated} = WorkflowRunAgent.execute(run)
+      assert {:ok, updated} = Workflows.start_run(run)
       assert updated.status == "completed"
     end
   end
