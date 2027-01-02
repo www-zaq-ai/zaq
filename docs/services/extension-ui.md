@@ -134,6 +134,9 @@ one list is invalid. The lists are bounded to 32 sections and 64 icons; keys
 are 1–64 ASCII bytes starting with a lowercase letter and otherwise containing
 only lowercase letters, digits or underscores. These offers apply to `MENU`
 declarations, separate from the icon keys used in extension page content.
+An omitted section or icon independently uses the legacy default. Gateway
+omits menus with choices the host did not offer, leaving their declared pages
+available. ZAQ rejects a manifest that still contains an out-of-offer choice.
 
 1. **Discover** returns a bounded manifest for the active stream generation.
    The manifest contains shared metadata, not operator data. Render replies

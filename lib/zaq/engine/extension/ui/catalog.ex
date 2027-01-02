@@ -50,7 +50,9 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
          true <- Enum.count_until(discover.slots, @max_slots + 1) <= @max_slots,
          {:ok, renderers} <-
            Registry.select(discover.renderer_offers, manifest.selected_renderers),
-         {:ok, declarations} <- index_providers(manifest.providers, discover.slots, placement),
+         {:ok, menu_placement} <- menu_placement(discover, placement),
+         {:ok, declarations} <-
+           index_providers(manifest.providers, discover.slots, menu_placement),
          :ok <- validate_references(declarations) do
       {:ok,
        %__MODULE__{
@@ -82,6 +84,19 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
   end
 
   def resolve(_catalog, _provider_id, _target), do: {:error, :invalid_target}
+
+  defp menu_placement(%UiDiscover{menu_section_keys: [], menu_icon_keys: []}, placement) do
+    sections = Enum.filter(Keyword.get(placement, :sections, []), &(&1 == "system"))
+    icons = Enum.filter(Keyword.get(placement, :icons, []), &(&1 == "settings"))
+    {:ok, Keyword.merge(placement, menu_sections: sections, menu_icons: icons)}
+  end
+
+  defp menu_placement(%UiDiscover{menu_section_keys: sections, menu_icon_keys: icons}, placement)
+       when sections != [] and icons != [] do
+    {:ok, Keyword.merge(placement, menu_sections: sections, menu_icons: icons)}
+  end
+
+  defp menu_placement(%UiDiscover{}, _placement), do: {:error, :invalid_manifest}
 
   defp index_providers(providers, slots, placement) do
     with count when count <= @max_providers <- Enum.count_until(providers, @max_providers + 1),
@@ -172,8 +187,8 @@ defmodule Zaq.Engine.Extension.UI.Catalog do
 
   defp valid_role?(%{role: @menu} = declaration, _slots, placement) do
     Value.label?(declaration.label) and Value.identifier?(declaration.page_id) and
-      optional_placement?(declaration.section_key, placement, :sections) and
-      optional_placement?(declaration.icon_key, placement, :icons)
+      optional_placement?(declaration.section_key, placement, :menu_sections) and
+      optional_placement?(declaration.icon_key, placement, :menu_icons)
   end
 
   defp valid_role?(%{role: @config_tab} = declaration, _slots, _placement),

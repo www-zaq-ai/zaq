@@ -1,7 +1,16 @@
 defmodule Zaq.Engine.Extension.UI.CatalogTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
-  alias Zaq.Engine.Extension.UI.Catalog
+  alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    UiContent,
+    UiDeclaration,
+    UiDiscover,
+    UiManifest,
+    UiProvider
+  }
+
+  alias Zaq.Engine.Extension.UI.{Catalog, Content}
   alias Zaq.ExtensionGateway.UIVectors
 
   @invalid_declarations ~w(duplicate_declaration declaration_role_zero declaration_role_unknown
@@ -80,6 +89,68 @@ defmodule Zaq.Engine.Extension.UI.CatalogTest do
                discover(vectors, "discover"),
                mount_drawer
              )
+  end
+
+  property "accepts only offered menu choices, each with an independent default" do
+    offer = %UiDiscover{menu_section_keys: ~w(data system), menu_icon_keys: ~w(settings users)}
+
+    check all(
+            section <- member_of([nil, "data", "system", "ai", "Data", ""]),
+            icon <- member_of([nil, "settings", "users", "history", "Users", ""])
+          ) do
+      result = Catalog.validate(menu_manifest(section, icon), offer, @placement)
+
+      if section in [nil | offer.menu_section_keys] and icon in [nil | offer.menu_icon_keys] do
+        assert {:ok, _catalog} = result
+      else
+        assert {:error, :invalid_declaration} = result
+      end
+    end
+  end
+
+  test "legacy discover does not admit new choices and view icons retain their own policy" do
+    legacy_offer = %UiDiscover{}
+
+    menu_offer = %UiDiscover{
+      menu_section_keys: ~w(data system),
+      menu_icon_keys: ~w(settings users)
+    }
+
+    assert {:ok, _catalog} =
+             Catalog.validate(menu_manifest("system", "settings"), legacy_offer, @placement)
+
+    assert {:error, :invalid_declaration} =
+             Catalog.validate(menu_manifest("data", nil), legacy_offer, @placement)
+
+    assert {:error, :invalid_declaration} =
+             Catalog.validate(menu_manifest(nil, "users"), legacy_offer, @placement)
+
+    assert {:ok, catalog} =
+             Catalog.validate(menu_manifest("data", "users"), menu_offer, @placement)
+
+    icon_content = %UiContent{label: "Customers", icon_key: "users"}
+    assert {:error, :invalid_content} = Content.validate(icon_content, :icon, catalog.icon_keys)
+
+    assert :ok =
+             Content.validate(%{icon_content | icon_key: "settings"}, :icon, catalog.icon_keys)
+  end
+
+  defp menu_manifest(section_key, icon_key) do
+    page = %UiDeclaration{id: "customers", role: :DECLARATION_ROLE_PAGE, title: "Customers"}
+
+    menu = %UiDeclaration{
+      id: "customers",
+      role: :DECLARATION_ROLE_MENU,
+      label: "Customers",
+      page_id: page.id,
+      section_key: section_key,
+      icon_key: icon_key
+    }
+
+    %UiManifest{
+      manifest_revision: "menu-offer",
+      providers: [%UiProvider{provider_id: "example.customers", declarations: [page, menu]}]
+    }
   end
 
   defp manifest(vectors, name) do
