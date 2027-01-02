@@ -11,6 +11,18 @@ defmodule ZaqWeb.Components.ExtensionUI.Placements do
   @drawer_slot "addons.drawer"
   @static_slots ~w(addons.intro.actions addons.content dashboard.addons)
   @editable_slots ["addons.intro.actions", "addons.content", @configuration_slot]
+  @menu_sections %{
+    "ai" => "section-ai",
+    "communication" => "section-communication",
+    "data" => "section-data",
+    "system" => "section-extensions"
+  }
+
+  @doc "Lists the existing sidebar categories that accept extension menu entries."
+  def menu_section_keys, do: @menu_sections |> Map.keys() |> Enum.sort()
+
+  @doc "Resolves a menu category key to its existing section ID."
+  def menu_section_id(key), do: Map.get(@menu_sections, key)
 
   @doc "Builds the placement and renderer offers supplied by the Back Office host."
   def discovery(renderer_offers) do

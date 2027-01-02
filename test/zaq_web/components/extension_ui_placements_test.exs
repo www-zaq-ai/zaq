@@ -11,6 +11,16 @@ defmodule ZaqWeb.Components.ExtensionUIPlacementsTest do
   alias Zaq.Engine.Extension.UI.Catalog
   alias ZaqWeb.Components.ExtensionUI.Placements
 
+  test "menu category keys identify existing sidebar sections" do
+    assert Placements.menu_section_keys() == ~w(ai communication data system)
+    assert Placements.menu_section_id("ai") == "section-ai"
+    assert Placements.menu_section_id("data") == "section-data"
+    assert Placements.menu_section_id("communication") == "section-communication"
+    assert Placements.menu_section_id("system") == "section-extensions"
+    refute Placements.menu_section_id("dashboard")
+    refute Placements.menu_section_id("Data")
+  end
+
   test "sidebar ordering is deterministic across providers and duplicate destinations appear once" do
     catalog =
       catalog([

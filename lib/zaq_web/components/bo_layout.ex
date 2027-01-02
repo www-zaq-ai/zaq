@@ -11,7 +11,7 @@ defmodule ZaqWeb.Components.BOLayout do
   alias Zaq.System
   alias ZaqWeb.Components.ChannelIcons
   alias ZaqWeb.Components.DesignSystem.{FeedbackBanner, PageHeader}
-  alias ZaqWeb.Components.ExtensionUI.Sidebar
+  alias ZaqWeb.Components.ExtensionUI.{Placements, Sidebar}
   use ZaqWeb, :verified_routes
 
   attr :current_user, :map, required: true
@@ -72,7 +72,10 @@ defmodule ZaqWeb.Components.BOLayout do
       |> assign(:app_version, app_version)
       |> assign(:update_badge_enabled, update_badge_enabled)
       |> assign(:nav_sections, nav_sections)
-      |> assign(:nav_section_ids, Enum.map(nav_sections, & &1.id) ++ ["section-extensions"])
+      |> assign(
+        :nav_section_ids,
+        Enum.map(nav_sections, & &1.id) ++ [Placements.menu_section_id("system")]
+      )
 
     ~H"""
     <div class="min-h-screen flex" style="background: var(--zaq-surface-color-base);" id="bo-root">
@@ -683,7 +686,7 @@ defmodule ZaqWeb.Components.BOLayout do
     ~H"""
     <.nav_section
       :if={@entries != []}
-      id="section-extensions"
+      id={Placements.menu_section_id("system")}
       label={Gettext.dgettext(ZaqWeb.Gettext, "default", "System extensions")}
       icon="system"
       current_path={@current_path}
@@ -839,7 +842,7 @@ defmodule ZaqWeb.Components.BOLayout do
   defp nav_sections(current_path) do
     [
       %{
-        id: "section-ai",
+        id: Placements.menu_section_id("ai"),
         label: "AI",
         icon: "ai",
         active: ai_section_active?(current_path),
@@ -873,7 +876,7 @@ defmodule ZaqWeb.Components.BOLayout do
             end
       },
       %{
-        id: "section-data",
+        id: Placements.menu_section_id("data"),
         label: "Data",
         icon: "ai",
         active: data_section_active?(current_path),
@@ -896,7 +899,7 @@ defmodule ZaqWeb.Components.BOLayout do
         ]
       },
       %{
-        id: "section-communication",
+        id: Placements.menu_section_id("communication"),
         label: "Communication",
         icon: "communication",
         active: communication_section_active?(current_path),
