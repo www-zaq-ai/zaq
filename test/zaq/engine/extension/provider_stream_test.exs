@@ -765,10 +765,10 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
 
     assert {:ok, snapshot} = Extension.provider_permission_snapshot(server: runtime)
-    auth_target = %{permission_actor: {actor, false}, authorize: fn -> :ok end}
+    auth_target = %{permission_actor: {actor, false}}
 
     assert {:error, {:provider_access, :authorization_unavailable, []}} =
-             ProviderPermissions.check(
+             ProviderPermissions.check_grants(
                auth_target,
                [read, register],
                snapshot.permissions,
@@ -1047,6 +1047,146 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     task = start_failure_call(ctx, target, :SYNC)
     advertise(ctx.gateway, 2, [declaration()])
     assert {:error, :INVALID_ARGUMENT} = finish_failure_call(ctx, task, 1, false, "Private")
+  end
+
+  test "private diagnostic authorization does not block receipts or catalog updates", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    advertise(gateway, 1, [declaration()])
+    target = Map.put(target(runtime), :authorize, disclosure_barrier())
+    {task, id} = start_failure_call(ctx, target, :SYNC)
+    caller = task.pid
+
+    reply = %ActionReply{
+      sequence: 1,
+      outcome: {:failure, %ActionFailure{code: :INVALID_ARGUMENT, safe_message: "Private"}}
+    }
+
+    push(gateway, id, {:provider_action_reply, reply})
+    assert_receive {:checking_disclosure, ^caller}, 2_000
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: ^id, payload: {:provider_action_receipt, %{sequence: 1}}}},
+                   2_000
+
+    assert {:ok, %{entries: %{"gateway.test.read" => _}}} =
+             Extension.provider_permission_snapshot(server: runtime)
+
+    advertise(gateway, 2, [])
+
+    await(fn ->
+      case Extension.provider_permission_snapshot(server: runtime) do
+        {:ok, %{entries: entries}} when map_size(entries) == 0 -> :withdrawn
+        _ -> nil
+      end
+    end)
+
+    send(caller, {:disclosure, :ok})
+    assert {:error, :INVALID_ARGUMENT} = Task.await(task)
+  end
+
+  test "a source authorization lost during a People check suppresses missing grant details",
+       ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    key = "gateway.test.read"
+
+    permission = %ExternalPermission{
+      key: key,
+      label: "Read",
+      description: "Reads test data",
+      category: "Testing",
+      available: true
+    }
+
+    advertise(gateway, 1, [%{declaration() | required_permissions: [key]}], [permission])
+    {:ok, person} = People.create_person(%{full_name: "Reader without the required grant"})
+    assert {:missing, [^key]} = PeoplePermissions.external_access(person, [key])
+
+    target =
+      target(runtime)
+      |> Map.put(:permission_actor, {%{person: %{id: person.id}}, false})
+      |> Map.put(:authorize, disclosure_barrier())
+
+    task =
+      Task.async(fn ->
+        Extension.provider_execute(target, %{}, %ExternalActionContext{}, server: runtime)
+      end)
+
+    caller = task.pid
+    assert_receive {:checking_disclosure, ^caller}, 2_000
+    send(caller, {:disclosure, {:error, :action_not_authorized}})
+    assert {:error, :action_not_authorized} = Task.await(task)
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  for source <- [:agent, :schedule, :workflow], protected? <- [false, true] do
+    test "#{source} revocation affects later invocations (People requirements: #{protected?})",
+         %{gateway: gateway, runtime: runtime} do
+      key = "gateway.test.read"
+
+      permissions =
+        if unquote(protected?) do
+          [
+            %ExternalPermission{
+              key: key,
+              label: "Read",
+              description: "Reads test data",
+              category: "Testing",
+              available: true
+            }
+          ]
+        else
+          []
+        end
+
+      advertise(
+        gateway,
+        1,
+        [%{declaration() | required_permissions: Enum.map(permissions, & &1.key)}],
+        permissions
+      )
+
+      entry = target(runtime)
+      reference = ProviderCatalog.reference(entry.key, entry.version, entry.contract)
+      {:ok, person} = People.create_person(%{full_name: "Authorized at admission"})
+
+      if unquote(protected?),
+        do: assert({:ok, _} = PeoplePermissions.grant_external(:everyone, key))
+
+      {context, revoke_source} = revocable_call(unquote(source), person, reference)
+      writer = :sys.get_state(runtime).writer.pid
+
+      # Hold a real stream write so the invocation queues after source admission.
+      :erlang.suspend_process(writer)
+
+      task =
+        try do
+          send(runtime, :probe)
+          await(fn -> :sys.get_state(runtime).writing || nil end)
+          invocation = Task.async(fn -> ExternalAction.run(%{}, context) end)
+          await(fn -> not :queue.is_empty(:sys.get_state(runtime).provider.waiting) || nil end)
+          revoke_source.()
+          invocation
+        after
+          :erlang.resume_process(writer)
+        end
+
+      assert_receive {:gateway_provider_frame, ^gateway,
+                      %{request_id: id, payload: {:provider_action_request, _}}},
+                     2_000
+
+      push(
+        gateway,
+        id,
+        {:provider_action_reply,
+         %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+      )
+
+      assert {:error, %{type: :outcome_unknown}} = Task.await(task)
+      assert {:error, %{type: :action_not_authorized}} = ExternalAction.run(%{}, context)
+
+      refute_received {:gateway_provider_frame, ^gateway,
+                       %{payload: {:provider_action_request, _}}}
+    end
   end
 
   test "agent, workflow and schedule callbacks keep private diagnostics out of errors", ctx do
@@ -2063,6 +2203,52 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
                    2_000
 
     Task.await(task)
+  end
+
+  defp disclosure_barrier do
+    parent = self()
+
+    fn ->
+      send(parent, {:checking_disclosure, self()})
+
+      receive do
+        {:disclosure, decision} -> decision
+      after
+        3_000 -> {:error, :action_not_authorized}
+      end
+    end
+  end
+
+  defp revocable_call(:workflow, person, reference) do
+    user = super_admin_fixture(%{must_change_password: false})
+    role = role_fixture()
+    [entry] = Registry.resolve_entries([reference])
+
+    context = %{
+      actor: %{user_id: user.id, person: %{id: person.id}},
+      tool_entry_id: reference,
+      action_entry: entry,
+      workflow_id: "workflow",
+      run_id: "run",
+      workflow_step_id: "step",
+      step_name: "check",
+      step_index: 0
+    }
+
+    {context, fn -> Repo.update!(Ecto.Changeset.change(user, role_id: role.id)) end}
+  end
+
+  defp revocable_call(source, person, reference) do
+    agent = scheduling_agent_fixture([reference])
+    actor = %{configured_agent_id: agent.id, person: %{id: person.id}}
+    context = %{actor: actor, tool_entry_id: reference}
+
+    context =
+      if source == :schedule,
+        do: Map.merge(context, %{scheduled_action?: true, schedule_id: "check"}),
+        else: context
+
+    {context, fn -> Repo.update!(Ecto.Changeset.change(agent, enabled_tool_keys: [])) end}
   end
 
   defp target(runtime, key \\ "gateway.test.read") do

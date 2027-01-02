@@ -109,8 +109,10 @@ Attributes: `placement` (`:left` \| `:right` \| `:top` \| `:bottom`), `size` (`:
 
 Mount the host inside `bo_layout` with a stable component ID, the trusted
 `current_user` and a host-selected page or slot request. The containing LiveView
-can call `Host.watch_catalog/2` with its host IDs to refresh them on catalog
-changes. The host owns focus, drawers and per-view controls. Provider views use
+can call `Host.watch_action_catalog/2` with its stable host IDs. On external
+Action catalog changes, affected main views refresh and affected drawers close.
+Manifest rediscovery and BO session authorization are separate. The host owns
+focus, drawers and per-view controls. Provider views use
 the local components listed in the [UI Extension contract](services/extension-ui.md).
 
 ### `ZaqWeb.Components.BOTelemetryComponents` — chart-heavy telemetry pages

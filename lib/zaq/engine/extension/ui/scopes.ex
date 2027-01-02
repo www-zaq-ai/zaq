@@ -43,22 +43,41 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
 
     with %{owner: ^owner, pending: nil} = entry <- Map.get(scopes, id),
          {:ok, control} <- find_control(entry, gesture),
-         false <- MapSet.member?(entry.used, control.control_handle),
-         form <- Map.get(entry.forms, control.form_id),
-         :ok <- Form.validate_submission(control.submit, form, submission) do
-      case get_in(entry, [:action_bindings, :triggers, Map.get(control, :node_id)]) do
-        nil ->
-          reserve_interaction(scopes, id, entry, control, form, submission, caller)
-
-        trigger ->
-          reserve_trigger(scopes, id, entry, control, trigger, submission, caller)
-      end
+         false <- MapSet.member?(entry.used, control.control_handle) do
+      reserve_control(scopes, id, entry, control, submission, caller)
     else
       %{owner: ^owner} -> {{:error, :busy}, scopes}
       {:error, _} = error -> {error, scopes}
       _ -> {{:error, :stale}, scopes}
     end
   end
+
+  defp reserve_control(scopes, id, entry, control, submission, caller) do
+    form = Map.get(entry.forms, control.form_id)
+    trigger = get_in(entry, [:action_bindings, :triggers, Map.get(control, :node_id)])
+
+    case Form.validate_submission(control.submit, form, submission) do
+      :ok when is_nil(trigger) ->
+        reserve_interaction(scopes, id, entry, control, form, submission, caller)
+
+      :ok ->
+        reserve_trigger(scopes, id, entry, control, trigger, submission, caller)
+
+      {:error, _} = error ->
+        {submission_error(error, control, trigger), scopes}
+    end
+  end
+
+  # This signal is only emitted before reserving or consuming the bound submit handle.
+  defp submission_error(
+         {:error, reason},
+         %{submit: :FORM_VALUES},
+         %{target: %{access: :mutating}}
+       )
+       when reason in [:invalid_value, :missing_required_binding, :invalid_argument],
+       do: {:error, {:invalid_submission, reason}}
+
+  defp submission_error(error, _control, _trigger), do: error
 
   defp reserve_interaction(scopes, id, entry, control, form, submission, caller) do
     operation = if control.action == :MUTATE, do: :interact_mutation, else: :interact_read
@@ -115,7 +134,7 @@ defmodule Zaq.Engine.Extension.UI.Scopes do
         reserve_provider(scopes, id, %{entry | used: used}, pending, caller)
 
       {:error, _} = error ->
-        {error, scopes}
+        {submission_error(error, control, trigger), scopes}
     end
   end
 

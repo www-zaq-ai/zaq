@@ -294,7 +294,11 @@ Action's version requires a new grant.
 For each configured-Agent request, ZAQ combines direct grants with grants from
 attached active Skills. A reference supplied more than once appears once.
 Removing the last grant removes the Action from later requests. The execution
-boundary checks the current grant again before dispatch.
+boundary checks the current source grant at invocation admission, regardless of
+whether the Action requires People grants. An invocation admitted before
+revocation may still proceed if its dispatch checks pass. ZAQ checks current
+People grants before dispatch when required, and rechecks source authorization
+before returning results or sensitive details.
 
 ### Skills (`Zaq.Agent.Skills` context)
 

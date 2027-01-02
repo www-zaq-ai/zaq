@@ -366,6 +366,74 @@ defmodule ZaqWeb.Components.ExtensionUITest do
     refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
+  test "an unsent bound submission can be corrected on the same form", %{conn: conn} do
+    wire = bound_view("correctable")
+    maximum = %UiValue{value: {:integer_value, 30}}
+
+    nodes =
+      Enum.map(wire.nodes, fn
+        %{node_id: 6} = node ->
+          %{node | binding: %{node.binding | maximum: maximum, required: false}}
+
+        node ->
+          node
+      end)
+
+    {view, gateway} = mount_validation_form(conn, %{wire | nodes: nodes})
+    send_bound_values(view, "70")
+    assert render_async(view, 2_000) =~ "Some values could not be submitted."
+    assert has_element?(view, "#validation-main-node-5 input[value='70']")
+    refute has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+
+    # The field is optional in the form but required by the Action schema.
+    send_bound_values(view, "")
+    assert render_async(view, 2_000) =~ "Some values could not be submitted."
+    refute has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+
+    id = submit_bound(view, gateway, "20")
+    reply_bound(gateway, id, 1, {:result_json, "{}"})
+    assert render_async(view, 2_000) =~ "Changes applied."
+    assert has_element?(view, "#validation-main-node-5 button[disabled]")
+    refute has_element?(view, "#validation-main-node-1 button[disabled]")
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a bound host recovers after a catalog refresh left its main view unloaded", %{conn: conn} do
+    {view, gateway} = mount_validation_form(conn, bound_view("before-withdrawal"))
+    assert has_element?(view, "#validation-main-node-5 button", "Submit")
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: Ecto.UUID.generate(),
+      payload:
+        {:gateway_action_catalog, %V1.GatewayActionCatalog{revision: 2, authoritative: true}}
+    })
+
+    assert_receive {:gateway_ui_request, ^gateway, failed, %{operation: {:render, _}}}, 2_000
+    push_peer_reply(gateway, failed, %UiReply{outcome: {:error_code, :ERROR_CODE_UNAVAILABLE}})
+    assert render_async(view, 2_000) =~ "Gateway content is temporarily unavailable."
+    refute has_element?(view, "#validation-main-node-5 button")
+
+    Phoenix.PubSub.broadcast(
+      Zaq.PubSub,
+      Extension.ui_bindings_topic(),
+      {:extension_ui_bindings_changed, self()}
+    )
+
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:render, _}}}
+
+    advertise_bound(gateway, 3)
+    assert_receive {:gateway_ui_request, ^gateway, restored, %{operation: {:render, _}}}, 2_000
+    wire = put_in(bound_view("after-restoration").action_bindings.provider_catalog_revision, 3)
+    push_peer_reply(gateway, restored, %UiReply{outcome: {:view, wire}})
+    render_async(view, 2_000)
+    assert has_element?(view, "#validation-main-node-5 button", "Submit")
+    refute_received {:gateway_ui_request, ^gateway, _, %{operation: {:discover, _}}}
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
   test "a pending rejection receipt delays only the recovery render", %{conn: conn} do
     {server, gateway} = start_validation_peer(:page, :bound)
     {view, ^gateway} = mount_peer_form(conn, server, gateway, bound_view("original"), nil)

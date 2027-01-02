@@ -8,7 +8,7 @@ defmodule Zaq.Engine.Extension.ProviderFailure do
 
   @derive {Inspect, only: [:code, :effects_may_have_occurred]}
   @enforce_keys [:code, :effects_may_have_occurred, :safe_message]
-  defstruct @enforce_keys ++ [argument_issues: []]
+  defstruct @enforce_keys ++ [argument_issues: [], disclosure: nil]
 
   @max_issues 32
 

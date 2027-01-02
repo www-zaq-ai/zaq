@@ -4,6 +4,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   A local timeout or caller exit releases the waiter, but not the wire
   correlation. Late terminal replies still have to be validated and receipted.
+  Non-UI disclosure checks belong to the process waiting for the reply.
   """
 
   alias Zaq.Engine.Extension.{
@@ -76,8 +77,8 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
          {target, _, _, _, deadline} <- request,
          {:ok, _} <- remaining(exchange.limits, deadline),
          {:ok, entry} <- resolve(exchange.catalog, target),
-         :ok <- permission_admission(entry, from, exchange.catalog.revision, wire),
-         :ok <- authorize_dispatch(target, from, exchange.catalog.revision, wire),
+         :ok <- permission_admission(entry, target, from, exchange.catalog.revision, wire),
+         :ok <- authorize_binding(target, wire),
          {:ok, frame, next} <- dispatch(exchange, request, from, wire, entry) do
       {frame, next}
     else
@@ -97,34 +98,50 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
     end
   end
 
-  defp permission_admission(%{required_permissions: []}, _from, _revision, _wire), do: :ok
+  defp permission_admission(%{required_permissions: []}, _target, _from, _revision, _wire),
+    do: :ok
 
-  defp permission_admission(_entry, from, revision, %{
+  defp permission_admission(_entry, _target, from, revision, %{
+         permission_result:
+           {{from, revision}, {:error, {:provider_access, :permission_denied, _} = denial}},
+         publication: publication,
+         generation: generation
+       }),
+       do: {:error, {:provider_permission_denied, publication, {generation, revision}, denial}}
+
+  defp permission_admission(_entry, _target, from, revision, %{
          permission_result: {{from, revision}, result}
        }),
        do: result
 
-  defp permission_admission(%{required_permissions: keys}, _from, _revision, _wire),
-    do: {:check_permissions, keys}
+  defp permission_admission(
+         %{required_permissions: keys},
+         %{source_authorized?: true},
+         _from,
+         _revision,
+         _wire
+       ),
+       do: {:check_permissions, keys}
 
-  defp permission_admission(_entry, _from, _revision, _wire), do: {:error, :action_not_authorized}
+  defp permission_admission(
+         %{required_permissions: keys},
+         %{ui_authorization: {_, _, _, _}},
+         _from,
+         _revision,
+         _wire
+       ),
+       do: {:check_permissions, keys}
 
-  defp authorize_dispatch(%{ui_authorization: _} = target, _from, _revision, wire),
-    do: authorize(target, wire)
+  defp permission_admission(_entry, _target, _from, _revision, _wire),
+    do: {:error, :action_not_authorized}
 
-  defp authorize_dispatch(_target, from, revision, %{permission_result: {{from, revision}, :ok}}),
-    do: :ok
-
-  defp authorize_dispatch(target, _from, _revision, wire), do: authorize(target, wire)
-
-  defp authorize(%{ui_authorization: auth}, %{authorize_binding: authorize}),
+  defp authorize_binding(%{ui_authorization: auth}, %{authorize_binding: authorize}),
     do: authorize.(auth)
 
-  defp authorize(%{ui_authorization: _}, _wire),
+  defp authorize_binding(%{ui_authorization: _}, _wire),
     do: {:error, :unavailable}
 
-  defp authorize(%{authorize: authorize}, _wire), do: authorize.()
-  defp authorize(_request, _wire), do: :ok
+  defp authorize_binding(_request, _wire), do: :ok
 
   defp dispatch(
          exchange,
@@ -156,7 +173,8 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
       entry = %{
         schema: entry.output_schema,
         revision: exchange.catalog.revision,
-        authorization: Map.take(target, [:authorize, :ui_authorization]),
+        authorization: Map.take(target, [:source_authorized?, :ui_authorization]),
+        generation: generation,
         required_permissions: entry.required_permissions,
         properties: entry.input_schema["properties"],
         relay?: false,
@@ -233,17 +251,29 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   defp disclose({:error, %ProviderFailure{} = failure}, call, revision, wire) do
     if Map.get(wire, :catalog_settled?, true) and call.revision == revision and
-         map_size(call.authorization) > 0 and
-         failure.code not in [:PERMISSION_DENIED, :UNKNOWN_ACTION] and
-         (call.required_permissions == [] or Map.has_key?(call.authorization, :ui_authorization)) and
-         authorize(call.authorization, wire) == :ok do
-      {:error, failure}
+         failure.code not in [:PERMISSION_DENIED, :UNKNOWN_ACTION] do
+      disclose_failure(failure, call, wire)
     else
       {:error, ProviderFailure.reason(failure)}
     end
   end
 
   defp disclose(result, _call, _revision, _wire), do: result
+
+  defp disclose_failure(failure, %{authorization: %{ui_authorization: _} = auth}, wire) do
+    if authorize_binding(auth, wire) == :ok,
+      do: {:error, failure},
+      else: {:error, ProviderFailure.reason(failure)}
+  end
+
+  defp disclose_failure(
+         failure,
+         %{authorization: %{source_authorized?: true}, required_permissions: []} = call,
+         _wire
+       ),
+       do: {:error, %{failure | disclosure: {call.generation, call.revision}}}
+
+  defp disclose_failure(failure, _call, _wire), do: {:error, ProviderFailure.reason(failure)}
 
   @doc "Hands the next receipt to the stream writer and releases the corresponding reservation."
   def take_receipt(exchange) do

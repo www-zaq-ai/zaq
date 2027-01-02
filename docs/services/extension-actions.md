@@ -82,6 +82,10 @@ An authenticated replacement that keeps a key keeps its assignments; retiring
 and reintroducing a key starts without grants.
 Publications may change those links without changing the Action's version.
 An Action with no linked keys has no additional People permission requirement.
+ZAQ checks the Agent, Schedule or Workflow source when it admits an invocation,
+including Actions with no linked keys. Revoking source access prevents later
+invocations. An already admitted call may still dispatch when the other checks
+pass; ZAQ rechecks the source before disclosing a result or sensitive details.
 Before dispatching a protected Action, ZAQ checks every linked definition
 against the current Person and their Everyone/team grants. Existing trusted
 administrator and system bypass applies to the grants check; it does not
@@ -90,9 +94,9 @@ submission and at execution. It does not store a permission verdict.
 
 A local missing-grant error uses `details.type: "permission_denied"` within
 Jido's `execution_error` and lists only the missing keys and labels in
-`details.missing_permissions`. ZAQ includes this list only after verifying the
-caller, source authorization and current Gateway publication. The agent can
-tell the caller what to request from a People administrator.
+`details.missing_permissions`. The calling process includes this list only
+after verifying source authorization and the current Gateway publication.
+The agent can tell the caller what to request from a People administrator.
 `action_not_authorized`, `permission_unavailable` and
 `authorization_unavailable` explain other pre-dispatch failures without naming
 permissions. These errors are non-retryable.

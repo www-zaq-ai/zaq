@@ -149,7 +149,7 @@ defmodule Zaq.Engine.Extension.ProviderValidationTest do
       key: "gateway.test.read",
       version: "1",
       contract: ProviderCatalog.contract(entry),
-      authorize: fn -> :ok end
+      source_authorized?: true
     }
 
     request =

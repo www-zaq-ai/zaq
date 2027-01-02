@@ -75,6 +75,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
        notify_mutation?: false,
        main: nil,
        drawer: nil,
+       binding_recovery: nil,
        confirmation: nil,
        pending: nil,
        feedback: nil,
@@ -88,7 +89,8 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   def update(%{catalog_changed: server}, socket) do
     if (is_nil(server) or socket.assigns.server in [nil, server]) && socket.assigns.actor do
-      {:ok, reload(socket, socket.assigns.page_request)}
+      runtime = get_in(socket.assigns.binding_recovery, [:runtime])
+      {:ok, reload(socket, socket.assigns.page_request, runtime)}
     else
       {:ok, socket}
     end
@@ -97,10 +99,24 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def update(%{action_catalog_changed: server}, socket) do
     next =
       cond do
-        is_nil(socket.assigns.actor) -> socket
-        action_bound?(socket.assigns.main, server) -> reload(socket, socket.assigns.page_request)
-        action_bound?(socket.assigns.drawer, server) -> close_drawer(socket)
-        true -> socket
+        is_nil(socket.assigns.actor) ->
+          socket
+
+        action_bound?(socket.assigns.main, server) ->
+          reload(socket, socket.assigns.page_request, server)
+
+        match?(%{runtime: ^server}, socket.assigns.binding_recovery) ->
+          if socket.assigns.pending do
+            assign(socket, :binding_recovery, %{runtime: server, retry?: true})
+          else
+            reload(socket, socket.assigns.page_request, server)
+          end
+
+        action_bound?(socket.assigns.drawer, server) ->
+          close_drawer(socket)
+
+        true ->
+          socket
       end
 
     {:ok, next}
@@ -503,12 +519,35 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   def handle_async({:extension_ui, ref}, result, socket) do
     case socket.assigns.pending do
       %{ref: ^ref} = pending ->
-        {:noreply, apply_result(set_pending(socket, nil), pending, result)}
+        {:noreply, apply_current_result(set_pending(socket, nil), pending, result)}
 
       _ ->
         {:noreply, discard_result(socket, result)}
     end
   end
+
+  defp apply_current_result(
+         %{assigns: %{binding_recovery: recovery}} = socket,
+         %{operation: :render, surface: :main} = pending,
+         result
+       )
+       when not is_nil(recovery) do
+    case result do
+      {:ok, {_, _, _, {:error, reason}}} when reason in [:unauthorized, :ERROR_CODE_DENIED] ->
+        apply_result(socket, pending, result)
+
+      _ when recovery.retry? ->
+        socket
+        |> discard_result(result)
+        |> reload(socket.assigns.page_request, recovery.runtime)
+
+      _ ->
+        socket = apply_result(socket, pending, result)
+        assign(socket, :binding_recovery, if(is_nil(socket.assigns.main), do: recovery))
+    end
+  end
+
+  defp apply_current_result(socket, pending, result), do: apply_result(socket, pending, result)
 
   defp submission(_socket, entry, form_id, :FORM_VALUES, params) do
     fields = Map.get(params, Submission.field_namespace(entry.view, form_id), %{})
@@ -546,12 +585,15 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp remember_edits(socket, _surface, _entry, _form_id, _submission), do: socket
 
-  defp reload(socket, request) do
+  defp reload(socket, request, recover_runtime \\ nil) do
     socket
     |> clear_views()
-    |> assign(:page_request, request)
+    |> assign(page_request: request, binding_recovery: recovery_for(recover_runtime))
     |> load(request, :main)
   end
+
+  defp recovery_for(nil), do: nil
+  defp recovery_for(runtime), do: %{runtime: runtime, retry?: false}
 
   defp navigate(%{assigns: %{navigation: :page_route}} = socket, target) do
     case PageRoute.path(target) do
@@ -567,7 +609,7 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
     |> release_view(socket.assigns.main)
     |> release_view(socket.assigns.drawer)
     |> set_pending(nil)
-    |> assign(main: nil, drawer: nil, confirmation: nil, feedback: nil)
+    |> assign(main: nil, drawer: nil, binding_recovery: nil, confirmation: nil, feedback: nil)
   end
 
   defp close_drawer(socket) do
@@ -694,13 +736,23 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
 
   defp apply_result(
          socket,
-         %{surface: surface, node_id: id} = pending,
+         %{surface: _, node_id: _} = pending,
          {:ok, {_, _, _, {:error, {:field_errors, messages}}}}
        ) do
     socket
-    |> update(surface, &%{&1 | spent: MapSet.delete(&1.spent, id)})
+    |> rearm_control(pending)
     |> assign(:receipt, nil)
     |> show_field_errors(pending, messages)
+  end
+
+  defp apply_result(
+         socket,
+         %{operation: :interact} = pending,
+         {:ok, {_, _, _, {:error, {:invalid_submission, _reason}}}}
+       ) do
+    socket
+    |> rearm_control(pending)
+    |> put_error(:invalid_argument)
   end
 
   defp apply_result(
@@ -958,6 +1010,10 @@ defmodule ZaqWeb.Components.ExtensionUI.Host do
   end
 
   defp spend_control(socket, _pending), do: socket
+
+  defp rearm_control(socket, %{surface: surface, node_id: id}) do
+    update(socket, surface, &%{&1 | spent: MapSet.delete(&1.spent, id)})
+  end
 
   defp gesture(
          %{assigns: %{pending: nil, confirmation: nil, externally_blocked?: false} = assigns},

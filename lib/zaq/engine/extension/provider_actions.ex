@@ -2,6 +2,8 @@ defmodule Zaq.Engine.Extension.ProviderActions do
   @moduledoc """
   Authorizes catalog discovery and exact provider Action references. The peer
   never chooses the local Jido callback or the ZAQ execution principal.
+  Invocation admission checks the source grant; the caller checks it again
+  before disclosing results or sensitive details.
   """
 
   alias Jido.Action.Catalog.Entry
@@ -132,22 +134,11 @@ defmodule Zaq.Engine.Extension.ProviderActions do
         |> Map.put(:authorize, fn -> verify_source(source, reference, actor, skip?) end)
         |> Map.put(:permission_actor, {actor, skip?})
 
-      target
-      |> Extension.provider_execute(params, context)
-      |> disclose_result(target.authorize)
+      Extension.provider_execute(target, params, context)
     end
   end
 
   defp request(_, _actor, _skip?), do: {:error, :invalid_argument}
-
-  defp disclose_result({:ok, _} = result, authorize) do
-    case authorize.() do
-      :ok -> result
-      {:error, _} -> {:error, :outcome_unknown}
-    end
-  end
-
-  defp disclose_result(result, _authorize), do: result
 
   defp verify_source(source, reference, actor, skip?) do
     case authorize(source, reference, actor, skip?) do

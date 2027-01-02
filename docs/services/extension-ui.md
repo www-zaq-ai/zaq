@@ -31,8 +31,9 @@ to use `ui.v1`.
 
 When the external Action catalog changes, ZAQ invalidates stale UI Action
 bindings. Back Office hosts reload affected main views without rediscovering
-the UI manifest or replaying a write. An affected drawer closes; opening it
-again requires a fresh authorized gesture.
+the UI manifest or replaying a write. If the read fails, a later catalog change
+from the same runtime triggers another authorized read for that host. An
+affected drawer closes; opening it again requires a fresh authorized gesture.
 
 ### Validation feedback
 
@@ -40,6 +41,9 @@ Gateway authors operator notices and field messages. The host displays an
 explicit `notice_content` using its supplied tone. For a `NOT_EXECUTED` receipt
 without item results, a notice or inline errors replace the generic warning.
 The submitting control stays consumed.
+If ZAQ rejects a bound form locally before reserving its write, the operator
+can correct the form and submit it again. A rejection after dispatch follows
+the receipt and fresh-control rules below.
 
 ZAQ offers `validation.v1` once whenever it offers `ui.v1` or
 `actions.providers.v1`. Gateway must select it exactly once on a managed

@@ -23,6 +23,7 @@ defmodule Zaq.Engine.Extension do
     ExternalActionContext,
     Health,
     Protocol,
+    ProviderAccessFailure,
     ProviderCatalog,
     ProviderCatalogSync,
     ProviderContracts,
@@ -114,15 +115,62 @@ defmodule Zaq.Engine.Extension do
   def provider_execute(target, params, context, opts \\ []) do
     deadline = System.monotonic_time(:millisecond) + @provider_call_timeout
     mode = Keyword.get(opts, :mode, :SYNC)
+    server = runtime(opts)
+    {authorize, target} = Map.pop(target, :authorize)
+    target = Map.put(target, :source_authorized?, is_function(authorize, 0))
 
-    GenServer.call(
-      runtime(opts),
+    server
+    |> GenServer.call(
       {:provider_execute, target, params, context, mode, deadline},
       @provider_call_timeout + 1_000
     )
+    |> disclose_provider_result(authorize, server)
   catch
     :exit, {:noproc, _} -> {:error, :unavailable}
     :exit, _ -> {:error, :outcome_unknown}
+  end
+
+  defp disclose_provider_result({:ok, _} = result, authorize, _server)
+       when is_function(authorize, 0) do
+    if authorize.() == :ok, do: result, else: {:error, :outcome_unknown}
+  end
+
+  defp disclose_provider_result(
+         {:error, %ProviderFailure{disclosure: {_, _} = token} = failure},
+         authorize,
+         server
+       ) do
+    if authorize.() == :ok and current_provider_reply?(server, token) do
+      {:error, %{failure | disclosure: nil}}
+    else
+      {:error, ProviderFailure.reason(failure)}
+    end
+  end
+
+  defp disclose_provider_result(
+         {:error, {:provider_permission_denied, publication, token, denial}},
+         authorize,
+         server
+       ) do
+    with :ok <- authorize.(),
+         true <- ProviderContracts.current_publication?(publication),
+         true <- current_provider_reply?(server, token) do
+      {:error, denial}
+    else
+      {:error, :action_not_authorized} = error -> error
+      _ -> ProviderAccessFailure.failure(:authorization_unavailable)
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, DBConnection.OwnershipError, Postgrex.Error] ->
+      ProviderAccessFailure.failure(:authorization_unavailable)
+  end
+
+  defp disclose_provider_result(result, _authorize, _server), do: result
+
+  defp current_provider_reply?(server, token) do
+    GenServer.call(server, {:current_provider_reply?, token}, 500)
+  catch
+    :exit, _ -> false
   end
 
   @doc "Dispatches a reserved BO binding without accepting a caller-supplied target or arguments."
@@ -291,6 +339,14 @@ defmodule Zaq.Engine.Extension do
 
   def handle_call(:provider_permission_snapshot, _from, state) do
     {:reply, live_permission_snapshot(state), state}
+  end
+
+  def handle_call({:current_provider_reply?, token}, _from, state) do
+    current? =
+      state.phase == :ready and state.role == :active and is_nil(state.catalog_sync) and
+        token == {state.generation, state.provider.catalog.revision}
+
+    {:reply, current?, state}
   end
 
   def handle_call({:provider_origin, generation}, _from, %{generation: generation} = state),
@@ -1665,6 +1721,7 @@ defmodule Zaq.Engine.Extension do
         generation: state.generation,
         limit: state.max_envelope_bytes,
         other_usage: usage,
+        publication: state.provider_publication,
         permission_result: permission_result
       })
 
@@ -1690,7 +1747,7 @@ defmodule Zaq.Engine.Extension do
 
     task =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
-        {token, ProviderPermissions.check(target, keys, definitions, publication)}
+        {token, ProviderPermissions.check_grants(target, keys, definitions, publication)}
       end)
 
     %{state | provider_permission_check: task}

@@ -10,30 +10,6 @@ defmodule Zaq.Engine.Extension.ProviderPermissions do
   alias Zaq.Engine.Extension.{ProviderAccessFailure, ProviderContracts}
   alias Zaq.Engine.Extension.UI.Access
 
-  def check(target, keys, definitions, publication) do
-    with :ok <- authorize_source(target) do
-      target
-      |> check_grants(keys, definitions, publication)
-      |> verify_disclosure(target, publication)
-    end
-  rescue
-    _ in [DBConnection.ConnectionError, DBConnection.OwnershipError, Postgrex.Error] ->
-      ProviderAccessFailure.failure(:authorization_unavailable)
-  end
-
-  defp verify_disclosure(
-         {:error, {:provider_access, :permission_denied, _}} = denial,
-         target,
-         publication
-       ) do
-    # An agent's configured grant can be revoked while the People query runs.
-    with :ok <- authorize_source(target),
-         :ok <- verify_publication(publication),
-         do: denial
-  end
-
-  defp verify_disclosure(result, _target, _publication), do: result
-
   @doc "Checks the People gate for a caller whose source authorization has already succeeded."
   def check_grants(_target, [], _definitions, _publication), do: :ok
 
@@ -96,10 +72,6 @@ defmodule Zaq.Engine.Extension.ProviderPermissions do
 
   defp project_decision({:error, code}, _definitions), do: ProviderAccessFailure.failure(code)
   defp project_decision(:ok, _definitions), do: :ok
-
-  defp authorize_source(%{ui_authorization: {_, _, _, _}}), do: :ok
-  defp authorize_source(%{authorize: authorize}) when is_function(authorize, 0), do: authorize.()
-  defp authorize_source(_target), do: {:error, :action_not_authorized}
 
   defp check_actor(%{permission_actor: {%{kind: :system}, true}}, _keys), do: :ok
 
