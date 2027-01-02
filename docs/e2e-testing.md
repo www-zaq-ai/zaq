@@ -433,6 +433,37 @@ reach the test browser over its private process stdin, with no test-only public
 endpoint. No database reset, E2E bootstrap, external delivery, or Agent/LLM call
 is used. The fixture rolls back on completion.
 
+### Gateway permissions in the People matrix
+
+Run the Gateway permissions case separately from the native-only People spec.
+Use the normal Playwright assets and database bootstrap with an isolated
+`MIX_TEST_PARTITION`. Build the managed Rust provider fixture described in
+[Extension Action tests](services/extension-actions.md#verification-and-http-scope).
+
+Start the fixture in a fresh private directory with
+`GATEWAY_PROVIDER_FIXTURE_ROOT` pointing there and
+`GATEWAY_PROVIDER_FIXTURE_PERMISSIONS=1`; run its test executable with
+`--ignored --exact managed_provider_fixture --nocapture`. Set
+`ZAQ_EXTENSION_SHARED_ROOT` to the same directory for Playwright's Phoenix
+server. Export the disposable fixture's PID and output log path as
+`E2E_GATEWAY_PERMISSION_FIXTURE_PID` and `E2E_GATEWAY_PERMISSION_FIXTURE_LOG`.
+The case signals only that fixture to exercise withdrawal, restoration and
+authoritative catalog changes.
+
+On a fresh, isolated permissions database, `E2E_PRESERVE_STATE=1` skips the
+unrelated ingestion reset. The browser case creates its own team and restores
+the fixture's original permission catalog before it completes.
+
+```sh
+cd test/e2e
+npx playwright test specs/people.spec.js --grep '@gateway-permissions' \
+  --project=journeys-chromium --project=journeys-firefox --project=journeys-webkit
+```
+
+Stop the fixture after the run. The scenario covers browser management of
+Gateway grants; the paired provider tests cover whether those grants authorize
+an Action invocation.
+
 Each of the three engines runs the entire journey at 390px and 1280px. Fixtures
 use separate Person identities per engine/viewport and sandbox-scoped send limits.
 The journey covers mobile/desktop presentation, email request, incorrect-code

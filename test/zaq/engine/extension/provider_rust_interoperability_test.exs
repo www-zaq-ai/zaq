@@ -8,6 +8,7 @@ defmodule Zaq.Engine.Extension.ProviderRustInteroperabilityTest do
   import Zaq.SystemConfigFixtures, only: [ai_credential_fixture: 1]
 
   alias Jido.Tools.Basic.Increment
+  alias Zaq.Accounts.{People, PeoplePermissions}
   alias Zaq.Agent.{Factory, ServerManager}
   alias Zaq.Agent.Skills
   alias Zaq.Agent.Tools.ActionContract
@@ -38,17 +39,23 @@ defmodule Zaq.Engine.Extension.ProviderRustInteroperabilityTest do
   @write "gateway.test.write"
   @schedule "gateway.test.schedule"
 
-  setup do
+  setup ctx do
     stub(Zaq.NodeRouterMock, :dispatch, &NodeRouter.dispatch/1)
     root = Path.join(System.tmp_dir!(), "zg-#{System.unique_integer([:positive])}")
     env = [{~c"GATEWAY_PROVIDER_FIXTURE_ROOT", String.to_charlist(root)}]
+
+    env =
+      if ctx[:gateway_permissions],
+        do: [{~c"GATEWAY_PROVIDER_FIXTURE_PERMISSIONS", ~c"1"} | env],
+        else: env
 
     gateway =
       Rust.start!(root,
         binary: System.fetch_env!("GATEWAY_PROVIDER_FIXTURE_BINARY"),
         socket_path: "gateway.sock",
         args: ["--ignored", "--exact", "managed_provider_fixture", "--nocapture"],
-        env: env
+        env: env,
+        notify: if(ctx[:gateway_permissions], do: self())
       )
 
     on_exit(fn ->
@@ -65,6 +72,7 @@ defmodule Zaq.Engine.Extension.ProviderRustInteroperabilityTest do
     ]
 
     runtime = start_supervised!({Extension, opts})
+    expected_actions = if ctx[:gateway_permissions], do: 7, else: 3
 
     previous_runtime = Application.get_env(:zaq, :extension_runtime)
     Application.put_env(:zaq, :extension_runtime, runtime)
@@ -80,7 +88,7 @@ defmodule Zaq.Engine.Extension.ProviderRustInteroperabilityTest do
     assert {:ok, %{@read => _, @write => _, @schedule => _}} =
              await(fn ->
                case Extension.provider_catalog(server: runtime) do
-                 {:ok, entries} = reply when map_size(entries) == 3 -> reply
+                 {:ok, entries} = reply when map_size(entries) == expected_actions -> reply
                  _ -> nil
                end
              end)
@@ -351,6 +359,177 @@ defmodule Zaq.Engine.Extension.ProviderRustInteroperabilityTest do
              end)
 
     assert %{"ok" => true, "writes" => 0} = run_workflow(@read, %{})
+  end
+
+  @tag :gateway_permissions
+  test "a configured agent receives a missing grant in the next model turn", %{runtime: runtime} do
+    {reference, export} = entry("gateway.reports.run_export")
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, "gateway.reports.read")
+    {:ok, person} = People.create_person(%{full_name: "Report reader"})
+    model = "gpt-4.1-mini"
+    parent = self()
+
+    {_server, endpoint} =
+      OpenAIStub.start!(
+        fn _conn, body ->
+          case MultiAgentOpenAIStub.tool_results(body) do
+            [] ->
+              {200,
+               MultiAgentOpenAIStub.tool_calls_sse(
+                 [{export.name, %{}, "denied_export", "fc_denied_export"}],
+                 model
+               )}
+
+            results ->
+              send(parent, {:model_tool_results, results})
+              {200, MultiAgentOpenAIStub.text_sse("Done.", model)}
+          end
+        end,
+        parent
+      )
+
+    credential =
+      ai_credential_fixture(%{provider: "openai", endpoint: endpoint, api_key: "test-key"})
+
+    agent =
+      scheduling_agent_fixture([reference], %{
+        credential_id: credential.id,
+        model: model,
+        model_max_context_tokens: 32_000
+      })
+
+    actor = %{person: %{id: person.id}, configured_agent_id: agent.id}
+    server_id = "paired-denial-#{agent.id}"
+    on_exit(fn -> ServerManager.stop_server(agent, server_id) end)
+    assert {:ok, server} = ServerManager.ensure_server(agent, server_id, nil, actor: actor)
+
+    writer = :sys.get_state(runtime).writer.pid
+    :erlang.trace(writer, true, [:receive])
+    assert {:ok, request} = Factory.ask_with_config(server, "Export reports", agent)
+    assert {:ok, "Done."} = Factory.await(request, timeout: 10_000)
+
+    assert_received {:model_tool_results,
+                     [
+                       %{
+                         call_id: "denied_export",
+                         output: %{
+                           "ok" => false,
+                           "error" => %{
+                             "type" => "execution_error",
+                             "retryable?" => false,
+                             "message" => message,
+                             "details" => %{
+                               "type" => "permission_denied",
+                               "missing_permissions" => [
+                                 %{"key" => "gateway.reports.export", "label" => "Export reports"}
+                               ]
+                             }
+                           }
+                         }
+                       }
+                     ]}
+
+    assert message =~ "administrator"
+
+    refute_received {:trace, ^writer, :receive,
+                     {:write, %{payload: {:provider_action_request, _}}}}
+
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, "gateway.reports.export")
+    assert {:ok, %{"export" => 1}} = ActionContract.execute(export, %{}, %{actor: actor})
+  end
+
+  @tag :gateway_permissions
+  test "ZAQ grants govern protected Execute across real Gateway catalog changes", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    read = "gateway.reports.read"
+    export = "gateway.reports.export"
+    list = "gateway.reports.list"
+    {read_ref, read_action} = entry(list)
+    {export_ref, export_action} = entry("gateway.reports.run_export")
+    {control_ref, control} = entry("gateway.reports.control")
+    agent = scheduling_agent_fixture([read_ref, export_ref, control_ref])
+    {:ok, team} = People.create_team(%{name: "Report export"})
+    {:ok, person} = People.create_person(%{full_name: "Report reader", team_ids: [team.id]})
+    context = %{actor: %{person: %{id: person.id}, configured_agent_id: agent.id}}
+    run = fn action -> ActionContract.execute(action, %{}, context) end
+    writer = :sys.get_state(runtime).writer.pid
+    :erlang.trace(writer, true, [:receive])
+
+    assert {:error, _} = run.(read_action)
+
+    refute_received {:trace, ^writer, :receive,
+                     {:write, %{payload: {:provider_action_request, _}}}}
+
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, read)
+    assert {:ok, %{"list" => 1}} = run.(read_action)
+    assert {:error, _} = run.(export_action)
+    assert {:ok, %{"export" => 0}} = run.(control)
+    assert {:ok, grant} = PeoplePermissions.grant_external({:team, team.id}, export)
+    assert {:ok, %{"export" => 1}} = run.(export_action)
+
+    generation = :sys.get_state(runtime).generation
+    assert Rust.rotate_providers(gateway)
+
+    await_permission_snapshot(runtime, fn _ ->
+      state = :sys.get_state(runtime)
+      state.generation != generation and is_nil(state.alternate)
+    end)
+
+    assert grant in PeoplePermissions.list_external_grants()
+    assert {:ok, %{"export" => 2}} = run.(export_action)
+
+    assert Rust.advance_provider_permissions(gateway)
+
+    await_permission_snapshot(runtime, fn snapshot ->
+      snapshot.permissions[read].label == "Read reports (updated)"
+    end)
+
+    assert grant in PeoplePermissions.list_external_grants()
+
+    assert Rust.advance_provider_permissions(gateway)
+    await_permission_snapshot(runtime, &(length(&1.entries[list].required_permissions) == 2))
+    assert {:ok, 1} = PeoplePermissions.revoke_external({:team, team.id}, export)
+    assert {:error, _} = run.(read_action)
+    assert {:ok, %{"list" => 1}} = run.(control)
+
+    assert Rust.advance_provider_permissions(gateway)
+    await_permission_snapshot(runtime, &(&1.entries[list].required_permissions == []))
+    assert {:ok, 1} = PeoplePermissions.revoke_external(:everyone, read)
+    assert {:ok, %{"list" => 2}} = run.(read_action)
+
+    assert {:ok, old_grant} = PeoplePermissions.grant_external({:team, team.id}, export)
+    assert Rust.advance_provider_permissions(gateway)
+    await_permission_snapshot(runtime, &(not &1.permissions[export].available))
+    assert old_grant in PeoplePermissions.list_external_grants()
+    assert Rust.advance_provider_permissions(gateway)
+    await_permission_snapshot(runtime, &(not Map.has_key?(&1.permissions, export)))
+    refute old_grant in PeoplePermissions.list_external_grants()
+    assert Rust.advance_provider_permissions(gateway)
+    await_rust_stage(gateway, "Invalid")
+    assert Rust.advance_provider_permissions(gateway)
+    await_permission_snapshot(runtime, &Map.has_key?(&1.permissions, export))
+    assert {:error, _} = run.(export_action)
+    assert {:ok, %{"export" => 2}} = run.(control)
+  end
+
+  defp await_rust_stage(gateway, stage) do
+    receive do
+      {:gateway_binary_output, ^gateway, bytes} ->
+        unless bytes =~ "Permission fixture stage: #{stage}", do: await_rust_stage(gateway, stage)
+    after
+      2_000 -> flunk("Gateway fixture did not report #{stage}")
+    end
+  end
+
+  defp await_permission_snapshot(runtime, expected?) do
+    await(fn ->
+      with {:ok, snapshot} <- Extension.provider_permission_snapshot(server: runtime),
+           true <- expected?.(snapshot) do
+        snapshot
+      else
+        _ -> nil
+      end
+    end)
   end
 
   test "a replacement Gateway schedule fences the previously picked-up job" do

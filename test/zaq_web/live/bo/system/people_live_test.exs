@@ -249,6 +249,46 @@ defmodule ZaqWeb.Live.BO.System.PeopleLiveTest do
     assert has_element?(view, "#people-permissions-table")
   end
 
+  test "Gateway definitions are grouped, escaped and allow only revocation while offline", %{
+    conn: conn
+  } do
+    read = %{
+      key: "gateway.database.read",
+      label: "Read database <schemas>",
+      description: "Read external schemas",
+      category: "Database",
+      display_order: 10,
+      available: true
+    }
+
+    register = %{
+      read
+      | key: "gateway.database.register",
+        label: "Register database schemas",
+        display_order: 20
+    }
+
+    assert {:ok, _} = PeoplePermissions.replace_external_definitions([register, read])
+    assert [read_row, register_row] = PeoplePermissions.list_external_definitions()
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, read.key)
+
+    {:ok, view, _} = live(conn, ~p"/bo/people")
+    html = render_click(view, "switch_tab", %{"tab" => "permissions"})
+    assert html =~ "Gateway — Database"
+    assert html =~ "Read database &lt;schemas&gt;"
+    assert html =~ "Register database schemas"
+    assert has_element?(view, "#permission-everyone-access_profile")
+
+    read_switch = "#permission-everyone-gateway-#{read_row.id}"
+    register_switch = "#permission-everyone-gateway-#{register_row.id}"
+    assert has_element?(view, read_switch <> "[checked]:not([disabled])")
+    assert has_element?(view, register_switch <> "[disabled]:not([checked])")
+
+    view |> element(read_switch) |> render_click()
+    assert has_element?(view, read_switch <> "[disabled]:not([checked])")
+    assert PeoplePermissions.list_external_grants() == []
+  end
+
   test "permissions matrix works with only Everyone and person selection returns to People", %{
     conn: conn
   } do

@@ -135,7 +135,7 @@ defmodule Zaq.Engine.Extension.ProviderValidationTest do
     keys = ~w(count name) ++ Enum.map(1..33, &"key_#{&1}")
     properties = Map.new(keys, &{&1, %{"type" => "string"}})
     schema = %{"type" => "object", "properties" => properties, "required" => []}
-    entry = %{version: "1", input_schema: schema, output_schema: schema}
+    entry = %{version: "1", input_schema: schema, output_schema: schema, required_permissions: []}
     catalog = %ProviderCatalog{revision: 1, entries: %{"gateway.test.read" => entry}}
     exchange = %ProviderExchange{catalog: catalog, limits: limits}
     {%{request_id: id}, active, ref} = enqueue(exchange, mode)

@@ -1,6 +1,7 @@
 defmodule Zaq.Engine.Extension.ProviderContractsTest do
   use Zaq.DataCase, async: true
 
+  alias Zaq.Accounts.PeoplePermissions
   alias Zaq.Engine.Extension.{ProviderCatalog, ProviderContracts}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
@@ -56,11 +57,59 @@ defmodule Zaq.Engine.Extension.ProviderContractsTest do
     assert :ok = ProviderContracts.pin(catalog(declaration(@key, "1", described)))
   end
 
+  test "a replacement publisher retains grants and fences a late destructive snapshot" do
+    old = ProviderContracts.publication_generation()
+    current = ProviderContracts.publication_generation()
+    key = "gateway.inventory.read"
+    initial = permission_catalog(key)
+
+    assert :ok = ProviderContracts.publish(initial, old)
+    assert {:ok, grant} = PeoplePermissions.grant_external(:everyone, key)
+    assert :ok = ProviderContracts.publish(initial, current)
+    assert PeoplePermissions.list_external_grants() == [grant]
+
+    retired = %{initial | permissions: %{}}
+    assert {:error, :invalid_envelope} = ProviderContracts.publish(retired, old)
+    assert PeoplePermissions.list_external_grants() == [grant]
+
+    assert :ok = ProviderContracts.publish(retired, current)
+    assert :ok = ProviderContracts.publish(initial, current)
+    assert PeoplePermissions.list_external_grants() == []
+    assert [%{id: id}] = PeoplePermissions.list_external_definitions()
+    refute id == grant.permission_id
+  end
+
+  test "reconciliation rolls back pins and publisher fencing on invalid persistence" do
+    old = ProviderContracts.publication_generation()
+    candidate = ProviderContracts.publication_generation()
+    key = "gateway.inventory.read"
+    initial = permission_catalog(key)
+    assert :ok = ProviderContracts.publish(initial, old)
+
+    invalid = %{initial | permissions: %{key => %{initial.permissions[key] | category: ""}}}
+    assert {:error, :invalid_envelope} = ProviderContracts.publish(invalid, candidate)
+    assert :ok = ProviderContracts.publish(initial, old)
+    assert [%{key: ^key, category: "Inventory"}] = PeoplePermissions.list_external_definitions()
+  end
+
+  defp permission_catalog(key) do
+    definition = %{
+      key: key,
+      label: "Read inventory",
+      description: "Lists items",
+      category: "Inventory",
+      display_order: 10,
+      available: true
+    }
+
+    %ProviderCatalog{revision: 1, authoritative?: true, permissions: %{key => definition}}
+  end
+
   defp catalog(actions) do
     {:ok, catalog} =
       ProviderCatalog.replace(
         %ProviderCatalog{},
-        %GatewayActionCatalog{revision: 1, actions: List.wrap(actions)},
+        %GatewayActionCatalog{revision: 1, actions: List.wrap(actions), authoritative: true},
         false
       )
 

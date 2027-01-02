@@ -11,6 +11,7 @@ defmodule Zaq.Contracts do
       DocumentSelection,
       EmbeddedChunks,
       ExternalAction,
+      ExternalPermission,
       MessageTimestamp,
       Record,
       Record.Provenance,

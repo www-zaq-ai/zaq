@@ -150,8 +150,7 @@ defmodule Zaq.MixProject do
       # {:nostrum, "~> 0.10", only: [:dev, :prod]}
       {:jido_chat_telegram,
        github: "jat10/jido_chat_telegram", branch: "fix/telegram-replies-bug"},
-      {:jido_ai,
-       github: "jfayad/jido_ai", branch: "feat/catalog-tool-execution-budgets", override: true},
+      {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
       {:zoi, "~> 0.20.0", override: true},
       {:jido_mcp, "~> 1.1.0"},
       {:jido_studio, github: "agentjido/jido_studio"},

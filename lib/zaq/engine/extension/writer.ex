@@ -42,6 +42,10 @@ defmodule Zaq.Engine.Extension.Writer do
         send(owner, {:extension_sent, generation})
         write_loop(owner, monitor, generation, stream)
 
+      {:reject, frame} ->
+        stream |> GRPC.Stub.send_request(frame) |> GRPC.Stub.end_stream()
+        :ok
+
       {:DOWN, ^monitor, :process, ^owner, _reason} ->
         :ok
 

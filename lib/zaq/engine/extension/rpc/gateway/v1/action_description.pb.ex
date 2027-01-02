@@ -15,6 +15,8 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ActionDescription do
     json_name: "outputSchemaJson"
   )
 
+  field(:required_permissions, 4, repeated: true, type: :string, json_name: "requiredPermissions")
+
   field(:provider_access, 5,
     proto3_optional: true,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.ProviderAccess,

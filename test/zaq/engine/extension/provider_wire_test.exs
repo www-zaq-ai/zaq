@@ -118,6 +118,24 @@ defmodule Zaq.Engine.Extension.ProviderWireTest do
              round_trip(frames["withdraw"], GatewayEnvelope)
   end
 
+  test "Gateway permission fixtures preserve authority, independent declarations and all-of links" do
+    frames = reciprocal_frames()
+
+    assert {:gateway_action_catalog, %GatewayActionCatalog{authoritative: true} = wire} =
+             round_trip(frames["permissions"], GatewayEnvelope)
+
+    definitions = Map.new(wire.permissions, &{&1.key, &1})
+    assert definitions["gateway.reports.read"].available
+    refute definitions["gateway.reports.manage"].available
+
+    assert [[], ~w(gateway.reports.export gateway.reports.read)] =
+             Enum.map(wire.actions, & &1.required_permissions)
+
+    assert {:gateway_action_catalog,
+            %GatewayActionCatalog{authoritative: true, actions: [], permissions: []}} =
+             round_trip(frames["permissions-removed"], GatewayEnvelope)
+  end
+
   test "reverse Execute carries explicit context, revision, false and zero" do
     for mode <- [:SYNC, :ASYNC], context <- [%{}, %{is_dm: false, workflow_step_index: 0}] do
       context = struct!(ExternalActionContext, context)

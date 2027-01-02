@@ -6,24 +6,30 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
   import Zaq.ActionScheduleFixtures
   import Zaq.SystemConfigFixtures, only: [ai_credential_fixture: 1]
 
+  alias Jido.Action.Error
+  alias Jido.Action.Error.ExecutionFailureError
   alias Jido.AI.Reasoning.ReAct
   alias Jido.AI.Turn
   alias Jido.Tools.Basic.Increment
+  alias Zaq.Accounts.{People, PeoplePermissions}
   alias Zaq.ActionCatalog
   alias Zaq.Agent.{Factory, ServerManager}
   alias Zaq.Agent.Skills
   alias Zaq.Agent.Tools.{ActionContract, Registry}
+  alias Zaq.Agent.Tools.Workflow.ScheduleAction
   alias Zaq.Contracts.ExternalAction, as: ExternalActionContract
   alias Zaq.Engine.ActionSchedules
   alias Zaq.Engine.ActionSchedules.Worker
   alias Zaq.Engine.Extension
+  alias Zaq.Engine.PeopleGateway
 
   alias Zaq.Engine.Extension.{
     ActionProtocol,
     Credentials,
     ExternalAction,
     ProviderCatalog,
-    ProviderExchange
+    ProviderExchange,
+    ProviderPermissions
   }
 
   alias Zaq.Engine.Workflows
@@ -42,6 +48,7 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     ActionRequest,
     ExecuteAction,
     ExternalActionContext,
+    ExternalPermission,
     GatewayActionCatalog,
     GatewayEnvelope,
     GatewayHello,
@@ -642,6 +649,346 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
              end)
   end
 
+  test "a same-version permission change is checked before sending an Execute frame", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    action = declaration()
+    advertise(gateway, 1, [action])
+    target = target(runtime)
+    key = "gateway.test.read"
+
+    permission = %ExternalPermission{
+      key: key,
+      label: "Read",
+      description: "Reads test data",
+      category: "Testing",
+      available: true
+    }
+
+    advertise(gateway, 2, [%{action | required_permissions: [key]}], [permission])
+
+    assert :ok =
+             await(fn ->
+               case Extension.provider_catalog(server: runtime) do
+                 {:ok, %{^key => %{required_permissions: [^key]}}} -> :ok
+                 _ -> nil
+               end
+             end)
+
+    assert {:error, :action_not_authorized} =
+             Extension.provider_execute(target, %{}, %ExternalActionContext{}, server: runtime)
+
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a standby catalog retains assignments but authoritative omission retires them", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    key = "gateway.test.read"
+
+    permission = %ExternalPermission{
+      key: key,
+      label: "Read",
+      description: "Reads test data",
+      category: "Testing",
+      available: true
+    }
+
+    advertise(gateway, 1, [declaration()], [permission])
+    _ = target(runtime)
+    assert {:ok, grant} = PeoplePermissions.grant_external(:everyone, key)
+
+    push(
+      gateway,
+      Ecto.UUID.generate(),
+      {:gateway_action_catalog, %GatewayActionCatalog{revision: 2}}
+    )
+
+    await(fn -> Extension.provider_catalog(server: runtime) == {:ok, %{}} || nil end)
+    assert PeoplePermissions.list_external_grants() == [grant]
+
+    advertise(gateway, 3, [declaration()], [permission])
+    _ = target(runtime)
+    assert PeoplePermissions.list_external_grants() == [grant]
+
+    advertise(gateway, 4, [])
+    await(fn -> PeoplePermissions.list_external_definitions() == [] || nil end)
+    assert PeoplePermissions.list_external_definitions() == []
+    assert PeoplePermissions.list_external_grants() == []
+  end
+
+  test "a configured Agent must have its tool grant and all current Person grants", ctx do
+    %{gateway: gateway, runtime: runtime} = ctx
+    read = "gateway.test.read"
+    register = "gateway.test.register"
+
+    permissions =
+      for key <- [read, register] do
+        %ExternalPermission{
+          key: key,
+          label: key,
+          description: "Test permission",
+          category: "Testing",
+          available: true
+        }
+      end
+
+    advertise(
+      gateway,
+      1,
+      [%{declaration() | required_permissions: [read, register]}],
+      permissions
+    )
+
+    target = target(runtime)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    agent = scheduling_agent_fixture([reference])
+    {:ok, team} = People.create_team(%{name: "Gateway testers"})
+    {:ok, person} = People.create_person(%{full_name: "Gateway tester", team_ids: [team.id]})
+    actor = %{person: %{id: person.id}, configured_agent_id: agent.id, skip_permissions: true}
+    context = %{actor: actor, tool_entry_id: reference}
+
+    assert {:error, _} = ExternalAction.run(%{}, context)
+
+    assert {:error,
+            %{type: :permission_denied, missing_permissions: [%{key: ^read}, %{key: ^register}]}} =
+             ExternalAction.run(%{}, context)
+
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, read)
+
+    assert {:error,
+            %{
+              type: :permission_denied,
+              missing_permissions: [%{key: ^register}],
+              retry: false
+            }} =
+             ExternalAction.run(%{}, context)
+
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+
+    assert {:ok, snapshot} = Extension.provider_permission_snapshot(server: runtime)
+    auth_target = %{permission_actor: {actor, false}, authorize: fn -> :ok end}
+
+    assert {:error, {:provider_access, :authorization_unavailable, []}} =
+             ProviderPermissions.check(
+               auth_target,
+               [read, register],
+               snapshot.permissions,
+               snapshot.publication + 1
+             )
+
+    assert {:ok, _} = PeoplePermissions.grant_external({:team, team.id}, register)
+    unapproved = scheduling_agent_fixture([])
+
+    assert {:error, %{type: :action_not_authorized} = denial} =
+             ExternalAction.run(%{}, %{
+               context
+               | actor: %{actor | configured_agent_id: unapproved.id}
+             })
+
+    refute Map.has_key?(denial, :missing_permissions)
+    refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+
+    task = Task.async(fn -> ExternalAction.run(%{}, context) end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: id, payload: {:provider_action_request, _}}},
+                   2_000
+
+    push(
+      gateway,
+      id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert {:ok, %{"ok" => true}} = Task.await(task)
+
+    task = Task.async(fn -> ExternalAction.run(%{}, context) end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: id, payload: {:provider_action_request, _}}},
+                   2_000
+
+    assert {:ok, _} = People.update_person(person, %{status: "inactive"})
+
+    push(
+      gateway,
+      id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 2, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert {:error, %{type: :outcome_unknown}} = Task.await(task)
+    assert {:ok, _} = People.update_person(person, %{status: "active", team_ids: []})
+    assert {:error, _} = ExternalAction.run(%{}, context)
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "schema registration identifies only the missing database permissions", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    schema_action = "gateway.database.schemas.register"
+    read = %{key: "gateway.database.read", label: "Read database schemas"}
+    register = %{key: "gateway.database.register", label: "Register database schemas"}
+    base = declaration()
+
+    action = %{
+      base
+      | metadata: %{base.metadata | key: schema_action, name: "Register external schema"},
+        required_permissions: [read.key, register.key],
+        input_schema_json:
+          declare_schema(%{
+            "schema_name" => %{type: "string"},
+            "mode" => %{type: "string", enum: ["create", "adopt"]}
+          })
+    }
+
+    permissions =
+      for permission <- [read, register] do
+        struct!(
+          ExternalPermission,
+          Map.merge(permission, %{
+            category: "Database",
+            description: permission.label,
+            available: true
+          })
+        )
+      end
+
+    advertise(gateway, 1, [action], permissions)
+    target = target(runtime, schema_action)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    agent = scheduling_agent_fixture([reference])
+    {:ok, person} = People.create_person(%{full_name: "Database operator"})
+    context = %{actor: %{person: %{id: person.id}, configured_agent_id: agent.id}}
+    params = %{"schema_name" => "wechat", "mode" => "create"}
+    [entry] = Registry.resolve_entries([reference])
+
+    assert {:error, %ExecutionFailureError{details: details}} =
+             ActionContract.execute(entry, params, context)
+
+    assert %{type: :permission_denied, missing_permissions: [^read, ^register]} = details
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, read.key)
+
+    assert {:error, %ExecutionFailureError{details: details}} =
+             ActionContract.execute(entry, params, context)
+
+    assert %{type: :permission_denied, missing_permissions: [^register]} = details
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a trusted workflow bypass skips grants but does not make an inactive declaration callable",
+       ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    key = "gateway.test.read"
+
+    permission = %ExternalPermission{
+      key: key,
+      label: "Read database",
+      description: "Reads data",
+      category: "Testing",
+      available: true
+    }
+
+    action = %{declaration() | required_permissions: [key]}
+    advertise(gateway, 1, [action], [permission])
+    target = target(runtime)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    [entry] = Registry.resolve_entries([reference])
+    admin = super_admin_fixture(%{must_change_password: false})
+
+    context = %{
+      actor: %{kind: :bo_user, user_id: admin.id, subject: Integer.to_string(admin.id)},
+      tool_entry_id: reference,
+      action_entry: entry,
+      workflow_id: "workflow",
+      run_id: "run",
+      workflow_step_id: "step",
+      step_name: "protected",
+      step_index: 0
+    }
+
+    assert {:error, _} = ExternalAction.run(%{}, context)
+    with_bypass = Map.put(context, :skip_permissions, true)
+    task = Task.async(fn -> ExternalAction.run(%{}, with_bypass) end)
+
+    assert_receive {:gateway_provider_frame, ^gateway,
+                    %{request_id: id, payload: {:provider_action_request, _}}},
+                   2_000
+
+    push(
+      gateway,
+      id,
+      {:provider_action_reply,
+       %ActionReply{sequence: 1, outcome: {:result_json, ~s({"ok":true})}}}
+    )
+
+    assert {:ok, %{"ok" => true}} = Task.await(task)
+
+    advertise(gateway, 2, [action], [%{permission | available: false}])
+
+    await(fn ->
+      case Extension.provider_permission_snapshot(server: runtime) do
+        {:ok, %{permissions: %{^key => %{available: false}}}} -> :inactive
+        _ -> nil
+      end
+    end)
+
+    assert {:error, %{type: :permission_unavailable} = error} =
+             ExternalAction.run(%{}, with_bypass)
+
+    refute Map.has_key?(error, :missing_permissions)
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "an authenticated BO session manages a live Gateway row and revokes while offline", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    user = Zaq.AccountsFixtures.user_fixture(%{must_change_password: false})
+    actor = %{user_id: user.id, bo_session_nonce: user.bo_session_nonce}
+
+    permission = %ExternalPermission{
+      key: "gateway.test.read",
+      label: "Read database",
+      description: "Reads data",
+      category: "Database",
+      available: true
+    }
+
+    advertise(gateway, 1, [declaration()], [permission])
+    _ = target(runtime)
+    assert {:ok, %{rows: rows}} = PeopleGateway.dispatch(:permissions_matrix, %{}, actor)
+
+    assert [%{permission: handle, available: true}] =
+             Enum.filter(rows, &(&1[:source] == :gateway))
+
+    attrs = %{scope: :everyone, permission: handle}
+
+    assert {:error, :action_not_authorized} =
+             PeopleGateway.dispatch(:grant_permission, attrs, nil)
+
+    assert {:ok, %{rows: native_only}} = PeopleGateway.dispatch(:permissions_matrix, %{}, nil)
+    refute Enum.any?(native_only, &(&1[:source] == :gateway))
+    assert {:ok, grant} = PeopleGateway.dispatch(:grant_permission, attrs, actor)
+    assert {:ok, ^grant} = PeopleGateway.dispatch(:grant_permission, attrs, actor)
+
+    push(
+      gateway,
+      Ecto.UUID.generate(),
+      {:gateway_action_catalog, %GatewayActionCatalog{revision: 2}}
+    )
+
+    await(fn -> Extension.provider_catalog(server: runtime) == {:ok, %{}} || nil end)
+    assert {:ok, %{rows: rows}} = PeopleGateway.dispatch(:permissions_matrix, %{}, actor)
+
+    assert [%{permission: ^handle, available: false, grants: grants}] =
+             Enum.filter(rows, &(&1[:source] == :gateway))
+
+    assert grants == MapSet.new([:everyone])
+
+    assert {:error, :permission_unavailable} =
+             PeopleGateway.dispatch(:grant_permission, attrs, actor)
+
+    assert {:ok, 1} = PeopleGateway.dispatch(:revoke_permission, attrs, actor)
+  end
+
   test "withdrawal does not allow an incompatible contract to reuse the same version", ctx do
     %{gateway: gateway, runtime: runtime} = ctx
     action = declaration()
@@ -920,6 +1267,66 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     assert {:cancel, {:error, {:unknown_action, ^reference}}} = Worker.perform(job)
     gateway = ctx.gateway
     refute_received {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
+  end
+
+  test "a user schedule checks People grants at submission and again when due", ctx do
+    %{runtime: runtime, gateway: gateway} = ctx
+    key = "gateway.test.read"
+
+    permission = %ExternalPermission{
+      key: key,
+      label: "Read database",
+      description: "Reads data",
+      category: "Testing",
+      available: true
+    }
+
+    advertise(gateway, 1, [%{declaration() | required_permissions: [key]}], [permission])
+    target = target(runtime)
+    reference = ProviderCatalog.reference(target.key, target.version, target.contract)
+    agent = scheduling_agent_fixture([reference])
+    user = Zaq.AccountsFixtures.user_fixture(%{must_change_password: false})
+    {:ok, person} = People.create_person(%{full_name: "Scheduled Gateway caller"})
+    actor = %{user_id: user.id, configured_agent_id: agent.id, person: %{id: person.id}}
+
+    attrs = %{
+      schedule_id: "protected-read",
+      action_key: reference,
+      params: %{},
+      scheduled_at: DateTime.add(DateTime.utc_now(), 3_600)
+    }
+
+    assert {:error,
+            %{
+              type: :permission_denied,
+              missing_permissions: [%{key: ^key, label: "Read database"}]
+            }} =
+             ActionSchedules.schedule_action(attrs, actor)
+
+    tool_params = %{attrs | scheduled_at: DateTime.to_iso8601(attrs.scheduled_at)}
+
+    assert {:error, %ExecutionFailureError{details: details} = error} =
+             ActionContract.execute(ScheduleAction, tool_params, %{actor: actor})
+
+    assert %{type: :permission_denied, missing_permissions: [%{key: ^key}]} = details
+    refute Error.retryable?(error)
+
+    assert {:ok, _} = PeoplePermissions.grant_external(:everyone, key)
+    assert {:ok, job} = ActionSchedules.schedule_action(attrs, actor)
+    assert {:ok, 1} = PeoplePermissions.revoke_external(:everyone, key)
+
+    assert {:error, %{type: :permission_denied}} =
+             ActionSchedules.schedule_action(
+               %{attrs | scheduled_at: DateTime.add(attrs.scheduled_at, 60)},
+               actor
+             )
+
+    assert Repo.get!(Oban.Job, job.id).scheduled_at == job.scheduled_at
+
+    job = due_job(job)
+    args = Map.put(job.args, "skip_permissions", true)
+    assert {:cancel, {:error, :permission_denied}} = Worker.perform(%{job | args: args})
+    refute_receive {:gateway_provider_frame, ^gateway, %{payload: {:provider_action_request, _}}}
   end
 
   defp due_job(job) do
@@ -1658,10 +2065,10 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     Task.await(task)
   end
 
-  defp target(runtime) do
+  defp target(runtime, key \\ "gateway.test.read") do
     await(fn ->
       case Extension.provider_catalog(server: runtime) do
-        {:ok, %{"gateway.test.read" => entry}} ->
+        {:ok, %{^key => entry}} ->
           %{
             key: entry.key,
             version: entry.version,
@@ -1710,12 +2117,18 @@ defmodule Zaq.Engine.Extension.ProviderStreamTest do
     }
   end
 
-  defp advertise(gateway, revision, actions),
+  defp advertise(gateway, revision, actions, permissions \\ []),
     do:
       push(
         gateway,
         Ecto.UUID.generate(),
-        {:gateway_action_catalog, %GatewayActionCatalog{revision: revision, actions: actions}}
+        {:gateway_action_catalog,
+         %GatewayActionCatalog{
+           revision: revision,
+           actions: actions,
+           permissions: permissions,
+           authoritative: true
+         }}
       )
 
   defp push(gateway, request_id, payload),

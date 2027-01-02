@@ -73,8 +73,12 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
 
   defp admit(exchange, request, {caller, _} = from, wire) do
     with true <- Process.alive?(caller),
-         :ok <- authorize(request, wire),
-         {:ok, frame, next} <- dispatch(exchange, request, from, wire) do
+         {target, _, _, _, deadline} <- request,
+         {:ok, _} <- remaining(exchange.limits, deadline),
+         {:ok, entry} <- resolve(exchange.catalog, target),
+         :ok <- permission_admission(entry, from, exchange.catalog.revision, wire),
+         :ok <- authorize_dispatch(target, from, exchange.catalog.revision, wire),
+         {:ok, frame, next} <- dispatch(exchange, request, from, wire, entry) do
       {frame, next}
     else
       false ->
@@ -83,10 +87,35 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
       {:error, _} = error ->
         GenServer.reply(from, error)
         take_request(exchange, wire)
+
+      {:check_permissions, keys} ->
+        {target, _, _, _, _} = request
+        waiting = :queue.in_r({request, from}, exchange.waiting)
+
+        {{:check_permissions, {from, exchange.catalog.revision}, target, keys},
+         %{exchange | waiting: waiting}}
     end
   end
 
-  defp authorize({target, _, _, _, _}, wire), do: authorize(target, wire)
+  defp permission_admission(%{required_permissions: []}, _from, _revision, _wire), do: :ok
+
+  defp permission_admission(_entry, from, revision, %{
+         permission_result: {{from, revision}, result}
+       }),
+       do: result
+
+  defp permission_admission(%{required_permissions: keys}, _from, _revision, _wire),
+    do: {:check_permissions, keys}
+
+  defp permission_admission(_entry, _from, _revision, _wire), do: {:error, :action_not_authorized}
+
+  defp authorize_dispatch(%{ui_authorization: _} = target, _from, _revision, wire),
+    do: authorize(target, wire)
+
+  defp authorize_dispatch(_target, from, revision, %{permission_result: {{from, revision}, :ok}}),
+    do: :ok
+
+  defp authorize_dispatch(target, _from, _revision, wire), do: authorize(target, wire)
 
   defp authorize(%{ui_authorization: auth}, %{authorize_binding: authorize}),
     do: authorize.(auth)
@@ -101,10 +130,10 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
          exchange,
          {target, args, context, mode, deadline},
          from,
-         %{generation: generation, limit: envelope_limit, other_usage: other_usage}
+         %{generation: generation, limit: envelope_limit, other_usage: other_usage},
+         entry
        ) do
-    with {:ok, entry} <- resolve(exchange.catalog, target),
-         true <-
+    with true <-
            match?(%ExternalActionContext{}, context) and
              ExternalActionContext.encode(context) |> byte_size() <= 4_096,
          true <- ProviderSchema.valid?(entry.input_schema, args),
@@ -128,6 +157,7 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
         schema: entry.output_schema,
         revision: exchange.catalog.revision,
         authorization: Map.take(target, [:authorize, :ui_authorization]),
+        required_permissions: entry.required_permissions,
         properties: entry.input_schema["properties"],
         relay?: false,
         reservation: reservation,
@@ -202,8 +232,10 @@ defmodule Zaq.Engine.Extension.ProviderExchange do
     do: put_in(exchange.pending[id], %{call | relay?: true})
 
   defp disclose({:error, %ProviderFailure{} = failure}, call, revision, wire) do
-    if call.revision == revision and map_size(call.authorization) > 0 and
+    if Map.get(wire, :catalog_settled?, true) and call.revision == revision and
+         map_size(call.authorization) > 0 and
          failure.code not in [:PERMISSION_DENIED, :UNKNOWN_ACTION] and
+         (call.required_permissions == [] or Map.has_key?(call.authorization, :ui_authorization)) and
          authorize(call.authorization, wire) == :ok do
       {:error, failure}
     else

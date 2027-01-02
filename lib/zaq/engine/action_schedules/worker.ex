@@ -8,8 +8,13 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   use Oban.Worker, queue: :scheduled_actions, max_attempts: 3
 
+  alias Jido.Action.Catalog.Entry
   alias Zaq.Agent.Tools.ActionContract
+  alias Zaq.Contracts.ExternalAction
   alias Zaq.Engine.ActionSchedules
+  alias Zaq.Engine.Extension.ExternalAction, as: GatewayAction
+  alias Zaq.Engine.Extension.{ProviderAccessFailure, ProviderActions}
+  alias Zaq.Identity.ExecutionActor
   alias Zaq.System.SecretConfig
 
   @impl Oban.Worker
@@ -18,11 +23,12 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
          {:ok, action, actor} <- ActionSchedules.authorize_action(key, actor),
          {:ok, params} <- restore_params(args, ActionContract.confidential?(action)),
          :ok <- ActionSchedules.claim_provider_job(job) do
-      ActionContract.execute(action, params, %{
-        actor: actor,
-        schedule_id: schedule_id,
-        scheduled_action?: true
-      })
+      result = ActionContract.execute(action, params, execution_context(actor, schedule_id, key))
+
+      case action do
+        %Entry{module: GatewayAction} -> ProviderAccessFailure.cancellation(result)
+        _ -> result
+      end
     else
       {:snooze, _} = not_due ->
         not_due
@@ -43,7 +49,9 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
         {:cancel, error}
 
       {:error, _} = error ->
-        error
+        if ExternalAction.reference?(key),
+          do: ProviderAccessFailure.cancellation(error),
+          else: error
     end
   end
 
@@ -52,18 +60,34 @@ defmodule Zaq.Engine.ActionSchedules.Worker do
 
   def perform(%Oban.Job{}), do: {:cancel, {:error, {:invalid_params, nil}}}
 
+  defp execution_context(actor, schedule_id, key) do
+    context = %{actor: actor, schedule_id: schedule_id, scheduled_action?: true}
+
+    if ExternalAction.reference?(key),
+      do: Map.put(context, :skip_permissions, ProviderActions.scheduled_bypass?(actor)),
+      else: context
+  end
+
   defp restore_actor(%Oban.Job{meta: %{"provider_owner" => owner}}) when is_binary(owner),
     do: {:ok, %{kind: :system, subject: owner}}
 
   defp restore_actor(%Oban.Job{args: %{"actor" => actor, "params" => params}})
        when is_map(params),
-       do: {:ok, actor}
+       do: restore_user_actor(actor)
 
   defp restore_actor(%Oban.Job{args: %{"actor" => actor, "encrypted_params" => params}})
        when is_binary(params),
-       do: {:ok, actor}
+       do: restore_user_actor(actor)
 
   defp restore_actor(_job), do: :invalid_job
+
+  defp restore_user_actor(actor) do
+    case ExecutionActor.validate(actor) do
+      {:ok, %{kind: :system}} -> :invalid_job
+      {:ok, actor} -> {:ok, actor}
+      {:error, _} -> {:error, :action_not_authorized}
+    end
+  end
 
   defp restore_params(%{"params" => params}, false) when is_map(params), do: {:ok, params}
 

@@ -8,4 +8,11 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayActionCatalog do
 
   field(:revision, 1, type: :uint64)
   field(:actions, 2, repeated: true, type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionDescription)
+
+  field(:permissions, 3,
+    repeated: true,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ExternalPermission
+  )
+
+  field(:authoritative, 4, type: :bool)
 end

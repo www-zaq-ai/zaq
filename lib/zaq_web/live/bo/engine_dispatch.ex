@@ -5,8 +5,8 @@ defmodule ZaqWeb.Live.BO.EngineDispatch do
 
   alias Zaq.{Event, NodeRouter}
 
-  def dispatch(action, request \\ %{}) do
-    Event.new(request, :engine, opts: [action: action])
+  def dispatch(action, request \\ %{}, opts \\ []) do
+    Event.new(request, :engine, actor: opts[:actor], opts: [action: action])
     |> NodeRouter.dispatch()
     |> Map.get(:response)
   end

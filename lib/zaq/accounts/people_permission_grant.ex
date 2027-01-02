@@ -1,7 +1,7 @@
 defmodule Zaq.Accounts.PeoplePermissionGrant do
   @moduledoc """
-  Explicit People capability grant for one team. Owns the closed,
-  ordered permission vocabulary; separate from resource rights and BO roles.
+  Explicit People capability grant for one team, including Everyone.
+  The code-owned vocabulary remains the native caller contract.
   """
   use Ecto.Schema
   import Ecto.Changeset
@@ -13,7 +13,6 @@ defmodule Zaq.Accounts.PeoplePermissionGrant do
     %{permission: :access_message_history, label: "Access message history"},
     %{permission: :share_conversations, label: "Share conversations"}
   ]
-  @strings Enum.map(@permissions, &Atom.to_string(&1.permission))
   @type t :: %__MODULE__{}
   @type permission ::
           :access_profile
@@ -25,7 +24,8 @@ defmodule Zaq.Accounts.PeoplePermissionGrant do
   schema "people_permission_grants" do
     field :scope_type, :string
     belongs_to :scope, Zaq.Accounts.Team
-    field :permission, :string
+    belongs_to :definition, Zaq.Accounts.PeoplePermission, foreign_key: :permission_id
+    field :permission, :string, virtual: true
     timestamps(type: :utc_datetime)
   end
 
@@ -45,16 +45,17 @@ defmodule Zaq.Accounts.PeoplePermissionGrant do
   @spec changeset(t(), map()) :: Ecto.Changeset.t()
   def changeset(grant, attrs) do
     grant
-    |> cast(attrs, [:scope_type, :scope_id, :permission])
-    |> validate_required([:scope_type, :permission])
+    |> cast(attrs, [:scope_type, :scope_id, :permission_id])
+    |> validate_required([:scope_type, :permission_id])
     |> validate_inclusion(:scope_type, ["team"])
-    |> validate_inclusion(:permission, @strings)
     |> validate_scope_id()
     |> check_constraint(:scope_type, name: :people_permission_grants_scope_type_check)
     |> check_constraint(:scope_id, name: :people_permission_grants_scope_id_check)
-    |> check_constraint(:permission, name: :people_permission_grants_permission_check)
     |> foreign_key_constraint(:scope_id, name: :people_permission_grants_scope_id_fkey)
-    |> unique_constraint([:scope_id, :permission], name: :people_permission_grants_team_unique)
+    |> foreign_key_constraint(:permission_id)
+    |> unique_constraint([:scope_id, :permission_id],
+      name: :people_permission_grants_definition_unique
+    )
   end
 
   defp validate_scope_id(changeset) do

@@ -16,6 +16,7 @@ defmodule Zaq.Engine.ActionSchedules do
   alias Zaq.Agent.Events, as: AgentEvents
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Engine.ActionSchedules.Worker
+  alias Zaq.Engine.Extension.ProviderActions
   alias Zaq.Identity.ExecutionActor
   alias Zaq.NodeRouter
   alias Zaq.Oban.JobTracking
@@ -67,7 +68,8 @@ defmodule Zaq.Engine.ActionSchedules do
   defp authorize_target(key, actor, mode) do
     with {:ok, canonical_key, action} <- ActionContract.resolve(key, mode),
          {:ok, actor} <- ExecutionActor.validate(actor),
-         {:ok, actor} <- authorize_actor(action, canonical_key, actor) do
+         {:ok, actor} <- authorize_actor(action, canonical_key, actor),
+         :ok <- ProviderActions.schedule_access(canonical_key, actor) do
       {:ok, canonical_key, action, actor}
     else
       {:error, reason} when reason in [:missing_execution_actor, :invalid_execution_actor] ->

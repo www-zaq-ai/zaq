@@ -2605,7 +2605,8 @@ defmodule ZaqWeb.Components.ExtensionUITest do
       protocol_version: 1,
       request_id: Ecto.UUID.generate(),
       payload:
-        {:gateway_action_catalog, %V1.GatewayActionCatalog{revision: revision, actions: [action]}}
+        {:gateway_action_catalog,
+         %V1.GatewayActionCatalog{revision: revision, actions: [action], authoritative: true}}
     })
   end
 

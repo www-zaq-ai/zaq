@@ -65,12 +65,43 @@ use. The capability offer does not grant access.
 An exact declaration keeps its reference across reconnection, credential
 rotation, re-enrollment and Gateway replacement.
 
-Gateway publishes complete, increasing catalog revisions only on the active
-stream. An empty revision withdraws the catalog. Entries declare a
+The active Gateway owner publishes complete, authoritative catalog revisions.
+Standby snapshots have no Actions or permission definitions and are not
+authoritative. An empty Action list withdraws Actions. Entries declare a
 `gateway.*` key, version and bounded local JSON object schemas. The complete
 catalog envelope is capped at 64 KiB and 64 entries, with up to 8 KiB per
 schema. The schema profile accepts closed objects, arrays, primitive types
 and string enums. It does not evaluate references, defaults or coercions.
+
+An authoritative snapshot can declare up to 64 People permissions, including
+permissions with no linked Actions. An Action can require up to 16 distinct
+keys declared in the same snapshot. ZAQ rejects invalid snapshots as a whole.
+Only a committed authoritative snapshot can retire a definition and remove its
+grants. Standby frames, disconnect and failed replacements leave grants intact.
+An authenticated replacement that keeps a key keeps its assignments; retiring
+and reintroducing a key starts without grants.
+Publications may change those links without changing the Action's version.
+An Action with no linked keys has no additional People permission requirement.
+Before dispatching a protected Action, ZAQ checks every linked definition
+against the current Person and their Everyone/team grants. Existing trusted
+administrator and system bypass applies to the grants check; it does not
+bypass live availability or source authorization. The scheduler checks at
+submission and at execution. It does not store a permission verdict.
+
+A local missing-grant error uses `details.type: "permission_denied"` within
+Jido's `execution_error` and lists only the missing keys and labels in
+`details.missing_permissions`. ZAQ includes this list only after verifying the
+caller, source authorization and current Gateway publication. The agent can
+tell the caller what to request from a People administrator.
+`action_not_authorized`, `permission_unavailable` and
+`authorization_unavailable` explain other pre-dispatch failures without naming
+permissions. These errors are non-retryable.
+
+The schedule tool returns the same local diagnostic on a refused submission.
+If a job loses a required grant before dispatch, it is cancelled with
+`permission_denied`; the job retains no permission details. Peer failures
+remain sanitized. If authorization is lost after the Action may have run,
+ZAQ withholds the result and reports `outcome_unknown`.
 
 ZAQ retains the normalized contract fingerprint for each accepted key and
 version in the ZAQ database. Withdrawal, reconnect and restart clear live
@@ -427,7 +458,10 @@ mix test --include managed_provider_fixture \
 
 The tests use disposable local TLS/UDS roots and synthetic Actions. They cover
 configured Agents, persisted Workflows, Oban callbacks and scoped BO
-rendering. They do not run the database consumer or browser acceptance suite.
+rendering. The permission case also enables the fixture's report Actions to
+check real dispatch, grant denial, TLS handover, changing requirements and
+authoritative retirement. The fixture does not run the production Database
+consumer or browser acceptance suite.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

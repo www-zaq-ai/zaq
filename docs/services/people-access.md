@@ -6,14 +6,18 @@ The migration creates no grants: the initial state is default deny.
 
 ## Storage and scopes
 
+`people_permissions` holds the People permission definitions. Native keys come
+from ZAQ's code-owned catalog. The authenticated Gateway publishes the
+`gateway.*` namespace. The source and key identify a definition.
+Each definition has a stable local ID, source, key, presentation and availability.
+
 `Zaq.Accounts.PeoplePermissionGrant` stores `people_permission_grants`:
-an integer ID, `scope_type`, required `scope_id`, `permission`, and UTC timestamps.
+an integer ID, `scope_type`, required `scope_id`, `permission_id`, and UTC timestamps.
 Scopes are `:everyone` or `{:team, team_id}`. Both are stored as team grants with a
 scope ID and cascade when that team is deleted. `:everyone` resolves the synthetic
 team identified by `system_key: "everyone"`; it is not inferred from its name or ID.
-Database checks enforce the closed scope/permission vocabulary and scope-ID shape.
-A partial unique index enforces one grant per team/permission and supports
-team-scope lookups via its leading scope ID.
+Foreign keys require a real team and permission definition. A unique index
+enforces one assignment per team and definition.
 
 The schema owns the ordered permission metadata and explicit atom/string casting:
 
@@ -26,6 +30,25 @@ The schema owns the ordered permission metadata and explicit atom/string casting
 | `share_conversations`     | Share conversations    |
 
 Only these exact strings or known atoms are accepted. Input never creates atoms.
+
+### External permission storage
+
+External grant checks read the active Person and their current Everyone/team
+grants together. A verified caller can learn which required external keys are
+missing without exposing their other grants or team memberships.
+
+Both sources share the same grant mechanism. A Gateway replacement is scoped to
+the Gateway namespace and leaves native definitions alone. Retained keys keep
+their definition IDs and assignments across Gateway replacement, reconnect and
+re-enrollment. Unavailable definitions allow
+revocation but reject new grants. Retiring a definition or deleting a team
+removes its grants. Stored availability describes the last accepted
+declaration; live authority must be verified separately.
+
+The migration backfills existing native assignments in place, preserving their
+IDs, teams and timestamps. Apply it before running a binary that uses
+`permission_id`; stop legacy grant writers during the cutover. Rollback
+restores the native schema only when all definitions can be represented there.
 
 ## Resolution API
 
@@ -74,8 +97,8 @@ changes take effect when the caller supplies the current resolved Person.
 
 ## BO and Engine boundary
 
-PeopleLive uses its existing `people_command` helper and
-`Zaq.Engine.Events.build_and_dispatch_invoke_event/3` through NodeRouter.
+PeopleLive sends `:people_command` through the BO Engine dispatch helper and
+NodeRouter.
 Engine's `:people_command` action delegates to `Zaq.Engine.PeopleGateway` operations
 `:permissions_matrix`, `:grant_permission`, and `:revoke_permission`.
 Writes carry `%{scope: scope, permission: permission}`; matrix reads need `%{}`.
@@ -95,6 +118,13 @@ People-specific hook restores native checkbox properties from server-rendered
 `aria-checked`, even when the database result is identical to the prior assign.
 Cell IDs, focus, and scroll position are retained; permission data contains no UI
 synchronization state.
+
+Gateway permissions appear once under their category, ordered by display order
+and key. Operator actions name the exact definition ID, so a stale switch
+cannot target a reintroduced permission. A current BO session is required for
+Gateway rows and changes. When the Gateway is unavailable, the matrix still
+shows its definitions and current assignments. Operators can revoke a held
+grant, but cannot create one until the definition is live again.
 
 Administration uses the existing authenticated BO People access policy. These
 grants do not authorize BO administrators. People authentication separately

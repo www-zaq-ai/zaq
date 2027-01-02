@@ -12,6 +12,8 @@ defmodule Zaq.Engine.Extension do
 
   use GenServer
 
+  alias Zaq.Contracts.ExternalPermission
+
   alias Zaq.Engine.Extension.{
     ActionProtocol,
     ActionSession,
@@ -22,9 +24,11 @@ defmodule Zaq.Engine.Extension do
     Health,
     Protocol,
     ProviderCatalog,
+    ProviderCatalogSync,
     ProviderContracts,
     ProviderExchange,
     ProviderFailure,
+    ProviderPermissions,
     Reader,
     Writer
   }
@@ -86,6 +90,13 @@ defmodule Zaq.Engine.Extension do
   @doc "Reads the current validated provider directory for trusted Engine consumers."
   def provider_catalog(opts \\ []) do
     GenServer.call(runtime(opts), :provider_catalog, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "Reads definitions and Action links from the current authoritative publication."
+  def provider_permission_snapshot(opts \\ []) do
+    GenServer.call(runtime(opts), :provider_permission_snapshot, 500)
   catch
     :exit, _ -> {:error, :unavailable}
   end
@@ -198,6 +209,9 @@ defmodule Zaq.Engine.Extension do
       ui_catalog: CatalogCache.new(opts[:ui_catalog]),
       ui_scopes: %{},
       provider: %ProviderExchange{},
+      provider_publication: nil,
+      catalog_sync: nil,
+      provider_permission_check: nil,
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
       probe_due: false,
@@ -273,6 +287,10 @@ defmodule Zaq.Engine.Extension do
 
   def handle_call(:provider_catalog, _from, state) do
     {:reply, active_provider_entries(state), state}
+  end
+
+  def handle_call(:provider_permission_snapshot, _from, state) do
+    {:reply, live_permission_snapshot(state), state}
   end
 
   def handle_call({:provider_origin, generation}, _from, %{generation: generation} = state),
@@ -353,7 +371,8 @@ defmodule Zaq.Engine.Extension do
       location ->
         stream = stream(state, location)
         {:reply, reply, next} = receive_provider_frame(frame, received_at, bytes, stream)
-        {:reply, reply, state |> put_stream(location, next) |> advance_handover()}
+        next = state |> put_stream(location, next) |> advance_handover()
+        {:reply, reply, notify_catalog_change(state, next)}
     end
   end
 
@@ -510,12 +529,33 @@ defmodule Zaq.Engine.Extension do
   defp active_provider_entries(%{
          phase: :ready,
          role: :active,
+         catalog_sync: %{latest: %{entries: entries}}
+       })
+       when map_size(entries) == 0,
+       do: {:ok, %{}}
+
+  defp active_provider_entries(%{
+         phase: :ready,
+         role: :active,
+         catalog_sync: nil,
          provider: %{catalog: %{revision: revision, entries: entries}}
        })
        when revision > 0,
        do: {:ok, entries}
 
   defp active_provider_entries(_state), do: {:error, :unavailable}
+
+  defp live_permission_snapshot(%{
+         phase: :ready,
+         role: :active,
+         catalog_sync: nil,
+         provider_publication: publication,
+         provider: %{catalog: %{authoritative?: true} = catalog}
+       }) do
+    {:ok, %{entries: catalog.entries, permissions: catalog.permissions, publication: publication}}
+  end
+
+  defp live_permission_snapshot(_state), do: {:error, :unavailable}
 
   defp live_bindings?(_state, nil), do: true
 
@@ -547,7 +587,24 @@ defmodule Zaq.Engine.Extension do
       _ -> :ok
     end
 
+    if permission_catalog_state(previous) != permission_catalog_state(next) do
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        ExternalPermission.changes_topic(),
+        :gateway_permissions_changed
+      )
+    end
+
     next
+  end
+
+  defp permission_catalog_state(%{catalog_sync: %ProviderCatalogSync{}}), do: :reconciling
+
+  defp permission_catalog_state(state) do
+    case live_permission_snapshot(state) do
+      {:ok, %{permissions: definitions}} -> {:live, definitions}
+      _ -> :unavailable
+    end
   end
 
   defp broadcast_catalog_change do
@@ -728,6 +785,11 @@ defmodule Zaq.Engine.Extension do
 
     writer =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+        send(
+          owner,
+          {:provider_publication, generation, ProviderContracts.publication_generation()}
+        )
+
         Writer.run(owner, generation, hello, opts)
       end)
 
@@ -754,6 +816,12 @@ defmodule Zaq.Engine.Extension do
       {:noreply, open_stream(state)}
     end
   end
+
+  defp stream_info(
+         {:provider_publication, generation, publication},
+         %{generation: generation} = state
+       ),
+       do: {:noreply, %{state | provider_publication: publication}}
 
   defp stream_info({:extension_stream, generation, stream}, %{generation: generation} = state) do
     owner = self()
@@ -855,6 +923,30 @@ defmodule Zaq.Engine.Extension do
     {:noreply, schedule_reconnect(%{state | cleanup: nil})}
   end
 
+  defp stream_info(
+         {ref, {id, catalog, result}},
+         %{catalog_sync: %{task: %Task{ref: ref}}} = state
+       ) do
+    Process.demonitor(ref, [:flush])
+
+    case result do
+      :ok ->
+        sync = ProviderCatalogSync.complete(state.catalog_sync, state.provider_publication)
+        provider = %{state.provider | catalog: catalog}
+
+        {:noreply,
+         state |> Map.put(:catalog_sync, sync) |> install_provider(provider) |> pump_actions()}
+
+      {:error, reason} ->
+        {:noreply, reject_catalog(%{state | catalog_sync: nil}, id, reason)}
+    end
+  end
+
+  defp stream_info({ref, {token, result}}, %{provider_permission_check: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_provider_permission_check(state, {token, result})}
+  end
+
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{reader: %Task{ref: ref}} = state),
     do: {:noreply, disconnect(%{state | reader: nil}, :unreachable)}
 
@@ -863,6 +955,20 @@ defmodule Zaq.Engine.Extension do
 
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{cleanup: %Task{ref: ref}} = state),
     do: {:noreply, schedule_reconnect(%{state | cleanup: nil})}
+
+  defp stream_info(
+         {:DOWN, ref, :process, _pid, _reason},
+         %{catalog_sync: %{task: %Task{ref: ref}}} = state
+       ),
+       do: {:noreply, reject_catalog(%{state | catalog_sync: nil}, "", :resource_exhausted)}
+
+  defp stream_info(
+         {:DOWN, ref, :process, _pid, _reason},
+         %{provider_permission_check: %Task{ref: ref}} = state
+       ),
+       do:
+         {:noreply,
+          reject_catalog(%{state | provider_permission_check: nil}, "", :resource_exhausted)}
 
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{actions: %{workers: workers}} = state)
        when is_map_key(workers, ref) do
@@ -884,11 +990,22 @@ defmodule Zaq.Engine.Extension do
   @impl true
   def terminate(_reason, state) do
     if match?({:ok, _, _}, catalog_for(state)), do: broadcast_catalog_change()
+
+    if permission_catalog_state(state) != :unavailable do
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        ExternalPermission.changes_topic(),
+        :gateway_permissions_changed
+      )
+    end
+
     if state.alternate, do: stop_stream(state.alternate)
     stop_stream(state)
   end
 
   defp stop_stream(state) do
+    ProviderCatalogSync.cancel(state.catalog_sync)
+    stop_task(state.provider_permission_check)
     stop_task(state.reader)
     stop_writer(state.writer)
     stop_task(state.cleanup)
@@ -920,6 +1037,7 @@ defmodule Zaq.Engine.Extension do
   defp event_stream(state, {kind, generation, _})
        when kind in [
               :extension_stream,
+              :provider_publication,
               :action_deadline,
               :action_receipt_deadline,
               :control_deadline,
@@ -951,9 +1069,15 @@ defmodule Zaq.Engine.Extension do
 
     if alternate &&
          (Enum.any?(
-            [alternate.reader, alternate.writer, alternate.cleanup],
+            [
+              alternate.reader,
+              alternate.writer,
+              alternate.cleanup,
+              alternate.provider_permission_check
+            ],
             &match?(%Task{ref: ^ref}, &1)
           ) or
+            match?(%{task: %Task{ref: ^ref}}, alternate.catalog_sync) or
             Map.has_key?(alternate.actions.workers, ref) or
             Exchange.monitors?(alternate.ui, ref)) do
       :alternate
@@ -1073,6 +1197,9 @@ defmodule Zaq.Engine.Extension do
         opts: Keyword.put(state.opts, :replacement, replacement),
         actions: ActionSession.new(state.actions.action_supervisor),
         provider: %ProviderExchange{},
+        catalog_sync: nil,
+        provider_permission_check: nil,
+        provider_publication: nil,
         role: :candidate,
         phase: :disconnected,
         health: %Health{status: :checking},
@@ -1374,6 +1501,33 @@ defmodule Zaq.Engine.Extension do
   defp receive_provider_frame(nil, _received_at, _bytes, state),
     do: reject_frame(state, :invalid_envelope)
 
+  defp receive_provider_frame(
+         %GatewayEnvelope{payload: {:gateway_action_catalog, _}},
+         _received_at,
+         bytes,
+         state
+       )
+       when bytes > 65_536,
+       do: reject_frame(state, :resource_exhausted)
+
+  defp receive_provider_frame(
+         %GatewayEnvelope{payload: {:gateway_action_catalog, wire}} = frame,
+         _received_at,
+         _bytes,
+         %{phase: :ready} = state
+       ) do
+    previous = if state.catalog_sync, do: state.catalog_sync.latest, else: state.provider.catalog
+
+    with :ok <- Protocol.validate(frame),
+         true <- ActionProtocol.valid_id?(frame.request_id),
+         {:ok, catalog} <- ProviderCatalog.replace(previous, wire, state.ui.bindings?) do
+      receive_catalog(state, frame.request_id, catalog)
+    else
+      {:error, reason} -> reject_frame(state, reason)
+      false -> reject_frame(state, :invalid_envelope)
+    end
+  end
+
   defp receive_provider_frame(frame, received_at, bytes, %{phase: :ready} = state) do
     with :ok <- Protocol.validate(frame),
          true <- ActionProtocol.valid_id?(frame.request_id),
@@ -1407,23 +1561,38 @@ defmodule Zaq.Engine.Extension do
   defp invalidate_ui_bindings(state), do: state
 
   defp retire_provider(state) do
-    %{state | provider: ProviderExchange.retire(state.provider)}
+    state
+    |> cancel_catalog_sync()
+    |> cancel_provider_permission_check()
+    |> Map.put(:provider, ProviderExchange.retire(state.provider))
     |> invalidate_ui_bindings()
   end
 
-  defp provider_payload(%{role: :active}, %{payload: {:gateway_action_catalog, _}}, _, bytes)
-       when bytes > 65_536,
-       do: {:error, :resource_exhausted}
+  defp receive_catalog(state, _id, %{authoritative?: false} = catalog) do
+    state = state |> cancel_catalog_sync() |> cancel_provider_permission_check()
 
-  defp provider_payload(
-         %{role: :active, provider: provider, ui: ui},
-         %{payload: {:gateway_action_catalog, catalog}},
-         _,
-         _
-       ) do
-    with {:ok, catalog} <- ProviderCatalog.replace(provider.catalog, catalog, ui.bindings?),
-         :ok <- ProviderContracts.pin(catalog),
-         do: {:ok, %{provider | catalog: catalog}}
+    {:reply, :continue,
+     state |> install_provider(%{state.provider | catalog: catalog}) |> pump_actions()}
+  end
+
+  defp receive_catalog(%{role: :active} = state, id, catalog) do
+    case ProviderCatalogSync.enqueue(state.catalog_sync, id, catalog, state.provider_publication) do
+      {:ok, sync} -> {:reply, :continue, %{state | catalog_sync: sync}}
+      {:error, reason} -> reject_frame(state, reason)
+    end
+  end
+
+  defp receive_catalog(state, _id, _catalog), do: reject_frame(state, :invalid_envelope)
+
+  defp reject_catalog(state, id, reason) do
+    send(state.writer.pid, {:reject, Protocol.reject(id, reason)})
+    {:reply, _, state} = reject_frame(state, reason)
+    state
+  end
+
+  defp cancel_catalog_sync(state) do
+    ProviderCatalogSync.cancel(state.catalog_sync)
+    %{state | catalog_sync: nil}
   end
 
   defp provider_payload(
@@ -1470,6 +1639,7 @@ defmodule Zaq.Engine.Extension do
 
   defp binding_authorization(state) do
     %{
+      catalog_settled?: is_nil(state.catalog_sync),
       authorize_binding: fn {actor, owner, instance, token} ->
         with {:ok, _, _} <- bound_action(state, actor, owner, instance, token), do: :ok
       end
@@ -1478,7 +1648,15 @@ defmodule Zaq.Engine.Extension do
 
   defp pump_provider_calls(%{provider: %{limits: nil}} = state), do: pump_inbound_actions(state)
 
-  defp pump_provider_calls(state) do
+  defp pump_provider_calls(%{catalog_sync: sync} = state) when not is_nil(sync),
+    do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(%{provider_permission_check: %Task{}} = state),
+    do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(state), do: pump_provider_calls(state, nil)
+
+  defp pump_provider_calls(state, permission_result) do
     usage =
       if state[:alternate], do: ProviderExchange.usage(state.alternate.provider), else: {0, 0, 0}
 
@@ -1486,17 +1664,52 @@ defmodule Zaq.Engine.Extension do
       Map.merge(binding_authorization(state), %{
         generation: state.generation,
         limit: state.max_envelope_bytes,
-        other_usage: usage
+        other_usage: usage,
+        permission_result: permission_result
       })
 
     case ProviderExchange.take_request(state.provider, wire) do
       {nil, provider} ->
         pump_inbound_actions(%{state | provider: provider})
 
+      {{:check_permissions, token, target, keys}, provider} ->
+        state
+        |> Map.put(:provider, provider)
+        |> start_provider_permission_check(token, target, keys)
+        |> pump_inbound_actions()
+
       {frame, provider} ->
         send(state.writer.pid, {:write, frame})
         %{state | provider: provider, writing: true}
     end
+  end
+
+  defp start_provider_permission_check(state, token, target, keys) do
+    definitions = state.provider.catalog.permissions
+    publication = state.provider_publication
+
+    task =
+      Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+        {token, ProviderPermissions.check(target, keys, definitions, publication)}
+      end)
+
+    %{state | provider_permission_check: task}
+  end
+
+  defp finish_provider_permission_check(
+         %{writing: false, phase: :ready, role: :active, catalog_sync: nil} = state,
+         permission_result
+       ) do
+    pump_provider_calls(%{state | provider_permission_check: nil}, permission_result)
+  end
+
+  defp finish_provider_permission_check(state, _permission_result) do
+    pump_actions(%{state | provider_permission_check: nil})
+  end
+
+  defp cancel_provider_permission_check(state) do
+    stop_task(state.provider_permission_check)
+    %{state | provider_permission_check: nil}
   end
 
   defp pump_inbound_actions(state) do
@@ -1550,6 +1763,8 @@ defmodule Zaq.Engine.Extension do
 
     state =
       state
+      |> cancel_catalog_sync()
+      |> cancel_provider_permission_check()
       |> put_health({:error, reason})
       |> Map.merge(%{
         phase: :rejecting,
@@ -1580,6 +1795,8 @@ defmodule Zaq.Engine.Extension do
     cleanup = Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn -> Client.disconnect(name) end)
 
     state
+    |> cancel_catalog_sync()
+    |> cancel_provider_permission_check()
     |> lose_control(:enrollment)
     |> cancel_deadline()
     |> put_health({:error, reason})
@@ -1590,6 +1807,7 @@ defmodule Zaq.Engine.Extension do
       probe_due: false,
       actions: ActionSession.configure(state.actions, nil, nil),
       provider: ProviderExchange.disconnect(state.provider),
+      provider_publication: nil,
       enrollment_supported: false,
       enrollment_features: [],
       ui: Exchange.disconnect(state.ui),

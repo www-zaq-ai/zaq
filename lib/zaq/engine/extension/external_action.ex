@@ -9,7 +9,8 @@ defmodule Zaq.Engine.Extension.ExternalAction do
 
   alias Jido.Action.Catalog.Entry
   alias Zaq.Contracts.ExternalAction, as: Contract
-  alias Zaq.Engine.Extension.ProviderFailure
+  alias Zaq.Engine.Extension.{ProviderAccessFailure, ProviderFailure}
+  alias Zaq.Events.TrustedContext
   alias Zaq.NodeRouter
 
   use Zaq.Engine.Workflows.Action,
@@ -35,7 +36,8 @@ defmodule Zaq.Engine.Extension.ExternalAction do
                  lineage:
                    Map.take(context, [:request_id, :run_id, :tool_call_id, :tool_invocation_path])
                },
-               actor
+               actor,
+               skip_permissions: TrustedContext.normalize(context).skip_permissions
              )
            ) do
       {:ok, result}
@@ -72,6 +74,13 @@ defmodule Zaq.Engine.Extension.ExternalAction do
   defp invocation_source(_context), do: {:agent, %{}}
 
   defp failure(%ProviderFailure{} = detail), do: failure(ProviderFailure.reason(detail))
+
+  defp failure({:provider_access, _code, _missing} = reason),
+    do: {:error, ProviderAccessFailure.to_action_error(reason)}
+
+  defp failure(reason)
+       when reason in [:action_not_authorized, :missing_execution_actor, :invalid_execution_actor],
+       do: failure({:provider_access, :action_not_authorized, []})
 
   defp failure(:outcome_unknown) do
     {:error,

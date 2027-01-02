@@ -38,6 +38,7 @@ defmodule Zaq.ExtensionGateway.Rust do
   def revoke_audit(owner), do: GenServer.call(owner, {:command, "revoke-audit\n"})
   def toggle_providers(owner), do: GenServer.call(owner, {:signal, "-USR1"})
   def rotate_providers(owner), do: GenServer.call(owner, {:signal, "-USR2"})
+  def advance_provider_permissions(owner), do: GenServer.call(owner, {:signal, "-HUP"})
 
   def stop(owner) do
     GenServer.stop(owner)

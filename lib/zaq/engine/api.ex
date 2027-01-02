@@ -610,7 +610,7 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :people_command, _context) do
     case event.request do
       %{op: op, params: params} when is_atom(op) and is_map(params) ->
-        %{event | response: PeopleGateway.dispatch(op, params)}
+        %{event | response: PeopleGateway.dispatch(op, params, event.actor)}
 
       other ->
         %{event | response: {:error, {:invalid_request, other}}}

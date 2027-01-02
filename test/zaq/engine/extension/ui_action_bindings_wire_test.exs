@@ -177,7 +177,7 @@ defmodule Zaq.Engine.Extension.UIActionBindingsWireTest do
     }
 
     previous = %ProviderCatalog{}
-    wire = %GatewayActionCatalog{revision: 1, actions: [action]}
+    wire = %GatewayActionCatalog{revision: 1, actions: [action], authoritative: true}
     assert {:ok, %ProviderCatalog{revision: 1}} = ProviderCatalog.replace(previous, wire, false)
 
     for access <- [:PROVIDER_ACCESS_UNSPECIFIED, :PROVIDER_ACCESS_READ_ONLY] do

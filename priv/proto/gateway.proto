@@ -553,10 +553,26 @@ message ExternalActionContext {
   optional string schedule_id = 23;
 }
 
-// Complete snapshot for one active managed stream. Empty actions withdraws all.
+// Full replacement for the active managed owner. Empty actions withdraws all
+// Actions, independently of permission definitions.
 message GatewayActionCatalog {
   uint64 revision = 1;
   repeated ActionDescription actions = 2;
+  repeated ExternalPermission permissions = 3;
+  // False denotes an empty, non-destructive standby snapshot.
+  // Only an accepted authoritative replacement may retire omitted definitions.
+  bool authoritative = 4;
+}
+
+// Gateway declaration only. ZAQ owns assignments and invocation decisions.
+message ExternalPermission {
+  string key = 1;
+  string label = 2;
+  string description = 3;
+  string category = 4;
+  uint32 display_order = 5;
+  // False retains the definition and its assignments without enabling its use.
+  bool available = 6;
 }
 
 message ActionMetadata {
@@ -575,6 +591,7 @@ message ActionDescription {
   ActionMetadata metadata = 1;
   bytes input_schema_json = 2;
   optional bytes output_schema_json = 3;
+  repeated string required_permissions = 4; // Reverse catalog only; ZAQ checks all listed keys.
   optional ProviderAccess provider_access = 5; // Reverse catalog only with ui.action-bindings.v1 selected.
 }
 

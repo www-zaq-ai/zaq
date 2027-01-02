@@ -2,6 +2,7 @@ defmodule Zaq.Agent.StreamEventsTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Jido.AI.Error
   alias ReqLLM.Message.ContentPart
   alias ReqLLM.ToolResult
   alias Zaq.Agent.StreamEvents
@@ -815,6 +816,53 @@ defmodule Zaq.Agent.StreamEventsTest do
     assert result.measurements["tool_call_count"] == 1
     assert_receive {:broadcast, :tool_call, "Using search", :tool_call}
     refute_receive {:broadcast, :tool_call, "Finished search", :tool_call}
+  end
+
+  test "retains a safe model-facing Gateway denial on the failed tool trace" do
+    error =
+      Error.error_envelope(
+        :execution_error,
+        "You lack a required People permission. Ask an administrator to grant access.",
+        %{
+          type: :permission_denied,
+          missing_permissions: [
+            %{key: "gateway.database.register", label: "Register database schemas"}
+          ]
+        }
+      )
+
+    events = [
+      event(:tool_started, 10, %{tool_name: "gateway_database_schemas_register"},
+        tool_call_id: "denied-register"
+      ),
+      event(:tool_completed, 20, %{result: {:error, error, []}}, tool_call_id: "denied-register"),
+      event(:request_completed, 30, %{result: "Ask an administrator for access."})
+    ]
+
+    assert {:ok, result} = StreamEvents.consume(events, incoming(), status_module: FakeStatus)
+
+    assert [
+             %{
+               "id" => "denied-register",
+               "outcome" => "failed",
+               "response" => [
+                 "error",
+                 %{
+                   "type" => "execution_error",
+                   "details" => %{
+                     "type" => "permission_denied",
+                     "missing_permissions" => [
+                       %{
+                         "key" => "gateway.database.register",
+                         "label" => "Register database schemas"
+                       }
+                     ]
+                   }
+                 },
+                 []
+               ]
+             }
+           ] = result.tool_calls
   end
 
   property "repeated and late tool starts preserve correlated arguments and completed evidence" do

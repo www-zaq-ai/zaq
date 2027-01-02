@@ -14,10 +14,13 @@ defmodule Zaq.Contracts.ExternalAction do
   def reference?(value), do: is_binary(value) and Regex.match?(@reference, value)
 
   @doc "Builds a confidential Engine request; the actor is supplied independently of the payload."
-  def event(operation, request, actor \\ nil) do
+  def event(operation, request, actor \\ nil, opts \\ []) do
+    event_opts =
+      [action: :external_action, confidential: true] ++ Keyword.take(opts, [:skip_permissions])
+
     Event.new(Map.put(request, :operation, operation), :engine,
       actor: actor,
-      opts: [action: :external_action, confidential: true]
+      opts: event_opts
     )
   end
 end

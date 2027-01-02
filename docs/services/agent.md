@@ -707,6 +707,12 @@ Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
 
+For a protected Gateway Action, the tool error can carry a safe authorization
+reason in `details.type` under Jido's `execution_error`. The next model turn
+receives the same reason and any disclosable `details.missing_permissions`
+entries. See [Gateway Action permissions](extension-actions.md) for disclosure
+and retry behavior.
+
 `IndexDocument` accepts signed Channels files or folders, singly or in a
 batch, and returns a root job ID once enqueue succeeds. Enable
 `basic.get_job_status` to monitor that ID; see [background job status](engine.md#background-job-status).
