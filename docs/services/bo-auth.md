@@ -20,6 +20,9 @@
 - Auth plug protects all `/bo/*` routes except `/bo/login` and `/bo/session`
 - Auth plug enforces `must_change_password` — users cannot skip `/bo/change-password`
 - `on_mount` AuthHook passes `current_user` to all protected LiveViews
+- [Extension pages](extension-ui.md#extension-page-links) use the same BO
+  session and require current super-admin authorization for catalog and
+  view access.
 - Logged-in users visiting `/bo/login` are redirected to dashboard (or change-password)
 - Root `/` redirects to `/bo/login` or `/bo/dashboard` based on session
 - Logout uses CSRF-protected DELETE request

@@ -9,7 +9,17 @@ ExUnit.start(
     :paradedb,
     :real_browser,
     :commercial_gateway,
+    :managed_provider_fixture,
     :handover_fixture,
+    :ui_catalog_fixture,
+    :ui_inventory_fixture,
+    :ui_interactions_fixture,
+    :ui_licensing_fixture,
+    :ui_licensing_parallel_fixture,
+    :ui_licensing_restart,
+    :ui_licensing_fetch,
+    :ui_combined_provider_fixture,
+    :ui_split_node_fixture,
     :protobuf
   ],
   capture_log: true

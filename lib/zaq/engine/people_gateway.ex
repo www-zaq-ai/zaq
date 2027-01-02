@@ -3,11 +3,43 @@ defmodule Zaq.Engine.PeopleGateway do
   Dispatches BO people-domain commands from Engine boundary actions.
   """
 
+  alias Zaq.Accounts.BOActor
   alias Zaq.Accounts.People
   alias Zaq.Accounts.PeopleAuth
   alias Zaq.Accounts.PeoplePermissions
   alias Zaq.Accounts.PersonChannel
+  alias Zaq.Contracts.ExternalPermission
   alias Zaq.Engine.ChannelConfig
+  alias Zaq.Engine.Extension
+  alias Zaq.Engine.Extension.ProviderContracts
+
+  @doc "Adds Gateway permission management for a current authenticated BO session."
+  def dispatch(:permissions_matrix, %{}, actor) do
+    case BOActor.current_session_user(actor) do
+      {:ok, _} -> {:ok, PeoplePermissions.permissions_matrix(live_permission_keys())}
+      _ -> dispatch(:permissions_matrix, %{})
+    end
+  end
+
+  def dispatch(op, %{scope: scope, permission: {:definition, id}}, actor)
+      when op in [:grant_permission, :revoke_permission] and id in 1..9_223_372_036_854_775_807 do
+    with {:ok, _} <- BOActor.current_session_user(actor),
+         %{key: key} <- PeoplePermissions.get_external_definition(id),
+         {:ok, _} = result <- change_external_grant(op, scope, id, key) do
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        ExternalPermission.changes_topic(),
+        :gateway_permissions_changed
+      )
+
+      result
+    else
+      nil -> {:error, :permission_unavailable}
+      {:error, _} = error -> error
+    end
+  end
+
+  def dispatch(op, params, _actor), do: dispatch(op, params)
 
   def dispatch(:filter, %{filters: filters, opts: opts}) when is_map(filters) and is_list(opts),
     do: People.filter_people(filters, opts)
@@ -178,6 +210,26 @@ defmodule Zaq.Engine.PeopleGateway do
   end
 
   def dispatch(_op, _params), do: {:error, :unsupported_people_operation}
+
+  defp change_external_grant(:grant_permission, scope, id, key) do
+    if MapSet.member?(live_permission_keys(), key),
+      do: PeoplePermissions.grant_external(scope, {:definition, id}),
+      else: {:error, :permission_unavailable}
+  end
+
+  defp change_external_grant(:revoke_permission, scope, id, _key),
+    do: PeoplePermissions.revoke_external(scope, {:definition, id})
+
+  defp live_permission_keys do
+    with {:ok, snapshot} <- Extension.provider_permission_snapshot(),
+         true <- ProviderContracts.current_publication?(snapshot.publication) do
+      for {key, %{available: true}} <- snapshot.permissions, into: MapSet.new(), do: key
+    else
+      _ -> MapSet.new()
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, Postgrex.Error] -> MapSet.new()
+  end
 
   defp find_channel(id) do
     People.get_channel(id)

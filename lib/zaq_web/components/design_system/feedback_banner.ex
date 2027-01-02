@@ -1,18 +1,21 @@
 defmodule ZaqWeb.Components.DesignSystem.FeedbackBanner do
   @moduledoc """
-  Inline success, warning and error feedback for application actions.
+  Inline information and action feedback, with optional titles and links.
 
   The banner supports LiveView flash dismissal and optional automatic dismissal.
   """
 
   use Phoenix.Component
 
-  attr :kind, :atom, required: true, values: [:info, :warning, :error]
-  attr :message, :string, required: true
+  attr :kind, :atom, required: true, values: [:neutral, :notice, :info, :warning, :error]
+  attr :message, :string, default: nil
+  attr :title, :string, default: nil
   attr :id, :string, default: nil
   attr :auto_dismiss, :boolean, default: true
   attr :dismissible, :boolean, default: true
   attr :auto_dismiss_duration, :integer, default: 5000
+  slot :inner_block
+  slot :actions
 
   def feedback_banner(assigns) do
     assigns = assign(assigns, :id, assigns.id || "flash-#{assigns.kind}")
@@ -25,12 +28,23 @@ defmodule ZaqWeb.Components.DesignSystem.FeedbackBanner do
         "zaq-feedback-banner zaq-text-body",
         @kind == :error && "zaq-danger",
         @kind == :warning && "zaq-warning",
-        @kind == :info && "zaq-success"
+        @kind == :info && "zaq-success",
+        @kind in [:neutral, :notice] && "zaq-feedback-context",
+        @kind == :notice && "zaq-feedback-context--info"
       ]}
       phx-hook="FlashAutoDismiss"
       data-auto-dismiss-duration={if @auto_dismiss, do: @auto_dismiss_duration, else: 0}
     >
       <span class="zaq-feedback-icon" aria-hidden="true">
+        <svg
+          :if={@kind in [:neutral, :notice]}
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          viewBox="0 0 24 24"
+        >
+          <circle cx="12" cy="12" r="10" /><path d="M12 11v6m0-10h.01" />
+        </svg>
         <svg
           :if={@kind == :info}
           fill="none"
@@ -59,7 +73,12 @@ defmodule ZaqWeb.Components.DesignSystem.FeedbackBanner do
           <circle cx="12" cy="12" r="10" /><path d="M12 8v4m0 4h.01" />
         </svg>
       </span>
-      <span class="zaq-feedback-body">{flash_body(@message)}</span>
+      <div class="zaq-feedback-body">
+        <strong :if={@title} class="zaq-feedback-title">{@title}</strong>
+        <div :if={@inner_block != []}>{render_slot(@inner_block)}</div>
+        <span :if={@inner_block == [] && @message}>{flash_body(@message)}</span>
+        <div :if={@actions != []} class="zaq-feedback-actions">{render_slot(@actions)}</div>
+      </div>
       <button
         :if={@dismissible}
         type="button"

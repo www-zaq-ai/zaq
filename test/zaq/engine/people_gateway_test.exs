@@ -219,6 +219,12 @@ defmodule Zaq.Engine.PeopleGatewayTest do
     assert person.full_name == "Gateway Person"
   end
 
+  test "legacy inline rules cannot create or change a channel" do
+    for action <- [:add_channel, :update_channel] do
+      assert {:error, :invalid_request} = PeopleGateway.dispatch(action, %{rules: []})
+    end
+  end
+
   test "dispatch(:bulk_delete) deletes selected people" do
     {:ok, p1} = People.create_person(%{"full_name" => "Delete A", "email" => "del-a@example.com"})
     {:ok, p2} = People.create_person(%{"full_name" => "Delete B", "email" => "del-b@example.com"})

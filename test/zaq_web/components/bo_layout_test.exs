@@ -5,6 +5,74 @@ defmodule ZaqWeb.Components.BOLayoutTest do
   import Phoenix.LiveViewTest
 
   alias ZaqWeb.Components.BOLayout
+  alias ZaqWeb.Components.IconRegistry
+
+  test "extension links follow native items and activate their existing section" do
+    data_section = %{
+      id: "section-data",
+      label: "Data",
+      icon: "ai",
+      active: false,
+      open: false,
+      items: [%{href: "/bo/people", label: "People Directory", icon: "people", active: false}]
+    }
+
+    url = "/bo/extensions/example.crm/customers"
+
+    entries = [
+      %{
+        section_id: "section-data",
+        href: url,
+        label: "Customers",
+        icon_namespace: "nav",
+        icon: "users"
+      },
+      %{
+        section_id: "section-extensions",
+        href: "/bo/extensions/example.crm/audit",
+        label: "Audit",
+        icon_namespace: "section",
+        icon: "system"
+      }
+    ]
+
+    html =
+      render_component(&BOLayout.sidebar_navigation/1,
+        sections: [data_section],
+        entries: entries,
+        current_path: url
+      )
+
+    document = LazyHTML.from_document(html)
+
+    assert LazyHTML.attribute(LazyHTML.query(document, "#section-data a"), "href") == [
+             "/bo/people",
+             url
+           ]
+
+    assert LazyHTML.attribute(
+             LazyHTML.query(document, "#section-data a[aria-current=page]"),
+             "href"
+           ) == [url]
+
+    assert LazyHTML.attribute(LazyHTML.query(document, "#section-data"), "data-extension-active") ==
+             ["true"]
+
+    assert LazyHTML.query(document, "#section-data-items.closed") |> Enum.empty?()
+
+    assert LazyHTML.attribute(LazyHTML.query(document, "#extension-sidebar a"), "aria-label") == [
+             "Audit"
+           ]
+
+    icon =
+      render_component(&IconRegistry.icon/1,
+        namespace: "nav",
+        name: "users",
+        class: "w-[18px] h-[18px] flex-shrink-0"
+      )
+
+    assert html =~ String.trim(icon)
+  end
 
   test "sidebar selects Dashboard for its metrics pages and Agents for its root" do
     for path <- [

@@ -2,7 +2,14 @@ defmodule Zaq.Accounts.PeoplePermissionsTest do
   use Zaq.DataCase, async: true, group: :people_permission_grants
   use ExUnitProperties
 
-  alias Zaq.Accounts.{People, PeoplePermissionGrant, PeoplePermissions, Person, Team}
+  alias Zaq.Accounts.{
+    People,
+    PeoplePermission,
+    PeoplePermissionGrant,
+    PeoplePermissions,
+    Person,
+    Team
+  }
 
   setup do
     Repo.delete_all(PeoplePermissionGrant)
@@ -243,31 +250,33 @@ defmodule Zaq.Accounts.PeoplePermissionsTest do
 
   test "database checks reject bypassed validation and team index enforces uniqueness",
        %{a: a, b: b} do
+    profile = native_permission_id("access_profile")
+
     for {scope, id, permission, code} <- [
-          {nil, nil, "access_profile", :not_null_violation},
+          {nil, nil, profile, :not_null_violation},
           {"team", nil, nil, :not_null_violation},
-          {"person", a.id, "access_profile", :check_violation},
-          {"team", nil, "access_profile", :not_null_violation},
-          {"team", a.id, "unknown", :check_violation},
-          {"team", 9_999_999, "access_profile", :foreign_key_violation}
+          {"person", a.id, profile, :check_violation},
+          {"team", nil, profile, :not_null_violation},
+          {"team", a.id, -1, :foreign_key_violation},
+          {"team", 9_999_999, profile, :foreign_key_violation}
         ] do
       assert_sql_error(scope, id, permission, code)
     end
 
     assert {:ok, everyone_grant} = PeoplePermissions.grant(:everyone, :access_profile)
-    assert_sql_error("team", everyone_grant.scope_id, "access_profile", :unique_violation)
+    assert_sql_error("team", everyone_grant.scope_id, profile, :unique_violation)
     assert {:ok, _} = PeoplePermissions.grant({:team, a.id}, :access_profile)
-    assert_sql_error("team", a.id, "access_profile", :unique_violation)
+    assert_sql_error("team", a.id, profile, :unique_violation)
     assert {:ok, _} = PeoplePermissions.grant({:team, b.id}, :access_profile)
     Repo.delete!(a)
     assert length(PeoplePermissions.list_grants()) == 2
   end
 
-  defp assert_sql_error(scope, id, permission, code) do
+  defp assert_sql_error(scope, id, permission_id, code) do
     assert {:error, %Postgrex.Error{postgres: %{code: ^code}}} =
              Repo.query(
-               "INSERT INTO people_permission_grants (scope_type, scope_id, permission, inserted_at, updated_at) VALUES ($1,$2,$3,now(),now())",
-               [scope, id, permission],
+               "INSERT INTO people_permission_grants (scope_type, scope_id, permission_id, inserted_at, updated_at) VALUES ($1,$2,$3,now(),now())",
+               [scope, id, permission_id],
                mode: :savepoint
              )
   end
@@ -282,27 +291,30 @@ defmodule Zaq.Accounts.PeoplePermissionsTest do
     assert PeoplePermissions.allowed?(p, :edit_profile)
     refute PeoplePermissions.allowed?(p, [:access_profile, :edit_profile])
     everyone_id = People.everyone_team().id
-    assert_sql_error("team", everyone_id, "edit_profile", :unique_violation)
-    assert_sql_error("team", a.id, "edit_profile", :unique_violation)
+    edit = native_permission_id("edit_profile")
+    assert_sql_error("team", everyone_id, edit, :unique_violation)
+    assert_sql_error("team", a.id, edit, :unique_violation)
     assert {:ok, _} = PeoplePermissions.revoke(:everyone, :edit_profile)
     assert PeoplePermissions.allowed?(%{p | team_ids: [a.id]}, :edit_profile)
 
-    assert_sql_error("team", everyone_id, "unknown", :check_violation)
+    assert_sql_error("team", everyone_id, -1, :foreign_key_violation)
   end
 
   test "schema validates scope shape and maps database field constraints", %{a: a} do
+    profile = native_permission_id("access_profile")
+
     for {attrs, field} <- [
           {%{}, :scope_type},
-          {%{scope_type: "unknown", permission: "access_profile"}, :scope_type},
-          {%{scope_type: "team", scope_id: a.id, permission: "unknown"}, :permission},
-          {%{scope_type: "team", permission: "access_profile"}, :scope_id},
-          {%{scope_type: "everyone", scope_id: a.id, permission: "access_profile"}, :scope_type}
+          {%{scope_type: "unknown", permission_id: profile}, :scope_type},
+          {%{scope_type: "team", scope_id: a.id, permission_id: "unknown"}, :permission_id},
+          {%{scope_type: "team", permission_id: profile}, :scope_id},
+          {%{scope_type: "everyone", scope_id: a.id, permission_id: profile}, :scope_type}
         ] do
       changeset = PeoplePermissionGrant.changeset(%PeoplePermissionGrant{}, attrs)
       assert Map.has_key?(errors_on(changeset), field)
     end
 
-    attrs = %{scope_type: "team", scope_id: a.id, permission: "access_profile"}
+    attrs = %{scope_type: "team", scope_id: a.id, permission_id: profile}
     changeset = PeoplePermissionGrant.changeset(%PeoplePermissionGrant{}, attrs)
     assert {:ok, _} = Repo.insert(changeset)
     assert {:error, duplicate} = Repo.insert(changeset, mode: :savepoint)
@@ -313,7 +325,7 @@ defmodule Zaq.Accounts.PeoplePermissionsTest do
       PeoplePermissionGrant.changeset(%PeoplePermissionGrant{}, %{
         scope_type: "team",
         scope_id: a.id,
-        permission: "share_conversations"
+        permission_id: native_permission_id("share_conversations")
       })
 
     invalid_scope_id = Ecto.Changeset.put_change(valid, :scope_id, nil)
@@ -325,10 +337,12 @@ defmodule Zaq.Accounts.PeoplePermissionsTest do
 
     assert error.postgres.code == :not_null_violation
 
-    for {field, value} <- [scope_type: "person", permission: "invalid"] do
+    for {field, value} <- [scope_type: "person", permission_id: -1] do
       changeset = Ecto.Changeset.put_change(valid, field, value)
       assert {:error, rejected} = Repo.insert(changeset, mode: :savepoint)
       assert Map.has_key?(errors_on(rejected), field)
     end
   end
+
+  defp native_permission_id(key), do: Repo.get_by!(PeoplePermission, source: :native, key: key).id
 end

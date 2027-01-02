@@ -11,6 +11,21 @@ defmodule Zaq.ExtensionGateway.ControlledHttp do
     |> Plug.Conn.resp(200, ~s({"ok":true}))
   end
 
+  def call(%Plug.Conn{request_path: "/license-get-fixture"} = conn, parent) do
+    {:ok, body, conn} = Plug.Conn.read_body(conn)
+    send(parent, {:license_get_request, body})
+
+    conn
+    |> Plug.Conn.put_resp_content_type("application/json")
+    |> Plug.Conn.resp(
+      200,
+      Jason.encode!(%{
+        response: String.duplicate("c", 16_384),
+        artifact: String.duplicate("a", 32_768)
+      })
+    )
+  end
+
   def call(conn, parent) do
     send(parent, {:http_waiting, self()})
 

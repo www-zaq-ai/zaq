@@ -21,6 +21,25 @@ defmodule Zaq.Accounts.BOActor do
 
   def current_user(_actor, _opts), do: {:error, :unauthorized}
 
+  @doc "Checks that the actor still represents the authenticated BO session."
+  def current_session_user(%{user_id: id, bo_session_nonce: nonce} = actor)
+      when id in 1..9_223_372_036_854_775_807 do
+    case current_user(actor) do
+      {:ok, %{bo_session_nonce: ^nonce} = user} -> {:ok, user}
+      _ -> {:error, :action_not_authorized}
+    end
+  end
+
+  def current_session_user(_actor), do: {:error, :action_not_authorized}
+
+  @doc "Checks the current super administrator and the session that supplied the actor."
+  def authorize_super_admin(actor) do
+    case current_session_user(actor) do
+      {:ok, %{role: %{name: "super_admin"}}} -> :ok
+      _ -> {:error, :action_not_authorized}
+    end
+  end
+
   @doc "Returns the current administrator for an actor issued by Back Office."
   def current_admin(%{provider: "bo"} = actor) do
     case current_user(actor) do

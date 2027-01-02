@@ -439,20 +439,13 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
   end
 
   defp transition({:start_step, attrs}, state) do
-    now = DateTime.utc_now(:second)
+    {single_attempt?, attrs} = Map.pop(attrs, :single_attempt, false)
 
-    step =
-      struct!(
-        StepRun,
-        Map.merge(attrs, %{
-          id: Ecto.UUID.generate(),
-          workflow_run_id: state.run.id,
-          started_at: now,
-          inserted_at: DateTime.utc_now()
-        })
-      )
-
-    {{:ok, step}, put_step(state, step), [step]}
+    if single_attempt? and previously_started?(state, attrs.step_name) do
+      {{:error, :outcome_unknown}, state}
+    else
+      start_step(attrs, state)
+    end
   end
 
   defp transition({:finish_step, id, outcome}, state) do
@@ -483,6 +476,24 @@ defmodule Zaq.Engine.Workflows.EphemeralRun do
       nil -> {{:error, :step_not_found}, state}
       {:error, reason} -> {{:error, reason}, state}
     end
+  end
+
+  defp previously_started?(state, name),
+    do: Enum.any?(state.steps, fn {_id, step} -> step.step_name == name end)
+
+  defp start_step(attrs, state) do
+    step =
+      struct!(
+        StepRun,
+        Map.merge(attrs, %{
+          id: Ecto.UUID.generate(),
+          workflow_run_id: state.run.id,
+          started_at: DateTime.utc_now(:second),
+          inserted_at: DateTime.utc_now()
+        })
+      )
+
+    {{:ok, step}, put_step(state, step), [step]}
   end
 
   defp respond_to_transition({result, state}), do: {:reply, result, state}

@@ -3,6 +3,17 @@ defmodule ZaqWeb.Components.IconRegistry do
 
   use Phoenix.Component
 
+  @menu_icons ~w(ai channels config conversations dashboard history ingestion knowledge_gap
+                 license ontology people prompt roles triggers users workflows)
+              |> Map.new(&{&1, {"nav", &1}})
+              |> Map.put("settings", {"section", "system"})
+
+  @doc "Lists the existing sidebar icons available to extension menu entries."
+  def menu_icon_keys, do: @menu_icons |> Map.keys() |> Enum.sort()
+
+  @doc "Resolves a menu icon key to a registry namespace and name."
+  def menu_icon(key), do: Map.get(@menu_icons, key)
+
   attr :namespace, :string, required: true
   attr :name, :string, required: true
   attr :class, :string, default: "w-6 h-6"

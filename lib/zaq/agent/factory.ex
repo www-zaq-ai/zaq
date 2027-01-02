@@ -365,12 +365,13 @@ defmodule Zaq.Agent.Factory do
   def ask_with_config(server, query, %ConfiguredAgent{} = configured_agent, opts \\ [])
       when is_binary(query) do
     skills = Skills.enabled_for_agent(configured_agent)
+    tool_keys = Skills.provisioned_tool_keys(configured_agent, skills)
 
-    with {:ok, _tools} <-
-           Registry.resolve_modules(Skills.provisioned_tool_keys(configured_agent, skills)),
+    with {:ok, _tools} <- Registry.resolve_modules(tool_keys),
          {:ok, skill_integration} <- skill_runtime_integration(skills),
          {:ok, config} <- server_runtime_config(server, configured_agent),
          :ok <- ensure_native_skill_tools_registered(server, skill_integration),
+         {:ok, opts} <- Registry.request_tools(server, tool_keys, opts),
          prompt <- runtime_system_prompt(configured_agent, skill_integration),
          :ok <- ensure_system_prompt(server, prompt) do
       ask_opts =

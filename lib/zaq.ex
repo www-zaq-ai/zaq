@@ -10,6 +10,7 @@ defmodule Zaq do
   use Boundary,
     check: [out: false],
     exports: [
+      Accounts.BOActor,
       Config,
       Event,
       EventHop,

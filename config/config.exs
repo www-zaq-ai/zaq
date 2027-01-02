@@ -8,7 +8,14 @@
 import Config
 
 # OAuth callback query values are credentials, including opaque one-use state.
-config :phoenix, :filter_parameters, ["password", "token", "secret", "code", "state"]
+config :phoenix, :filter_parameters, [
+  "password",
+  "token",
+  "secret",
+  "code",
+  "state",
+  "provider_action_fields"
+]
 
 # LiveView's mount logger inspects the entire shared cookie session without
 # Phoenix parameter filtering. Keep other diagnostics, but never compile this
@@ -66,8 +73,7 @@ config :mime, :types, %{
   "audio/flac" => ["flac"],
   "audio/mp4" => ["m4a"],
   "audio/ogg" => ["oga", "ogg"],
-  "application/jsonc" => ["jsonc"],
-  "application/vnd.zaq-license" => ["zaq-license"]
+  "application/jsonc" => ["jsonc"]
 }
 
 config :zaq, Oban,

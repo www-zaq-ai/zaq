@@ -38,7 +38,7 @@ defmodule Zaq.Engine.Supervisor do
   end
 
   @impl true
-  def init(_opts) do
+  def init(opts) do
     children = [
       {Registry, keys: :unique, name: Zaq.Engine.Workflows.RunRegistry},
       {DynamicSupervisor,
@@ -51,7 +51,7 @@ defmodule Zaq.Engine.Supervisor do
         start: {ActionWorkers, :start_pool_link, []},
         type: :supervisor
       },
-      Zaq.Engine.Extension,
+      {Zaq.Engine.Extension, Keyword.take(opts, [:ui_catalog])},
       {DynamicSupervisor, strategy: :one_for_one, name: Zaq.Engine.Connect.DeviceSupervisor},
       Zaq.Engine.IngestionSupervisor,
       Zaq.Engine.RetrievalSupervisor,

@@ -3,13 +3,20 @@ defmodule Zaq.Release do
   Exposes methods to handle DB tasks on released environment
   where mix is not available
   """
+  alias Zaq.Accounts.PeoplePermission
+
   @app :zaq
 
   def migrate do
     {:ok, _} = Application.ensure_all_started(:ssl)
 
     for repo <- repos() do
-      {:ok, _, _} = Ecto.Migrator.with_repo(repo, &Ecto.Migrator.run(&1, :up, all: true))
+      {:ok, _, _} =
+        Ecto.Migrator.with_repo(repo, fn repo ->
+          versions = Ecto.Migrator.run(repo, :up, all: true)
+          {:ok, :ok} = PeoplePermission.sync_native(repo)
+          versions
+        end)
     end
   end
 

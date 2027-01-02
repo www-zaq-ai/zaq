@@ -9,6 +9,7 @@ defmodule Zaq.Agent do
         [
           Zaq.Accounts.People,
           Zaq.Accounts.Person,
+          Zaq.ActionCatalog,
           Zaq.Channels.EventNames,
           Zaq.Channels.Events,
           Zaq.ConnectorConfig.LiveUpdates,
@@ -163,7 +164,7 @@ defmodule Zaq.Agent do
   @spec authorize_registered_tool(term(), term()) :: :ok | {:error, :action_not_authorized}
   def authorize_registered_tool(agent_id, tool_key)
       when is_integer(agent_id) and agent_id in 1..9_223_372_036_854_775_807 do
-    with true <- Registry.valid_tool_key?(tool_key),
+    with true <- Registry.persistable_tool_key?(tool_key),
          {:ok, agent} <- get_active_agent(agent_id),
          true <- tool_key in Skills.provisioned_tool_keys(agent, Skills.enabled_for_agent(agent)) do
       :ok
@@ -190,23 +191,68 @@ defmodule Zaq.Agent do
     end
   end
 
-  @spec create_agent(map()) :: {:ok, ConfiguredAgent.t()} | {:error, Changeset.t()}
-  def create_agent(attrs) do
+  @spec create_agent(map(), map() | nil) :: {:ok, ConfiguredAgent.t()} | {:error, Changeset.t()}
+  def create_agent(attrs, actor \\ nil) do
     %ConfiguredAgent{}
-    |> ConfiguredAgent.changeset(attrs)
-    |> apply_runtime_validations()
+    |> save_changeset(attrs, actor)
     |> Repo.insert()
     |> preload_credential()
   end
 
-  @spec update_agent(ConfiguredAgent.t(), map()) ::
+  @spec update_agent(ConfiguredAgent.t(), map(), map() | nil) ::
           {:ok, ConfiguredAgent.t()} | {:error, Changeset.t()}
-  def update_agent(%ConfiguredAgent{} = agent, attrs) do
+  def update_agent(%ConfiguredAgent{id: id}, attrs, actor \\ nil) do
+    Repo.transact(fn ->
+      ConfiguredAgent
+      |> lock("FOR UPDATE")
+      |> Repo.get!(id)
+      |> save_changeset(attrs, actor)
+      |> Repo.update()
+    end)
+    |> preload_credential()
+  end
+
+  defp save_changeset(agent, attrs, actor) do
     agent
     |> ConfiguredAgent.changeset(attrs)
+    |> authorize_tool_changes(actor)
     |> apply_runtime_validations()
-    |> Repo.update()
-    |> preload_credential()
+  end
+
+  defp authorize_tool_changes(%Changeset{valid?: false} = changeset, _actor), do: changeset
+
+  defp authorize_tool_changes(%Changeset{data: previous} = changeset, actor) do
+    updated = Changeset.apply_changes(changeset)
+    reenabled? = not previous.active and updated.active
+    saved = Enum.uniq(previous.enabled_tool_keys || [])
+    selected = Enum.uniq(updated.enabled_tool_keys || [])
+    added = if reenabled?, do: selected, else: selected -- saved
+
+    changeset
+    |> Registry.authorize_tool_grants(:enabled_tool_keys, actor, added, saved -- selected)
+    |> authorize_skill_changes(actor, previous, updated, reenabled?)
+  end
+
+  defp authorize_skill_changes(%Changeset{valid?: false} = changeset, _, _, _, _), do: changeset
+
+  defp authorize_skill_changes(changeset, actor, previous, updated, reenabled?) do
+    saved = previous.enabled_skill_ids || []
+    selected = updated.enabled_skill_ids || []
+    added = if reenabled?, do: selected, else: selected -- saved
+
+    Registry.authorize_tool_grants(
+      changeset,
+      :enabled_skill_ids,
+      actor,
+      skill_tools(added),
+      skill_tools(saved -- selected)
+    )
+  end
+
+  defp skill_tools(ids) do
+    %ConfiguredAgent{enabled_skill_ids: ids}
+    |> Skills.enabled_for_agent()
+    |> Enum.flat_map(&(&1.provided_tool_keys || []))
   end
 
   @spec delete_agent(ConfiguredAgent.t()) :: {:ok, ConfiguredAgent.t()} | {:error, Changeset.t()}
@@ -309,7 +355,8 @@ defmodule Zaq.Agent do
   end
 
   defp validate_tool_capability(%Changeset{} = changeset, provider) do
-    keys = Changeset.get_field(changeset, :enabled_tool_keys) || []
+    agent = Changeset.apply_changes(changeset)
+    keys = Skills.provisioned_tool_keys(agent, Skills.enabled_for_agent(agent))
 
     if keys == [] do
       changeset

@@ -80,8 +80,11 @@ defmodule Zaq.Engine.Workflows.Action do
   modules that only `alias` this module (e.g. `StepRunner`).
   """
 
-  use Boundary, top_level?: true
+  use Boundary, top_level?: true, deps: [Zaq.ActionCatalog]
 
+  alias Jido.Action.Catalog.Entry
+  alias Jido.AI.ToolAdapter
+  alias Zaq.ActionCatalog
   alias Zoi.Types.Meta
 
   @doc """
@@ -251,10 +254,20 @@ defmodule Zaq.Engine.Workflows.Action do
   - Multiple list fields → `{:error, {:ambiguous_batch_field, module, fields}}`
   - Zero list fields, multiple non-list required fields → `{:error, {:ambiguous_batch_field, module, fields}}`
   """
-  @spec batch_field(module()) ::
-          {:ok, {field :: atom(), mode :: :list | :item}}
+  @spec batch_field(ToolAdapter.tool()) ::
+          {:ok, {field :: atom() | String.t(), mode :: :list | :item}}
           | {:error, {:no_batch_field, module()}}
-          | {:error, {:ambiguous_batch_field, module(), [atom()]}}
+          | {:error, {:ambiguous_batch_field, module(), [atom() | String.t()]}}
+  def batch_field(%Entry{module: module, input_schema: schema}) do
+    fields =
+      for name <- Map.get(schema, "required", []) do
+        type = if get_in(schema, ["properties", name, "type"]) == "array", do: :list, else: :item
+        {name, [type: type]}
+      end
+
+    classify_batch_fields(fields, module)
+  end
+
   def batch_field(module) when is_atom(module) do
     case Code.ensure_loaded(module) do
       {:module, ^module} -> detect_batch_field(module)
@@ -335,22 +348,32 @@ defmodule Zaq.Engine.Workflows.Action do
   end
 
   @doc """
-  Resolves a node's `"module"` string to a loaded module atom.
+  Resolves a node's `"module"` string to a loaded module or an exact catalog entry.
 
-  Returns `{:ok, module}` or `{:error, {:unknown_module, ref}}`. Does not check
+  Returns `{:ok, action}` or `{:error, {:unknown_module, ref}}`. Does not check
   the action contract — use `validate_ref/1` for that.
   """
   @spec resolve(String.t() | nil) ::
-          {:ok, module()} | {:error, {:unknown_module, String.t() | nil}}
+          {:ok, ToolAdapter.tool()} | {:error, {:unknown_module, String.t() | nil}}
   def resolve(nil), do: {:error, {:unknown_module, nil}}
 
   def resolve(ref) when is_binary(ref) do
-    module = ref |> String.split(".") |> Module.concat()
+    case ActionCatalog.resolve_reference(ref) do
+      {:ok, entry} -> {:ok, entry}
+      :not_catalog_reference -> resolve_module(ref)
+      {:error, _} -> {:error, {:unknown_module, ref}}
+    end
+  end
+
+  defp resolve_module(ref) do
+    module = ref |> String.split(".") |> Module.safe_concat()
 
     case Code.ensure_loaded(module) do
       {:module, ^module} -> {:ok, module}
       {:error, _} -> {:error, {:unknown_module, ref}}
     end
+  rescue
+    ArgumentError -> {:error, {:unknown_module, ref}}
   end
 
   @doc """
@@ -363,7 +386,10 @@ defmodule Zaq.Engine.Workflows.Action do
   The module is loaded with `Code.ensure_loaded/1` first, so this is safe to
   call on a module that has not yet been referenced at runtime.
   """
-  @spec validate(module()) :: :ok | {:error, {:contract_violation, module(), [missing()]}}
+  @spec validate(ToolAdapter.tool()) ::
+          :ok | {:error, {:contract_violation, module(), [missing()]}}
+  def validate(%Entry{} = entry), do: validate(ToolAdapter.action_module(entry))
+
   def validate(module) when is_atom(module) do
     case Code.ensure_loaded(module) do
       {:module, ^module} ->

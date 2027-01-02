@@ -1,6 +1,7 @@
 defmodule Zaq.Engine.Workflows.StepRunnerTest do
   use Zaq.DataCase, async: true
 
+  alias Jido.Action.Catalog.Entry
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Agent.Tools.General.EncodeBase64
   alias Zaq.Agent.Tools.Workflow.Condition
@@ -21,7 +22,8 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     DraftReplyStub,
     ErrorAction,
     OkAction,
-    OkWithLogsAction
+    OkWithLogsAction,
+    TimedAction
   }
 
   setup do
@@ -56,6 +58,13 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
   end
 
   describe "validated Action execution" do
+    test "an inherited catalog entry cannot replace the selected native action" do
+      params = Map.put(wp(create_run(), EncodeBase64, "encode", 0), "data", "f")
+      entry = Entry.from_module!(OkAction, id: "another-action")
+
+      assert {:ok, %{encoded: "Zg=="}} = run_step(params, %{action_entry: entry})
+    end
+
     test "applies defaults to JSONB inputs on a top-level step and a map fork" do
       run = create_run()
 
@@ -231,6 +240,35 @@ defmodule Zaq.Engine.Workflows.StepRunnerTest do
     [step] = Workflows.list_step_runs(run.id)
     assert step.status == "failed"
     assert [%{"kind" => "tool_started"}] = step.trace_events
+  end
+
+  test "a prepared instruction respects both its declared deadline and the step deadline" do
+    run = create_run()
+
+    entry =
+      Entry.from_module!(TimedAction,
+        id: "timed-action",
+        input_schema: %{
+          "type" => "object",
+          "properties" => %{"delay_ms" => %{"type" => "integer"}}
+        }
+      )
+
+    for {step, entry_timeout, timeout_key, step_timeout} <- [
+          {"entry_budget", 50, :timeout_ms, 2_000},
+          {"step_budget", 2_000, :timeout_ms, 50},
+          {"persisted_step_budget", 2_000, "timeout_ms", 50}
+        ] do
+      params =
+        run
+        |> wp(TimedAction, step, 0)
+        |> Map.merge(%{"delay_ms" => 500, timeout_key => step_timeout})
+
+      assert {:error, :timeout} =
+               run_step(params, %{action_entry: %{entry | timeout: entry_timeout}})
+
+      assert %{status: "failed"} = Workflows.get_step_run_by_name(run.id, step)
+    end
   end
 
   test "map forks have independent persisted roots and do not serialize callback context" do

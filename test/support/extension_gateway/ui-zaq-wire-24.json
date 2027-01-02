@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "vectors": [
+    {
+      "direction": "zaq",
+      "expect": "accept",
+      "name": "zaq_scalar_submission",
+      "wire": [
+        "0a2430303030303030302d303030302d343030302d383030302d3030303030303030303033331001d2025208a09c01624c0a020001120200021a020003220200042a02000552360a0c0a06616374697665120208000a140a05636f756e74120b10ffffffffffffffffff010a100a057469746c6512072205c38974c3a9"
+      ]
+    },
+    {
+      "direction": "gateway",
+      "expect": "accept",
+      "name": "zaq_known_result",
+      "wire": [
+        "0a2430303030303030302d303030302d343030302d383030302d3030303030303030303033331001d20203980101"
+      ]
+    },
+    {
+      "direction": "gateway",
+      "expect": "accept",
+      "name": "zaq_revision_invalidation",
+      "wire": [
+        "0a2430303030303030302d303030302d343030302d383030302d3030303030303030303033341001da02040a020006"
+      ]
+    }
+  ]
+}

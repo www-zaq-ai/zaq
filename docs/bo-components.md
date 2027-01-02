@@ -16,13 +16,19 @@ Every BO LiveView template **must** open with `<ZaqWeb.Components.BOLayout.bo_la
   flash={@flash}
   page_title="My Page"
   current_path={@current_path}
-  features_version={@features_version}
 >
   <%!-- page content here --%>
 </ZaqWeb.Components.BOLayout.bo_layout>
 ```
 
 The LiveView must assign `current_path` (the request path string, e.g. `"/bo/my-page"`) so the sidebar highlights the active nav item correctly.
+
+The sidebar uses the authenticated, cached Gateway catalog for extension
+links. It appends authorized links to the chosen existing section after native
+entries, in label order. An omitted section uses System extensions. Links
+target registered pages that need no arguments. Catalog or account authorization
+changes refresh the extension links, and an active extension link opens its
+parent section.
 
 The content slot is `#bo-content`. Sidebar collapse is client-owned state, retained
 by the main app's LiveView DOM callback across server patches. Viewport-filling
@@ -42,7 +48,7 @@ Standard BO content cards follow this shell (see `DESIGN.md` for tokens):
 </div>
 ```
 
-Use `BOLayout.diagnostic_card/1`, `BOLayout.config_row/1`, and `BOLayout.feature_gate/1` for common card sub-patterns rather than reimplementing them inline. See `lib/zaq_web/components/bo_layout.ex` for their attr signatures.
+Use `BOLayout.diagnostic_card/1` and `BOLayout.config_row/1` for common card sub-patterns rather than reimplementing them inline. See `lib/zaq_web/components/bo_layout.ex` for their attr signatures.
 
 ---
 
@@ -100,6 +106,16 @@ Drawer **shell** for slide-over create/edit flows (e.g. Agents). Parent owns `is
 | `<Drawer.form_drawer>` | Create/edit drawer with title header and footer actions slot |
 
 Attributes: `placement` (`:left` \| `:right` \| `:top` \| `:bottom`), `size` (`:one_third` \| `:two_thirds`), `padding` (`:default` \| `:flush`), `on_close` (event string or `%JS{}`), optional `return_focus_id`. Uses `DialogOverlay` hook for focus trap and scroll lock.
+
+### `ZaqWeb.Components.ExtensionUI.Host` — native Gateway views
+
+Mount the host inside `bo_layout` with a stable component ID, the trusted
+`current_user` and a host-selected page or slot request. The containing LiveView
+can call `Host.watch_action_catalog/2` with its stable host IDs. On external
+Action catalog changes, affected main views refresh and affected drawers close.
+Manifest rediscovery and BO session authorization are separate. The host owns
+focus, drawers and per-view controls. Provider views use
+the local components listed in the [UI Extension contract](services/extension-ui.md).
 
 ### `ZaqWeb.Components.BOTelemetryComponents` — chart-heavy telemetry pages
 

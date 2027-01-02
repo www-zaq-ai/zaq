@@ -53,6 +53,140 @@ Binary bodies require an Action-defined Base64 representation. HTTP statuses,
 including non-2xx, belong to the HTTP Action result, not the transport error code.
 Schema export is descriptive; it does not promise semantic version compatibility.
 
+## Gateway-provided Actions
+
+The optional `actions.providers.v1` capability lets the authenticated Gateway
+publish Action declarations and execute ZAQ-originated calls. It requires
+`actions.v1`, a managed stream, and an envelope limit of at least 64 KiB.
+Gateway decides which Actions to publish, including any enrollment, licensing
+and configuration requirements. ZAQ validates the catalog and authorizes each
+use. The capability offer does not grant access.
+
+An exact declaration keeps its reference across reconnection, credential
+rotation, re-enrollment and Gateway replacement.
+
+The active Gateway owner publishes complete, authoritative catalog revisions.
+Standby snapshots have no Actions or permission definitions and are not
+authoritative. An empty Action list withdraws Actions. Entries declare a
+`gateway.*` key, version and bounded local JSON object schemas. The complete
+catalog envelope is capped at 64 KiB and 64 entries, with up to 8 KiB per
+schema. The schema profile accepts closed objects, arrays, primitive types
+and string enums. It does not evaluate references, defaults or coercions.
+
+An authoritative snapshot can declare up to 64 People permissions, including
+permissions with no linked Actions. An Action can require up to 16 distinct
+keys declared in the same snapshot. ZAQ rejects invalid snapshots as a whole.
+Only a committed authoritative snapshot can retire a definition and remove its
+grants. Standby frames, disconnect and failed replacements leave grants intact.
+An authenticated replacement that keeps a key keeps its assignments; retiring
+and reintroducing a key starts without grants.
+Publications may change those links without changing the Action's version.
+An Action with no linked keys has no additional People permission requirement.
+ZAQ checks the Agent, Schedule or Workflow source when it admits an invocation,
+including Actions with no linked keys. Revoking source access prevents later
+invocations. An already admitted call may still dispatch when the other checks
+pass; ZAQ rechecks the source before disclosing a result or sensitive details.
+Before dispatching a protected Action, ZAQ checks every linked definition
+against the current Person and their Everyone/team grants. Existing trusted
+administrator and system bypass applies to the grants check; it does not
+bypass live availability or source authorization. The scheduler checks at
+submission and at execution. It does not store a permission verdict.
+
+A local missing-grant error uses `details.type: "permission_denied"` within
+Jido's `execution_error` and lists only the missing keys and labels in
+`details.missing_permissions`. The calling process includes this list only
+after verifying source authorization and the current Gateway publication.
+The agent can tell the caller what to request from a People administrator.
+`action_not_authorized`, `permission_unavailable` and
+`authorization_unavailable` explain other pre-dispatch failures without naming
+permissions. These errors are non-retryable.
+
+The schedule tool returns the same local diagnostic on a refused submission.
+If a job loses a required grant before dispatch, it is cancelled with
+`permission_denied`; the job retains no permission details. Peer failures
+remain sanitized. If authorization is lost after the Action may have run,
+ZAQ withholds the result and reports `outcome_unknown`.
+
+ZAQ retains the normalized contract fingerprint for each accepted key and
+version in the ZAQ database. Withdrawal, reconnect and restart clear live
+availability without clearing those pins. A changed schema needs a new
+version. The ledger admits up to 4,096 distinct key/version pairs. Rejecting a
+snapshot leaves the previous pins intact.
+
+The reverse catalog can declare explicit read-only or mutating access for
+[UI Action bindings](extension-ui.md#provider-action-bindings). This metadata
+is valid only with the binding capability selected. It grants no access and
+does not change native Action discovery.
+
+BO callers discover external Actions through `Zaq.ActionCatalog.browse/1`.
+It checks the current super administrator and returns the live catalog's
+names, descriptions, keys, versions and opaque references. An empty catalog
+is a successful result; an offline catalog and revoked access are errors.
+Persist the reference when granting access. The `gateway.*` key rule belongs
+to the Extension wire adapter, and callers should not infer meaning or
+permissions from a key prefix.
+
+### Provider validation
+
+Every stream selecting `actions.providers.v1` must also select
+[`validation.v1`](extension-ui.md#validation-feedback) exactly once.
+Bare provider failures and `RELAYED` each have a 512-byte envelope limit.
+`safe_message` is a private
+diagnostic of at most 256 UTF-8 bytes. The Engine rechecks the caller and catalog
+revision before returning details. Tools and workflow callbacks receive the
+existing sanitized errors.
+
+A provider can attach up to 32 unique top-level argument
+issues to a pre-dispatch `INVALID_ARGUMENT` with no possible effects. The full
+`GatewayEnvelope` must fit both 16,384 bytes and the selected terminal reply
+limit. An ASYNC rejection uses the terminal reservation and releases the unused
+512-byte relay reservation. Receipting releases the terminal credit. Earlier
+rejections without a terminal reservation still fit 512 bytes.
+
+Malformed optional issues are discarded together. The original code and effects
+remain authoritative. Once dispatched, including after `RELAYED`, failures
+carry possible effects and cannot authorize correction or replay.
+
+The confidential Engine `:external_action` event supports a `:browse`
+request for current super admins. It returns the local references that can
+be granted in `enabled_tool_keys`, saved in a workflow Action node's `module`
+field, or scheduled by an authorized user. Workflow `params` contain only
+business arguments.
+When scheduling, an authorized agent can also use the business key or its
+model-facing alias; ZAQ resolves it to the pinned reference before storage.
+References pin the provider key, version and structural contract. A new
+reference requires a new grant. Workflow invocations
+require a current super-admin actor. Configured agents need an explicit
+grant and a current execution actor. The tool registry merges available
+grants with the request's native tools. Disconnect or catalog withdrawal
+removes the unavailable entries from the next request. The model sees each
+entry's business schema and alias; Jido carries the routing reference in
+trusted context to the shared `ExternalAction` callback. These entries are
+not exported by the inbound `actions.v1` catalog.
+
+An outbound Execute carries the current catalog revision and a separate,
+ZAQ-projected context. Even empty context must be present. ZAQ projects the
+trusted identity and invocation data already present at the execution
+boundary; unavailable channel and parent-workflow details are omitted. Existing
+Gateway-originated executions must omit both fields. The provider direction
+has its own correlation, sequence and receipt credits. After dispatch,
+transport loss or a timeout leaves the result unknown; ZAQ does not replay
+the invocation. During managed handover, ZAQ reports outstanding calls on the
+predecessor as unknown and still receipts their late terminal replies. Jido.AI
+disables retries for each protected entry while native tools retain their retry
+policy. A resumed workflow does not redispatch an already-started external step.
+
+Gateway can use `workflow.schedule_action` on the same stream to schedule
+one of its currently declared keys. ZAQ stores the exact local reference
+and owner, encrypts the stored business arguments using the system
+configuration encryption key, and checks the owner and target at execution.
+Gateway schedules use a fixed service principal and are capped at 64 pending
+jobs. Gateway may replace its own pending job by schedule ID. It cannot replace a BO user's job
+or schedule a native Action through this service identity. Before dispatch,
+the worker checks the persisted due time and whether a successor has replaced
+the job, then records its single dispatch claim. An early job waits without
+claiming a dispatch. Reconcile an uncertain outcome before scheduling again.
+
 ## Gateway configuration and settings
 
 These Actions use the existing `actions.v1` capability. Discover them by key or
@@ -316,6 +450,22 @@ With a matching Gateway revision, the same Rust interoperability suite runs
 `action_probe --system-settings` against an isolated ZAQ database transaction.
 It checks Action discovery, the portal URL, clear and encrypted state, explicit
 decryption, overwrite and Health over the authenticated local stream.
+
+The opt-in provider suite uses the Gateway's `managed_provider_fixture` test
+executable. Set `GATEWAY_PROVIDER_FIXTURE_BINARY` to the built fixture with
+one-shot failure controls, then run:
+
+```shell
+mix test --include managed_provider_fixture \
+  test/zaq/engine/extension/provider_rust_interoperability_test.exs
+```
+
+The tests use disposable local TLS/UDS roots and synthetic Actions. They cover
+configured Agents, persisted Workflows, Oban callbacks and scoped BO
+rendering. The permission case also enables the fixture's report Actions to
+check real dispatch, grant denial, TLS handover, changing requirements and
+authoritative retirement. The fixture does not run the production Database
+consumer or browser acceptance suite.
 
 The `handover_fixture` test is separately opt-in. It uses Gateway's
 `zaq_handover_fixture` test executable (`GATEWAY_HANDOVER_FIXTURE`) and

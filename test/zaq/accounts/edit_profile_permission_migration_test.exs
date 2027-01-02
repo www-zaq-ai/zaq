@@ -7,14 +7,17 @@ end
 
 defmodule Zaq.Accounts.EditProfilePermissionMigrationTest do
   use Zaq.DataCase, async: false
-  alias Zaq.Accounts.{People, PeoplePermissionGrant, PeoplePermissions}
+  alias Zaq.Accounts.{People, PeoplePermissionGrant}
   alias Zaq.Repo.Migrations.AddEditProfilePermission
+  alias Zaq.TestSupport.PeoplePermissionMigration
   @version 20_260_914_153_303
   @opts [log: false, migration_lock: false, skip_table_creation: true]
 
   test "forward migration preserves historical grants and down refuses to discard edit grants" do
     Repo.delete_all(PeoplePermissionGrant)
-    {:ok, original} = PeoplePermissions.grant(:everyone, :access_profile)
+    assert :ok = PeoplePermissionMigration.migrate(:down)
+    everyone_id = People.everyone_team().id
+    original = PeoplePermissionMigration.legacy_grant(everyone_id, "access_profile")
     assert :ok = Ecto.Migrator.down(Repo, @version, AddEditProfilePermission, @opts)
 
     assert {:error,
@@ -26,13 +29,13 @@ defmodule Zaq.Accounts.EditProfilePermissionMigrationTest do
              )
 
     assert :ok = Ecto.Migrator.up(Repo, @version, AddEditProfilePermission, @opts)
-    assert PeoplePermissions.list_grants() == [original]
-    {:ok, edit} = PeoplePermissions.grant(:everyone, :edit_profile)
+    assert PeoplePermissionMigration.legacy_grants() == [original]
+    edit = PeoplePermissionMigration.legacy_grant(everyone_id, "edit_profile")
 
     assert_raise Ecto.MigrationError, ~r/Revoke edit_profile/, fn ->
       Ecto.Migrator.down(Repo, @version, AddEditProfilePermission, @opts)
     end
 
-    assert PeoplePermissions.list_grants() == [original, edit]
+    assert PeoplePermissionMigration.legacy_grants() == [original, edit]
   end
 end

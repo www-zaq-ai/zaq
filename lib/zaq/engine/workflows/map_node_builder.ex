@@ -27,7 +27,6 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   """
 
   alias Runic.Workflow.Step
-  alias Zaq.Engine.Workflows.Action
   alias Zaq.Engine.Workflows.DagBuilder
   alias Zaq.Engine.Workflows.Execution
   alias Zaq.Engine.Workflows.ExecutionStore
@@ -76,7 +75,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   end
 
   defp build_execution_spec(name, %{"ordered" => true} = params, index, store, specs) do
-    opts = Map.put(delivery_opts(params), :inherit_cascade, true)
+    opts = Map.put(delivery_opts(params, specs), :inherit_cascade, true)
 
     ordered =
       Step.new(%{
@@ -124,7 +123,7 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
           name,
           index,
           Map.get(params, "over"),
-          Map.put(delivery_opts(params), :inherit_cascade, mapped?),
+          Map.put(delivery_opts(params, specs), :inherit_cascade, mapped?),
           store
         ),
       extract_atom: extract_atom,
@@ -158,10 +157,10 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
     mapping = Map.get(bnode, "mapping") || %{}
 
     if type in ["action", "agent"] do
-      with {:ok, mod} <- Action.resolve(Map.get(bnode, "module")),
-           :ok <- Action.validate(mod),
+      with {:ok, mod, args, context} <-
+             DagBuilder.bind_action(bnode["module"], bparams, run_id, context),
            :ok <- validate_body_mapping(map_name, bname, mapping) do
-        base = bparams |> DagBuilder.atomize_keys() |> Map.put(:__map_strategy__, strategy)
+        base = Map.put(args, :__map_strategy__, strategy)
 
         params =
           Map.merge(base, %{
@@ -321,14 +320,21 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
   # body params). With `delivery`, each unit is wrapped under `field`:
   #   - "list" ⇒ fan out over chunks of `chunk_size` (nil ⇒ 1); body gets %{field => chunk}
   #   - "item" ⇒ fan out over individual items; body gets %{field => item}
-  defp delivery_opts(params) do
+  defp delivery_opts(params, [first | _]) do
+    field = Map.get(params, "field")
+
     %{
       delivery: Map.get(params, "delivery"),
-      field: Map.get(params, "field"),
+      field: field,
+      field_key: delivery_key(field, first.context),
       chunk_size: Map.get(params, "chunk_size"),
       max_items: Map.get(params, "max_items") || map_max_items()
     }
   end
+
+  defp delivery_key(nil, _context), do: nil
+  defp delivery_key(field, %{action_entry: _entry}), do: field
+  defp delivery_key(field, _context), do: safe_existing_atom(field)
 
   # Effective `map` fan-out cap: per-node `max_items` wins (resolved into the opts
   # above); this is the global backstop when a node declares none.
@@ -429,11 +435,9 @@ defmodule Zaq.Engine.Workflows.MapNodeBuilder do
 
   defp fetch_over(_input, _over), do: nil
 
-  # With a delivery `field`, wrap the unit under it (atom key, to satisfy the body
-  # action's schema). Without one, fall back to the legacy merge shape.
-  defp stamp_unit(unit, i, %{delivery: d, field: field})
+  defp stamp_unit(unit, i, %{delivery: d, field: field, field_key: key})
        when d in ["item", "list"] and field != nil do
-    %{safe_existing_atom(field) => unit, "__map_index__" => i}
+    %{key => unit, "__map_index__" => i}
   end
 
   defp stamp_unit(unit, i, _opts), do: stamp_item(unit, i)

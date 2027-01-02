@@ -4,7 +4,7 @@
 
 ZAQ is a single Elixir/OTP application with six routable roles. Role-specific
 supervisors and the web endpoint are enabled per node; shared infrastructure
-(Repo, PubSub, Oban, hooks and add-ons) starts outside those role-specific trees.
+(Repo, PubSub, Oban and hooks) starts outside those role-specific trees.
 The startup and dispatch maps live in `lib/zaq/application.ex`,
 `lib/zaq/node_roles.ex` and `lib/zaq/node_router.ex`.
 
@@ -253,6 +253,15 @@ retains the Channels role-discovery name and delegates the existing runtime API;
 the dynamic child reloads enabled bridge configs on every startup.
 
 Engine is the largest service. It owns several internal subsystems:
+
+### Back Office UI Extension boundary
+
+The [staged UI Extension contract](services/extension-ui.md) uses the existing
+Engine-owned authenticated Gateway stream. BO owns routes, authorization,
+placement and native rendering; a Gateway provider supplies declarative
+content and handles domain operations. BO crosses the Engine boundary through
+`NodeRouter` using confidential events. The staged schema does not yet enable
+the capability.
 
 ### Connect mutation delivery (`lib/zaq/engine/connect/`)
 

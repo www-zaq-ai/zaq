@@ -13,6 +13,7 @@ defmodule ZaqWeb.Components.MasterDetailLayout do
   attr :master_when_no_detail_class, :string, default: "w-full"
   attr :master_id, :string, default: nil
   attr :detail_id, :string, default: nil
+  attr :detail_class, :string, default: "w-2/3 min-w-0"
 
   slot :master, required: true
   slot :detail
@@ -28,7 +29,7 @@ defmodule ZaqWeb.Components.MasterDetailLayout do
         {render_slot(@master)}
       </div>
 
-      <div :if={@show_detail} id={@detail_id} class="w-2/3 min-w-0">
+      <div :if={@show_detail} id={@detail_id} class={@detail_class}>
         {render_slot(@detail)}
       </div>
     </div>

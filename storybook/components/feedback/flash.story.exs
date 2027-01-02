@@ -25,6 +25,31 @@ defmodule Storybook.Components.Feedback.Flash do
           auto_dismiss: false,
           dismissible: false
         }
+      },
+      %Variation{
+        id: :notice,
+        description: "Persistent information with a title and an action",
+        attributes: %{
+          kind: :notice,
+          title: "Setup required",
+          auto_dismiss: false,
+          dismissible: false
+        },
+        slots: [
+          "Continue to System Configuration to finish setup.",
+          """
+          <:actions>
+            <ZaqWeb.Components.DesignSystem.Link.nav_link destination="/bo/system-config">
+              Open System Configuration
+            </ZaqWeb.Components.DesignSystem.Link.nav_link>
+          </:actions>
+          """
+        ]
+      },
+      %Variation{
+        id: :neutral,
+        description: "Neutral message",
+        attributes: %{kind: :neutral, message: "No changes have been made.", dismissible: false}
       }
     ]
   end

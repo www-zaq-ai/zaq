@@ -8,6 +8,7 @@ defmodule Zaq.Application do
   alias Zaq.Ingestion.FTSBackend
   alias Zaq.Ingestion.ObanTelemetry
   alias Zaq.System.UpdateBadgeWorker
+  alias ZaqWeb.Components.ExtensionUI.{Placements, Renderer}
 
   @impl true
   def start(_type, _args) do
@@ -27,12 +28,10 @@ defmodule Zaq.Application do
         {Phoenix.PubSub, name: Zaq.PubSub},
         {Task.Supervisor, name: Zaq.TaskSupervisor},
         {Oban, Application.fetch_env!(:zaq, Oban)},
-        Zaq.Addons.FeatureStore,
-        Zaq.Addons.PostLoader,
         Zaq.Hooks.Supervisor,
         Zaq.PeerConnector
       ]
-      |> maybe_add(roles, :engine, Zaq.Engine.Supervisor)
+      |> maybe_add(roles, :engine, {Zaq.Engine.Supervisor, ui_catalog: extension_ui_catalog()})
       |> maybe_add(roles, :agent, Zaq.Agent.Supervisor)
       |> maybe_add(roles, :ingestion, Zaq.Ingestion.Supervisor)
       |> maybe_add(roles, :storage, Zaq.Storage.Supervisor)
@@ -97,6 +96,7 @@ defmodule Zaq.Application do
   end
 
   # -- Private --
+  defp extension_ui_catalog, do: Placements.discovery(Renderer.offers())
 
   defp maybe_add(children, roles, role, child) do
     if :all in roles or role in roles do

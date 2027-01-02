@@ -15,6 +15,7 @@ defprotocol Zaq.Engine.Workflows.ExecutionStore do
   def steps(store)
   def find_step(store, name)
   def terminal_step(store, name)
+  @doc "Records a running step; trusted `:single_attempt` rejects a previous claim for that step."
   def start_step(store, attrs)
   def finish_step(store, step, outcome)
   def update_summary(store)

@@ -15,6 +15,24 @@ defmodule Zaq.Engine.Extension.ProtocolTest do
     ZaqEnvelope
   }
 
+  test "UI negotiation requires exactly one ui.v1 selection and bounds the complete envelope" do
+    hello = %GatewayHello{capabilities: ~w(health.v1 ui.v1 licensing.v1)}
+
+    assert {:hello, offer} = Protocol.hello("hello").payload
+    assert Enum.count(offer.capabilities, &(&1 == "ui.v1")) == 1
+    assert Enum.count(offer.capabilities, &(&1 == "validation.v1")) == 1
+    refute "ui.v2" in offer.capabilities
+    refute Enum.any?(offer.capabilities, &String.starts_with?(&1, "licensing."))
+
+    assert Protocol.ui_limit(hello, 65_535) == nil
+    assert Protocol.ui_limit(hello, 65_536) == 65_536
+    assert Protocol.ui_limit(hello, 1_000_000) == 262_144
+
+    for selection <- [[], ["ui.v2"], ["ui.v1-preview"], ["ui.v1", "ui.v1"]] do
+      assert Protocol.ui_limit(%{hello | capabilities: ["health.v1" | selection]}, 262_144) == nil
+    end
+  end
+
   test "manual enrollment negotiation uses capabilities without a persistence prerequisite" do
     capabilities =
       ~w(actions.v1 actions.execution-timeout.v1 enrollment.v1 enrollment.manual.v1)

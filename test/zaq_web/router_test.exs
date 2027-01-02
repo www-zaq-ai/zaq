@@ -16,9 +16,10 @@ defmodule ZaqWeb.RouterTest do
     %{conn: conn, authed_conn: authed_conn}
   end
 
-  test "knowledge-gap live route mounts", %{authed_conn: conn} do
-    assert {:ok, _view, html} = live(conn, ~p"/bo/knowledge-gap")
-    assert html =~ "Knowledge Gap"
+  test "legacy BO routes are removed" do
+    for path <- ["/bo/knowledge-gap", "/bo/ontology", "/bo/licenses"] do
+      assert :error = Phoenix.Router.route_info(ZaqWeb.Router, "GET", path, "localhost")
+    end
   end
 
   test "channels data source provider live route mounts", %{authed_conn: conn} do
@@ -29,6 +30,23 @@ defmodule ZaqWeb.RouterTest do
   test "studio route is wired", %{authed_conn: conn} do
     conn = get(conn, "/bo/studio")
     refute conn.status == 404
+  end
+
+  test "extension deep links require a BO session", %{conn: conn} do
+    assert redirected_to(get(conn, "/bo/extensions/example.analytics/reports/0")) == "/bo/login"
+  end
+
+  test "extension deep links cannot bypass a required BO password change", %{conn: conn} do
+    user = super_admin_fixture(%{must_change_password: true})
+    conn = init_test_session(conn, %{user_id: user.id, bo_session_nonce: user.bo_session_nonce})
+
+    assert redirected_to(get(conn, "/bo/extensions/example.analytics/reports/0")) ==
+             "/bo/change-password"
+  end
+
+  test "an undeclared extension page does not disclose provider metadata", %{authed_conn: conn} do
+    assert {:ok, _view, html} = live(conn, "/bo/extensions/example.analytics/reports/0")
+    assert html =~ "This extension page is unavailable."
   end
 
   test "channels health route is wired", %{conn: conn} do

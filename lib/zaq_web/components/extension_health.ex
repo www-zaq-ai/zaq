@@ -1,5 +1,5 @@
 defmodule ZaqWeb.Components.ExtensionHealth do
-  @moduledoc "Gateway connectivity displays for the dashboard and Add-ons page."
+  @moduledoc "Gateway connectivity displays for the Dashboard and Gateway Enrollment."
 
   use Phoenix.Component
 

@@ -4,7 +4,6 @@
   page_title="AI Agents"
   page_subtitle="Manage BO-defined agents and choose which ones can be selected in chat."
   current_path={@current_path}
-  features_version={@features_version}
   auto_dismiss={false}
 >
   <div class="mx-auto max-w-[1500px] space-y-5">
@@ -96,10 +95,7 @@
 
     <% selected_keys = @form[:enabled_tool_keys].value || [] %>
     <% selected_mcp_ids = @form[:enabled_mcp_endpoint_ids].value || [] %>
-    <% unselected_tool_options =
-      @tools
-      |> Enum.reject(&(&1.key in selected_keys))
-      |> Enum.map(&{"#{&1.label} (#{&1.key})", &1.key}) %>
+    <% unselected_tool_options = tool_options(@tools, selected_keys) %>
     <% unselected_mcp_options =
       @mcp_endpoints
       |> Enum.filter(&(&1.status == "enabled"))

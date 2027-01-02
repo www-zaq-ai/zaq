@@ -2,9 +2,8 @@ defmodule Zaq.Accounts.PeoplePermissionsConcurrencyTest do
   # Separate connections must observe committed data. Serialize this narrow suite
   # so its global grant cannot enter another test's default-deny snapshot.
   use ExUnit.Case, async: false
-  import Ecto.Query
   alias Ecto.Adapters.SQL.Sandbox
-  alias Zaq.Accounts.{People, PeoplePermissionGrant, PeoplePermissions}
+  alias Zaq.Accounts.{People, PeoplePermissions}
   alias Zaq.Repo
 
   test "concurrent grants converge and opposing desired writes retain uniqueness" do
@@ -12,10 +11,9 @@ defmodule Zaq.Accounts.PeoplePermissionsConcurrencyTest do
       everyone_id = People.everyone_team().id
 
       restore_everyone_access? =
-        Repo.exists?(
-          from grant in PeoplePermissionGrant,
-            where: grant.scope_id == ^everyone_id and grant.permission == "access_profile"
-        )
+        Enum.any?(PeoplePermissions.list_grants(), fn grant ->
+          grant.scope_id == everyone_id and grant.permission == "access_profile"
+        end)
 
       if restore_everyone_access? do
         assert {:ok, 1} = PeoplePermissions.revoke(:everyone, :access_profile)
@@ -56,6 +54,47 @@ defmodule Zaq.Accounts.PeoplePermissionsConcurrencyTest do
         end
 
         People.delete_team(team)
+      end
+    end)
+  end
+
+  test "concurrent external grants converge and replacements do not mix definitions" do
+    Sandbox.unboxed_run(Repo, fn ->
+      read = %{
+        key: "gateway.database.read",
+        label: "Read",
+        description: "Read data",
+        category: "Database",
+        display_order: 0,
+        available: true
+      }
+
+      register = %{read | key: "gateway.database.register"}
+
+      try do
+        assert {:ok, [_]} = PeoplePermissions.replace_external_definitions([read])
+
+        [first, second] =
+          race(
+            fn -> PeoplePermissions.grant_external(:everyone, read.key) end,
+            fn -> PeoplePermissions.grant_external(:everyone, read.key) end
+          )
+
+        assert {:ok, grant} = first
+        assert {:ok, same} = second
+        assert grant.id == same.id
+
+        results =
+          race(
+            fn -> PeoplePermissions.replace_external_definitions([read]) end,
+            fn -> PeoplePermissions.replace_external_definitions([register]) end
+          )
+
+        assert Enum.all?(results, &match?({:ok, [_]}, &1))
+        assert [%{key: key}] = PeoplePermissions.list_external_definitions()
+        assert key in [read.key, register.key]
+      after
+        PeoplePermissions.replace_external_definitions([])
       end
     end)
   end

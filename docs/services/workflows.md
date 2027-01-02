@@ -374,15 +374,24 @@ diagnostics cannot be recovered from an old step by reloading it.
 
 `StepRunner` implements a write-before/update-after pattern:
 
-1. Write a `Step.Run` row with `status: "running"` before calling the action.
-2. Normalize submitted Action params and call `Jido.Exec.run/4` to apply schema validation and defaults.
+1. Claim a `Step.Run` with `status: "running"` in the execution store before calling the Action.
+2. Prepare and validate the Action through `ActionContract` and execute it through `Jido.Exec`.
 3. On `{:ok, result}` → update to `"completed"` with `results` map.
 4. On `{:error, reason}` → update to `"failed"` with `errors` map.
-5. If the action raises → mark the row `"failed"` and re-raise the original exception.
+5. If the Action raises → mark the step `"failed"` and re-raise the original exception.
 
-`StepRunner` owns the step timeout and map retry policy. The inner `Jido.Exec` call disables Jido's default timeout and retries.
+Persisted runs retain claims in the database; ephemeral runs retain them for the
+life of the run owner. An existing terminal step is replayed. An unresolved
+single-attempt claim returns `:outcome_unknown` without invoking the Action
+again. Confidential Action inputs are omitted from the step record.
 
-`Steps.EdgeStep` is NOT wrapped by `StepRunner` — it is infrastructure — but it writes its own idempotent guard row per edge (same create-then-update cursor, guarded by `get_step_run_by_name/2` so a Jido retry never double-writes):
+`StepRunner` owns map retries and disables Jido retries. Single-attempt Actions
+and human approval steps do not retry. Each attempt is capped by the remaining
+invocation budget and any shorter step or catalog timeout. `Jido.Exec` enforces
+catalog timeouts; the workflow task enforces the deadline for other Actions.
+
+`Steps.EdgeStep` runs outside `StepRunner`. It records its own guard outcome per
+edge in the execution store and reuses an existing guard to avoid double writes:
 
 | Outcome | Guard row status | Written | Downstream / run effect |
 |---|---|---|---|
@@ -661,7 +670,7 @@ The persisted driver prepares the DAG from `run.steps_snapshot` and reuses it wh
 
 **3. `StepRunner` wrapper keys must be stripped before delegating.**
 
-`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` from params before calling `Jido.Exec`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
+`StepRunner` removes `[:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]` and the persisted `"timeout_ms"` key from params before calling `Jido.Exec`. It also strips `:__cascade__` and `"__cascade__"` (the result accumulator used for cross-step data flow). The wrapped module must only see its own domain params. Adding new wrapper-internal keys requires updating `@wrapper_keys`.
 
 **4. The HITL signal is a return value, not an exception.**
 

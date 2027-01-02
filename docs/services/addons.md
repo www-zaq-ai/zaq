@@ -1,135 +1,67 @@
-# Add-ons Service
+# Add-ons
 
-## Overview
+Under **Settings → Add-ons** (`/bo/addons`), super admins can upload an
+issuer-signed `.zaqlic`, fetch applicable licenses through the Gateway, and
+inspect its license history and entitlements. Detailed Gateway diagnostics are
+under **System Configuration → Gateway Enrollment**. See the [Gateway
+licensing contract](engine.md#back-office-gateway-licensing) for peer and
+transport requirements.
 
-The Add-ons service handles loading, verifying, and hot-reloading signed
-`.zaq-license` add-on packages at runtime. It is responsible for feature
-gating and dynamically loading encrypted BEAM modules shipped inside add-on
-packages.
+The Gateway owns verification, activation and entitlement enforcement. ZAQ
+does not interpret the license file or use it to load modules, views or
+migrations. Legacy `.zaq-license` packages are no longer loaded at startup or
+accepted in Back Office. Existing files in `priv/licenses` are not read.
 
-This is not the product/legal licensing surface. Legal licensing lives in
-`LICENSE`, `NOTICE`, `COMMERCIAL-LICENSE.md`, and `CLA.md`.
+## Gateway licensing
 
-This service runs independently of the other services and is not tied to a role —
-`FeatureStore` is started as part of the main application.
+Gateway registers its licensing UI automatically when license issuer and
+Portal binding trust are configured. Use ZAQ and Gateway builds that
+negotiate `ui.v1`.
+Add-ons mounts the provider's single-file picker and three-column history.
+Details open inline. On a normal load, the current license is selected if it
+appears on the displayed page. If a snapshot-bound read expires, history
+reloads the first page without selecting a license. Dashboard uses the
+read-only summary alongside native Gateway health.
 
----
+An installation without a configured Gateway runs in basic mode. Add-ons
+shows the introduction, examples, and sales links. When a configured Gateway
+is unreachable, Add-ons shows the connection status and lets an operator
+check it again. Upload, history, and Dashboard licensing data only appear
+through their respective authorized Gateway contributions.
 
-## Architecture
+When the reachable Gateway verifies that enrollment is incomplete, it offers
+a single notice in place of Upload, Fetch and history. The enrollment link
+opens the native Back Office route. Once enrollment is verified, Gateway
+updates the catalog and Add-ons mounts the licensing controls. Failure to
+verify enrollment is reported separately from incomplete enrollment.
 
-```
-priv/licenses/*.zaq-license       ← watched directory
-        └── PackageLoader.load/1
-              ├── extract_package/1       ← untar .zaq-license (gzipped tar)
-              ├── PackageVerifier.verify/2       ← Ed25519 signature check
-              ├── check_expiry/1          ← DateTime comparison
-              ├── BeamDecryptor           ← AES-256-GCM decrypt BEAM modules
-              ├── :code.load_binary       ← load decrypted BEAM into VM
-              ├── FeatureStore.store/2    ← persist add-on data + modules to ETS
-              └── PostLoader.notify/2  ← run migrations, post-load hooks
-```
+See the [extension UI contract](extension-ui.md) for placement, authorization
+and mutation handling.
 
----
+For the opt-in restart test, set `GATEWAY_UI_LICENSING_FIXTURE` to the
+current licensing transport fixture documented in Gateway's
+`docs/ui-licensing-checkpoint.md`, then run:
 
-## What's Done
-
-### Add-on Package Format (`.zaq-license`)
-
-- Gzipped tar archive containing:
-  - `license.dat` — base64-encoded JSON payload + Ed25519 signature, separated by `.`
-  - `modules/*.beam.enc` — AES-256-GCM encrypted BEAM files
-  - `migrations/*.exs` — optional Ecto migration files
-
-### PackageLoader (`Zaq.Addons.PackageLoader`)
-
-- `load/1` — full pipeline: extract → verify → decode → check expiry → decrypt modules → store
-- Extracts migration files and passes them to `PostLoader`
-- On success: stores add-on data and loaded module atoms in `FeatureStore`
-- On failure: logs error and returns `{:error, reason}`
-
-### PackageVerifier (`Zaq.Addons.PackageVerifier`)
-
-- Ed25519 signature verification using `:crypto.verify/5`
-- Public key loaded from `priv/keys/public.pem` at runtime
-- `verify/2` — returns `:ok` or `{:error, :invalid_signature}`
-- `parse_public_pem/1` — strips PEM headers, base64-decodes to raw 32-byte key
-
-### BEAM Decryptor (`Zaq.Addons.BeamDecryptor`)
-
-- `derive_key/1` — SHA-256 hash of the raw package payload → 256-bit AES key
-- `decrypt/2` — AES-256-GCM decryption
-- Binary format: `iv (12 bytes) <> tag (16 bytes) <> encrypted_data`
-- AAD: `"zaq-beam-v1"`
-- Returns `{:ok, beam_binary}` or `{:error, :decryption_failed}`
-
-### Feature Store (`Zaq.Addons.FeatureStore`)
-
-- GenServer backed by ETS table (`:zaq_addon_features`)
-- ETS config: `:set`, `:named_table`, `:protected`, `read_concurrency: true`
-- `store/2` — writes add-on data and loaded module list to ETS
-- `addon_data/0` — returns raw add-on JSON map or `nil`
-- `loaded_modules/0` — returns list of loaded module atoms
-- `feature_loaded?/1` — checks if a feature name exists in `addon_data["features"]`
-- `module_loaded?/1` — checks if a module atom is in the loaded list
-- `clear/0` — wipes all ETS entries (useful for testing)
-
----
-
-## Files
-
-```
-lib/zaq/addons/
-├── beam_decryptor.ex         # AES-256-GCM decryption of encrypted BEAM files
-├── feature_store.ex          # GenServer + ETS for runtime add-on/feature queries
-├── oban_feature.ex           # Behaviour for add-on modules that declare Oban resources
-├── oban_provisioner.ex       # Runtime Oban queue and cron provisioning
-├── package_loader.ex         # Full load pipeline: extract, verify, decrypt, store
-├── package_verifier.ex       # Ed25519 signature verification
-└── post_loader.ex            # Post-load hooks: migrations, notifications
-
-priv/
-├── keys/
-│   └── public.pem            # Ed25519 public key for signature verification
-└── licenses/                 # Drop .zaq-license add-on packages here
+```sh
+mix test --only ui_licensing_restart test/zaq_web/components/extension_ui_test.exs
 ```
 
----
+The test uploads an effective license and stages its renewal through Add-ons.
+It restarts the same Gateway build and reconnects to the same isolated ZAQ
+settings store without reseeding. Add-ons still shows both history entries,
+Dashboard shows the effective license's entitlement count, and the encrypted
+license rows are unchanged.
 
-## Configuration
+To test signed Fetch, set `GATEWAY_UI_LICENSING_FETCH_FIXTURE` to the
+Gateway transport executable documented under **Pair signed Fetch with the
+loopback Portal** in Gateway's `docs/ui-licensing-checkpoint.md`, then run:
 
-```elixir
-# No runtime config keys required.
-# Add-on package directory is hardcoded to "priv/licenses/".
-# Public key path is hardcoded to "priv/keys/public.pem".
+```sh
+mix test --only ui_licensing_fetch test/zaq_web/components/extension_ui_test.exs
 ```
 
----
-
-## Key Design Decisions
-
-- **File-system events, not polling** — uses `FileSystem` (inotify/FSEvents) for efficiency
-- **Key derived from payload** — AES key is `SHA-256(payload)`, so the signature also protects the encryption key
-- **BEAM loaded into VM at runtime** — enabled features are Elixir modules decrypted and loaded dynamically via `:code.load_binary`
-- **ETS for fast reads** — `feature_loaded?/1` and `module_loaded?/1` are hot-path calls, ETS avoids GenServer bottleneck
-- **Graceful missing key** — `PackageVerifier.public_key/0` returns `{:error, :no_public_key}` if `priv/keys/public.pem` is absent
-
----
-
-## What's Left
-
-### Must Do
-
-- [ ] Implement `PostLoader.notify/2` — run bundled migrations and post-load hooks
-- [ ] Document the `.zaq-license` build/signing process (for the add-on package builder)
-
-### Should Do
-
-- [ ] Expose add-on status in BO (`addons_live.ex` is stubbed)
-- [ ] Validate `addon_data["features"]` structure on load
-- [ ] Handle add-on package expiry gracefully at runtime (warn before expiry, disable after)
-
-### Nice to Have
-
-- [ ] Multiple add-on packages support
-- [ ] Add-on audit log (who loaded what and when)
-- [ ] Grace period after expiry before hard cutoff
+In separate sandboxes the Add-ons route verifies a successful
+Fetch, repeated explicit Fetches on the same page that leave the installed
+selection unchanged, and a partial Fetch that applies the current license
+but rejects the substituted successor. The fixture uses signed delivery and
+a verified loopback HTTPS connection. It does not exercise the live Portal.

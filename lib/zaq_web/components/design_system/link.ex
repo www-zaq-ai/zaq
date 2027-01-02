@@ -39,6 +39,10 @@ defmodule ZaqWeb.Components.DesignSystem.Link do
   attr :id, :string, default: nil
   attr :class, :any, default: nil
 
+  attr :stop_propagation, :boolean,
+    default: true,
+    doc: "Disable for delegated LiveView click events."
+
   attr :rest, :global, include: ~w(data-testid aria-label patch)
 
   slot :inner_block, required: true
@@ -60,7 +64,7 @@ defmodule ZaqWeb.Components.DesignSystem.Link do
       class={[Enum.join(@shell_class, " "), @class]}
       {@destination_attrs}
       {@rest}
-      onclick="event.stopPropagation()"
+      onclick={if(@stop_propagation, do: "event.stopPropagation()")}
     >
       <.link_icon :if={@icon && @icon_position == :left} name={@icon} />
       <span class={@label_class}>

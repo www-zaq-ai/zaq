@@ -6,7 +6,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   The store records a running step before the action is called so execution can
   distinguish unfinished work from a saved outcome. If the action raises, the
-  runner records the failure before re-raising.
+  runner records the failure before re-raising. A single-attempt Action cannot
+  claim a step that already ran or was interrupted.
 
   ## Log trail
 
@@ -52,8 +53,12 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   use Jido.Action, name: "workflow_step_runner", schema: []
 
+  alias Jido.Action.Catalog.Entry
   alias Jido.Action.Error.ExecutionFailureError
   alias Jido.Action.Error.InvalidInputError
+  alias Jido.Action.Error.TimeoutError
+  alias Jido.AI.ToolAdapter
+  alias Jido.Instruction
   alias Zaq.Agent.Tools.ActionContract
   alias Zaq.Contracts.Record
   alias Zaq.Engine.Workflows.Action
@@ -67,7 +72,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   alias Zaq.Engine.Workflows.Steps.HumanInTheLoop
   alias Zaq.Types.WorkflowEvent
 
-  @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index, :timeout_ms]
+  @timeout_keys [:timeout_ms, "timeout_ms"]
+  @wrapper_keys [:wrapped_module, :run_id, :step_name, :step_index] ++ @timeout_keys
 
   # Keys carried only to support `map` fan-out fork identity (see `Steps.MapExtract`).
   # `__map_index__` is stripped from the wrapped action's params but is used to name
@@ -82,6 +88,13 @@ defmodule Zaq.Engine.Workflows.StepRunner do
   @impl true
   def run(params, context) do
     %{wrapped_module: mod, run_id: run_id, step_index: step_index} = params
+
+    action =
+      case context do
+        %{action_entry: %Entry{module: ^mod} = entry} -> entry
+        _ -> mod
+      end
+
     map_index = first_present(params, @map_index_keys)
     strategy = first_present(params, @map_strategy_keys)
 
@@ -95,14 +108,14 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     if map_error_input?(params) do
       {:ok, %{"__map_index__" => map_index, "__map_error__" => true}}
     else
-      run_step(params, context, run_id, step_index, mod, map_index, strategy, step_name)
+      run_step(params, context, run_id, step_index, action, map_index, strategy, step_name)
     end
   end
 
   defp map_error_input?(params),
     do: Map.get(params, "__map_error__") == true or Map.get(params, :__map_error__) == true
 
-  defp run_step(params, context, run_id, step_index, mod, map_index, strategy, step_name) do
+  defp run_step(params, context, run_id, step_index, action, map_index, strategy, step_name) do
     execution = Execution.from_context(context)
     check_pause!(execution.store)
     Invocation.check_deadline!(execution.invocation)
@@ -149,7 +162,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
         {:error, :waiting_for_human}
 
       nil ->
-        execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy)
+        execute_step(action, step_name, step_index, params, context, map_index, strategy)
     end
   end
 
@@ -207,17 +220,17 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   defp put_map_index(result, _index), do: result
 
-  defp call_action(mod, action_params, context, nil) do
-    # StepRunner logs the failure message; Jido's error log includes opaque Action details.
-    opts = [timeout: 0, max_retries: 0, log_level: :emergency, telemetry: :silent]
-
-    case Jido.Exec.run(mod, action_params, context, opts) do
+  defp call_action(%Instruction{action: mod} = instruction, nil) do
+    case Jido.Exec.run(instruction) do
       {:error,
        %ExecutionFailureError{
          details: %{action: ^mod, original_exception: exception, stacktrace: stacktrace}
        }}
       when is_exception(exception) and is_list(stacktrace) ->
         reraise exception, stacktrace
+
+      {:error, %TimeoutError{}} ->
+        {:error, :timeout}
 
       {:error, reason, _metadata} ->
         {:error, reason}
@@ -229,8 +242,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   # Keep the deadline on the workflow task so nested Actions are interrupted
   # with the step and do not inherit a separate Jido deadline.
-  defp call_action(mod, action_params, context, timeout_ms) do
-    task = Task.async(fn -> call_action(mod, action_params, context, nil) end)
+  defp call_action(instruction, timeout_ms) do
+    task = Task.async(fn -> call_action(instruction, nil) end)
 
     case yield_action(task, timeout_ms) || Task.shutdown(task, :brutal_kill) do
       {:ok, result} -> result
@@ -250,34 +263,32 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   defp yield_action(task, timeout_ms), do: Task.yield(task, timeout_ms)
 
-  defp call_budgeted_action(mod, params, context, timeout_ms) do
-    invocation = context.workflow_execution.invocation
-    result = call_action(mod, params, context, Invocation.step_timeout(invocation, timeout_ms))
+  defp call_budgeted_action(instruction, step_timeout, invocation) do
+    Invocation.check_deadline!(invocation)
+
+    result =
+      case Keyword.fetch!(instruction.opts, :timeout) do
+        0 ->
+          call_action(instruction, Invocation.step_timeout(invocation, step_timeout))
+
+        exec_timeout ->
+          timeout = Invocation.step_timeout(invocation, exec_timeout)
+          opts = Keyword.put(instruction.opts, :timeout, timeout)
+          call_action(%{instruction | opts: opts}, nil)
+      end
+
     Invocation.check_deadline!(invocation)
     result
   end
 
   # Map retries are workflow policy. Jido's own retries are disabled.
-  defp call_with_strategy(HumanInTheLoop, params, context, timeout, _strategy) do
-    call_budgeted_action(HumanInTheLoop, params, context, timeout)
-  end
-
-  defp call_with_strategy(mod, params, context, timeout, strategy)
-       when strategy in [:retry, "retry"] do
-    retry_call(mod, params, context, timeout, @max_map_attempts)
-  end
-
-  defp call_with_strategy(mod, params, context, timeout, _strategy) do
-    call_budgeted_action(mod, params, context, timeout)
-  end
-
-  defp retry_call(mod, params, context, timeout, attempts_left) do
-    case call_budgeted_action(mod, params, context, timeout) do
+  defp retry_call(instruction, step_timeout, invocation, attempts_left) do
+    case call_budgeted_action(instruction, step_timeout, invocation) do
       {:error, %InvalidInputError{}} = failure ->
         failure
 
       {:error, _} when attempts_left > 1 ->
-        retry_call(mod, params, context, timeout, attempts_left - 1)
+        retry_call(instruction, step_timeout, invocation, attempts_left - 1)
 
       other ->
         other
@@ -306,7 +317,26 @@ defmodule Zaq.Engine.Workflows.StepRunner do
 
   defp failure_options(_reason, status), do: [status: status]
 
-  defp execute_step(mod, run_id, step_name, step_index, params, context, map_index, strategy) do
+  defp execute_step(action, step_name, step_index, params, context, map_index, strategy) do
+    action_params = Map.drop(params, @wrapper_keys ++ @map_keys ++ [:__cascade__, "__cascade__"])
+    input = if ActionContract.confidential?(action), do: %{}, else: json_safe(action_params)
+
+    attrs = %{
+      step_name: step_name,
+      step_index: step_index,
+      status: "running",
+      input: input,
+      single_attempt: ToolAdapter.single_attempt?(action)
+    }
+
+    with {:ok, step_run} <- ExecutionStore.start_step(context.workflow_execution.store, attrs) do
+      execute_claimed_step(action, step_run, params, action_params, context, map_index, strategy)
+    end
+  end
+
+  defp execute_claimed_step(action, step_run, params, action_params, context, map_index, strategy) do
+    %StepRun{workflow_run_id: run_id, step_name: step_name, step_index: step_index} = step_run
+    mod = ToolAdapter.action_module(action)
     execution = context.workflow_execution
     store = execution.store
     t0 = Action.log_start()
@@ -318,18 +348,8 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       module: inspect(mod)
     )
 
-    timeout_ms = Map.get(params, :timeout_ms)
+    timeout_ms = first_present(params, @timeout_keys)
     prev_cascade = Map.get(params, :__cascade__, Map.get(params, "__cascade__", %{}))
-
-    action_params = Map.drop(params, @wrapper_keys ++ @map_keys ++ [:__cascade__, "__cascade__"])
-
-    {:ok, step_run} =
-      ExecutionStore.start_step(store, %{
-        step_name: step_name,
-        step_index: step_index,
-        status: "running",
-        input: json_safe(action_params)
-      })
 
     enriched_context =
       context
@@ -337,10 +357,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       |> put_step_trace_context(execution, step_run)
 
     try do
-      result =
-        with {:ok, normalized_params} <- ActionContract.normalize(mod, action_params) do
-          call_with_strategy(mod, normalized_params, enriched_context, timeout_ms, strategy)
-        end
+      result = execute_instruction(action, action_params, enriched_context, timeout_ms, strategy)
 
       Invocation.check_deadline!(execution.invocation)
 
@@ -461,6 +478,23 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     end
   end
 
+  defp execute_instruction(action, params, context, timeout, strategy) do
+    {exec_timeout, task_timeout} =
+      if ToolAdapter.execution_timeout(action), do: {timeout || 0, nil}, else: {0, timeout}
+
+    opts = [timeout: exec_timeout, max_retries: 0, log_level: :emergency, telemetry: :silent]
+
+    with {:ok, instruction} <- ActionContract.prepare(action, params, context, opts) do
+      attempts =
+        if strategy in [:retry, "retry"] and instruction.action != HumanInTheLoop and
+             not ToolAdapter.single_attempt?(action),
+           do: @max_map_attempts,
+           else: 1
+
+      retry_call(instruction, task_timeout, context.workflow_execution.invocation, attempts)
+    end
+  end
+
   defp finish_step(execution, step_run, outcome) do
     outcome = project_logs(execution.audit, outcome)
     ExecutionStore.finish_step(execution.store, step_run, outcome)
@@ -483,6 +517,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
       tool_invocation_path: [root],
       request_id: run_id,
       run_id: run_id,
+      workflow_step_id: step_id,
       on_tool_event: fn event ->
         AuditDestination.record_step_event(execution.audit, execution.store, step_id, event)
       end
@@ -496,6 +531,7 @@ defmodule Zaq.Engine.Workflows.StepRunner do
     context
     |> Map.merge(%{
       run_id: run.id,
+      workflow_id: run.workflow_id,
       step_name: step_name,
       step_index: step_index,
       actor: source_event && source_event.actor,

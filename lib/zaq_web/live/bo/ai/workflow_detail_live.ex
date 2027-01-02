@@ -305,7 +305,6 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       page_title={@workflow.name}
       page_subtitle={@workflow.description}
       current_path={@current_path}
-      features_version={@features_version}
     >
       <:page_tag>
         <.workflow_lock_indicator :if={@workflow.locked} />

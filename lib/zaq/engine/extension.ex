@@ -6,9 +6,13 @@ defmodule Zaq.Engine.Extension do
   keep snapshot reads independent of transport stalls. Health requires a recent,
   correlated gateway response on this stream, not merely an open TLS connection.
   Disconnects discard transient correlation; reconnect never replays operations.
+
+  UI and reverse provider Actions require `validation.v1` on the same stream.
   """
 
   use GenServer
+
+  alias Zaq.Contracts.ExternalPermission
 
   alias Zaq.Engine.Extension.{
     ActionProtocol,
@@ -16,8 +20,16 @@ defmodule Zaq.Engine.Extension do
     Client,
     Credentials,
     Enrollment,
+    ExternalActionContext,
     Health,
     Protocol,
+    ProviderAccessFailure,
+    ProviderCatalog,
+    ProviderCatalogSync,
+    ProviderContracts,
+    ProviderExchange,
+    ProviderFailure,
+    ProviderPermissions,
     Reader,
     Writer
   }
@@ -29,9 +41,14 @@ defmodule Zaq.Engine.Extension do
     ReplacementHello
   }
 
+  alias Zaq.Engine.Extension.UI.{Access, CatalogCache, Exchange, Scopes}
+
   @handover_setup_ms 10_000
   @drain_ms 120_000
   @enrollment_timeout_ms 30_000
+  @ui_catalog_topic "extension:ui_catalog"
+  @ui_bindings_topic "extension:ui_bindings"
+  @provider_call_timeout 60_000
 
   @doc "Starts the node-local stream runtime without waiting for the gateway."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -64,6 +81,149 @@ defmodule Zaq.Engine.Extension do
     :exit, _ -> {:error, :outcome_unknown}
   end
 
+  @doc "Reads the validated catalog for the current Engine stream without starting discovery."
+  def ui_catalog(opts \\ []) do
+    GenServer.call(runtime(opts), :ui_catalog, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "Reads the current validated provider directory for trusted Engine consumers."
+  def provider_catalog(opts \\ []) do
+    GenServer.call(runtime(opts), :provider_catalog, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "Reads definitions and Action links from the current authoritative publication."
+  def provider_permission_snapshot(opts \\ []) do
+    GenServer.call(runtime(opts), :provider_permission_snapshot, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc "Checks that an admitted inbound Action still belongs to the active provider stream."
+  def provider_origin(runtime, generation) when is_pid(runtime) and is_reference(generation) do
+    GenServer.call(runtime, {:provider_origin, generation}, 500)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  def provider_origin(_runtime, _generation), do: {:error, :unavailable}
+
+  @doc "Executes one Action after the Engine caller has authorized the exact target and context."
+  def provider_execute(target, params, context, opts \\ []) do
+    deadline = System.monotonic_time(:millisecond) + @provider_call_timeout
+    mode = Keyword.get(opts, :mode, :SYNC)
+    server = runtime(opts)
+    {authorize, target} = Map.pop(target, :authorize)
+    target = Map.put(target, :source_authorized?, is_function(authorize, 0))
+
+    server
+    |> GenServer.call(
+      {:provider_execute, target, params, context, mode, deadline},
+      @provider_call_timeout + 1_000
+    )
+    |> disclose_provider_result(authorize, server)
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> {:error, :outcome_unknown}
+  end
+
+  defp disclose_provider_result({:ok, _} = result, authorize, _server)
+       when is_function(authorize, 0) do
+    if authorize.() == :ok, do: result, else: {:error, :outcome_unknown}
+  end
+
+  defp disclose_provider_result(
+         {:error, %ProviderFailure{disclosure: {_, _} = token} = failure},
+         authorize,
+         server
+       ) do
+    if authorize.() == :ok and current_provider_reply?(server, token) do
+      {:error, %{failure | disclosure: nil}}
+    else
+      {:error, ProviderFailure.reason(failure)}
+    end
+  end
+
+  defp disclose_provider_result(
+         {:error, {:provider_permission_denied, publication, token, denial}},
+         authorize,
+         server
+       ) do
+    with :ok <- authorize.(),
+         true <- ProviderContracts.current_publication?(publication),
+         true <- current_provider_reply?(server, token) do
+      {:error, denial}
+    else
+      {:error, :action_not_authorized} = error -> error
+      _ -> ProviderAccessFailure.failure(:authorization_unavailable)
+    end
+  rescue
+    _ in [DBConnection.ConnectionError, DBConnection.OwnershipError, Postgrex.Error] ->
+      ProviderAccessFailure.failure(:authorization_unavailable)
+  end
+
+  defp disclose_provider_result(result, _authorize, _server), do: result
+
+  defp current_provider_reply?(server, token) do
+    GenServer.call(server, {:current_provider_reply?, token}, 500)
+  catch
+    :exit, _ -> false
+  end
+
+  @doc "Dispatches a reserved BO binding without accepting a caller-supplied target or arguments."
+  def ui_provider_execute(actor, owner, instance, token, opts \\ []) do
+    deadline = System.monotonic_time(:millisecond) + @provider_call_timeout
+
+    GenServer.call(
+      runtime(opts),
+      {:ui_provider_execute, actor, owner, instance, token, deadline},
+      @provider_call_timeout + 1_000
+    )
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> {:error, :outcome_unknown}
+  end
+
+  @doc "The PubSub topic for catalog availability changes; notifications carry no catalog data."
+  def ui_catalog_topic, do: @ui_catalog_topic
+
+  @doc "Notifies UI hosts that bound views must be refreshed."
+  def ui_bindings_topic, do: @ui_bindings_topic
+
+  @doc "Updates ephemeral view state for the authorized Engine adapter."
+  def ui_scope(operation, opts \\ []) do
+    GenServer.call(runtime(opts), {:ui_scope, operation}, 1_000)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  @doc """
+  Exchanges a typed UI request for the authorized Engine caller.
+
+  Callers supply the context of their validated operation and recheck authorization
+  and context before publishing UI or a mutation receipt.
+  """
+  def ui_exchange(context, kind, message, opts \\ []) do
+    if timeout = Exchange.timeout_ms(kind, message) do
+      deadline = System.monotonic_time(:millisecond) + timeout
+      scope = Keyword.get(opts, :reply_scope, [])
+
+      GenServer.call(
+        runtime(opts),
+        {:ui_exchange, context, kind, message, deadline, scope},
+        timeout + 1_000
+      )
+    else
+      {:error, :invalid_argument}
+    end
+  catch
+    :exit, {:noproc, _} -> {:error, :unavailable}
+    :exit, _ -> Exchange.lost_result(kind, :unavailable)
+  end
+
   defp runtime(opts) do
     Keyword.get_lazy(opts, :server, fn ->
       Zaq.Config.get(:zaq, :extension_runtime, __MODULE__, opts)
@@ -93,13 +253,20 @@ defmodule Zaq.Engine.Extension do
       enrollment: nil,
       enrollment_supported: false,
       enrollment_features: [],
+      ui: %Exchange{},
+      ui_catalog: CatalogCache.new(opts[:ui_catalog]),
+      ui_scopes: %{},
+      provider: %ProviderExchange{},
+      provider_publication: nil,
+      catalog_sync: nil,
+      provider_permission_check: nil,
       actions:
         ActionSession.new(Keyword.get(opts, :action_supervisor, __MODULE__.ActionSupervisor)),
       probe_due: false,
       cleanup: nil,
       connection_name: nil,
       generation: nil,
-      hello_id: nil,
+      hello_offer: nil,
       pending: nil,
       first_probe: true,
       started_at_us: nil,
@@ -156,11 +323,83 @@ defmodule Zaq.Engine.Extension do
       not enrollment_allowed?(request, state) ->
         {:reply, {:error, :unsupported}, state}
 
-      state.writing or not is_nil(state.enrollment) or match?(%{enrollment: %{}}, state.alternate) ->
+      control_busy?(state, :enrollment) ->
         {:reply, {:error, :busy}, state}
 
       true ->
         dispatch_enrollment(request, from, remaining, state)
+    end
+  end
+
+  def handle_call(:ui_catalog, _from, state), do: {:reply, catalog_for(state), state}
+
+  def handle_call(:provider_catalog, _from, state) do
+    {:reply, active_provider_entries(state), state}
+  end
+
+  def handle_call(:provider_permission_snapshot, _from, state) do
+    {:reply, live_permission_snapshot(state), state}
+  end
+
+  def handle_call({:current_provider_reply?, token}, _from, state) do
+    current? =
+      state.phase == :ready and state.role == :active and is_nil(state.catalog_sync) and
+        token == {state.generation, state.provider.catalog.revision}
+
+    {:reply, current?, state}
+  end
+
+  def handle_call({:provider_origin, generation}, _from, %{generation: generation} = state),
+    do: {:reply, active_provider_entries(state), state}
+
+  def handle_call({:provider_origin, _generation}, _from, state),
+    do: {:reply, {:error, :unavailable}, state}
+
+  def handle_call(
+        {:provider_execute, target, params, context, mode, deadline},
+        from,
+        %{phase: :ready, role: :active, provider: %{catalog: %{revision: revision}}} = state
+      )
+      when revision > 0 do
+    request = {target, params, context, mode, deadline}
+
+    case ProviderExchange.enqueue(state.provider, request, from) do
+      {:ok, provider} -> {:noreply, pump_actions(%{state | provider: provider})}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:provider_execute, _target, _params, _context, _mode, _deadline}, _from, state) do
+    {:reply, {:error, :unavailable}, state}
+  end
+
+  def handle_call({:ui_provider_execute, actor, owner, instance, token, deadline}, from, state) do
+    with {:ok, target, args} <- bound_action(state, actor, owner, instance, token),
+         {:ok, context} <- project_bo_context(owner),
+         target <- Map.put(target, :ui_authorization, {actor, owner, instance, token}),
+         request <- {target, args, context, :SYNC, deadline},
+         {:ok, provider} <- ProviderExchange.enqueue(state.provider, request, from),
+         {:ok, scopes} <- Scopes.claim_provider(state.ui_scopes, instance, token) do
+      {:noreply, pump_actions(%{state | provider: provider, ui_scopes: scopes})}
+    else
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:ui_scope, operation}, {caller, _tag}, state) do
+    {result, scopes} = update_ui_scope(state, caller, operation)
+    {:reply, result, %{state | ui_scopes: scopes}}
+  end
+
+  def handle_call({:ui_exchange, context, kind, message, deadline, scope}, from, state) do
+    with {:ok, current} <- ui_context_for(state),
+         :ok <- check_ui_admission(state, from, context, current),
+         {:ok, frame, ui} <-
+           Exchange.dispatch(state.ui, state.generation, kind, message, deadline, from, scope) do
+      send(state.writer.pid, {:write, frame})
+      {:noreply, %{state | ui: ui, writing: true}}
+    else
+      {:error, _reason} = error -> {:reply, error, state}
     end
   end
 
@@ -174,8 +413,22 @@ defmodule Zaq.Engine.Extension do
           handle_handover(frame, location, state)
         else
           {:reply, reply, next} = stream_call(message, stream_with_usage(state, location))
-          {:reply, reply, state |> put_stream(location, next) |> advance_handover()}
+          next = state |> put_stream(location, next) |> advance_handover()
+          {:reply, reply, notify_catalog_change(state, next)}
         end
+    end
+  end
+
+  def handle_call({:provider_frame, generation, frame, received_at, bytes}, _from, state) do
+    case stream_location(state, generation) do
+      nil ->
+        {:reply, {:reject, :invalid_envelope}, state}
+
+      location ->
+        stream = stream(state, location)
+        {:reply, reply, next} = receive_provider_frame(frame, received_at, bytes, stream)
+        next = state |> put_stream(location, next) |> advance_handover()
+        {:reply, reply, notify_catalog_change(state, next)}
     end
   end
 
@@ -190,7 +443,7 @@ defmodule Zaq.Engine.Extension do
 
       location ->
         {:reply, reply, next} = stream_call(message, stream(state, location))
-        {:reply, reply, put_stream(state, location, next)}
+        {:reply, reply, notify_catalog_change(state, put_stream(state, location, next))}
     end
   end
 
@@ -220,25 +473,251 @@ defmodule Zaq.Engine.Extension do
     }
   end
 
+  defp ui_context_for(%{phase: :ready, role: :active, generation: generation, ui: ui}) do
+    if ui.limit, do: {:ok, {generation, ui.revision}}, else: {:error, :unsupported}
+  end
+
+  defp ui_context_for(_state), do: {:error, :unavailable}
+
+  defp catalog_for(state) do
+    with {:ok, context} <- ui_context_for(state),
+         {:ok, catalog} <- state.ui_catalog.result do
+      {:ok, context, catalog}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:open, owner, scope, view}) do
+    with {:ok, context, _catalog} when context == scope.context <- catalog_for(state),
+         true <- live_bindings?(state, view.action_bindings) do
+      Scopes.open(state.ui_scopes, owner, scope, view)
+    else
+      _ -> {{:error, :stale}, state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:provider_snapshot, context}),
+    do: {provider_snapshot(state, context), state.ui_scopes}
+
+  defp update_ui_scope(state, caller, {:reserve_table, owner, instance, table, page}) do
+    case catalog_for(state) do
+      {:ok, _, _} -> Scopes.reserve_table(state.ui_scopes, owner, instance, table, page, caller)
+      {:error, _} = error -> {error, state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, caller, {:reserve, owner, instance, gesture, submission}) do
+    case catalog_for(state) do
+      {:ok, _context, _catalog} ->
+        Scopes.reserve(state.ui_scopes, owner, instance, gesture, submission, caller)
+
+      {:error, _} = error ->
+        {error, state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:recovery_render, owner, instance, token}) do
+    Scopes.recovery_render(state.ui_scopes, owner, instance, token)
+  end
+
+  defp update_ui_scope(state, _caller, {:complete, owner, instance, token, result}) do
+    case catalog_for(state) do
+      {:ok, _context, catalog} ->
+        snapshot = if state.ui.bindings?, do: state.provider.catalog
+        Scopes.complete(state.ui_scopes, owner, instance, token, result, catalog, snapshot)
+
+      {:error, _} ->
+        {Scopes.discard_effect(result), state.ui_scopes}
+    end
+  end
+
+  defp update_ui_scope(
+         state,
+         caller,
+         {:complete_provider, actor, owner, instance, token, result}
+       ) do
+    case {bound_action(state, actor, owner, instance, token), result} do
+      {{:ok, _, _}, {:recovered, reply}} ->
+        update_ui_scope(state, caller, {:complete, owner, instance, token, reply})
+
+      {{:ok, _, _}, _} ->
+        Scopes.complete_provider(state.ui_scopes, owner, instance, token, result)
+
+      {{:error, _} = error, _} ->
+        reply =
+          if uncertain_provider_result?(result) and Access.authorized?(actor, owner),
+            do: {:error, :outcome_unknown},
+            else: error
+
+        {reply, Scopes.close(state.ui_scopes, owner, instance)}
+    end
+  end
+
+  defp update_ui_scope(state, _caller, {:close, owner, instance}),
+    do: {:ok, Scopes.close(state.ui_scopes, owner, instance)}
+
+  defp update_ui_scope(state, _caller, {:take_drawer, owner, parent, token}),
+    do: Scopes.take_drawer(state.ui_scopes, owner, parent, token)
+
+  defp update_ui_scope(state, _caller, {:cancel_confirmation, owner, instance, token}),
+    do: {:ok, Scopes.cancel_confirmation(state.ui_scopes, owner, instance, token)}
+
+  defp update_ui_scope(state, _caller, {:revoke, owner}),
+    do: {:ok, Scopes.revoke(state.ui_scopes, owner)}
+
+  defp update_ui_scope(state, _caller, _operation),
+    do: {{:error, :invalid_argument}, state.ui_scopes}
+
+  defp uncertain_provider_result?({:error, %ProviderFailure{effects_may_have_occurred: true}}),
+    do: true
+
+  defp uncertain_provider_result?(result), do: result == {:error, :outcome_unknown}
+
+  defp provider_snapshot(state, context) do
+    with {:ok, ^context} <- ui_context_for(state),
+         %{ui: %{bindings?: true}, provider: %{catalog: catalog}} <- state,
+         true <- catalog.revision > 0 do
+      {:ok, catalog}
+    else
+      _ -> {:error, :unavailable}
+    end
+  end
+
+  defp active_provider_entries(%{
+         phase: :ready,
+         role: :active,
+         catalog_sync: %{latest: %{entries: entries}}
+       })
+       when map_size(entries) == 0,
+       do: {:ok, %{}}
+
+  defp active_provider_entries(%{
+         phase: :ready,
+         role: :active,
+         catalog_sync: nil,
+         provider: %{catalog: %{revision: revision, entries: entries}}
+       })
+       when revision > 0,
+       do: {:ok, entries}
+
+  defp active_provider_entries(_state), do: {:error, :unavailable}
+
+  defp live_permission_snapshot(%{
+         phase: :ready,
+         role: :active,
+         catalog_sync: nil,
+         provider_publication: publication,
+         provider: %{catalog: %{authoritative?: true} = catalog}
+       }) do
+    {:ok, %{entries: catalog.entries, permissions: catalog.permissions, publication: publication}}
+  end
+
+  defp live_permission_snapshot(_state), do: {:error, :unavailable}
+
+  defp live_bindings?(_state, nil), do: true
+
+  defp live_bindings?(state, %{revision: revision}),
+    do: state.ui.bindings? and state.provider.catalog.revision == revision
+
+  defp bound_action(state, actor, owner, instance, token) do
+    with true <- Access.authorized?(actor, owner),
+         {:ok, context} <- ui_context_for(state),
+         {:ok, target, args} <-
+           Scopes.provider_request(state.ui_scopes, owner, instance, token, context),
+         true <- live_bindings?(state, %{revision: target.catalog_revision}) do
+      {:ok, target, args}
+    else
+      _ -> {:error, :stale}
+    end
+  end
+
+  defp project_bo_context({user_id, _session, _nonce}) do
+    actor = %{kind: :bo_user, user_id: user_id, subject: Integer.to_string(user_id)}
+    ExternalActionContext.project(actor, :back_office, %{}, %{})
+  end
+
+  defp notify_catalog_change(previous, next) do
+    case {catalog_for(previous), catalog_for(next)} do
+      {same, same} -> :ok
+      {{:ok, _, _}, _} -> broadcast_catalog_change()
+      {_, {:ok, _, _}} -> broadcast_catalog_change()
+      _ -> :ok
+    end
+
+    if permission_catalog_state(previous) != permission_catalog_state(next) do
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        ExternalPermission.changes_topic(),
+        :gateway_permissions_changed
+      )
+    end
+
+    next
+  end
+
+  defp permission_catalog_state(%{catalog_sync: %ProviderCatalogSync{}}), do: :reconciling
+
+  defp permission_catalog_state(state) do
+    case live_permission_snapshot(state) do
+      {:ok, %{permissions: definitions}} -> {:live, definitions}
+      _ -> :unavailable
+    end
+  end
+
+  defp broadcast_catalog_change do
+    Phoenix.PubSub.broadcast(
+      Zaq.PubSub,
+      @ui_catalog_topic,
+      {:extension_ui_catalog_changed, self()}
+    )
+  end
+
+  defp check_ui_admission(_state, _from, context, current) when context != current,
+    do: {:error, :stale}
+
+  defp check_ui_admission(state, from, _context, _current) do
+    if state.writing or Exchange.busy?(state.ui, from), do: {:error, :busy}, else: :ok
+  end
+
   defp enrollment_allowed?(request, state) do
     state.enrollment_supported and
       Enrollment.allowed?(request, state.enrollment_features)
+  end
+
+  defp control_busy?(state, control) do
+    state.writing or not is_nil(state[control]) or
+      match?(%{^control => %{}}, state.alternate)
   end
 
   defp dispatch_enrollment(request, from, remaining, state) do
     id = Ecto.UUID.generate()
     frame = Protocol.enrollment_request(id, request)
 
-    if IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= state.max_envelope_bytes do
-      timeout =
-        min(remaining, Keyword.get(state.opts, :enrollment_timeout_ms, @enrollment_timeout_ms))
+    timeout =
+      min(remaining, Keyword.get(state.opts, :enrollment_timeout_ms, @enrollment_timeout_ms))
 
-      timer = Process.send_after(self(), {:enrollment_deadline, state.generation, id}, timeout)
-      {kind, payload} = request.operation
-      operation = {kind, %{operation_id: Map.get(payload, :operation_id)}}
+    {kind, payload} = request.operation
+    operation = {kind, %{operation_id: Map.get(payload, :operation_id)}}
+    dispatch_control(:enrollment, frame, from, timeout, operation, state)
+  end
+
+  defp dispatch_control(control, frame, from, timeout, operation, state) do
+    if IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= state.max_envelope_bytes do
+      id = frame.request_id
+
+      timer =
+        Process.send_after(self(), {:control_deadline, state.generation, {control, id}}, timeout)
+
       send(state.writer.pid, {:write, frame})
-      pending = %{id: id, from: from, timer: timer, operation: operation}
-      {:noreply, %{state | enrollment: pending, writing: true}}
+
+      pending = %{
+        id: id,
+        from: from,
+        timer: timer,
+        operation: operation,
+        deadline: System.monotonic_time(:millisecond) + timeout
+      }
+
+      {:noreply, state |> Map.put(control, pending) |> Map.put(:writing, true)}
     else
       {:reply, {:error, :invalid_argument}, state}
     end
@@ -248,11 +727,13 @@ defmodule Zaq.Engine.Extension do
          {:extension_frame, _generation, frame, _received_at},
          %{phase: :negotiating} = state
        ) do
-    with {:ok, limit} <- Protocol.negotiate(frame, state.hello_id),
+    with {:ok, limit} <- Protocol.negotiate_offer(frame, state.hello_offer),
          {:hello, hello} <- frame.payload,
          {:ok, managed} <- Protocol.managed(hello, Keyword.get(state.opts, :replacement)),
-         {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit) do
+         {:ok, action_limits} <- ActionProtocol.negotiate(hello, limit),
+         {:ok, provider_limits} <- Protocol.provider_limits(hello, action_limits) do
       send(self(), {:probe, state.generation})
+      enrollment_supported = Protocol.enrollment?(hello)
       enrollment_features = Protocol.enrollment_features(hello, action_limits, limit)
 
       actions =
@@ -269,9 +750,14 @@ defmodule Zaq.Engine.Extension do
          | phase: :ready,
            max_envelope_bytes: limit,
            actions: actions,
+           provider: %ProviderExchange{limits: provider_limits},
            managed: managed,
-           enrollment_supported: Protocol.enrollment?(hello),
-           enrollment_features: enrollment_features
+           enrollment_supported: enrollment_supported,
+           enrollment_features: enrollment_features,
+           ui: %Exchange{
+             limit: Protocol.ui_limit(hello, limit),
+             bindings?: Protocol.ui_action_bindings?(hello)
+           }
        }}
     else
       {:error, reason} ->
@@ -308,7 +794,19 @@ defmodule Zaq.Engine.Extension do
   end
 
   def handle_info({:handover_deadline, token}, %{rotation: %{token: token}} = state) do
-    {:noreply, deadline_handover(state)}
+    {:noreply, notify_catalog_change(state, deadline_handover(state))}
+  end
+
+  def handle_info({{:ui_catalog_result, context}, result}, state) do
+    current =
+      case ui_context_for(state) do
+        {:ok, active} -> active
+        {:error, _} -> nil
+      end
+
+    cache = CatalogCache.install(state.ui_catalog, context, current, result)
+    next = pump_actions(%{state | ui_catalog: cache})
+    {:noreply, notify_catalog_change(state, next)}
   end
 
   def handle_info(message, state) do
@@ -324,7 +822,8 @@ defmodule Zaq.Engine.Extension do
           end
 
         {:noreply, next} = stream_info(event, stream(state, location))
-        {:noreply, state |> put_stream(location, next) |> advance_handover()}
+        next = state |> put_stream(location, next) |> advance_handover()
+        {:noreply, notify_catalog_change(state, next)}
     end
   end
 
@@ -332,13 +831,22 @@ defmodule Zaq.Engine.Extension do
     owner = self()
     generation = make_ref()
     name = make_ref()
-    hello_id = Ecto.UUID.generate()
     opts = Keyword.put(state.opts, :connection_name, name)
+    action_bindings? = Keyword.get(opts, :ui_action_bindings, not is_nil(opts[:ui_catalog]))
+
+    hello =
+      Protocol.hello(Ecto.UUID.generate(), opts[:replacement], true, action_bindings? == true)
+
     started_at_us = state.response_clock.()
 
     writer =
       Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
-        Writer.run(owner, generation, hello_id, opts)
+        send(
+          owner,
+          {:provider_publication, generation, ProviderContracts.publication_generation()}
+        )
+
+        Writer.run(owner, generation, hello, opts)
       end)
 
     state = %{
@@ -346,7 +854,7 @@ defmodule Zaq.Engine.Extension do
       | writer: writer,
         generation: generation,
         connection_name: name,
-        hello_id: hello_id,
+        hello_offer: hello,
         started_at_us: started_at_us,
         first_probe: true,
         scheduled: nil,
@@ -364,6 +872,12 @@ defmodule Zaq.Engine.Extension do
       {:noreply, open_stream(state)}
     end
   end
+
+  defp stream_info(
+         {:provider_publication, generation, publication},
+         %{generation: generation} = state
+       ),
+       do: {:noreply, %{state | provider_publication: publication}}
 
   defp stream_info({:extension_stream, generation, stream}, %{generation: generation} = state) do
     owner = self()
@@ -411,8 +925,33 @@ defmodule Zaq.Engine.Extension do
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
-  defp stream_info({:enrollment_deadline, _generation, id}, %{enrollment: %{id: id}} = state),
-    do: {:noreply, finish_enrollment(state, {:error, :outcome_unknown})}
+  defp stream_info({:control_deadline, _generation, {control, id}}, state) do
+    case state do
+      %{^control => %{id: ^id}} -> {:noreply, lose_control(state, control)}
+      _ -> {:noreply, state}
+    end
+  end
+
+  defp stream_info({:ui_deadline, _generation, id}, state),
+    do: {:noreply, pump_actions(%{state | ui: Exchange.expire(state.ui, id, :timeout)})}
+
+  defp stream_info({:provider_deadline, generation, id}, state) do
+    if Map.has_key?(state.provider.pending, id) do
+      Process.send_after(
+        self(),
+        {:provider_drain_deadline, generation, id},
+        state.provider.limits.receipt_timeout_ms
+      )
+    end
+
+    {:noreply, %{state | provider: ProviderExchange.expire(state.provider, id)}}
+  end
+
+  defp stream_info({:provider_drain_deadline, _generation, id}, state) do
+    if Map.has_key?(state.provider.pending, id),
+      do: {:noreply, disconnect(state, :timeout)},
+      else: {:noreply, state}
+  end
 
   defp stream_info(
          {:action_receipt_deadline, generation, sequence},
@@ -440,6 +979,30 @@ defmodule Zaq.Engine.Extension do
     {:noreply, schedule_reconnect(%{state | cleanup: nil})}
   end
 
+  defp stream_info(
+         {ref, {id, catalog, result}},
+         %{catalog_sync: %{task: %Task{ref: ref}}} = state
+       ) do
+    Process.demonitor(ref, [:flush])
+
+    case result do
+      :ok ->
+        sync = ProviderCatalogSync.complete(state.catalog_sync, state.provider_publication)
+        provider = %{state.provider | catalog: catalog}
+
+        {:noreply,
+         state |> Map.put(:catalog_sync, sync) |> install_provider(provider) |> pump_actions()}
+
+      {:error, reason} ->
+        {:noreply, reject_catalog(%{state | catalog_sync: nil}, id, reason)}
+    end
+  end
+
+  defp stream_info({ref, {token, result}}, %{provider_permission_check: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish_provider_permission_check(state, {token, result})}
+  end
+
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{reader: %Task{ref: ref}} = state),
     do: {:noreply, disconnect(%{state | reader: nil}, :unreachable)}
 
@@ -449,21 +1012,56 @@ defmodule Zaq.Engine.Extension do
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{cleanup: %Task{ref: ref}} = state),
     do: {:noreply, schedule_reconnect(%{state | cleanup: nil})}
 
+  defp stream_info(
+         {:DOWN, ref, :process, _pid, _reason},
+         %{catalog_sync: %{task: %Task{ref: ref}}} = state
+       ),
+       do: {:noreply, reject_catalog(%{state | catalog_sync: nil}, "", :resource_exhausted)}
+
+  defp stream_info(
+         {:DOWN, ref, :process, _pid, _reason},
+         %{provider_permission_check: %Task{ref: ref}} = state
+       ),
+       do:
+         {:noreply,
+          reject_catalog(%{state | provider_permission_check: nil}, "", :resource_exhausted)}
+
   defp stream_info({:DOWN, ref, :process, _pid, _reason}, %{actions: %{workers: workers}} = state)
        when is_map_key(workers, ref) do
     actions = ActionSession.worker_down(state.actions, ref)
     {:noreply, pump_actions(%{state | actions: actions})}
   end
 
+  defp stream_info({:DOWN, ref, :process, _pid, _reason}, state),
+    do:
+      {:noreply,
+       pump_actions(%{
+         state
+         | ui: Exchange.caller_down(state.ui, ref),
+           ui_scopes: Scopes.caller_down(state.ui_scopes, ref)
+       })}
+
   defp stream_info(_message, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, state) do
+    if match?({:ok, _, _}, catalog_for(state)), do: broadcast_catalog_change()
+
+    if permission_catalog_state(state) != :unavailable do
+      Phoenix.PubSub.broadcast(
+        Zaq.PubSub,
+        ExternalPermission.changes_topic(),
+        :gateway_permissions_changed
+      )
+    end
+
     if state.alternate, do: stop_stream(state.alternate)
     stop_stream(state)
   end
 
   defp stop_stream(state) do
+    ProviderCatalogSync.cancel(state.catalog_sync)
+    stop_task(state.provider_permission_check)
     stop_task(state.reader)
     stop_writer(state.writer)
     stop_task(state.cleanup)
@@ -495,9 +1093,13 @@ defmodule Zaq.Engine.Extension do
   defp event_stream(state, {kind, generation, _})
        when kind in [
               :extension_stream,
+              :provider_publication,
               :action_deadline,
               :action_receipt_deadline,
-              :enrollment_deadline
+              :control_deadline,
+              :ui_deadline,
+              :provider_deadline,
+              :provider_drain_deadline
             ],
        do: stream_location(state, generation)
 
@@ -523,10 +1125,17 @@ defmodule Zaq.Engine.Extension do
 
     if alternate &&
          (Enum.any?(
-            [alternate.reader, alternate.writer, alternate.cleanup],
+            [
+              alternate.reader,
+              alternate.writer,
+              alternate.cleanup,
+              alternate.provider_permission_check
+            ],
             &match?(%Task{ref: ^ref}, &1)
           ) or
-            Map.has_key?(alternate.actions.workers, ref)) do
+            match?(%{task: %Task{ref: ^ref}}, alternate.catalog_sync) or
+            Map.has_key?(alternate.actions.workers, ref) or
+            Exchange.monitors?(alternate.ui, ref)) do
       :alternate
     else
       :active
@@ -542,11 +1151,11 @@ defmodule Zaq.Engine.Extension do
     with :ok <- Protocol.validate(frame),
          true <- IO.iodata_length(Protobuf.encode_to_iodata(frame)) <= 512,
          {:ok, next} <- handover_control(frame.payload, location, state) do
-      {:reply, :continue, advance_handover(next)}
+      {:reply, :continue, notify_catalog_change(state, advance_handover(next))}
     else
       _ ->
         {:reply, reply, next} = reject_frame(stream(state, location), :invalid_envelope)
-        {:reply, reply, put_stream(state, location, next)}
+        {:reply, reply, notify_catalog_change(state, put_stream(state, location, next))}
     end
   end
 
@@ -581,7 +1190,15 @@ defmodule Zaq.Engine.Extension do
          %{rotation: %{stage: :await_commit, pair: pair}, alternate: %{phase: :ready} = candidate} =
            state
        ) do
-    old = state |> Map.drop([:alternate, :rotation]) |> Map.put(:role, :draining)
+    old =
+      state
+      |> Map.drop([:alternate, :rotation])
+      |> Map.merge(%{
+        role: :draining,
+        ui_catalog: CatalogCache.reset(state.ui_catalog),
+        ui_scopes: Scopes.clear(state.ui_scopes)
+      })
+      |> retire_provider()
 
     next =
       candidate
@@ -635,6 +1252,10 @@ defmodule Zaq.Engine.Extension do
       |> Map.merge(%{
         opts: Keyword.put(state.opts, :replacement, replacement),
         actions: ActionSession.new(state.actions.action_supervisor),
+        provider: %ProviderExchange{},
+        catalog_sync: nil,
+        provider_permission_check: nil,
+        provider_publication: nil,
         role: :candidate,
         phase: :disconnected,
         health: %Health{status: :checking},
@@ -645,6 +1266,9 @@ defmodule Zaq.Engine.Extension do
         enrollment: nil,
         enrollment_supported: false,
         enrollment_features: [],
+        ui: %Exchange{},
+        ui_catalog: CatalogCache.reset(state.ui_catalog),
+        ui_scopes: %{},
         control: nil,
         probe_due: false,
         pending: nil,
@@ -752,9 +1376,12 @@ defmodule Zaq.Engine.Extension do
          writing: false,
          control: nil,
          enrollment: nil,
-         actions: actions
-       }),
-       do: ActionSession.settled?(actions)
+         ui: %{pending: pending},
+         actions: actions,
+         provider: provider
+       })
+       when map_size(pending) == 0,
+       do: ActionSession.settled?(actions) and ProviderExchange.settled?(provider)
 
   defp settled?(_), do: false
 
@@ -764,10 +1391,14 @@ defmodule Zaq.Engine.Extension do
   defp fail_closed(state) do
     state =
       if state.alternate,
-        do: %{state | alternate: %{state.alternate | role: :draining, control: nil}},
+        do: %{
+          state
+          | alternate: retire_provider(%{state.alternate | role: :draining, control: nil})
+        },
         else: state
 
     %{state | role: :fenced, control: nil}
+    |> retire_provider()
     |> handover_timer(:failed, @drain_ms)
     |> advance_handover()
   end
@@ -864,11 +1495,15 @@ defmodule Zaq.Engine.Extension do
 
   defp receive_frame(
          %GatewayEnvelope{request_id: id, payload: {:enrollment_reply, reply}},
-         _received_at,
-         %{enrollment: %{id: id, operation: operation}} = state
+         received_at,
+         %{enrollment: %{id: id, operation: operation, deadline: deadline}} = state
        ) do
-    result = Enrollment.reply(reply, operation, state.enrollment_features)
-    {:reply, :continue, finish_enrollment(state, result)}
+    result =
+      if received_at < deadline,
+        do: Enrollment.reply(reply, operation, state.enrollment_features),
+        else: {:error, :outcome_unknown}
+
+    {:reply, :continue, finish_control(state, :enrollment, result)}
   end
 
   defp receive_frame(
@@ -878,10 +1513,162 @@ defmodule Zaq.Engine.Extension do
        ),
        do: {:reply, :continue, state}
 
+  defp receive_frame(
+         %GatewayEnvelope{request_id: id, payload: {:ui_reply, reply}},
+         received_at,
+         %{ui: %{limit: limit} = ui} = state
+       )
+       when not is_nil(limit) do
+    ui = Exchange.receive_reply(ui, id, reply, received_at, state.role == :active)
+    {:reply, :continue, pump_actions(%{state | ui: ui})}
+  end
+
+  defp receive_frame(
+         %GatewayEnvelope{payload: {:ui_manifest_invalidated, invalidation}},
+         _received_at,
+         %{ui: %{limit: limit} = ui} = state
+       )
+       when not is_nil(limit) do
+    if state.role == :active do
+      case Exchange.invalidate(ui, invalidation) do
+        {:ok, next} ->
+          cache = CatalogCache.invalidate(state.ui_catalog)
+          scopes = Scopes.clear(state.ui_scopes)
+
+          {:reply, :continue,
+           pump_actions(%{state | ui: next, ui_catalog: cache, ui_scopes: scopes})}
+
+        {:error, reason} ->
+          reject_frame(state, reason)
+      end
+    else
+      {:reply, :continue, state}
+    end
+  end
+
   defp receive_frame(%GatewayEnvelope{payload: {:error, _}}, _received_at, state),
     do: reject_frame(state, :rpc_error)
 
   defp receive_frame(_frame, _received_at, state), do: reject_frame(state, :unsupported_operation)
+
+  defp receive_provider_frame(_frame, _received_at, _bytes, %{provider: %{limits: nil}} = state),
+    do: reject_frame(state, :unsupported_operation)
+
+  defp receive_provider_frame(nil, _received_at, _bytes, state),
+    do: reject_frame(state, :invalid_envelope)
+
+  defp receive_provider_frame(
+         %GatewayEnvelope{payload: {:gateway_action_catalog, _}},
+         _received_at,
+         bytes,
+         state
+       )
+       when bytes > 65_536,
+       do: reject_frame(state, :resource_exhausted)
+
+  defp receive_provider_frame(
+         %GatewayEnvelope{payload: {:gateway_action_catalog, wire}} = frame,
+         _received_at,
+         _bytes,
+         %{phase: :ready} = state
+       ) do
+    previous = if state.catalog_sync, do: state.catalog_sync.latest, else: state.provider.catalog
+
+    with :ok <- Protocol.validate(frame),
+         true <- ActionProtocol.valid_id?(frame.request_id),
+         {:ok, catalog} <- ProviderCatalog.replace(previous, wire, state.ui.bindings?) do
+      receive_catalog(state, frame.request_id, catalog)
+    else
+      {:error, reason} -> reject_frame(state, reason)
+      false -> reject_frame(state, :invalid_envelope)
+    end
+  end
+
+  defp receive_provider_frame(frame, received_at, bytes, %{phase: :ready} = state) do
+    with :ok <- Protocol.validate(frame),
+         true <- ActionProtocol.valid_id?(frame.request_id),
+         {:ok, provider} <- provider_payload(state, frame, received_at, bytes) do
+      {:reply, :continue, state |> install_provider(provider) |> pump_actions()}
+    else
+      {:error, reason} -> reject_frame(state, reason)
+      false -> reject_frame(state, :invalid_envelope)
+    end
+  end
+
+  defp receive_provider_frame(_frame, _received_at, _bytes, state),
+    do: reject_frame(state, :invalid_envelope)
+
+  defp install_provider(state, provider) do
+    changed? = state.provider.catalog.revision != provider.catalog.revision
+    state = %{state | provider: provider}
+    if changed?, do: invalidate_ui_bindings(state), else: state
+  end
+
+  defp invalidate_ui_bindings(%{ui: %{bindings?: true}} = state) do
+    Phoenix.PubSub.broadcast(
+      Zaq.PubSub,
+      @ui_bindings_topic,
+      {:extension_ui_bindings_changed, self()}
+    )
+
+    %{state | ui_scopes: Scopes.invalidate_bindings(state.ui_scopes)}
+  end
+
+  defp invalidate_ui_bindings(state), do: state
+
+  defp retire_provider(state) do
+    state
+    |> cancel_catalog_sync()
+    |> cancel_provider_permission_check()
+    |> Map.put(:provider, ProviderExchange.retire(state.provider))
+    |> invalidate_ui_bindings()
+  end
+
+  defp receive_catalog(state, _id, %{authoritative?: false} = catalog) do
+    state = state |> cancel_catalog_sync() |> cancel_provider_permission_check()
+
+    {:reply, :continue,
+     state |> install_provider(%{state.provider | catalog: catalog}) |> pump_actions()}
+  end
+
+  defp receive_catalog(%{role: :active} = state, id, catalog) do
+    case ProviderCatalogSync.enqueue(state.catalog_sync, id, catalog, state.provider_publication) do
+      {:ok, sync} -> {:reply, :continue, %{state | catalog_sync: sync}}
+      {:error, reason} -> reject_frame(state, reason)
+    end
+  end
+
+  defp receive_catalog(state, _id, _catalog), do: reject_frame(state, :invalid_envelope)
+
+  defp reject_catalog(state, id, reason) do
+    send(state.writer.pid, {:reject, Protocol.reject(id, reason)})
+    {:reply, _, state} = reject_frame(state, reason)
+    state
+  end
+
+  defp cancel_catalog_sync(state) do
+    ProviderCatalogSync.cancel(state.catalog_sync)
+    %{state | catalog_sync: nil}
+  end
+
+  defp provider_payload(
+         %{role: role, provider: provider} = state,
+         %{request_id: id, payload: {:provider_action_reply, reply}},
+         received_at,
+         bytes
+       )
+       when role in [:active, :draining, :fenced],
+       do:
+         ProviderExchange.receive_reply(
+           provider,
+           id,
+           reply,
+           bytes,
+           received_at,
+           binding_authorization(state)
+         )
+
+  defp provider_payload(_, _, _, _), do: {:error, :invalid_envelope}
 
   defp pump_actions(%{phase: :ready, writing: false, probe_due: true} = state) do
     start_probe(state)
@@ -894,9 +1681,98 @@ defmodule Zaq.Engine.Extension do
   end
 
   defp pump_actions(%{phase: :ready, writing: false} = state) do
+    case ProviderExchange.take_receipt(state.provider) do
+      {nil, _provider} ->
+        pump_provider_calls(state)
+
+      {frame, provider} ->
+        send(state.writer.pid, {:write, frame})
+        %{state | provider: provider, writing: true}
+    end
+  end
+
+  defp pump_actions(state), do: state
+
+  defp binding_authorization(state) do
+    %{
+      catalog_settled?: is_nil(state.catalog_sync),
+      authorize_binding: fn {actor, owner, instance, token} ->
+        with {:ok, _, _} <- bound_action(state, actor, owner, instance, token), do: :ok
+      end
+    }
+  end
+
+  defp pump_provider_calls(%{provider: %{limits: nil}} = state), do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(%{catalog_sync: sync} = state) when not is_nil(sync),
+    do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(%{provider_permission_check: %Task{}} = state),
+    do: pump_inbound_actions(state)
+
+  defp pump_provider_calls(state), do: pump_provider_calls(state, nil)
+
+  defp pump_provider_calls(state, permission_result) do
+    usage =
+      if state[:alternate], do: ProviderExchange.usage(state.alternate.provider), else: {0, 0, 0}
+
+    wire =
+      Map.merge(binding_authorization(state), %{
+        generation: state.generation,
+        limit: state.max_envelope_bytes,
+        other_usage: usage,
+        publication: state.provider_publication,
+        permission_result: permission_result
+      })
+
+    case ProviderExchange.take_request(state.provider, wire) do
+      {nil, provider} ->
+        pump_inbound_actions(%{state | provider: provider})
+
+      {{:check_permissions, token, target, keys}, provider} ->
+        state
+        |> Map.put(:provider, provider)
+        |> start_provider_permission_check(token, target, keys)
+        |> pump_inbound_actions()
+
+      {frame, provider} ->
+        send(state.writer.pid, {:write, frame})
+        %{state | provider: provider, writing: true}
+    end
+  end
+
+  defp start_provider_permission_check(state, token, target, keys) do
+    definitions = state.provider.catalog.permissions
+    publication = state.provider_publication
+
+    task =
+      Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn ->
+        {token, ProviderPermissions.check_grants(target, keys, definitions, publication)}
+      end)
+
+    %{state | provider_permission_check: task}
+  end
+
+  defp finish_provider_permission_check(
+         %{writing: false, phase: :ready, role: :active, catalog_sync: nil} = state,
+         permission_result
+       ) do
+    pump_provider_calls(%{state | provider_permission_check: nil}, permission_result)
+  end
+
+  defp finish_provider_permission_check(state, _permission_result) do
+    pump_actions(%{state | provider_permission_check: nil})
+  end
+
+  defp cancel_provider_permission_check(state) do
+    stop_task(state.provider_permission_check)
+    %{state | provider_permission_check: nil}
+  end
+
+  defp pump_inbound_actions(state) do
     case ActionSession.take_next(state.actions) do
       {nil, _actions} ->
-        state
+        pump_catalog(state)
 
       {{_sequence, frame}, actions} ->
         send(state.writer.pid, {:write, frame})
@@ -904,7 +1780,28 @@ defmodule Zaq.Engine.Extension do
     end
   end
 
-  defp pump_actions(state), do: state
+  defp pump_catalog(%{ui_catalog: %{refresh?: true, pending: nil} = cache} = state) do
+    with {:ok, {generation, _revision} = context} <- ui_context_for(state),
+         # Deliver the result through the same exchange without calling our own GenServer.
+         from = {self(), {:ui_catalog_result, context}},
+         false <- Exchange.busy?(state.ui, from) do
+      deadline = System.monotonic_time(:millisecond) + Exchange.timeout_ms(:discover, cache.offer)
+      cache = %{cache | refresh?: false, pending: context}
+
+      case Exchange.dispatch(state.ui, generation, :discover, cache.offer, deadline, from, []) do
+        {:ok, frame, ui} ->
+          send(state.writer.pid, {:write, frame})
+          %{state | ui: ui, ui_catalog: cache, writing: true}
+
+        {:error, _} = error ->
+          %{state | ui_catalog: CatalogCache.install(cache, context, context, error)}
+      end
+    else
+      _ -> state
+    end
+  end
+
+  defp pump_catalog(state), do: state
 
   defp start_probe(state) do
     pending = %{
@@ -913,6 +1810,7 @@ defmodule Zaq.Engine.Extension do
     }
 
     send(state.writer.pid, {:write, Protocol.health_request(pending.id)})
+
     state = %{state | pending: pending, writing: true, scheduled: nil, probe_due: false}
     if state.deadline, do: state, else: start_deadline(state)
   end
@@ -922,8 +1820,14 @@ defmodule Zaq.Engine.Extension do
 
     state =
       state
+      |> cancel_catalog_sync()
+      |> cancel_provider_permission_check()
       |> put_health({:error, reason})
-      |> Map.merge(%{phase: :rejecting, scheduled: nil})
+      |> Map.merge(%{
+        phase: :rejecting,
+        scheduled: nil,
+        provider: ProviderExchange.disconnect(state.provider)
+      })
 
     state = if state.deadline, do: state, else: start_deadline(state)
     {:reply, {:reject, reason}, state}
@@ -948,7 +1852,9 @@ defmodule Zaq.Engine.Extension do
     cleanup = Task.Supervisor.async_nolink(Zaq.TaskSupervisor, fn -> Client.disconnect(name) end)
 
     state
-    |> finish_enrollment({:error, :outcome_unknown})
+    |> cancel_catalog_sync()
+    |> cancel_provider_permission_check()
+    |> lose_control(:enrollment)
     |> cancel_deadline()
     |> put_health({:error, reason})
     |> Map.merge(%{
@@ -957,8 +1863,13 @@ defmodule Zaq.Engine.Extension do
       writing: false,
       probe_due: false,
       actions: ActionSession.configure(state.actions, nil, nil),
+      provider: ProviderExchange.disconnect(state.provider),
+      provider_publication: nil,
       enrollment_supported: false,
       enrollment_features: [],
+      ui: Exchange.disconnect(state.ui),
+      ui_catalog: CatalogCache.reset(state.ui_catalog),
+      ui_scopes: Scopes.clear(state.ui_scopes),
       cleanup: cleanup,
       generation: nil,
       managed: nil,
@@ -969,12 +1880,16 @@ defmodule Zaq.Engine.Extension do
     })
   end
 
-  defp finish_enrollment(%{enrollment: nil} = state, _result), do: state
+  defp lose_control(state, control) when is_nil(:erlang.map_get(control, state)), do: state
 
-  defp finish_enrollment(%{enrollment: enrollment} = state, result) do
-    Process.cancel_timer(enrollment.timer)
-    GenServer.reply(enrollment.from, result)
-    %{state | enrollment: nil}
+  defp lose_control(state, :enrollment),
+    do: finish_control(state, :enrollment, {:error, :outcome_unknown})
+
+  defp finish_control(state, control, result) do
+    %{timer: timer, from: from} = Map.fetch!(state, control)
+    Process.cancel_timer(timer)
+    GenServer.reply(from, result)
+    Map.put(state, control, nil)
   end
 
   defp schedule_reconnect(%{role: role} = state) when role in [:candidate, :draining],

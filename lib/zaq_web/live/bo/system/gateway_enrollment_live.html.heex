@@ -10,6 +10,12 @@
       System configuration
     </Button.button>
 
+    <.extension_health
+      id="enrollment-extension-health"
+      health={@extension_health}
+      variant={:detailed}
+    />
+
     <CardShell.card_shell id="gateway-enrollment-card">
       <div class="space-y-4">
         <div>
@@ -25,7 +31,10 @@
               do: "Checking status…",
               else: status_text(@progress)}
           </p>
-          <p :if={@busy && @progress} class="zaq-text-body-sm">Working…</p>
+          <p :if={@status_refresh} class="zaq-text-body-sm">
+            Checking for enrollment updates…
+          </p>
+          <p :if={@busy && @progress && !@status_refresh} class="zaq-text-body-sm">Working…</p>
           <p :if={@error && @progress} class="zaq-text-body-sm">
             Showing the last reported status.
           </p>
@@ -36,7 +45,13 @@
           <p :if={@progress && @progress.cleanup_pending} class="zaq-text-body-sm">
             Temporary credential cleanup is pending.
           </p>
-          <p :if={@progress && @progress.phase == :PENDING && !@error} class="zaq-text-body-sm">
+          <p
+            :if={
+              @progress && settling?(@progress, @progress.operation_id) && !@error &&
+                !@status_refresh
+            }
+            class="zaq-text-body-sm"
+          >
             Select Check status to see the result.
           </p>
         </div>
@@ -96,7 +111,7 @@
             :if={can_resume?(assigns)}
             id="gateway-enrollment-resume"
             phx-click="resume"
-            disabled={not is_nil(@busy)}
+            disabled={not is_nil(@busy) or not is_nil(@status_refresh)}
           >
             {if @progress.cleanup_pending, do: "Retry cleanup", else: "Resume enrollment"}
           </Button.button>

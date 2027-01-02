@@ -6,6 +6,11 @@ defmodule Zaq.Agent.Tools.Registry do
   execute arbitrary modules.
   """
 
+  alias Ecto.Changeset
+  alias Jido.Action.Catalog.Entry
+  alias Jido.AI.ToolRegistry
+  alias Zaq.Accounts.BOActor
+  alias Zaq.ActionCatalog
   alias Zaq.Agent.ProviderModels
 
   @type descriptor :: %{
@@ -484,9 +489,119 @@ defmodule Zaq.Agent.Tools.Registry do
 
   @spec valid_tool_key?(String.t()) :: boolean()
   def valid_tool_key?(tool_key) when is_binary(tool_key),
-    do: Enum.any?(@tools, &(&1.key == tool_key))
+    do: native_tool_key?(tool_key) or match?({:ok, _}, ActionCatalog.resolve_reference(tool_key))
 
   def valid_tool_key?(_), do: false
+
+  @doc "Validates selection keys without disclosing whether a referenced Action is live."
+  def validate_tool_keys(%Changeset{data: data} = changeset, field) do
+    keys = Changeset.get_field(changeset, field) || []
+    saved = MapSet.new(Map.get(data, field) || [])
+
+    unknown =
+      keys
+      |> Enum.uniq()
+      |> Enum.reject(fn key ->
+        MapSet.member?(saved, key) or persistable_tool_key?(key)
+      end)
+
+    case unknown do
+      [] ->
+        changeset
+
+      _ ->
+        Changeset.add_error(
+          changeset,
+          field,
+          "contains unknown tools: #{Enum.join(unknown, ", ")}"
+        )
+    end
+  end
+
+  @doc "Authorizes new or revoked external grants against the current actor and catalog."
+  def authorize_tool_grants(
+        %Changeset{valid?: false} = changeset,
+        _field,
+        _actor,
+        _added,
+        _removed
+      ),
+      do: changeset
+
+  def authorize_tool_grants(%Changeset{} = changeset, field, actor, added, removed) do
+    added = Enum.filter(added, &ActionCatalog.reference?/1)
+    removed = Enum.filter(removed, &ActionCatalog.reference?/1)
+
+    case authorize_external_grants(actor, added, removed) do
+      :ok ->
+        changeset
+
+      {:error, :action_not_authorized} ->
+        Changeset.add_error(
+          changeset,
+          field,
+          "external Action grants require a current super administrator"
+        )
+
+      {:error, :unavailable} ->
+        Changeset.add_error(changeset, field, "one or more external Actions are unavailable")
+    end
+  end
+
+  defp authorize_external_grants(_actor, [], []), do: :ok
+  defp authorize_external_grants(actor, [], _removed), do: BOActor.authorize_super_admin(actor)
+
+  defp authorize_external_grants(actor, added, _removed) do
+    with {:ok, actions} <- ActionCatalog.browse(actor) do
+      available = MapSet.new(actions, & &1.reference)
+      if Enum.all?(added, &MapSet.member?(available, &1)), do: :ok, else: {:error, :unavailable}
+    end
+  end
+
+  @doc "Checks whether a key names a code-defined tool."
+  def native_tool_key?(key), do: not is_nil(native_module(key))
+
+  @doc "Recognizes a native tool key or exact Action reference without resolving availability."
+  def persistable_tool_key?(key), do: native_tool_key?(key) or ActionCatalog.reference?(key)
+
+  @doc "Returns the module registered under a native tool key, if any."
+  def native_module(key) do
+    case Enum.find(@tools, &(&1.key == key)) do
+      %{module: module} -> module
+      nil -> nil
+    end
+  end
+
+  @doc "Loads the live entries for explicit catalog grants."
+  def resolve_entries(keys),
+    do: keys |> Enum.filter(&ActionCatalog.reference?/1) |> ActionCatalog.entries()
+
+  @doc "Adds live grants to the request or validates an explicit tool override."
+  def request_tools(server, keys, opts) do
+    case Keyword.fetch(opts, :tools) do
+      {:ok, selection} -> validate_selection(selection, keys, opts)
+      :error -> include_entries(server, resolve_entries(keys), opts)
+    end
+  end
+
+  defp validate_selection(selection, keys, opts) do
+    with {:ok, tools} <- ToolRegistry.new(selection) do
+      entries = for {_, %Entry{} = entry} <- tools, do: entry
+
+      if entries == [] or entries -- resolve_entries(keys) == [],
+        do: {:ok, opts},
+        else: {:error, :action_not_authorized}
+    end
+  end
+
+  defp include_entries(_server, [], opts), do: {:ok, opts}
+
+  defp include_entries(server, entries, opts) do
+    with {:ok, native} <- Jido.AI.list_tools(server),
+         {:ok, tools} <- ToolRegistry.new(native ++ entries) do
+      {:ok, Keyword.put(opts, :tools, tools)}
+    end
+  end
 
   @doc """
   Returns the subset of `keys` that are no longer registered in `@tools`.
@@ -504,7 +619,9 @@ defmodule Zaq.Agent.Tools.Registry do
     by_key = Map.new(@tools, &{&1.key, &1.module})
 
     {modules, unknown} =
-      Enum.reduce(tool_keys, {[], []}, fn key, {mods, missing} ->
+      tool_keys
+      |> Enum.reject(&ActionCatalog.reference?/1)
+      |> Enum.reduce({[], []}, fn key, {mods, missing} ->
         case Map.fetch(by_key, key) do
           {:ok, module} -> {[module | mods], missing}
           :error -> {mods, [key | missing]}

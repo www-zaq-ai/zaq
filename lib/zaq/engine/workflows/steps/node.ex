@@ -71,9 +71,7 @@ defmodule Zaq.Engine.Workflows.Step.Node do
     |> validate_inclusion(:type, @types)
     |> validate_name_not_reserved()
     |> validate_module_required_for_action()
-    |> validate_module_contract()
-    |> validate_workflow_ref_required()
-    |> validate_node_module()
+    |> validate_module()
   end
 
   # A node may not take a reserved sentinel name (e.g. "start"), case-insensitively.
@@ -108,11 +106,17 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   # rather than failing only when a run is attempted. Skipped when the module is
   # blank (already flagged by `validate_module_required_for_action/1`) so the same
   # node does not collect two errors.
-  defp validate_module_contract(changeset) do
-    type = get_field(changeset, :type)
-    module = get_field(changeset, :module)
+  defp validate_module(changeset) do
+    resolved = changeset |> get_field(:module) |> resolve_node_module()
 
-    case node_module_error(type, module) do
+    changeset
+    |> validate_module_contract(resolved)
+    |> validate_workflow_ref_required()
+    |> validate_node_module(resolved)
+  end
+
+  defp validate_module_contract(changeset, resolved) do
+    case node_module_error(get_field(changeset, :type), resolved) do
       nil -> changeset
       msg -> add_error(changeset, :module, msg)
     end
@@ -121,21 +125,13 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   # Returns nil when the (type, module) pair satisfies the contract, otherwise a
   # human-readable error. Only `action`/`agent` nodes carry a module contract;
   # blank modules return nil here (requiredness is validated elsewhere).
-  defp node_module_error(type, module) when type in ["action", "agent"] do
-    if is_nil(module) or module == "" do
-      nil
-    else
-      case Action.resolve(module) do
-        {:error, {:unknown_module, _}} ->
-          "could not be resolved to a loaded module"
+  defp node_module_error(type, {:error, {:unknown_module, _}}) when type in ["action", "agent"],
+    do: "could not be resolved to a loaded module"
 
-        {:ok, mod} ->
-          translator_or_contract_error(mod)
-      end
-    end
-  end
+  defp node_module_error(type, {:ok, mod}) when type in ["action", "agent"],
+    do: translator_or_contract_error(mod)
 
-  defp node_module_error(_type, _module), do: nil
+  defp node_module_error(_type, _resolved), do: nil
 
   # Orchestrator/translator nodes (e.g. `Batch`) implement the `Workflows.Node`
   # behaviour (`enrich/2`) and are lowered to another node type by `DagBuilder`
@@ -143,7 +139,7 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   # the action contract does not apply to them. Every other action/agent module
   # must satisfy the contract at save time.
   defp translator_or_contract_error(mod) do
-    if function_exported?(mod, :enrich, 2) do
+    if is_atom(mod) and function_exported?(mod, :enrich, 2) do
       nil
     else
       case Action.validate(mod) do
@@ -175,17 +171,16 @@ defmodule Zaq.Engine.Workflows.Step.Node do
   # (e.g. `Batch`) validates its own inline sub-pipeline there, so `Step.Node` never
   # needs to know a translator's internals. Modules that do not implement the
   # callback (plain action/agent/workflow nodes) are left untouched.
-  defp validate_node_module(changeset) do
-    module = get_field(changeset, :module)
-
-    with {:ok, mod} <- resolve_node_module(module),
-         true <- function_exported?(mod, :validate, 1),
+  defp validate_node_module(changeset, {:ok, mod}) when is_atom(mod) do
+    with true <- function_exported?(mod, :validate, 1),
          {:error, reason} <- mod.validate(node_attrs(changeset)) do
       add_error(changeset, :params, node_validation_message(reason))
     else
       _ -> changeset
     end
   end
+
+  defp validate_node_module(changeset, _resolved), do: changeset
 
   defp resolve_node_module(module) when is_binary(module) and module != "",
     do: Action.resolve(module)

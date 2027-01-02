@@ -125,8 +125,13 @@ defimpl Zaq.Engine.Workflows.ExecutionStore, for: Zaq.Engine.Workflows.DatabaseS
   def terminal_step(store, name), do: Workflows.get_terminal_step_run(store.run_id, name)
 
   def start_step(store, attrs) do
+    {single_attempt?, attrs} = Map.pop(attrs, :single_attempt, false)
+
     write_step(store, fn ->
-      Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs, notify: false)
+      Workflows.create_step_run(%WorkflowRun{id: store.run_id}, attrs,
+        notify: false,
+        single_attempt: single_attempt?
+      )
     end)
   end
 

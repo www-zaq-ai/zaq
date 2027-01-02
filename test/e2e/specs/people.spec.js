@@ -1,4 +1,6 @@
 const { test, expect, request: apiRequest } = require("@playwright/test")
+const { execFileSync } = require("node:child_process")
+const { readFileSync, statSync } = require("node:fs")
 const { expectFlashDuringAction } = require("../support/bo")
 const {
   gotoBackOfficeLive,
@@ -228,12 +230,126 @@ test.describe("People", () => {
     await expect(control).toHaveAttribute("aria-checked", "false")
   })
 
+  test("Gateway permissions share the People matrix and retain only live definition grants", { tag: "@gateway-permissions" }, async ({ page }) => {
+    const pid = Number(process.env.E2E_GATEWAY_PERMISSION_FIXTURE_PID)
+    const log = process.env.E2E_GATEWAY_PERMISSION_FIXTURE_LOG
+    test.skip(!Number.isInteger(pid) || pid <= 1 || !log, "Requires the disposable managed provider permission fixture")
+    test.setTimeout(120_000)
+
+    const command = execFileSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" })
+    expect(command).toMatch(/provider_fixture.*--exact managed_provider_fixture/)
+
+    async function advance(stage) {
+      const offset = statSync(log).size
+      process.kill(pid, "SIGHUP")
+      await expect.poll(() => readFileSync(log).subarray(offset).toString())
+        .toContain(`Permission fixture stage: ${stage}`)
+    }
+
+    await page.locator(SEL.tabTeams).click()
+    await page.locator(SEL.newTeamButton).click()
+    const team = `Gateway operators ${Date.now()}`
+    await page.locator(SEL.teamNameInput).fill(team)
+    await page.locator(SEL.saveTeamButton).click()
+    await expect(page.locator(SEL.modalOverlay)).not.toBeVisible()
+
+    await page.locator('[phx-value-tab="permissions"]').click()
+    const table = page.locator("#people-permissions-table")
+    await expect(table.getByText("Gateway — Reports", { exact: true })).toHaveCount(1)
+    await expect(table.getByRole("rowheader", { name: /Read reports/ })).toHaveCount(1)
+    await expect(table.getByRole("rowheader", { name: /View report audit/ })).toHaveCount(1)
+
+    const profile = page.locator("#permission-everyone-access_profile")
+    if (!await profile.isChecked()) await profile.locator("..").click()
+    await expect(profile).toHaveAttribute("aria-checked", "true")
+    await expect(profile).toBeChecked()
+    const read = table.getByRole("switch", { name: /Read reports.*Everyone/ })
+    const exporter = table.getByRole("switch", { name: new RegExp(`Export reports — ${team}`) })
+    if (await read.isChecked()) {
+      await read.locator("..").click()
+      await expect(read).toHaveAttribute("aria-checked", "false")
+      await expect(read).not.toBeChecked()
+    }
+    await waitForServerRoundTrip(page)
+    await read.focus()
+    await expect(read).toBeFocused()
+    await read.press("Space")
+    await expect(read).toHaveAttribute("aria-checked", "true")
+    await expect(read).toBeChecked()
+    await exporter.locator("..").click()
+    await expect(exporter).toHaveAttribute("aria-checked", "true")
+    await expect(exporter).toBeChecked()
+    const readId = await read.getAttribute("id")
+    const exportId = await exporter.getAttribute("id")
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    const sidebar = page.locator("#bo-sidebar")
+    if (!(await sidebar.getAttribute("class")).includes("collapsed")) {
+      await page.locator("#sidebar-toggle").click()
+    }
+    await expect(sidebar).toHaveClass(/collapsed/)
+    const tableWrapper = table.locator("..")
+    const scrollable = await tableWrapper.evaluate(el => el.scrollWidth > el.clientWidth)
+    expect(scrollable).toBe(true)
+    await exporter.scrollIntoViewIfNeeded()
+    await expect(exporter).toBeVisible()
+    await page.setViewportSize({ width: 1280, height: 900 })
+
+    process.kill(pid, "SIGUSR1")
+    await expect(table.getByRole("rowheader", { name: /Read reports.*Unavailable/ })).toBeVisible()
+    await expect(read).toBeChecked()
+    await expect(exporter).toBeEnabled()
+    const everyoneExport = table.getByRole("switch", { name: /Export reports — Everyone/ })
+    await expect(everyoneExport).toBeDisabled()
+    await exporter.locator("..").click()
+    await expect(exporter).toHaveAttribute("aria-checked", "false")
+    await expect(exporter).not.toBeChecked()
+    await expect(exporter).toBeDisabled()
+    await expect(profile).toBeChecked()
+
+    process.kill(pid, "SIGUSR1")
+    await expect(everyoneExport).toBeEnabled()
+    await page.reload()
+    await waitForLiveViewConnected(page)
+    await page.locator('[phx-value-tab="permissions"]').click()
+    await expect(read).toHaveAttribute("id", readId)
+    await expect(read).toBeChecked()
+    await expect(exporter).toHaveAttribute("id", exportId)
+    await expect(exporter).not.toBeChecked()
+
+    await exporter.locator("..").click()
+    await expect(exporter).toHaveAttribute("aria-checked", "true")
+    await expect(exporter).toBeChecked()
+    for (const stage of ["Display", "Expanded", "Empty", "Inactive", "Retired"]) {
+      await advance(stage)
+    }
+    await expect(table.getByRole("rowheader", { name: /Export reports/ })).toHaveCount(0)
+    await advance("Invalid")
+    await advance("Initial")
+    await expect(exporter).toBeVisible()
+    await expect(exporter).not.toHaveAttribute("id", exportId)
+    await expect(exporter).not.toBeChecked()
+    await expect(read).toHaveAttribute("id", readId)
+    await expect(read).toBeChecked()
+    await expect(profile).toBeChecked()
+
+    const stale = exportId.slice(exportId.lastIndexOf("-gateway-") + 1)
+    await exporter.evaluate((input, stalePermission) => {
+      const commands = JSON.parse(input.getAttribute("phx-click"))
+      commands.find(([command]) => command === "push")[1].value.permission = stalePermission
+      input.setAttribute("phx-click", JSON.stringify(commands))
+    }, stale)
+    await exporter.locator("..").click()
+    await expect(page.locator("#flash-error")).toContainText("Permission change failed")
+    await expect(exporter).not.toBeChecked()
+  })
+
   test("registers only the People opt-ins alongside existing app hooks", async ({ page }) => {
     const registered = await page.evaluate(() => Object.keys(window.liveSocket.hooks))
 
     expect(registered.sort()).toEqual([
       "AutoExpand", "ChartTooltip", "ContentFilter", "CopyToClipboard",
-      "CronCountdown", "DetailsKeepOpen", "DownloadFile", "FlashAutoDismiss",
+      "CronCountdown", "DetailsKeepOpen", "DialogOverlay", "DownloadFile", "FlashAutoDismiss",
       "FocusAndSelect", "FocusInput", "FolderDrop", "JsonTree",
       "LoadingActionButton", "MarkdownHighlight", "OAuthPopupListener", "OntologyTree",
       "PeopleAuthForm", "PeopleBulkDeleteDialog", "PeopleOTP", "PeoplePermissions", "ScrollBottom", "ScrollToFirstError", "SearchableSelect",
@@ -245,7 +361,6 @@ test.describe("People", () => {
       "ZaqWeb.Components.DesignSystem.TokenBudget.PairedRange", "liveViewHooks",
     ].sort())
     expect(registered).not.toContain("DetectTimezone")
-    expect(registered).not.toContain("DialogOverlay")
   })
 
   test("cross-page selection supports keyboard, mixed state and scoped deletion", { tag: "@ui-parity" }, async ({ page }) => {

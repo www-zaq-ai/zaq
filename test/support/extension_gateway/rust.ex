@@ -9,12 +9,13 @@ defmodule Zaq.ExtensionGateway.Rust do
         raise "Set GATEWAY_BINARY to a built commercial gateway to run --include commercial_gateway"
 
     config_path = Path.join(directory, "gateway.toml")
+    socket_path = Keyword.get(opts, :socket_path, "service.sock")
     File.mkdir_p!(directory)
     File.chmod!(directory, 0o700)
 
     File.write!(config_path, """
     shared_root = "#{directory}"
-    socket_path = "service.sock"
+    socket_path = "#{socket_path}"
     log_filter = "off"
     server_name = "extension.example.test"
     """)
@@ -24,14 +25,20 @@ defmodule Zaq.ExtensionGateway.Rust do
         id: make_ref()
       )
 
-    await_socket!(Path.join(directory, "service.sock"), 100)
+    await_socket!(Path.join(directory, socket_path), 100)
     await_socket!(Path.join(directory, "current/manifest"), 100)
     owner
   end
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-  def rotate(owner), do: GenServer.call(owner, :rotate)
+  def rotate(owner), do: GenServer.call(owner, {:command, "rotate\n"})
+  def invalidate_catalog(owner), do: GenServer.call(owner, {:command, "invalidate\n"})
+  def release_interaction(owner), do: GenServer.call(owner, {:command, "release\n"})
+  def revoke_audit(owner), do: GenServer.call(owner, {:command, "revoke-audit\n"})
+  def toggle_providers(owner), do: GenServer.call(owner, {:signal, "-USR1"})
+  def rotate_providers(owner), do: GenServer.call(owner, {:signal, "-USR2"})
+  def advance_provider_permissions(owner), do: GenServer.call(owner, {:signal, "-HUP"})
 
   def stop(owner) do
     GenServer.stop(owner)
@@ -49,21 +56,37 @@ defmodule Zaq.ExtensionGateway.Rust do
           key != "GATEWAY_CONFIG",
           do: {String.to_charlist(key), false}
 
+    env =
+      removed
+      |> Map.new()
+      |> Map.put(~c"GATEWAY_CONFIG", String.to_charlist(config_path))
+      |> Map.merge(Map.new(Keyword.get(opts, :env, [])))
+      |> Map.to_list()
+
     port =
       Port.open({:spawn_executable, binary}, [
         :binary,
         :exit_status,
         :stderr_to_stdout,
         {:args, Keyword.get(opts, :args, [])},
-        {:env, [{~c"GATEWAY_CONFIG", String.to_charlist(config_path)} | removed]}
+        {:env, env}
       ])
 
     {:ok, %{port: port, notify: opts[:notify]}}
   end
 
   @impl true
-  def handle_call(:rotate, _from, state),
-    do: {:reply, Port.command(state.port, "rotate\n"), state}
+  def handle_call({:command, command}, _from, state),
+    do: {:reply, Port.command(state.port, command), state}
+
+  def handle_call({:signal, signal}, _from, state) do
+    {:os_pid, pid} = Port.info(state.port, :os_pid)
+
+    {_output, status} =
+      System.cmd("kill", [signal, Integer.to_string(pid)], stderr_to_stdout: true)
+
+    {:reply, status == 0, state}
+  end
 
   @impl true
   def handle_info({_port, {:exit_status, status}}, state) do

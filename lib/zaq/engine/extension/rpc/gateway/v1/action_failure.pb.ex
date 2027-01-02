@@ -16,4 +16,10 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.ActionFailure do
     json_name: "httpNotDispatchedReason",
     enum: true
   )
+
+  field(:argument_issues, 5,
+    repeated: true,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionArgumentIssue,
+    json_name: "argumentIssues"
+  )
 end

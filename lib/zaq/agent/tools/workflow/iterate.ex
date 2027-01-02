@@ -82,14 +82,10 @@ defmodule Zaq.Agent.Tools.Workflow.Iterate do
 
   defp validate_pipeline(_nodes, pipeline), do: {:error, "#{pipeline} must be a list of nodes"}
 
-  # Delivery field comes from the body's first action's input schema.
-  # `Action.batch_field/1` guards module loading, so we only need the atom here.
-  defp detect_field([%{"module" => module} | _]) when is_binary(module) do
-    mod = module |> String.split(".") |> Module.concat()
-
-    case Action.batch_field(mod) do
-      {:ok, {field, _mode}} -> {:ok, to_string(field)}
-      {:error, _} = err -> err
+  defp detect_field([%{"module" => ref} | _]) when is_binary(ref) do
+    with {:ok, action} <- Action.resolve(ref),
+         {:ok, {field, _mode}} <- Action.batch_field(action) do
+      {:ok, to_string(field)}
     end
   end
 

@@ -151,7 +151,6 @@ defmodule Zaq.MixProject do
       {:jido_chat_telegram,
        github: "agentjido/jido_chat_telegram", ref: "8e456bb3e737563d4c745cf03638a80a457297d1"},
       {:jido_ai, github: "agentjido/jido_ai", branch: "main", override: true},
-      # {:jido_ai, path: "/Users/julien/Documents/Repos/Github/OSS/jido/jido_ai", override: true},
       {:zoi, "~> 0.20.0", override: true},
       {:jido_mcp, "~> 1.1.0"},
       {:jido_studio, github: "agentjido/jido_studio"},

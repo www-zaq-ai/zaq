@@ -1440,19 +1440,47 @@ defmodule Zaq.Engine.Workflows do
   Creates a step run row with `status: running` before a step executes.
   This is the crash-safe cursor — on node restart, the agent queries these rows
   to resume from the correct step.
+
+  With `:single_attempt`, an existing row for the same run and step prevents
+  another execution and returns `{:error, :outcome_unknown}`.
   """
   @spec create_step_run(WorkflowRun.t(), map(), keyword()) ::
-          {:ok, StepRun.t()} | {:error, Ecto.Changeset.t()}
+          {:ok, StepRun.t()} | {:error, Ecto.Changeset.t() | :outcome_unknown}
   def create_step_run(%WorkflowRun{} = run, attrs, opts \\ []) do
     attrs =
       attrs
       |> Map.put(:workflow_run_id, run.id)
       |> Map.put_new(:started_at, DateTime.utc_now(:second))
 
-    %StepRun{}
-    |> StepRun.changeset(attrs)
-    |> Repo.insert()
+    changeset = StepRun.changeset(%StepRun{}, attrs)
+
+    if opts[:single_attempt] do
+      claim_step_run(changeset, run.id, attrs.step_name)
+    else
+      Repo.insert(changeset)
+    end
     |> maybe_broadcast(opts, &broadcast_step/1)
+  end
+
+  defp claim_step_run(changeset, run_id, step_name) do
+    transaction =
+      Repo.transaction(fn ->
+        Repo.query!("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+          "workflow_step:#{run_id}:#{step_name}"
+        ])
+
+        claimed =
+          from step in StepRun,
+            where: step.workflow_run_id == ^run_id and step.step_name == ^step_name
+
+        # The persisted execution store may already own the transaction.
+        if Repo.exists?(claimed), do: {:error, :outcome_unknown}, else: Repo.insert(changeset)
+      end)
+
+    case transaction do
+      {:ok, result} -> result
+      {:error, _} = error -> error
+    end
   end
 
   @doc """

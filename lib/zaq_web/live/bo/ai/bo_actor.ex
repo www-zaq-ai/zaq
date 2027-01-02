@@ -17,6 +17,12 @@ defmodule ZaqWeb.Live.BO.AI.BOActor do
     }
   end
 
+  @doc "Carries the signed-in BO identity for operations that recheck the session."
+  def session_actor(%{id: id, bo_session_nonce: nonce}),
+    do: %{user_id: id, bo_session_nonce: nonce}
+
+  def session_actor(_), do: nil
+
   @spec super_admin?(map() | nil) :: boolean()
   def super_admin?(%{role: %{name: "super_admin"}}), do: true
   def super_admin?(_), do: false

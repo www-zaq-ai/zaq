@@ -74,6 +74,15 @@ defmodule Zaq.Agent.Tools.RegistryTest do
            ]
   end
 
+  test "persistable tool keys include exact provider references without a live catalog" do
+    assert Registry.persistable_tool_key?("basic.sleep")
+    assert Registry.persistable_tool_key?("external-action:" <> String.duplicate("a", 64))
+
+    for key <- [nil, "", "removed.old_tool", "gateway.test.read", "external-action:incomplete"] do
+      refute Registry.persistable_tool_key?(key)
+    end
+  end
+
   test "valid_tool_key? validates known and unknown keys" do
     assert Registry.valid_tool_key?("basic.sleep")
     refute Registry.valid_tool_key?("files.unknown")

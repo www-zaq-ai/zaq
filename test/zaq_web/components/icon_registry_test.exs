@@ -5,6 +5,29 @@ defmodule ZaqWeb.Components.IconRegistryTest do
 
   alias ZaqWeb.Components.IconRegistry
 
+  test "every offered extension menu icon resolves to existing sidebar artwork" do
+    expected_keys =
+      ~w(ai channels config conversations dashboard history ingestion knowledge_gap license ontology people prompt roles settings triggers users workflows)
+
+    fallback = render_component(&IconRegistry.icon/1, namespace: "nav", name: "unlisted")
+    assert IconRegistry.menu_icon_keys() == expected_keys
+
+    for key <- expected_keys do
+      {namespace, name} = IconRegistry.menu_icon(key)
+
+      assert {namespace, name} ==
+               if(key == "settings", do: {"section", "system"}, else: {"nav", key})
+
+      html = render_component(&IconRegistry.icon/1, namespace: namespace, name: name)
+      assert html =~ "<svg"
+      refute html == fallback, key
+    end
+
+    for key <- ["", "system", "mattermost", "hero-users", "https://example.test/icon.svg"] do
+      refute IconRegistry.menu_icon(key)
+    end
+  end
+
   test "renders known icon variants and preserves class" do
     cases = [
       {"section", "ai"},

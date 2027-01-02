@@ -101,7 +101,6 @@ defmodule ZaqWeb.Live.BO.System.PortalConnectStatusLive do
       flash={@flash}
       page_title="Portal setup"
       current_path={@current_path}
-      features_version={@features_version}
     >
       <div class="zaq-card-default zaq-layout-stack">
         <p :if={active?(@job)} role="status" class="zaq-text-body">

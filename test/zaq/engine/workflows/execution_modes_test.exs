@@ -64,6 +64,18 @@ defmodule Zaq.Engine.Workflows.ExecutionModesTest do
            } = Workflows.get_run_trace(run_id)
   end
 
+  test "persisted single-attempt starts keep the first claim and leave other forks independent",
+       %{workflow: workflow, event: event} do
+    assert {:ok, run} = Workflows.create_run(workflow, event)
+    assert {:ok, execution} = Execution.resolve(run.id)
+    attrs = %{step_name: "write[0]", step_index: 0, status: "running", single_attempt: true}
+
+    assert {:ok, first} = ExecutionStore.start_step(execution.store, attrs)
+    assert {:error, :outcome_unknown} = ExecutionStore.start_step(execution.store, attrs)
+    assert [^first] = ExecutionStore.steps(execution.store)
+    assert {:ok, _} = ExecutionStore.start_step(execution.store, %{attrs | step_name: "write[1]"})
+  end
+
   test "a Runic cycle in a task records the same validated step outcome", %{
     workflow: workflow,
     event: event

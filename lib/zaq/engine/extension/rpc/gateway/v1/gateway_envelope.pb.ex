@@ -31,6 +31,18 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
     oneof: 0
   )
 
+  field(:provider_action_reply, 22,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.ActionReply,
+    json_name: "providerActionReply",
+    oneof: 0
+  )
+
+  field(:gateway_action_catalog, 24,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayActionCatalog,
+    json_name: "gatewayActionCatalog",
+    oneof: 0
+  )
+
   field(:tls_rotation, 30,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.TlsRotation,
     json_name: "tlsRotation",
@@ -58,6 +70,18 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.GatewayEnvelope do
   field(:enrollment_reply, 40,
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.EnrollmentReply,
     json_name: "enrollmentReply",
+    oneof: 0
+  )
+
+  field(:ui_reply, 42,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiReply,
+    json_name: "uiReply",
+    oneof: 0
+  )
+
+  field(:ui_manifest_invalidated, 43,
+    type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiManifestInvalidated,
+    json_name: "uiManifestInvalidated",
     oneof: 0
   )
 end

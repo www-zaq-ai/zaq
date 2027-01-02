@@ -77,7 +77,7 @@ defmodule Zaq.Agent.Skill do
     skill
     |> cast(attrs, @required_fields ++ @optional_fields)
     |> validate_required(@required_fields)
-    |> validate_tool_keys()
+    |> Registry.validate_tool_keys(:provided_tool_keys)
     |> normalize_allowed_tools()
     |> normalize_metadata()
     |> normalize_resource_location()
@@ -245,28 +245,5 @@ defmodule Zaq.Agent.Skill do
       |> Enum.uniq()
 
     put_change(changeset, :tags, tags)
-  end
-
-  # Keys already persisted are grandfathered: a tool key can be retired from the
-  # Registry without making every skill that references it uneditable.
-  defp validate_tool_keys(%Ecto.Changeset{data: data} = changeset) do
-    keys = get_field(changeset, :provided_tool_keys) || []
-
-    original_keys = Map.get(data, :provided_tool_keys) || []
-
-    newly_unknown =
-      keys
-      |> Enum.uniq()
-      |> Enum.reject(&(Registry.valid_tool_key?(&1) or &1 in original_keys))
-
-    if newly_unknown == [] do
-      changeset
-    else
-      add_error(
-        changeset,
-        :provided_tool_keys,
-        "contains unknown tools: #{Enum.join(newly_unknown, ", ")}"
-      )
-    end
   end
 end

@@ -6,18 +6,35 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
   alias Zaq.Engine.Extension.{ActionProtocol, Protocol}
 
   alias Zaq.Engine.Extension.Rpc.Gateway.V1.{
+    ActionReceipt,
+    ActionRequest,
     EnrollmentProgress,
     EnrollmentReply,
     EnrollmentStatus,
     GatewayEnvelope,
     GatewayHello,
     HealthResponse,
-    ProtocolError
+    ListActions,
+    ProtocolError,
+    UiDiscover,
+    UiInteract,
+    UiManifest,
+    UiManifestInvalidated,
+    UiPayload,
+    UiReply,
+    UiView
   }
 
   alias Zaq.ExtensionGateway
 
   @moduletag capture_log: true
+  @ui_hello {:hello,
+             %GatewayHello{
+               selected_version: 1,
+               capabilities: ~w(health.v1 actions.v1 ui.v1 validation.v1),
+               max_envelope_bytes: 300_000,
+               action_limits: ActionProtocol.offer(300_000)
+             }}
 
   setup context do
     directory = Path.join(System.tmp_dir!(), "zs-#{System.unique_integer([:positive])}")
@@ -105,6 +122,308 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     refute_receive {:gateway_enrollment_request, ^gateway, _, _}
   end
 
+  @tag hello: @ui_hello
+  test "UI discovery ignores unrelated replies and invalidation fences an outstanding result",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+
+    original = ui_context!(runtime)
+
+    discover =
+      Task.async(fn ->
+        Extension.ui_exchange(original, :discover, %UiDiscover{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, id,
+                    %{operation: {:discover, %UiDiscover{}}, timeout_ms: timeout}},
+                   1_000
+
+    assert timeout in 1..5_000
+    action_id = Ecto.UUID.generate()
+    list = %ActionRequest{timeout_ms: 1_000, operation: {:list, %ListActions{page_size: 1}}}
+    push_ui(gateway, action_id, {:action_request, list})
+
+    assert_receive {:gateway_action_reply, ^gateway, ^action_id,
+                    %{sequence: sequence, outcome: {:listed, _}}},
+                   1_000
+
+    push_ui(gateway, action_id, {:action_receipt, %ActionReceipt{sequence: sequence}})
+    push_ui(gateway, "other-id", {:ui_reply, %UiReply{outcome: {:manifest, %UiManifest{}}}})
+    push_ui(gateway, id, {:ui_reply, %UiReply{outcome: {:view, %UiView{}}}})
+    assert Task.yield(discover, 0) == nil
+
+    push_ui(
+      gateway,
+      "notice",
+      {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "next"}}
+    )
+
+    push_ui(gateway, id, {:ui_reply, %UiReply{outcome: {:manifest, %UiManifest{}}}})
+
+    assert {:error, :stale} = Task.await(discover)
+    updated = ui_context!(runtime)
+    refute updated == original
+
+    assert {:error, :stale} =
+             Extension.ui_exchange(original, :discover, %UiDiscover{}, server: runtime)
+  end
+
+  @tag hello: @ui_hello
+  test "an invalidated mutation retains its correlated receipt and drops its view effect",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+    current = ui_context!(runtime)
+
+    mutation =
+      Task.async(fn ->
+        Extension.ui_exchange(current, :interact_mutation, %UiInteract{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:interact, _}}}, 1_000
+
+    push_ui(
+      gateway,
+      "notice",
+      {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "next"}}
+    )
+
+    reply = %UiReply{
+      mutation_status: :MUTATION_STATUS_APPLIED,
+      outcome: {:replacement, %UiView{}}
+    }
+
+    push_ui(gateway, id, {:ui_reply, reply})
+
+    assert {:ok, %{receipt: %{status: :MUTATION_STATUS_APPLIED}, effect: nil}} =
+             Task.await(mutation)
+  end
+
+  @tag hello: @ui_hello
+  test "catalog discovery coalesces invalidations and publishes a valid empty catalog",
+       %{gateway: gateway} = context do
+    topic = Extension.ui_catalog_topic()
+    Phoenix.PubSub.subscribe(Zaq.PubSub, topic)
+    runtime = start_runtime(context, ui_catalog: {%UiDiscover{}, []})
+
+    assert_receive {:gateway_ui_request, ^gateway, first, %{operation: {:discover, _}}}, 1_000
+    assert {:error, :unavailable} = Extension.ui_catalog(server: runtime)
+
+    push_ui(
+      gateway,
+      "change-1",
+      {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "one"}}
+    )
+
+    push_ui(
+      gateway,
+      "change-2",
+      {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: "two"}}
+    )
+
+    push_ui(
+      gateway,
+      first,
+      {:ui_reply, %UiReply{outcome: {:manifest, %UiManifest{manifest_revision: "old"}}}}
+    )
+
+    assert_receive {:gateway_ui_request, ^gateway, second, %{operation: {:discover, _}}}, 1_000
+    refute first == second
+    assert {:error, :unavailable} = Extension.ui_catalog(server: runtime)
+    refute_received {:extension_ui_catalog_changed, ^runtime}
+
+    push_ui(
+      gateway,
+      second,
+      {:ui_reply, %UiReply{outcome: {:manifest, %UiManifest{manifest_revision: "two"}}}}
+    )
+
+    assert_receive {:extension_ui_catalog_changed, ^runtime}, 1_000
+
+    for _ <- 1..3 do
+      assert {:ok, {_generation, 2}, %{providers: [], revision: "two"}} =
+               Extension.ui_catalog(server: runtime)
+    end
+
+    refute_receive {:gateway_ui_request, ^gateway, _, _}
+  end
+
+  test "an unnegotiated UI frame is rejected and an unnegotiated request is never sent",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+
+    assert {:error, :unsupported} =
+             Extension.ui_exchange(:unused, :discover, %UiDiscover{}, server: runtime)
+
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+
+    push_ui(gateway, "unsolicited", {:ui_reply, %UiReply{}})
+
+    assert_receive {:gateway_rejection, ^gateway, %ProtocolError{code: :UNSUPPORTED_OPERATION}},
+                   1_000
+  end
+
+  @tag hello: @ui_hello
+  test "the UI ceiling includes envelope overhead and rejects before starting a write",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+    current = ui_context!(runtime)
+    bytes = :binary.copy(<<0>>, 262_144)
+
+    assert {:error, :too_large} =
+             Extension.ui_exchange(
+               current,
+               :interact_mutation,
+               %UiInteract{control_handle: bytes},
+               server: runtime
+             )
+
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+
+    push_ui(
+      gateway,
+      "oversized",
+      {:ui_manifest_invalidated, %UiManifestInvalidated{manifest_revision: bytes}}
+    )
+
+    assert_receive {:gateway_rejection, ^gateway, %ProtocolError{code: :RESOURCE_EXHAUSTED}},
+                   1_000
+  end
+
+  @tag hello: @ui_hello
+  test "a dispatched UI mutation becomes uncertain on timeout and is not replayed",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+    {generation, _revision} = current = ui_context!(runtime)
+
+    mutation =
+      Task.async(fn ->
+        Extension.ui_exchange(current, :interact_mutation, %UiInteract{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:interact, _}}}, 1_000
+    send(runtime, {:ui_deadline, generation, id})
+    assert {:error, :outcome_unknown} = Task.await(mutation)
+
+    late = %UiReply{mutation_status: :MUTATION_STATUS_APPLIED, outcome: {:ack, true}}
+    push_ui(gateway, id, {:ui_reply, late})
+    refute_receive {:gateway_ui_request, ^gateway, _, _}
+    assert ^current = ui_context!(runtime)
+  end
+
+  @tag hello: @ui_hello
+  test "a busy writer declines before dispatch and disconnect does not carry pending UI to a successor",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context, reconnect_interval_ms: 100)
+    await_health(runtime, :healthy)
+    {generation, _revision} = current = ui_context!(runtime)
+
+    :sys.replace_state(runtime, &%{&1 | writing: true})
+
+    assert {:error, :busy} =
+             Extension.ui_exchange(current, :interact_mutation, %UiInteract{}, server: runtime)
+
+    refute_received {:gateway_ui_request, ^gateway, _, _}
+    :sys.replace_state(runtime, &%{&1 | writing: false})
+
+    mutation =
+      Task.async(fn ->
+        Extension.ui_exchange(current, :interact_mutation, %UiInteract{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:interact, _}}}, 1_000
+    ExtensionGateway.stop(gateway)
+    assert {:error, :outcome_unknown} = Task.await(mutation)
+
+    replacement = ExtensionGateway.start!(context.directory, hello: @ui_hello)
+    on_exit(fn -> ExtensionGateway.stop(replacement) end)
+    await_health(runtime, :healthy)
+    {fresh_generation, _revision} = ui_context!(runtime)
+    refute fresh_generation == generation
+
+    late = %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: id,
+      payload: {:ui_reply, %UiReply{mutation_status: :MUTATION_STATUS_APPLIED}}
+    }
+
+    assert {:reject, :invalid_envelope} =
+             GenServer.call(
+               runtime,
+               {:extension_frame, generation, late, System.monotonic_time(:millisecond)}
+             )
+
+    assert {:error, :stale} =
+             Extension.ui_exchange(current, :interact_mutation, %UiInteract{}, server: runtime)
+
+    refute_receive {:gateway_ui_request, ^replacement, _, _}
+  end
+
+  @tag hello: @ui_hello
+  test "a maximum UI upload stays opaque and its late reply cannot satisfy discovery",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context)
+    await_health(runtime, :healthy)
+    {generation, _revision} = current = ui_context!(runtime)
+
+    bytes = :binary.copy(<<0, 255>>, 16_384)
+
+    submission =
+      {:file_payload,
+       %UiPayload{binding_id: "artifact", kind: :PAYLOAD_KIND_BINARY_FILE, data: bytes}}
+
+    upload =
+      Task.async(fn ->
+        Extension.ui_exchange(
+          current,
+          :interact_mutation,
+          %UiInteract{submission: submission},
+          server: runtime
+        )
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, upload_id,
+                    %{operation: {:interact, %UiInteract{submission: ^submission}}}},
+                   1_000
+
+    send(runtime, {:ui_deadline, generation, upload_id})
+    assert {:error, :outcome_unknown} = Task.await(upload)
+
+    discover =
+      Task.async(fn ->
+        Extension.ui_exchange(current, :discover, %UiDiscover{}, server: runtime)
+      end)
+
+    assert_receive {:gateway_ui_request, ^gateway, id, %{operation: {:discover, _}}}, 1_000
+    late = %UiReply{mutation_status: :MUTATION_STATUS_APPLIED, outcome: {:ack, true}}
+    push_ui(gateway, upload_id, {:ui_reply, late})
+    assert Task.yield(discover, 0) == nil
+    manifest = %UiManifest{manifest_revision: "one"}
+    push_ui(gateway, id, {:ui_reply, %UiReply{outcome: {:manifest, manifest}}})
+    assert {:ok, %{effect: {:manifest, ^manifest}}} = Task.await(discover)
+    refute_receive {:gateway_ui_request, ^gateway, _, %{operation: {:interact, _}}}
+  end
+
+  @tag hello: @ui_hello
+  test "a retired licensing reply is rejected on the UI stream",
+       %{gateway: gateway} = context do
+    runtime = start_runtime(context, poll_interval_ms: 30_000)
+    await_health(runtime, :healthy)
+
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      request_id: Ecto.UUID.generate(),
+      protocol_version: 1,
+      __unknown_fields__: [{41, 2, <<>>}]
+    })
+
+    assert_receive {:gateway_rejection, ^gateway, %{code: :UNSUPPORTED_OPERATION}}, 2_000
+    assert %{reason: :unsupported_operation} = await_health(runtime, :error)
+  end
+
   test "gateway can send an unsupported future operation while no probe is outstanding",
        context do
     runtime = start_runtime(context, poll_interval_ms: 30_000)
@@ -152,6 +471,31 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
         )
       end
     )
+  end
+
+  for capabilities <- [
+        ~w(health.v1 ui.v1),
+        ~w(health.v1 actions.v1 actions.providers.v1),
+        ~w(health.v1 ui.v1 validation.v1 validation.v1)
+      ] do
+    @tag hello:
+           {:hello,
+            %GatewayHello{
+              selected_version: 1,
+              capabilities: capabilities,
+              max_envelope_bytes: 262_144,
+              action_limits: ActionProtocol.offer(262_144)
+            }}
+    test "rejects invalid validation negotiation before dispatch: #{Enum.join(capabilities, " ")}",
+         context do
+      runtime = start_runtime(context, reconnect_interval_ms: 30_000)
+      gateway = context.gateway
+      assert_receive {:gateway_rejection, ^gateway, %{code: :INVALID_ENVELOPE}}, 2_000
+      assert %{reason: :invalid_envelope} = await_health(runtime, :error)
+      refute_received {:gateway_request, ^gateway, _, _}
+      refute_received {:gateway_ui_request, ^gateway, _, _}
+      refute_received {:gateway_provider_frame, ^gateway, _}
+    end
   end
 
   @tag hello:
@@ -568,8 +912,30 @@ defmodule Zaq.Engine.Extension.StreamIntegrationTest do
     refute_received {:gateway_connected, ^gateway, _other}
   end
 
+  # These exchanges negotiate UI without configuring automatic discovery.
+  defp ui_context!(runtime) do
+    assert %{
+             phase: :ready,
+             role: :active,
+             generation: generation,
+             ui: %{revision: revision, limit: limit}
+           } =
+             :sys.get_state(runtime)
+
+    assert is_integer(limit) and limit > 0
+    {generation, revision}
+  end
+
   defp start_runtime(context, opts \\ []) do
     start_supervised!({Extension, [name: nil, settings: context.settings] ++ opts})
+  end
+
+  defp push_ui(gateway, id, payload) do
+    ExtensionGateway.push(gateway, %GatewayEnvelope{
+      protocol_version: 1,
+      request_id: id,
+      payload: payload
+    })
   end
 
   defp request_enrollment_status(runtime, attempts \\ 40)

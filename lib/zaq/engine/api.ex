@@ -32,6 +32,8 @@ defmodule Zaq.Engine.Api do
   alias Zaq.Engine.EmailConnectorSettings
   alias Zaq.Engine.Extension
   alias Zaq.Engine.Extension.Actions, as: ExtensionActions
+  alias Zaq.Engine.Extension.ProviderActions
+  alias Zaq.Engine.Extension.UI.Access, as: ExtensionUI
   alias Zaq.Engine.History.{CommunicationPolicy, Delivery}
   alias Zaq.Engine.HistoryIngress
   alias Zaq.Engine.IncomingMessageRouter
@@ -118,6 +120,11 @@ defmodule Zaq.Engine.Api do
         _ -> {:error, :unauthorized}
       end
 
+    %{event | request: nil, response: response}
+  end
+
+  def handle_event(%Event{} = event, :extension_ui, _context) do
+    response = ExtensionUI.request(event.actor, event.request, event.opts)
     %{event | request: nil, response: response}
   end
 
@@ -595,7 +602,7 @@ defmodule Zaq.Engine.Api do
   def handle_event(%Event{} = event, :people_command, _context) do
     case event.request do
       %{op: op, params: params} when is_atom(op) and is_map(params) ->
-        %{event | response: PeopleGateway.dispatch(op, params)}
+        %{event | response: PeopleGateway.dispatch(op, params, event.actor)}
 
       other ->
         %{event | response: {:error, {:invalid_request, other}}}
@@ -949,6 +956,9 @@ defmodule Zaq.Engine.Api do
 
   def handle_event(%Event{} = event, :extension_action, _context),
     do: ExtensionActions.handle_event(event)
+
+  def handle_event(%Event{} = event, :external_action, _context),
+    do: ProviderActions.handle_event(event)
 
   def handle_event(%Event{} = event, :extension_action_completed, _context),
     do: ExtensionActions.deliver_completion(event)

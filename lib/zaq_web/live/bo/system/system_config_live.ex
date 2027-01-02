@@ -25,6 +25,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias Zaq.System.TelemetryConfig
   alias Zaq.System.WebBrowsingConfig
   alias Zaq.Utils.Map, as: MapUtils
+  alias ZaqWeb.Components.ExtensionUI.{Client, Host, Placements}
   alias ZaqWeb.Helpers.Timezone
   alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.Communication.OAuthPopupUI
@@ -45,6 +46,8 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   alias ZaqWeb.Live.DeviceSignInPolling
   alias ZaqWeb.StudioRuntime
 
+  @extension_host_id "system-configuration-extension"
+
   def mount(_params, session, socket) do
     node_router_module = node_router_module_from_session(session)
     Process.put({__MODULE__, :node_router_module}, node_router_module)
@@ -53,9 +56,18 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
 
     {:ok,
      socket
+     |> Host.watch_action_catalog([@extension_host_id])
+     |> put_private(:extension_catalog_listener, true)
      |> assign(:current_path, "/bo/system-config")
      |> assign(:page_title, "System Configuration")
      |> assign(:active_tab, :ai_credentials)
+     |> assign(:extension_tab, nil)
+     |> assign(:extension_user, nil)
+     |> assign(:extension_host_id, @extension_host_id)
+     |> assign(:requested_extension_tab, nil)
+     |> assign(:extension_tabs, [])
+     |> assign(:extension_ui_session, Ecto.UUID.generate())
+     |> load_extension_tabs()
      |> assign(:studio_running, StudioRuntime.running?())
      |> assign(:studio_can_start, StudioRuntime.authorized?(socket.assigns.current_user))
      |> assign(:people_access_config, nil)
@@ -128,26 +140,34 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      |> load_image_to_text_form()}
   end
 
-  def handle_params(%{"tab" => "people_access"}, _uri, socket) do
+  def handle_params(%{"tab" => "ext." <> _suffix = tab}, _uri, socket) do
+    {:noreply, socket |> assign(:requested_extension_tab, tab) |> select_extension_tab(tab)}
+  end
+
+  def handle_params(params, uri, socket) do
+    route_tab(params, uri, assign(socket, requested_extension_tab: nil, extension_tab: nil))
+  end
+
+  defp route_tab(%{"tab" => "people_access"}, _uri, socket) do
     {:noreply, socket |> assign(:active_tab, :people_access) |> load_people_access_form()}
   end
 
-  def handle_params(%{"tab" => "web_browsing"}, _uri, socket) do
+  defp route_tab(%{"tab" => "web_browsing"}, _uri, socket) do
     {:noreply, socket |> assign(:active_tab, :web_browsing) |> load_web_browsing_settings()}
   end
 
-  def handle_params(%{"tab" => "telemetry"}, _uri, socket) do
+  defp route_tab(%{"tab" => "telemetry"}, _uri, socket) do
     {:noreply,
      socket
      |> assign(:active_tab, :telemetry)
      |> assign(:studio_running, StudioRuntime.running?())}
   end
 
-  def handle_params(%{"tab" => "llm"}, _uri, socket) do
+  defp route_tab(%{"tab" => "llm"}, _uri, socket) do
     {:noreply, push_patch(socket, to: ~p"/bo/system-config?tab=rag")}
   end
 
-  def handle_params(%{"tab" => tab}, _uri, socket) when tab in ~w(rag embedding image_to_text) do
+  defp route_tab(%{"tab" => tab}, _uri, socket) when tab in ~w(rag embedding image_to_text) do
     {:noreply,
      socket
      |> assign(:active_tab, :rag)
@@ -155,7 +175,7 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      |> load_operation_forms([:translation, :reranking])}
   end
 
-  def handle_params(%{"tab" => "global"}, _uri, socket) do
+  defp route_tab(%{"tab" => "global"}, _uri, socket) do
     {:noreply,
      socket
      |> assign(:active_tab, :global)
@@ -163,12 +183,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
      |> load_operation_forms([:small, :decision, :transcription])}
   end
 
-  def handle_params(%{"tab" => tab}, _uri, socket)
-      when tab in ~w(ai_credentials auth_credentials outbound_http mcps global skills telemetry) do
+  defp route_tab(%{"tab" => tab}, _uri, socket)
+       when tab in ~w(ai_credentials auth_credentials outbound_http mcps global skills telemetry) do
     {:noreply, assign(socket, :active_tab, String.to_existing_atom(tab))}
   end
 
-  def handle_params(_params, _uri, socket) do
+  defp route_tab(_params, _uri, socket) do
     {:noreply, assign(socket, :active_tab, :ai_credentials)}
   end
 
@@ -1281,6 +1301,12 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
     end
   end
 
+  def handle_info({:extension_ui_catalog_changed, server}, socket),
+    do: {:noreply, refresh_extension_tabs(socket, server)}
+
+  def handle_info({:bo_authorization_changed, _scope}, socket),
+    do: {:noreply, refresh_extension_tabs(socket, nil)}
+
   def handle_info({:ai_device_status, id, generation}, socket) do
     case DeviceSignInPolling.consume(socket, id, generation) do
       {:ok, socket} -> refresh_ai_device_status(socket, socket.assigns.ai_device_attempt)
@@ -1295,6 +1321,49 @@ defmodule ZaqWeb.Live.BO.System.SystemConfigLive do
   end
 
   # ── Private ────────────────────────────────────────────────────────────
+
+  defp load_extension_tabs(socket, server \\ nil) do
+    user = socket.assigns.current_user
+    actor = Client.actor(user, socket.assigns.extension_ui_session)
+
+    case Client.request(%{operation: :catalog}, actor, nil) do
+      {:ok, _context, catalog} ->
+        assign(socket,
+          extension_tabs: Placements.configuration_tabs(catalog),
+          extension_user: user
+        )
+
+      {:error, :unavailable} when is_pid(server) ->
+        assign(socket, :extension_tabs, [])
+
+      _unavailable ->
+        assign(socket, extension_tabs: [], extension_user: nil)
+    end
+  end
+
+  defp select_extension_tab(socket, id) do
+    tab = Enum.find(socket.assigns.extension_tabs, &(&1.id == id))
+    assign(socket, active_tab: if(tab, do: id, else: :ai_credentials), extension_tab: tab)
+  end
+
+  defp refresh_extension_tabs(socket, server) do
+    socket = load_extension_tabs(socket, server)
+
+    case socket.assigns.requested_extension_tab do
+      nil ->
+        socket
+
+      id ->
+        next = select_extension_tab(socket, id)
+
+        if next.assigns.extension_tab &&
+             next.assigns.extension_tab == socket.assigns.extension_tab do
+          send_update(Host, id: @extension_host_id, catalog_changed: server)
+        end
+
+        next
+    end
+  end
 
   defp refresh_ai_device_status(socket, previous) do
     case dispatch_device(%{op: :status, attempt_id: previous.attempt_id}) do

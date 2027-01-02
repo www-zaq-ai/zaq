@@ -34,6 +34,27 @@ test("ordinary elements retain only server-owned classes", () => {
   assert.deepEqual([...to.classes], ["server-class"])
 })
 
+test("the active extension link opens its parent without reopening unrelated sections", () => {
+  const storage = { getItem: key => key === "section-section-data" ? "closed" : null }
+  const sectionPatch = vm.runInNewContext(
+    source.replace("export function", "function") + "; preserveSidebarState",
+    { localStorage: storage }
+  )
+
+  for (const [part, stateClass] of [["items", "closed"], ["chevron", "open"]]) {
+    const from = element(`section-data-${part}`, part === "items" ? ["closed"] : [])
+    const to = element(from.id, part === "chevron" ? ["open"] : [])
+    from.dataset = { sidebarSection: "section-data" }
+    to.dataset = { ...from.dataset, extensionActive: "true" }
+    sectionPatch(from, to)
+    assert.equal(to.classes.has(stateClass), part === "chevron")
+
+    delete to.dataset.extensionActive
+    sectionPatch(from, to)
+    assert.equal(to.classes.has(stateClass), part === "items")
+  }
+})
+
 test("main app explicitly opts into the shared tool timer and layout callback", () => {
   const app = readFileSync("assets/js/app.js", "utf8")
   assert.match(app, /ToolStepTimer:\s*liveViewHooks\.ToolStepTimer/)

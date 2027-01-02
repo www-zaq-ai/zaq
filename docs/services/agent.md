@@ -287,6 +287,22 @@ Each module broadcasts its own stage — orchestrators broadcast nothing:
 - Sampling is explicit per agent (new defaults `0.0`/`0.9`) and overrides duplicate JSON keys. Factory does not inherit global sampling or credentials. The synthetic answering agent explicitly populates its own fields from global settings before entering the shared lifecycle.
 - The BO form groups Name, Conversation enabled and Active at the top. Sampling, iterations, idle timeout, context window, strategy and the existing JSON editor live in collapsed Advanced options; validation errors expand it.
 
+Agent and Skill tool grants store a native tool key or an exact external
+Action reference. Discovery through `Zaq.ActionCatalog` does not grant access.
+The save checks the current administrator, the persisted grant and live
+availability before adding external access or re-enabling an external grant.
+It preserves unavailable references on unrelated edits. A change to an
+Action's version requires a new grant.
+
+For each configured-Agent request, ZAQ combines direct grants with grants from
+attached active Skills. A reference supplied more than once appears once.
+Removing the last grant removes the Action from later requests. The execution
+boundary checks the current source grant at invocation admission, regardless of
+whether the Action requires People grants. An invocation admitted before
+revocation may still proceed if its dispatch checks pass. ZAQ checks current
+People grants before dispatch when required, and rechecks source authorization
+before returning results or sensitive details.
+
 ### Skills (`Zaq.Agent.Skills` context)
 
 BO-managed skills built on **Open Agent Skills**, using Jido's *stateless* skill surface
@@ -297,7 +313,7 @@ BO-managed skills built on **Open Agent Skills**, using Jido's *stateless* skill
 
 1. **Declaration.** `Zaq.Agent.Skill` (`agent_skills` table) is the source of truth: `name`
    (kebab-case, unique), `description` (**required**), `body` (markdown), `provided_tool_keys`
-   (ZAQ `Tools.Registry` keys), `allowed_tools` (OAS tool names), `enabled_mcp_endpoint_ids`,
+   (native keys or exact external Action references), `allowed_tools` (OAS tool names), `enabled_mcp_endpoint_ids`,
    `resource_root`, `tags`, `active`. BO CRUD at `/bo/skills`;
    agents attach via `enabled_skill_ids` (array, no FK — ghost ids dropped at runtime).
 2. **Validation** (`Zaq.Agent.Skills.Validation`). Field shape is validated **by Jido's
@@ -697,6 +713,12 @@ provider `raw` payloads even when they contain a second copy of resource content
 Known Jido Action errors retain their bounded message through the shared tool
 error formatter; exception details, workflow diagnostics and unknown struct
 internals are not included in child error evidence.
+
+For a protected Gateway Action, the tool error can carry a safe authorization
+reason in `details.type` under Jido's `execution_error`. The next model turn
+receives the same reason and any disclosable `details.missing_permissions`
+entries. See [Gateway Action permissions](extension-actions.md) for disclosure
+and retry behavior.
 
 `IndexDocument` accepts signed Channels files or folders, singly or in a
 batch, and returns a root job ID once enqueue succeeds. Enable

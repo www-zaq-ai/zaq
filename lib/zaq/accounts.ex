@@ -9,6 +9,11 @@ defmodule Zaq.Accounts do
   alias Zaq.Accounts.{Role, User}
   alias Zaq.Repo
 
+  @authorization_topic "bo:authorization"
+
+  @doc "The topic for changes that may invalidate mounted Back Office permissions."
+  def authorization_topic, do: @authorization_topic
+
   # Roles
 
   def create_role(attrs) do
@@ -46,6 +51,7 @@ defmodule Zaq.Accounts do
     role
     |> Role.changeset(attrs)
     |> Repo.update()
+    |> notify_authorization(:roles)
   end
 
   def delete_role(role) do
@@ -98,11 +104,29 @@ defmodule Zaq.Accounts do
     user
     |> User.changeset(attrs)
     |> Repo.update()
+    |> notify_user_access_change(user)
   end
 
   def delete_user(user) do
-    Repo.delete(user)
+    user |> Repo.delete() |> notify_authorization(user.id)
   end
+
+  defp notify_user_access_change({:ok, changed} = result, previous) do
+    fields = [:role_id, :must_change_password, :bo_session_nonce]
+
+    if Map.take(changed, fields) == Map.take(previous, fields),
+      do: result,
+      else: notify_authorization(result, changed.id)
+  end
+
+  defp notify_user_access_change(error, _previous), do: error
+
+  defp notify_authorization({:ok, _record} = result, scope) do
+    Phoenix.PubSub.broadcast(Zaq.PubSub, @authorization_topic, {:bo_authorization_changed, scope})
+    result
+  end
+
+  defp notify_authorization(error, _scope), do: error
 
   def create_user_with_password(attrs) do
     %User{}
@@ -115,6 +139,7 @@ defmodule Zaq.Accounts do
     user
     |> User.password_changeset(attrs)
     |> Repo.update()
+    |> notify_user_access_change(user)
   end
 
   @doc """

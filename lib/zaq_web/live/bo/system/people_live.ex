@@ -8,6 +8,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   alias Zaq.Accounts.PersonChannel
   alias Zaq.Accounts.Team
   alias Zaq.Channels.ProviderCatalog, as: ChannelProvider
+  alias Zaq.Contracts.ExternalPermission
   alias Zaq.Ingestion
   alias ZaqWeb.Components.BOModal
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
@@ -21,12 +22,16 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
   alias ZaqWeb.Helpers.DateFormat
   alias ZaqWeb.Helpers.Selection
   alias ZaqWeb.Helpers.Timezone
+  alias ZaqWeb.Live.BO.AI.BOActor
   alias ZaqWeb.Live.BO.EngineDispatch
   alias ZaqWeb.Live.BO.System.PeopleTable
   alias ZaqWeb.Live.BO.System.PersonRouting
   alias ZaqWeb.Live.BO.System.TeamsTable
 
   def mount(_params, _session, socket) do
+    if connected?(socket),
+      do: Phoenix.PubSub.subscribe(Zaq.PubSub, ExternalPermission.changes_topic())
+
     socket =
       socket
       |> assign(:current_path, "/bo/people")
@@ -121,7 +126,16 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
 
     if column do
       op = if enabled, do: :grant_permission, else: :revoke_permission
-      result = people_command(op, %{scope: column.scope, permission: permission})
+
+      result =
+        case Enum.find(matrix.rows, &(permission_row_key(&1.permission) == permission)) do
+          %{permission: target} ->
+            permission_command(socket, op, %{scope: column.scope, permission: target})
+
+          _ ->
+            {:error, :invalid_permission}
+        end
+
       socket = refresh_permissions(socket)
 
       case result do
@@ -876,6 +890,11 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
     end
   end
 
+  def handle_info(:gateway_permissions_changed, %{assigns: %{active_tab: :permissions}} = socket),
+    do: {:noreply, refresh_permissions(socket)}
+
+  def handle_info(:gateway_permissions_changed, socket), do: {:noreply, socket}
+
   # ── Helpers ─────────────────────────────────────────────────────────────────
 
   defp assign_team_to_selected(socket, team_id) do
@@ -947,6 +966,11 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
     EngineDispatch.dispatch(:people_command, %{op: op, params: params})
   end
 
+  defp permission_command(socket, op, params) do
+    actor = BOActor.session_actor(socket.assigns.current_user)
+    EngineDispatch.dispatch(:people_command, %{op: op, params: params}, actor: actor)
+  end
+
   defp put_selected_person(socket, person) do
     assign(socket, :selected_person, person)
   end
@@ -1012,7 +1036,7 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
     # the authoritative matrix equals the previous assign (failed/no-op writes).
     socket = update(socket, :permissions_generation, &(&1 + 1))
 
-    case people_command(:permissions_matrix, %{}) do
+    case permission_command(socket, :permissions_matrix, %{}) do
       {:ok, matrix} ->
         assign(socket, :permissions_matrix, matrix)
 
@@ -1025,6 +1049,15 @@ defmodule ZaqWeb.Live.BO.System.PeopleLive do
 
   defp permission_scope_key(:everyone), do: "everyone"
   defp permission_scope_key({:team, id}), do: "team-#{id}"
+
+  defp permission_row_key({:definition, id}), do: "gateway-#{id}"
+  defp permission_row_key(permission), do: Atom.to_string(permission)
+
+  defp permission_sections(rows) do
+    {native, gateway} = Enum.split_with(rows, &(&1[:source] != :gateway))
+    sections = gateway |> Enum.chunk_by(& &1.category) |> Enum.map(&{hd(&1).category, &1})
+    [{nil, native} | sections]
+  end
 
   defp fetch_person_with_channels(id) do
     case people_command(:get_with_channels, %{id: id}) do

@@ -142,6 +142,49 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
              {:result_json, %{"found" => true, "value" => value}}
   end
 
+  @tag max_envelope_bytes: 65_536
+  test "maximum license records and an escaped head fit encrypted settings independently of enrollment",
+       %{
+         gateway: gateway
+       } do
+    prefix = "system.extension.gateway_state."
+    key = "license_v1.artifact.fixture"
+    head_key = "license_v1.head"
+    enrollment = "portal_enrollment_v1"
+    artifact = String.duplicate("a", 32_768)
+    head = %{record: key, note: "opaque \"Gateway\" metadata", padding: ""}
+    room = 60 * 1024 - byte_size(Jason.encode!(Jason.encode!(head)))
+    head = Jason.encode!(%{head | padding: String.duplicate("x", room)})
+    assert byte_size(Jason.encode!(head)) == 60 * 1024
+
+    assert {:result_json, %{}} =
+             setting_action(gateway, "system.write_setting", %{
+               key: enrollment,
+               value: "enrollment fixture",
+               encrypted: true
+             })
+
+    for {license_key, value} <- [{key, artifact}, {head_key, head}] do
+      assert {:result_json, %{}} =
+               setting_action(gateway, "system.write_setting", %{
+                 key: license_key,
+                 value: value,
+                 encrypted: true
+               })
+
+      stored = SystemConfig.get_config(prefix <> license_key)
+      assert String.starts_with?(stored, "enc:")
+      assert byte_size(stored) > byte_size(value)
+      refute String.contains?(stored, value)
+
+      assert {:result_json, %{"found" => true, "value" => ^value}} =
+               setting_action(gateway, "system.read_setting", %{key: license_key, decrypt: true})
+    end
+
+    assert {:result_json, %{"found" => true, "value" => "enrollment fixture"}} =
+             setting_action(gateway, "system.read_setting", %{key: enrollment, decrypt: true})
+  end
+
   setup context do
     {:ok, _} = SystemConfig.set_config("outbound_http.enabled", true)
     {:ok, _} = SystemConfig.set_config("outbound_http.block_loopback", false)
@@ -150,6 +193,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
     {:ok, {_address, port}} = ThousandIsland.listener_info(server)
     directory = Path.join(System.tmp_dir!(), "zah-#{System.unique_integer([:positive])}")
     settings = ExtensionGateway.certificates!(directory)
+    envelope_limit = Map.get(context, :max_envelope_bytes, 262_144)
 
     limits = %ActionLimits{
       max_concurrent: Map.get(context, :max_concurrent, 2),
@@ -157,7 +201,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
       max_unreceipted_bytes: Map.get(context, :max_unreceipted_bytes, 1_048_576),
       max_timeout_ms: 5_000,
       max_json_depth: 32,
-      max_reply_envelope_bytes: 262_144,
+      max_reply_envelope_bytes: envelope_limit,
       receipt_timeout_ms: 5_000
     }
 
@@ -171,7 +215,7 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
            %GatewayHello{
              selected_version: 1,
              capabilities: capabilities,
-             max_envelope_bytes: 262_144,
+             max_envelope_bytes: envelope_limit,
              action_limits: if("actions.v1" in capabilities, do: limits)
            }}
       )
@@ -540,6 +584,53 @@ defmodule Zaq.Engine.Extension.ActionHttpTest do
 
     receipt(gateway, id, terminal)
     refute inspect(failure) =~ "response-marker"
+  end
+
+  @tag max_envelope_bytes: 98_304
+  test "the existing HTTP Action relays maximum license file and control bytes without truncation",
+       %{
+         gateway: gateway,
+         url: url
+       } do
+    assert {:ok, ["POST"]} = SystemConfig.replace_http_allowed_methods(["POST"])
+    url = URI.to_string(%{URI.parse(url) | path: "/license-get-fixture"})
+    control = String.duplicate("r", 16_384)
+
+    id =
+      invoke(
+        gateway,
+        "general.http_request",
+        %{
+          method: "POST",
+          url: url,
+          body: %{request: control},
+          response_format: "raw"
+        },
+        :SYNC
+      )
+
+    assert_receive {:license_get_request, body}, 2_000
+    assert Jason.decode!(body) == %{"request" => control}
+
+    assert_receive {:gateway_action_reply, ^gateway, ^id,
+                    %{sequence: sequence, outcome: {:result_json, json}}},
+                   2_000
+
+    receipt(gateway, id, sequence)
+    assert byte_size(json) > 65_536
+    assert byte_size(json) < 98_304
+
+    assert %{"body_encoding" => "base64", "body" => encoded, "truncated" => false} =
+             Jason.decode!(json)
+
+    assert byte_size(encoded) == 65_576
+    entity = Base.decode64!(encoded)
+    assert byte_size(entity) == 49_181
+
+    assert Jason.decode!(entity) == %{
+             "artifact" => String.duplicate("a", 32_768),
+             "response" => String.duplicate("c", 16_384)
+           }
   end
 
   @tag capabilities: ["health.v1"]

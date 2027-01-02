@@ -76,17 +76,15 @@ defmodule Zaq.Agent.Skills do
   Unions the agent's own `enabled_tool_keys` with the tool keys of the given
   skills.
 
-  Skill tool keys that no longer exist in `Zaq.Agent.Tools.Registry` are
-  dropped so a tool removed from the registry cannot break every agent using
-  the skill. The agent's own keys are passed through unfiltered — resolution
-  errors for those surface exactly as they do today.
+  Drops retired native Skill keys. Exact external references stay in the set
+  even while the provider is unavailable; each request resolves them live.
   """
   @spec provisioned_tool_keys(ConfiguredAgent.t(), [Skill.t()]) :: [String.t()]
   def provisioned_tool_keys(%ConfiguredAgent{} = agent, skills) when is_list(skills) do
     skill_keys =
       skills
       |> Enum.flat_map(&provided_tool_keys/1)
-      |> Enum.filter(&Registry.valid_tool_key?/1)
+      |> Enum.filter(&Registry.persistable_tool_key?/1)
 
     Enum.uniq((agent.enabled_tool_keys || []) ++ skill_keys)
   end
@@ -238,20 +236,45 @@ defmodule Zaq.Agent.Skills do
     Repo.get_by(Skill, name: name, active: true)
   end
 
-  @spec create_skill(map()) :: {:ok, Skill.t()} | {:error, Ecto.Changeset.t()}
-  def create_skill(attrs) do
+  @spec create_skill(map(), map() | nil) :: {:ok, Skill.t()} | {:error, Ecto.Changeset.t()}
+  def create_skill(attrs, actor \\ nil) do
     %Skill{}
-    |> Skill.changeset(attrs)
-    |> validate_mcp_endpoint_ids()
+    |> save_changeset(attrs, actor)
     |> Repo.insert()
   end
 
-  @spec update_skill(Skill.t(), map()) :: {:ok, Skill.t()} | {:error, Ecto.Changeset.t()}
-  def update_skill(%Skill{} = skill, attrs) do
+  @spec update_skill(Skill.t(), map(), map() | nil) ::
+          {:ok, Skill.t()} | {:error, Ecto.Changeset.t()}
+  def update_skill(%Skill{id: id}, attrs, actor \\ nil) do
+    Repo.transact(fn ->
+      Skill
+      |> lock("FOR UPDATE")
+      |> Repo.get!(id)
+      |> save_changeset(attrs, actor)
+      |> Repo.update()
+    end)
+  end
+
+  defp save_changeset(skill, attrs, actor) do
     skill
     |> Skill.changeset(attrs)
+    |> authorize_tool_changes(actor)
     |> validate_mcp_endpoint_ids()
-    |> Repo.update()
+  end
+
+  defp authorize_tool_changes(%Changeset{data: skill} = changeset, actor) do
+    saved = Enum.uniq(skill.provided_tool_keys || [])
+    selected = Enum.uniq(Changeset.get_field(changeset, :provided_tool_keys) || [])
+    reenabled? = not skill.active and Changeset.get_field(changeset, :active)
+    added = if reenabled?, do: selected, else: selected -- saved
+
+    Registry.authorize_tool_grants(
+      changeset,
+      :provided_tool_keys,
+      actor,
+      added,
+      saved -- selected
+    )
   end
 
   @spec delete_skill(Skill.t()) :: {:ok, Skill.t()} | {:error, Ecto.Changeset.t()}

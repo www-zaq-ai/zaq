@@ -89,24 +89,6 @@ Sourced from service docs `What's Left` sections. Updated continuously.
 
 ---
 
-## Addons (`docs/services/addons.md`)
-
-### Must Do
-- [ ] Implement `PostLoader.notify/2` — run bundled migrations and post-load hooks
-- [ ] Document the `.zaq-license` build/signing process (for the add-on package builder)
-
-### Should Do
-- [ ] Expand add-on status in BO beyond the current upload/status page
-- [ ] Validate `addon_data["features"]` structure on load
-- [ ] Handle add-on package expiry gracefully at runtime (warn before expiry, disable after)
-
-### Nice to Have
-- [ ] Multiple add-on packages support
-- [ ] Add-on audit log (who loaded what and when)
-- [ ] Grace period after expiry before hard cutoff
-
----
-
 ## Workflows (`docs/services/workflows.md`)
 
 ### Nice to Have

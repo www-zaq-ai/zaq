@@ -11,7 +11,9 @@ defmodule ZaqWeb.Live.BO.AuthHook do
   import Phoenix.Component
 
   alias Zaq.Accounts
+  alias Zaq.Engine.Extension
   alias ZaqWeb.BOSession
+  alias ZaqWeb.Components.ExtensionUI.Sidebar
 
   def on_mount(:default, _params, session, socket) do
     case session["user_id"] do
@@ -33,26 +35,33 @@ defmodule ZaqWeb.Live.BO.AuthHook do
     if user.must_change_password and socket.view != ZaqWeb.Live.BO.System.ChangePasswordLive do
       {:halt, push_navigate(socket, to: ~p"/bo/change-password")}
     else
-      {:cont, setup_addons_hook(socket, user)}
+      {:cont, socket |> assign(:current_user, user) |> watch_extension_navigation()}
     end
   end
 
-  defp setup_addons_hook(socket, user) do
+  defp watch_extension_navigation(socket) do
     if connected?(socket) do
-      Phoenix.PubSub.subscribe(Zaq.PubSub, "addons:updated")
+      Phoenix.PubSub.subscribe(Zaq.PubSub, Extension.ui_catalog_topic())
+      Phoenix.PubSub.subscribe(Zaq.PubSub, Accounts.authorization_topic())
     end
 
-    socket
-    |> assign(:current_user, user)
-    |> assign(:features_version, 0)
-    |> attach_hook(:addons_updated, :handle_info, &handle_addons_updated/2)
+    attach_hook(socket, :extension_navigation, :handle_info, &refresh_extension_navigation/2)
   end
 
-  defp handle_addons_updated(:addons_updated, socket) do
-    {:cont, assign(socket, :features_version, socket.assigns.features_version + 1)}
+  defp refresh_extension_navigation({:extension_ui_catalog_changed, _server}, socket),
+    do: refresh_sidebar(socket)
+
+  defp refresh_extension_navigation({:bo_authorization_changed, scope}, socket) do
+    if scope in [:roles, socket.assigns.current_user.id],
+      do: refresh_sidebar(socket),
+      else: {:halt, socket}
   end
 
-  defp handle_addons_updated(_msg, socket) do
-    {:cont, socket}
+  defp refresh_extension_navigation(_message, socket), do: {:cont, socket}
+
+  defp refresh_sidebar(socket) do
+    Sidebar.refresh()
+
+    if socket.private[:extension_catalog_listener], do: {:cont, socket}, else: {:halt, socket}
   end
 end

@@ -5,14 +5,15 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
 
   import ZaqWeb.Dashboard.MetricOverview, only: [metric_overview: 1]
   import ZaqWeb.Dashboard.ServicesStatusTable, only: [services_status_table: 1]
-  import ZaqWeb.Components.DesignSystem.AddonUpsellCard, only: [addon_upsell_card: 1]
   import ZaqWeb.Components.ExtensionHealth, only: [extension_health: 1]
 
-  alias Zaq.Addons.FeatureStore
   alias Zaq.Engine.Telemetry
   alias Zaq.Engine.Telemetry.Contracts.DashboardChart
   alias Zaq.NodeRouter
+  alias ZaqWeb.Components.DesignSystem.AddonUpsellCard
+  alias ZaqWeb.Components.ExtensionUI.Host
   alias ZaqWeb.Live.BO.ExtensionHealthPolling
+  alias ZaqWeb.Live.BO.ExtensionLicensing
 
   @kpi_range "30d"
 
@@ -28,31 +29,19 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
   def mount(_params, _session, socket) do
     if connected?(socket), do: Phoenix.PubSub.subscribe(Zaq.PubSub, "node:events")
 
-    addon_data = FeatureStore.addon_data()
     telemetry_metrics = load_main_dashboard_metrics()
-
-    days_left =
-      case addon_data do
-        nil ->
-          nil
-
-        data ->
-          case DateTime.from_iso8601(data["expires_at"] || "") do
-            {:ok, dt, _} -> DateTime.diff(dt, DateTime.utc_now(), :day)
-            _ -> nil
-          end
-      end
 
     socket =
       assign(socket,
         current_path: "/bo/dashboard",
-        addon_data: addon_data,
-        days_left: days_left,
         services: refresh_services(),
         metric_cards: telemetry_metrics
       )
 
-    {:ok, ExtensionHealthPolling.attach(socket)}
+    {:ok,
+     socket
+     |> ExtensionHealthPolling.attach()
+     |> ExtensionLicensing.attach([{"dashboard-extension-addons", "dashboard.addons"}])}
   end
 
   # -- Node event handlers --
@@ -62,10 +51,31 @@ defmodule ZaqWeb.Live.BO.DashboardLive do
     {:noreply, assign(socket, :services, refresh_services())}
   end
 
-  @impl true
-  def handle_info(:addons_updated, socket), do: {:noreply, socket}
+  def handle_info({:extension_ui_catalog_changed, server}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, server)}
+
+  def handle_info({:bo_authorization_changed, _scope}, socket),
+    do: {:noreply, ExtensionLicensing.refresh(socket, nil)}
 
   # -- Private --
+
+  defp extension_addon_copy(:basic, _render),
+    do: {gettext("No Add-ons"), gettext("Running in basic mode")}
+
+  defp extension_addon_copy(:restricted, _render),
+    do: {gettext("Gateway licenses"), gettext("License details are available to super admins.")}
+
+  defp extension_addon_copy(:checking, _render),
+    do: {gettext("Extension Gateway"), gettext("Checking connection…")}
+
+  defp extension_addon_copy(:disconnected, _render),
+    do: {gettext("Gateway connection unavailable"), gettext("Check the connection in Add-ons.")}
+
+  defp extension_addon_copy(:connected, :checking),
+    do: {gettext("Gateway licenses"), gettext("Checking license status…")}
+
+  defp extension_addon_copy(:connected, _render),
+    do: {gettext("Gateway connected"), gettext("Explore available Add-ons.")}
 
   defp refresh_services do
     service_defs = [

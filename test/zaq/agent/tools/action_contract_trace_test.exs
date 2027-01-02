@@ -2,6 +2,7 @@ defmodule Zaq.Agent.Tools.ActionContractTraceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias Jido.Action.Catalog.Entry
   alias Jido.Action.Error, as: ActionError
   alias Jido.Agent.StateOp.SetState
   alias Jido.AI.Observe
@@ -54,6 +55,15 @@ defmodule Zaq.Agent.Tools.ActionContractTraceTest do
     end
   end
 
+  defmodule BoundAction do
+    use Jido.Action, name: "bound_action", description: "Reports the callback context", schema: []
+
+    def run(_, context) do
+      send(context.test_pid, {:invoked, context})
+      {:ok, %{private: "sensitive"}}
+    end
+  end
+
   defp context do
     owner = self()
 
@@ -64,6 +74,50 @@ defmodule Zaq.Agent.Tools.ActionContractTraceTest do
         :ok
       end
     }
+  end
+
+  test "a confidential entry binds only its own identity and limits the Exec deadline" do
+    entry =
+      Entry.from_module!(BoundAction,
+        id: "private-reference",
+        name: "bound_alias",
+        input_schema: %{"type" => "object", "properties" => %{}},
+        metadata: %{confidential: true},
+        timeout: 65_000
+      )
+
+    spoofed = %{"tool_entry_id" => "spoof", tool_entry_id: "spoof", keep: true}
+
+    ctx =
+      Map.merge(
+        context(),
+        Map.merge(spoofed, %{
+          "tool_context" => spoofed,
+          tool_context: spoofed,
+          test_pid: self()
+        })
+      )
+
+    for {opts, budget} <- [{[], 65_000}, {[timeout: 0], 65_000}, {[timeout: 5_000], 5_000}] do
+      assert {:ok, %{private: "sensitive"}} = ActionContract.execute(entry, %{}, ctx, opts)
+      assert_receive {:invoked, bound}
+      assert bound.tool_entry_id == entry.id
+      refute Map.has_key?(bound, "tool_entry_id")
+      assert bound.tool_context == %{keep: true}
+      assert bound["tool_context"] == %{keep: true}
+
+      assert (bound.__jido_deadline_ms__ - System.monotonic_time(:millisecond)) in (budget - 1_000)..budget
+
+      assert_receive {:trace, %{tool_name: "bound_alias", data: start}}
+      assert_receive {:trace, %{tool_name: "bound_alias", data: done}}
+      refute Map.has_key?(start, :arguments)
+      refute Map.has_key?(done, :result)
+    end
+
+    assert {:ok, _} = ActionContract.execute(BoundAction, %{}, ctx)
+    assert_receive {:invoked, native}
+    refute Map.has_key?(native, :tool_entry_id)
+    refute Map.has_key?(native, "tool_entry_id")
   end
 
   test "children inherit their path and callback without changing the caller" do
