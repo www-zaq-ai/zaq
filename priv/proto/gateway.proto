@@ -136,6 +136,8 @@ message UiDiscover {
   reserved "primitives";
   repeated UiVersionedKey slots = 1;
   repeated UiVersionedKey renderer_offers = 3; // Exact supported key/version pairs.
+  repeated string menu_section_keys = 4;
+  repeated string menu_icon_keys = 5;
 }
 
 // The containing field distinguishes the host slot and renderer namespaces.

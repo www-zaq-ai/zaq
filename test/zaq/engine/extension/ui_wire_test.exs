@@ -6,6 +6,7 @@ defmodule Zaq.Engine.Extension.UIWireTest do
     GatewayEnvelope,
     UiArgument,
     UiContent,
+    UiDiscover,
     UiFormValues,
     UiInteract,
     UiManifestInvalidated,
@@ -21,7 +22,28 @@ defmodule Zaq.Engine.Extension.UIWireTest do
 
   @current_vectors "test/support/extension_gateway/ui-wire-24.json"
   @zaq_vectors "test/support/extension_gateway/ui-zaq-wire-24.json"
+  @menu_vectors "test/support/extension_gateway/ui-menu-wire-24.json"
   @request_id "00000000-0000-4000-8000-000000000033"
+
+  test "menu discovery uses additive fields and preserves legacy offers" do
+    frames =
+      Map.new(load_vectors(@menu_vectors), fn {name, {codec, bytes}} ->
+        frame = codec.decode(bytes)
+        assert %ZaqEnvelope{payload: {:ui_request, %UiRequest{operation: {:discover, _}}}} = frame
+        assert codec.encode(frame) == bytes, name
+        {name, frame}
+      end)
+
+    assert %UiDiscover{menu_section_keys: [], menu_icon_keys: []} = message(frames, "legacy")
+
+    assert %UiDiscover{
+             menu_section_keys: ["system", "data"],
+             menu_icon_keys: ["settings", "users"]
+           } = message(frames, "explicit")
+
+    assert length(message(frames, "sections_over").menu_section_keys) == 33
+    assert length(message(frames, "icons_over").menu_icon_keys) == 65
+  end
 
   test "typed values and deadlines survive the Gateway wire format" do
     frames = composable_frames()

@@ -13,4 +13,7 @@ defmodule Zaq.Engine.Extension.Rpc.Gateway.V1.UiDiscover do
     type: Zaq.Engine.Extension.Rpc.Gateway.V1.UiVersionedKey,
     json_name: "rendererOffers"
   )
+
+  field(:menu_section_keys, 4, repeated: true, type: :string, json_name: "menuSectionKeys")
+  field(:menu_icon_keys, 5, repeated: true, type: :string, json_name: "menuIconKeys")
 end

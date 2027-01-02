@@ -126,6 +126,15 @@ interaction path and never change native settings directly.
 
 ## Exchange
 
+`UiDiscover` can advertise menu section and icon keys independently of placement
+slots and renderer versions. The host sends both lists together, with unique
+keys and the legacy `system` section and `settings` icon included. A discover
+request without either list retains legacy menu support. A request with only
+one list is invalid. The lists are bounded to 32 sections and 64 icons; keys
+are 1–64 ASCII bytes starting with a lowercase letter and otherwise containing
+only lowercase letters, digits or underscores. These offers apply to `MENU`
+declarations, separate from the icon keys used in extension page content.
+
 1. **Discover** returns a bounded manifest for the active stream generation.
    The manifest contains shared metadata, not operator data. Render replies
    cannot register navigation.
